@@ -53,6 +53,20 @@ static PxScene*					gScene				= NULL;
 static PxMaterial*				gMaterial			= NULL;
 static PxPvd*					gPvd				= NULL;
 PxArray<DeformableVolume>		gDeformableVolumes;
+#if PX_EMSCRIPTEN
+class DeformableVolumePostSolveCallback : public PxPostSolveCallback
+{
+public:
+	virtual void onPostSolve(CUevent) PX_OVERRIDE
+	{
+		for (PxU32 i = 0; i < gDeformableVolumes.size(); i++)
+		{
+			gDeformableVolumes[i].copyDeformedVerticesFromGPUAsync(0);
+		}
+	}
+};
+static DeformableVolumePostSolveCallback gVolumePostSolveCallback;
+#endif
 
 void addDeformableVolume(PxDeformableVolume* deformableVolume, const PxTransform& transform, const PxReal density, const PxReal scale)
 {
@@ -200,7 +214,25 @@ void initPhysics(bool /*interactive*/)
 
 	sceneDesc.solverType = PxSolverType::eTGS;
 
+#if PX_EMSCRIPTEN
+	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 4 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 65536;
+	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 16384;
+	sceneDesc.gpuDynamicsConfig.heapCapacity = 8 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 32768;
+	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 65536;
+	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 65536;
+	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 65536;
+	sceneDesc.gpuDynamicsConfig.collisionStackSize = 8 * 1024 * 1024;
+#endif
+
 	gScene = gPhysics->createScene(sceneDesc);
+#if PX_EMSCRIPTEN
+	if (gScene)
+		gScene->setDeformableVolumeGpuPostSolveCallback(&gVolumePostSolveCallback);
+#endif
 	PxPvdSceneClient* pvdClient = gScene->getScenePvdClient();
 	if(pvdClient)
 	{
@@ -224,11 +256,13 @@ void stepPhysics(bool /*interactive*/)
 	gScene->simulate(dt);
 	gScene->fetchResults(true);
 
+#if !PX_EMSCRIPTEN
 	for (PxU32 i = 0; i < gDeformableVolumes.size(); i++)
 	{
 		DeformableVolume* dv = &gDeformableVolumes[i];
 		dv->copyDeformedVerticesFromGPU();
 	}
+#endif
 }
 	
 void cleanupPhysics(bool /*interactive*/)

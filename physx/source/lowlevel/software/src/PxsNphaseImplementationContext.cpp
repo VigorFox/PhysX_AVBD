@@ -568,6 +568,7 @@ public:
 					publishContactShapeGeometry(cm->mContactGeometry->shapes[1],*unit.getShapeCore1(),*unit.mRigidCore1,
 						(unit.mFlags & (PxcNpWorkUnitFlag::eDYNAMIC_BODY1 | PxcNpWorkUnitFlag::eARTICULATION_BODY1))!=0,
 						threadContext->mTransformCache->getTransformCache(unit.mTransformCache1).transform);
+					cm->mContactGeometry->publishNormalSupports();
 					cm->mContactGeometry->axisValid=false;
 					if(publishGeometry)
 						publishContactSeparatingAxis(*cm->mContactGeometry,

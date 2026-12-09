@@ -61,6 +61,7 @@ static CUdeviceptr gRBPosesD;
 static CUdeviceptr gRBInitPosesD;
 static CUdeviceptr gRBInitLinVelsD;
 static CUdeviceptr gRBInitAngVelsD;
+static CUevent gPoseReadEvent = NULL;
 
 PxU32 getRBCount()
 {
@@ -144,6 +145,21 @@ void initPhysics(bool /*interactive*/)
 	sceneDesc.flags |= PxSceneFlag::eDISABLE_SLEEPING;
 	sceneDesc.broadPhaseType = PxBroadPhaseType::eGPU;
 
+#if PX_EMSCRIPTEN
+	sceneDesc.gpuMaxNumPartitions = 8;
+	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 16 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 1024 * 512;
+	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 1024 * 80;
+	sceneDesc.gpuDynamicsConfig.heapCapacity = 32 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 64 * 1024;
+	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 1024;
+	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 1024;
+	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 1024;
+	sceneDesc.gpuDynamicsConfig.collisionStackSize = 32 * 1024 * 1024;
+#endif
+
 	gScene = gPhysics->createScene(sceneDesc);
 
 	gMaterial = gPhysics->createMaterial(0.5f, 0.5f, 0.6f);
@@ -160,6 +176,7 @@ void initPhysics(bool /*interactive*/)
 	PxCudaContext* cudaContext = gCudaContextManager->getCudaContext();
 
 	// prepare RBs indices
+	cudaContext->eventCreate(&gPoseReadEvent, 0);
 	cudaContext->memAlloc(&gRBIndicesD, getRBCount() * sizeof(PxU32));
 	cudaContext->memcpyHtoD(gRBIndicesD, &gRBIndices[0], getRBCount() * sizeof(PxU32));
 	// a buffer to read poses for rendering
@@ -199,7 +216,9 @@ void stepPhysics(bool /*interactive*/)
 		gScene->getDirectGPUAPI().getRigidDynamicData(reinterpret_cast<void*>(gRBPosesD),
 			reinterpret_cast<const PxRigidDynamicGPUIndex*>(gRBIndicesD),
 			PxRigidDynamicGPUAPIReadType::eGLOBAL_POSE,
-			getRBCount());
+			getRBCount(),
+			nullptr,
+			gPoseReadEvent);
 		PxCudaContext* cudaContext = gCudaContextManager->getCudaContext();
 		cudaContext->memcpyDtoH(&gRBPoses[0], gRBPosesD, getRBCount() * sizeof(PxTransform));
 	}
@@ -211,6 +230,11 @@ void cleanupPhysics(bool /*interactive*/)
 	{
 		PxCudaContext* cudaContext = gCudaContextManager->getCudaContext();
 
+		if (gPoseReadEvent)
+		{
+			cudaContext->eventDestroy(gPoseReadEvent);
+			gPoseReadEvent = NULL;
+		}
 		cudaContext->memFree(gRBInitAngVelsD);
 		cudaContext->memFree(gRBInitLinVelsD);
 		cudaContext->memFree(gRBInitPosesD);

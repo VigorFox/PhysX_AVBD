@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<preset name="vc17win64-slang-gpu" comment="VC17 Win64 PhysX with Slang PhysXGpu (Vulkan/WebGPU, zero CUDA)">
+  <platform targetPlatform="win64" compiler="vc17" />
+  <CMakeSwitches>
+    <cmakeSwitch name="PX_BUILDSNIPPETS" value="True" comment="Generate the snippets" />
+    <cmakeSwitch name="PX_BUILDPVDRUNTIME" value="True" comment="Generate the OmniPVD project" />
+    <cmakeSwitch name="PX_GENERATE_STATIC_LIBRARIES" value="False" comment="Generate static libraries" />
+    <cmakeSwitch name="PX_GENERATE_GPU_PROJECTS" value="False" comment="Zero CUDA compiler/driver build" />
+    <cmakeSwitch name="PX_PHYSX_GPU_SLANG" value="True" comment="Build PhysXGpu via Slang (Vulkan/WebGPU) without CUDA" />
+    <cmakeSwitch name="NV_USE_STATIC_WINCRT" value="False" comment="False=/MD (dynamic CRT, when building into own application), True=/MT (static CRT, when creating binary packages for redistribution)" />
+    <cmakeSwitch name="NV_USE_DEBUG_WINCRT" value="True" comment="True=/MDd or /MTd (debug runtime in debug builds), False=/MD or /MT (release runtime in debug builds)" />
+    <cmakeSwitch name="PX_FLOAT_POINT_PRECISE_MATH" value="False" comment="Float point precise math" />
+  </CMakeSwitches>
+  <CMakeParams>
+    <cmakeParam name="CMAKE_INSTALL_PREFIX" value="install/vc17win64-slang-gpu/PhysX" comment="Install path relative to PhysX SDK root" />
+  </CMakeParams>
+</preset>

@@ -60,6 +60,7 @@
 #include "PxgSimulationController.h"
 #include "DyConstraintPrep.h"
 #include "PxgIslandContext.h"
+#include "PxgNarrowphaseCore.h"
 
 #include "cudamanager/PxCudaContext.h"
 
@@ -136,6 +137,10 @@ void PxgTGSCudaSolverCore::createStreams()
 	{
 		PxGetFoundation().error(PxErrorCode::eOUT_OF_MEMORY, PX_FL, "PxgTGSCudaSolverCore: failed to allocate pinned event");
 		mCudaContext->setAbortMode(true);
+	}
+	else
+	{
+		mCudaContext->setMappedHostGpuToCpuOnly(mEventMapped, true);
 	}
 }
 
@@ -703,14 +708,16 @@ void PxgTGSCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 
 
 	mCudaContext->memcpyDtoHAsync(mSolverCoreDesc, mSolverCoreDescd, sizeof(PxgSolverCoreDesc), mStream2);
 
-	if (copyAllToHost)
+	if ((copyAllToHost || mGpuContext->enforceConstraintWriteBackToHostCopy()) && writeBackSize)
 	{
-		if (writeBackSize)
-		{
-			//dma back constraint writeback
-			mCudaContext->memcpyDtoHAsync(reinterpret_cast<void*>(constraintWriteBack), mConstraintWriteBackBuffer.getDevicePtr(), writeBackSize * sizeof(Dy::ConstraintWriteback), mStream2);
-		}
+		//dma back constraint writeback
+		mCudaContext->memcpyDtoHAsync(reinterpret_cast<void*>(constraintWriteBack), mConstraintWriteBackBuffer.getDevicePtr(), writeBackSize * sizeof(Dy::ConstraintWriteback), mStream2);
+	}
 
+	const bool copyStreamsToHost = copyAllToHost &&
+		(!mGpuContext->getNarrowphaseCore() || mGpuContext->getNarrowphaseCore()->needsHostContactStreamReadback());
+	if (copyStreamsToHost)
+	{
 		//ML : upper part is the cpu force buffer, which the cpu narrow phase fill in the contact face index. Then solver fill in the force in the force buffer 
 		if (forceBufferUpperPartSize)
 			mCudaContext->memcpyDtoHAsync(forceBufferPool + forceBufferOffset, mForceBuffer.getDevicePtr() + forceBufferOffset, forceBufferUpperPartSize, mStream2);
@@ -718,14 +725,6 @@ void PxgTGSCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 
 		//ML : lower part is the gpu force buffer, which the gpu narrow phase fill in contact face index. The solver fill in the force in the force buffer
 		if (forceBufferLowerPartSize)
 			mCudaContext->memcpyDtoHAsync(forceBufferPool, mForceBuffer.getDevicePtr(), forceBufferLowerPartSize, mStream2);
-	}
-	else if (mGpuContext->enforceConstraintWriteBackToHostCopy())
-	{
-		if (writeBackSize)
-		{
-			//dma back constraint writeback
-			mCudaContext->memcpyDtoHAsync(reinterpret_cast<void*>(constraintWriteBack), mConstraintWriteBackBuffer.getDevicePtr(), writeBackSize * sizeof(Dy::ConstraintWriteback), mStream2);
-		}
 	}
 
 	if (hasForceThresholds)
@@ -751,14 +750,14 @@ void PxgTGSCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU constraintPartition fail to launch kernel!!\n");
 	}
 
-	if (copyAllToHost)
+	if (copyStreamsToHost)
 	{
 		PxcDataStreamPool& frictionPatchesStreamPool = mGpuContext->getFrictionPatchStreamPool();
 		if (frictionPatchesStreamPool.mSharedDataIndexGPU > 0)
-			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mDataStream, mFrictionPatches.getDevicePtr(),
+			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mHostDataStream, mFrictionPatches.getDevicePtr(),
 				frictionPatchesStreamPool.mSharedDataIndexGPU, mStream2);
 		if (frictionPatchesStreamPool.mSharedDataIndex > 0)
-			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mDataStream + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,
+			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mHostDataStream + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,
 				mFrictionPatches.getDevicePtr() + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,
 				frictionPatchesStreamPool.mSharedDataIndex, mStream2);
 	}
@@ -780,7 +779,7 @@ void PxgTGSCudaSolverCore::syncDmaBack(PxU32& nbChangedThresholdElements)
 	/*CUresult result = mCudaContext->streamSynchronize(mStream);
 	PX_UNUSED(result);*/
 	volatile PxU32* pEvent = mEventMapped;
-	if (!spinWait(*pEvent, 0.1f))
+	if (!mCudaContext->usesCoherentPinnedEvent() || !spinWait(*pEvent, 0.1f))
 		mCudaContext->streamSynchronize(mStream);
 
 	PX_ASSERT(PxU32(mSolverCoreDesc->sharedThresholdStreamIndex) >= mSolverCoreDesc->nbExceededThresholdElements);
@@ -1045,7 +1044,7 @@ void PxgTGSCudaSolverCore::artiContactConstraintPrepare(PxU32 nbArtiContactBatch
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU artiContactConstraintPrepare fail to launch kernel!!\n");
 
 #if GPU_DEBUG
-		result = cuStreamSynchronize(mStream);
+		result = mCudaContext->streamSynchronize(mStream);
 		if (result != CUDA_SUCCESS)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU artiContactConstraintPrepare fail!!\n");
 #endif
@@ -1123,7 +1122,7 @@ void PxgTGSCudaSolverCore::solvePartitions(PxgIslandContext* islandContexts, Cm:
 
 	PxU32 bodyCount = (context.mBodyCount + context.mBodyStartIndex) * mSolverCoreDesc->numSlabs;
 
-	const PxU32 maxBodies = 944; 
+	const PxU32 maxBodies = 640; 
 
 	PxU32 startIndex = 0;
 	PxU32 startArtic = 0;

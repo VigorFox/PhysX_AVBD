@@ -35,7 +35,7 @@
 #pragma clang diagnostic ignored "-Wdocumentation"
 #pragma clang diagnostic ignored "-Wdisabled-macro-expansion"
 #endif
-#include "cuda.h"
+#include "cudamanager/PxCudaDriverApi.h"
 #if PX_LINUX && PX_CLANG
 #pragma clang diagnostic pop
 #endif

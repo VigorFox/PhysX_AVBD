@@ -30,7 +30,9 @@
 #define PXG_INTRINSICS_H
 
 #include "foundation/PxSimpleTypes.h"
-#include "cuda.h"
+// The __ldca/__ldcg/__stwb family are nvcc builtins, not cuda.h declarations.
+// This header is device-only and is dropped once the remaining .cu files are
+// migrated to Slang, so it no longer pulls the CUDA Toolkit include path.
 
 #if (defined(_MSC_VER) && defined(_WIN64)) || defined(__LP64__) || defined(__CUDACC_RTC__)
 	#define __STG_PTR   "l"

@@ -35,6 +35,9 @@ using namespace physx;
 
 PxDefaultCpuDispatcher* physx::PxDefaultCpuDispatcherCreate(PxU32 numThreads, PxU32* affinityMasks, PxDefaultCpuDispatcherWaitForWorkMode::Enum mode, PxU32 yieldProcessorCount)
 {
+#if PX_EMSCRIPTEN && !defined(__EMSCRIPTEN_PTHREADS__)
+	numThreads = 0;
+#endif
 	return PX_NEW(Ext::DefaultCpuDispatcher)(numThreads, affinityMasks, mode, yieldProcessorCount);
 }
 

@@ -46,7 +46,7 @@ namespace physx
 
 	void createPxgSolver()
 	{
-#if !PX_PHYSX_GPU_EXPORTS
+#if !PX_PHYSX_GPU_EXPORTS && !defined(PX_PHYSX_NO_CUDA)
 		//this call is needed to force PhysXGpuSolver linkage as Static Library!
 		initSolverKernels0();
 		initSolverKernels1();

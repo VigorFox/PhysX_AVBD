@@ -38,6 +38,7 @@
 #include "PxvNphaseImplementationContext.h"
 #include "PxsContactManagerState.h"
 
+#include "cudamanager/PxCudaContext.h"
 #include "PxgContactManager.h"
 #include "PxgCudaBuffer.h"
 #include "PxgCudaPagedLinearAllocator.h"
@@ -162,6 +163,8 @@ namespace physx
 		PxgTypedCudaBuffer<PxU32>                     mBlockAccumulationArray;
 		PxgTypedCudaBuffer<PxsContactManagerOutputCounts> mLostFoundPairsOutputData;
 		PxgTypedCudaBuffer<PxsContactManager*>        mLostFoundPairsCms;
+		Cm::PinnableArray<PxsContactManagerOutputCounts> mLostFoundPairsOutputDataMapped;
+		Cm::PinnableArray<PxsContactManager*>         mLostFoundPairsCmsMapped;
 		PxgTypedCudaBuffer<PxsContactManager*>        mCpuContactManagerMapping;
 		PxgTypedCudaBuffer<Sc::ShapeInteraction*>     mShapeInteractions;
 		PxgTypedCudaBuffer<PxReal>                    mRestDistances;
@@ -178,6 +181,8 @@ namespace physx
 			mBlockAccumulationArray(allocDesc.deviceAlloc, PxsHeapStats::eNARROWPHASE), 
 			mLostFoundPairsOutputData(allocDesc.deviceAlloc, PxsHeapStats::eNARROWPHASE), 
 			mLostFoundPairsCms(allocDesc.deviceAlloc, PxsHeapStats::eNARROWPHASE),
+			mLostFoundPairsOutputDataMapped(allocDesc.hostMappedAlloc, PxsHeapStats::eNARROWPHASE, Cm::PinnableAllocatorFallback::eDISABLED),
+			mLostFoundPairsCmsMapped(allocDesc.hostMappedAlloc, PxsHeapStats::eNARROWPHASE, Cm::PinnableAllocatorFallback::eDISABLED),
 			mCpuContactManagerMapping(allocDesc.deviceAlloc, PxsHeapStats::eNARROWPHASE),
 			mShapeInteractions(allocDesc.deviceAlloc, PxsHeapStats::eNARROWPHASE), 
 			mRestDistances(allocDesc.deviceAlloc, PxsHeapStats::eNARROWPHASE), 
@@ -186,6 +191,30 @@ namespace physx
 			mBucketIndex(bucketIndex)
 		{
 			PX_ASSERT(bucketIndex < (1 << PxsContactManagerBase::MaxBucketBits));
+		}
+
+		void allocateLostFoundPairs(PxCudaContext* ctx, PxU32 elemCount, const char* file, int line)
+		{
+			if(ctx && ctx->usesWgslLayout())
+			{
+				if(elemCount > mLostFoundPairsOutputDataMapped.capacity())
+				{
+					mLostFoundPairsOutputDataMapped.reserve(elemCount);
+					ctx->setMappedHostGpuToCpuOnly(mLostFoundPairsOutputDataMapped.begin(), true);
+				}
+				mLostFoundPairsOutputDataMapped.forceSize_Unsafe(elemCount);
+				if(elemCount > mLostFoundPairsCmsMapped.capacity())
+				{
+					mLostFoundPairsCmsMapped.reserve(elemCount);
+					ctx->setMappedHostGpuToCpuOnly(mLostFoundPairsCmsMapped.begin(), true);
+				}
+				mLostFoundPairsCmsMapped.forceSize_Unsafe(elemCount);
+			}
+			else
+			{
+				mLostFoundPairsOutputData.allocate(elemCount * sizeof(PxsContactManagerOutputCounts), file, line);
+				mLostFoundPairsCms.allocate(elemCount * sizeof(PxsContactManager*), file, line);
+			}
 		}
 
 	private:
@@ -521,6 +550,8 @@ namespace physx
 		void fetchNarrowPhaseResults(PxcDataStreamPool* contactStreamPool, PxcDataStreamPool* patchStreamPool, PxcDataStreamPool* forceStreamPool,
 			PxsContactManagerOutput* cmOutputs, const Sc::ShapeInteraction*const* shapeInteractions, const PxReal* restDistances, const PxsTorsionalFrictionData* torsionalData, PxU32 nbFallbackPairs,
 			const PxsContactManagerOutputCounts* foundPatchCounts, const PxsContactManager*const* foundPatchManagers, PxU32 nbFoundPatchManagers);
+
+		bool needsHostContactStreamReadback() const;
 
 		void syncNotRigidWithNp();
 		

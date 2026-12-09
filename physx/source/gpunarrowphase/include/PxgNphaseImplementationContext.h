@@ -30,6 +30,7 @@
 #define PXG_NPHASE_IMPLEMENTATION_CONTEXT_H
 
 #include "CmTask.h"
+#include "foundation/PxBitMap.h"
 
 #include "PxvNphaseImplementationContext.h"
 
@@ -245,6 +246,8 @@ namespace physx
 		virtual void				acquireContext()	PX_OVERRIDE PX_FINAL;
 		virtual void				releaseContext()	PX_OVERRIDE PX_FINAL;
 
+		PX_FORCE_INLINE bool		hasContactStreamConsumers() const { return mNbContactStreamConsumers > 0; }
+
 		virtual void				lock()		PX_OVERRIDE PX_FINAL	{ mFallbackForUnsupportedCMs->lock();}
 		virtual void				unlock()	PX_OVERRIDE PX_FINAL	{ mFallbackForUnsupportedCMs->unlock(); }
 	
@@ -265,6 +268,8 @@ namespace physx
 
 		void						removeLostPairs();
 
+		void						updateContactStreamConsumer(PxsContactManager* cm, bool registered);
+
 		void						registerContactManagerInternal(PxsContactManager* cm, const PxcNpWorkUnit& workUnit, PxU32 patchCount, PxI32 touching,
 																   const Sc::ShapeInteraction* shapeInteraction, GPU_BUCKET_ID::Enum bucketId);
 			
@@ -284,8 +289,10 @@ namespace physx
 		Cm::PinnableArray<PxsContactManagerOutput>	mContactManagerOutputs;
 		
 		PxBitMap								mGpuContactManagerBitMap[GPU_BUCKET_ID::eCount];
+		PxBitMap								mContactStreamConsumerBitMap;
 		PxU32									mRecordedGpuPairCount[GPU_BUCKET_ID::eCount];
 		PxU32									mNbPairCount[GPU_BUCKET_ID::eCount];
+		PxU32									mNbContactStreamConsumers;
 
 		PxgGpuNarrowphaseCore*					mGpuNarrowphaseCore;
 		PxgSimulationCore*						mGpuSimulationCore;

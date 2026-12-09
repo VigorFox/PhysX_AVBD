@@ -6,6 +6,7 @@
 
 #include "DyDynamicsBase.h"
 #include "avbd/DyAvbdRows.h"
+#include "avbd/DyAvbdContactWarmIndex.h"
 #include "avbd/DyAvbdContactMaterial.h"
 #include "avbd/DyAvbdNodalShell.h"
 #include "avbd/DyAvbdNodalVolume.h"
@@ -37,6 +38,20 @@ namespace Dy
 {
 
 struct Constraint;
+class AvbdCudaPrediction;
+struct AvbdPredictionInput;
+struct AvbdVelocityLimits;
+// Device-slot order, writable until the collection loop completes.
+struct AvbdBodyUpload
+{
+    const PxU32* slots;
+    AvbdPredictionInput* prediction;
+    AvbdVelocityLimits* limits;
+};
+struct AvbdCudaHostTimes
+{
+    PxU64 packStart=0, uploadReady=0, enqueued=0, readbackReady=0, scatterEnd=0;
+};
 class AvbdAdvanceTask;
 class AvbdReadyTask;
 struct AvbdRigidLoop;
@@ -83,6 +98,7 @@ struct AvbdSolverBody
 	PxU8 isKinematic;
 	PxU8 hasStaticTouch;
 	PxU8 hasContact;
+	PxReal maxContactImpulse;
 	PxsBodyCore* core;
 	PxsRigidBody* rigid;
 	FeatherstoneArticulation* artic;
@@ -224,6 +240,7 @@ struct AvbdArticJointSrc
 
 struct AvbdContactWarm
 {
+	PxU32 deviceSlot = PX_MAX_U32;
 	const PxsContactManager* cm;
 	// A numerical proof direction, never a force normal. Revalidate against
 	// complete current NP supports before reuse, even for a persistent pair.
@@ -343,7 +360,7 @@ public:
 		PxvSimStats& simStats, Cm::VirtualAllocatorCallback& allocator,
 		PxsMaterialManager* materialManager, IG::SimpleIslandManager& islandManager,
 		PxU64 contextID, PxReal maxBiasCoefficient, PxReal lengthScale,
-		PxSceneFlags sceneFlags);
+		PxSceneFlags sceneFlags, PxCudaContextManager* cudaManager);
 
 	virtual ~AvbdDynamicsContext();
 
@@ -424,7 +441,55 @@ private:
 	void initSolverBody(AvbdSolverBody& b, PxsBodyCore& core, PxsRigidBody* rigid,
 		const PxVec3& gravity, PxReal dt);
 	void collectArticulationLinks(PxReal dt, const PxVec3& gravity);
-	void buildContactRows();
+	// A step-owned copy of the NP facts consumed by the shared scalar-row writer.
+    struct NpPoint
+    {
+        const PxsContactManager* manager;
+        PxReal* report;
+        PxU32 slot, a, b, material, spheres, pointShape;
+        PxVec3 n, point, centers[2];
+        PxReal friction, restitution, maxImpulse, separation, restDistance;
+    };
+    struct NpImpulseOutput { PxReal* impulses; PxU32 count; };
+    struct BodyTouch { PxU32 a,b; };
+    struct HostCollectRange
+    {
+        PxArray<NpPoint> points;
+        PxArray<NpImpulseOutput> reports;
+        PxArray<BodyTouch> touches;
+        PxArray<PxU32> splits;
+        PxU32 capturedEnd = 0, budget = 1;
+        PxU64 start = 0, nodesEnd = 0, bodiesEnd = 0, edgesEnd = 0, end = 0;
+    };
+    enum { HostBodiesPerRange = 256, HostManagersPerRange = 256 };
+    PxArray<HostCollectRange> mHostRanges;
+    // Cumulative contact-edge counts in active island order. Empty on the SDK ordered path.
+    PxArray<PxU32> mIslandEdgeEnds;
+    void enumerateRigidEdges(PxU32 begin,PxU32 end);
+    void collectHostRange(PxU32 index);
+    void captureManagers(HostCollectRange& range, PxU32 begin, PxU32 end);
+    void recordBodyTouch(PxU32 a, PxU32 b);
+    PxU32 collectBodies(PxU32 begin, PxU32 end, const AvbdBodyUpload& upload);
+    void prepareCollectedBodies(bool deferPrediction, PxU32 rigidPositionBudget, PxU64 prepareStart);
+    struct NpPackRange
+    {
+        PxU32 begin, end;
+        PxU64 matchTicks = 0, started = 0, finished = 0;
+        PxU32 samples = 0;
+        NpPoint* gathered = NULL;
+        PxU32 base = 0;
+    };
+    enum { NpPointsPerRange = 256 };
+    void buildContactRows(PxArray<AvbdContactWarm>* previous);
+    void writeContactPoint(const NpPoint& input, const PxArray<AvbdContactWarm>& previous,
+        const AvbdContactWarmIndex& index, PxArray<PxU8>& used, bool deviceHistory,
+        PxU64& candidates, PxU64& matchTicks, PxU32& samples);
+    void packContactRange(PxU32 range);
+    bool finishCudaContactPreparation();
+    PxArray<NpPoint> mNpPackPoints;
+    PxArray<NpPackRange> mNpPackRanges;
+    PxArray<PxU8> mNpPackUsed;
+	bool canDispatchCudaContacts() const;
 	void compileHeterogeneousBlocks();
 	void compileRowProgram();
     void compileNodalSurfaceRows();
@@ -479,7 +544,7 @@ private:
     PxArray<ContactPacket> mIncidencePackets;
     PxArray<const AvbdMembranePacket*> mIncidenceFacePackets;
     void solveIncidenceContact(PxU32 row);
-    enum { NodalMatchStage=4, NodalLoadStage=5, IncidenceHistoryStage=6, NodalImpactStage=7, WarmCheckStage=8, SurfacePackStage=9, MaterialSolveStage=10, MaterialResidualStage=11, MaterialIslandStage=12, PointInterfaceStage=13, LocalStageCount=14 };
+    enum { NodalMatchStage=4, NodalLoadStage=5, IncidenceHistoryStage=6, NodalImpactStage=7, WarmCheckStage=8, SurfacePackStage=9, MaterialSolveStage=10, MaterialResidualStage=11, MaterialIslandStage=12, PointInterfaceStage=13, NpContactPackStage=14, HostCollectStage=15, LocalStageCount=16 };
     AvbdNodalShellSampleT<AvbdNodalReal> sampleNodalRow(PxU32 row,PxU32 block,const PxVec3* candidate=NULL,
         PxU32 peer=PX_MAX_U32,const PxVec3* peerCandidate=NULL,AvbdNodalWorkT<AvbdNodalReal>* work=NULL,
         AvbdNodalPlaneRange* plane=NULL,AvbdNodalTrialVertices* vertices=NULL);
@@ -593,8 +658,15 @@ private:
 	PxArray<AvbdJointSrc> mJoints;
 	PxArray<AvbdJointState> mJointStates;
 	PxArray<AvbdArticJointSrc> mArticJoints;
-	PxArray<AvbdContactWarm> mContactWarm;
-    struct NpImpulseOutput { PxReal* impulses; PxU32 count; };
+	PxArray<AvbdContactWarm> mContactWarm, mPreviousCudaWarm;
+	AvbdContactWarmIndex mCudaWarmIndex;
+	PxU32 mReusableContactRows = 0;
+	bool mMeasureContactAssembly;
+	PxArray<PxU64> mCpuAssemblyTicks;
+    bool mProfileCudaHost = false;
+    PxU64 mContactMatchTicks = 0;
+    PxU32 mContactMatchSamples = 0;
+	PxU32 mAssemblySample = 0;
     PxArray<NpImpulseOutput> mNpImpulseOutputs;
 	PxArray<PxU8> mMaterialBodyScratch;
 	PxArray<PxU8> mMaterialIncidentScratch;
@@ -638,6 +710,7 @@ private:
 	PxReal mLengthScale;
 	PxVec3 mGravity;
 	KernelTable mKernels;
+	AvbdCudaPrediction* mCudaPrediction;
 	AvbdOGCParams mOgc;
 	volatile PxI32 mLocalDomainFailed;
 	struct StepState
@@ -648,7 +721,14 @@ private:
 		PxU32 convergedContactJointSweeps = 0, convergedHeterogeneousSweeps = 0, nextColor = 0;
         bool reverseColors=false,matchNodal=false,preparingInertia=false;
         PxU32 impactCursor=0, warmMaskCursor=0;
-        bool packingRows=false;
+        bool packingRows=false, cudaContactsPending=false;
+        PxU32 npPackCursor=0, hostCursor=0, hostRangeCount=0;
+        PxBaseTask* npLifetime = NULL;
+        AvbdBodyUpload bodyUpload = {};
+        PxU64 hostDispatchStart = 0, hostJoined = 0;
+        PxU64 contactStart=0, npCaptureEnd=0, npPackStart=0;
+        PxU64 updateStart=0, npPackEnd=0;
+        AvbdCudaHostTimes cudaTimes;
         PxU32 surfaceCursor=0;
         bool warmStarted=false;
         PxU64 warmStartTicks=0;
@@ -670,7 +750,7 @@ private:
         PxU64 jobTicks[32]={},groupStart=0,callerDone=0,responseStart=0;
         PxU64 jobTotal=0,jobMaximum=0,groupTicks=0,tailTicks=0;
         PxU64 compileTicks=0,setupTicks=0,responseTicks=0,admissionTicks=0;
-        PxU64 backendStart=0,packTicks=0,contactPackTicks=0;
+        PxU64 backendStart=0,packTicks=0,contactPackTicks=0,cpuAssemblyStart=0;
         PxU64 prepareTicks[8]={},localShape[17][3]={};
         PxU64 warmTicks=0,warmDomainTests=0,warmDomainReuses=0;
         PxU64 responseBuilds=0,responseResets=0;
@@ -711,6 +791,7 @@ private:
         PxI32 localReselectedProofs=0;
         PxU32 rigidPositionBudget = 1, rigidDualSweeps = 0, pointInterfaceCursor = 0, pointInterfaceEnd = 0;
         bool materialPending = false;
+        const PxReal* deviceMaterialImpulses = NULL; // pinned output until this synchronous publication
         bool useJointChebyshev = false, requiresDomainClosure = false, heterogeneousConverged = false;
 		bool contactJointConverged = false, lastCoupledDomainStationary = false, sweepPrepared = false;
 	};

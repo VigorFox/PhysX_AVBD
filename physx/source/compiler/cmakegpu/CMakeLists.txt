@@ -27,7 +27,11 @@
 cmake_minimum_required(VERSION 3.21)
 
 # PROJECT(CUDA) will enable building CUDA files ( .cu )
-PROJECT(PhysX C CXX CUDA)
+IF(PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
+	PROJECT(PhysX C CXX CUDA)
+ELSE()
+	PROJECT(PhysX C CXX)
+ENDIF()
 
 IF(DEFINED ENV{PM_winsdk_PATH} AND NOT "$ENV{PM_winsdk_PATH}" STREQUAL "" AND DEFINED ENV{PM_msvc_PATH} AND NOT "$ENV{PM_msvc_PATH}" STREQUAL "")
 	SET(CMAKE_VS_SDK_INCLUDE_DIRECTORIES "$ENV{PM_winsdk_PATH}/include/ucrt;$ENV{PM_winsdk_PATH}/include/um;$ENV{PM_winsdk_PATH}/include/shared")
@@ -36,6 +40,15 @@ ENDIF()
 
 OPTION(PX_GENERATE_GPU_STATIC_LIBRARIES "Generate PhysXGPU static libraries" OFF)
 OPTION(PX_GENERATE_GPU_REDUCED_ARCHITECTURES "Generate only a reduced number of GPU architectures for faster compilation" OFF)
+
+# PhysX provides its own CUDA runtime stubs (CudaKernelWrangler.cpp) and links
+# only the driver API. CUDA 13 added private runtime entry points to cudart.lib
+# that collide with those stubs, so do not link the runtime.
+SET(CMAKE_CUDA_RUNTIME_LIBRARY None)
+
+# The GPU modules resolve the CUDA driver at runtime through
+# PxCudaDriverApi.h; no TU includes <cuda.h> or links cuda.lib.
+ADD_COMPILE_DEFINITIONS(PX_USE_PORTABLE_CUDA_DRIVER)
 
 CMAKE_POLICY(SET CMP0057 NEW) # Enable IN_LIST
 
@@ -49,7 +62,12 @@ IF(NOT EXISTS ${PHYSX_ROOT_DIR})
 ENDIF()
 
 INCLUDE(NvidiaBuildOptions)
-INCLUDE(SetCudaArch)
+IF(PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
+	INCLUDE(SetCudaArch)
+	SET(PXG_CUDA_OR_COMPAT_INCLUDES ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+ELSE()
+	SET(PXG_CUDA_OR_COMPAT_INCLUDES ${PHYSX_ROOT_DIR}/source/gpudevice/include/cuda_compat)
+ENDIF()
 
 SET(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
@@ -84,20 +102,29 @@ SET(SOURCE_DISTRO_FILE_LIST "")
 # No need to set --generate-code=arch=compute_75,code=[compute_75,sm_75]
 # since that's the default set in: compiler\internal\CMakeLists.txt (using CMAKE_CUDA_ARCHITECTURES)
 # see policy CMP0104
-IF(PX_GENERATE_GPU_REDUCED_ARCHITECTURES)
-	GENERATE_ARCH_CODE_LIST(SASS "80,86,89,90,100,120" PTX "120")
+IF(PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
+	IF(PX_GENERATE_GPU_REDUCED_ARCHITECTURES)
+		GENERATE_ARCH_CODE_LIST(SASS "80,86,89,90,100,120" PTX "120")
+	ELSE()
+		# Volta is the minimum compute arch required because NGC supports V100.
+		# CUDA 13 removed compute_70, so start at Turing there.
+		IF(CUDAToolkit_VERSION VERSION_LESS 13)
+			GENERATE_ARCH_CODE_LIST(SASS "70,80,86,89,90,100,120" PTX "120")
+		ELSE()
+			GENERATE_ARCH_CODE_LIST(SASS "75,80,86,89,90,100,120" PTX "120")
+		ENDIF()
+	ENDIF()
+
+	# Force response files off because clangd does not parse them
+	set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES 0)
+	set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_LIBRARIES 0)
+	set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_OBJECTS 0)
+
+	# Cuda setup that is the same for all platforms and sub-projects
+	SET(PHYSX_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Werror=all-warnings -use_fast_math -ftz=true -prec-div=false -prec-sqrt=false -t0 -D_CONSOLE" CACHE INTERNAL "PhysX CUDA")
 ELSE()
-	# Volta is the minimum compute arch required because NGC supports V100
-	GENERATE_ARCH_CODE_LIST(SASS "70,80,86,89,90,100,120" PTX "120")
+	SET(ARCH_CODE_LIST "")
 ENDIF()
-
-# Force response files off because clangd does not parse them
-set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES 0)
-set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_LIBRARIES 0)
-set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_OBJECTS 0)
-
-# Cuda setup that is the same for all platforms and sub-projects
-SET(PHYSX_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -Werror=all-warnings -use_fast_math -ftz=true -prec-div=false -prec-sqrt=false -t0 -D_CONSOLE" CACHE INTERNAL "PhysX CUDA")
 # Include the platform specific CMakeLists (The other CUDA flags that are specific to each platform are defined there)
 INCLUDE(${PHYSX_ROOT_DIR}/${PROJECT_CMAKE_FILES_DIR}/${TARGET_BUILD_PLATFORM}/CMakeLists.txt)
 

@@ -32,6 +32,7 @@
 // ****************************************************************************
 
 #include <ctype.h>
+#include <stdlib.h>
 #include "PxPhysicsAPI.h"
 #include "../snippetcommon/SnippetPrint.h"
 #include "../snippetcommon/SnippetPVD.h"
@@ -83,7 +84,11 @@ static void initScene()
 {
 	PxSceneDesc sceneDesc(gPhysics->getTolerancesScale());
 	sceneDesc.gravity = PxVec3(0.0f, -9.81f, 0.0f);
+#if PX_EMSCRIPTEN
+	gDispatcher = PxDefaultCpuDispatcherCreate(0);
+#else
 	gDispatcher = PxDefaultCpuDispatcherCreate(2);
+#endif
 	sceneDesc.cpuDispatcher = gDispatcher;
 	sceneDesc.filterShader = PxDefaultSimulationFilterShader;
 	sceneDesc.cudaContextManager = gCudaContextManager;
@@ -92,6 +97,19 @@ static void initScene()
 	sceneDesc.flags |= PxSceneFlag::eENABLE_GPU_DYNAMICS;
 	sceneDesc.broadPhaseType = PxBroadPhaseType::eGPU;
 	sceneDesc.solverType = PxSolverType::eTGS;
+#if PX_EMSCRIPTEN
+	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 8 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 32768;
+	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 8192;
+	sceneDesc.gpuDynamicsConfig.heapCapacity = 16 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 16384;
+	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 1024;
+	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 1024;
+	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 524288;
+	sceneDesc.gpuDynamicsConfig.collisionStackSize = 32 * 1024 * 1024;
+#endif
 	gScene = gPhysics->createScene(sceneDesc);
 }
 
@@ -228,6 +246,9 @@ void initPhysics(bool /*interactive*/)
 	gPhysics = PxCreatePhysics(PX_PHYSICS_VERSION, *gFoundation, PxTolerancesScale(), true, gPvd);
 
 	// initialize cuda
+#if PX_EMSCRIPTEN
+	setenv("PXG_WEBGPU_ARENA_MB", "1792", 1);
+#endif
 	PxCudaContextManagerDesc cudaContextManagerDesc;
 	gCudaContextManager = PxCreateCudaContextManager(*gFoundation, cudaContextManagerDesc, PxGetProfilerCallback());
 	if (gCudaContextManager && !gCudaContextManager->contextIsValid())
@@ -249,6 +270,14 @@ void initPhysics(bool /*interactive*/)
 	gMaterial = gPhysics->createMaterial(0.5f, 0.5f, 0.6f);
 
 	// Setup PBF
+#if PX_EMSCRIPTEN
+	bool useMovingWall = true;
+
+	const PxReal fluidDensity = 1000.0f;
+
+	const PxU32 maxDiffuseParticles = 500000;
+	initParticles(50, 300, 30, PxVec3(-2.5f, 3.f, 0.5f), 0.1f, fluidDensity, maxDiffuseParticles);
+#else
 	bool useLargeFluid = true;
 	bool useMovingWall = true;
 
@@ -256,6 +285,7 @@ void initPhysics(bool /*interactive*/)
 
 	const PxU32 maxDiffuseParticles = useLargeFluid ? 2000000 : 100000;
 	initParticles(50, 120 * (useLargeFluid ? 5 : 1), 30, PxVec3(-2.5f, 3.f, 0.5f), 0.1f, fluidDensity, maxDiffuseParticles);
+#endif
 
 	initObstacles();
 

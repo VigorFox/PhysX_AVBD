@@ -94,6 +94,7 @@ function(physx_parse_cmake_switches xml_content)
         "PX_GENERATE_STATIC_LIBRARIES"
         "PX_GENERATE_GPU_PROJECTS"
         "PX_GENERATE_GPU_PROJECTS_ONLY"
+        "PX_PHYSX_GPU_SLANG"
         "PX_GENERATE_GPU_STATIC_LIBRARIES"
         "PX_SCALAR_MATH"
         "NV_USE_STATIC_WINCRT"

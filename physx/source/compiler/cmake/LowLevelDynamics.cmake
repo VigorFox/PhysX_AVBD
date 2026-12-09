@@ -158,6 +158,12 @@ SET(LLDYNAMICS_SOURCE
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCommonResidual.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCommonResponse.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdDynamics.cpp
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidPrediction.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidContactStep.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdVelocityContact.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdPredictionBatch.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaContactTopology.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdInternal.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdContactPrep.cpp
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdJointPrep.cpp
@@ -169,6 +175,14 @@ SET(LLDYNAMICS_SOURCE
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyKernelTable.cpp
     ${AVBD_CONTACT_AVX_SOURCE}
 )
+IF(NOT EMSCRIPTEN AND NOT (PX_GENERATE_STATIC_LIBRARIES AND PX_GENERATE_GPU_STATIC_LIBRARIES))
+	LIST(APPEND LLDYNAMICS_SOURCE
+		${PHYSX_SOURCE_DIR}/gpudevice/include/PxVulkanCompute.h
+		${PHYSX_SOURCE_DIR}/gpudevice/src/PxVulkanCompute.cpp
+		${PHYSX_SOURCE_DIR}/gpudevice/include/PxWebGpuCompute.h
+		${PHYSX_SOURCE_DIR}/gpudevice/src/PxWebGpuCompute.cpp
+	)
+ENDIF()
 SOURCE_GROUP("src" FILES ${LLDYNAMICS_SOURCE})
 
 # AVBD articulation correctness can require many nonlinear GS sweeps.  MSVC's
@@ -198,6 +212,224 @@ ADD_LIBRARY(LowLevelDynamics ${LOWLEVELDYNAMICS_LIBTYPE}
 	${LLDYNAMICS_SOURCE}
 )
 
+OPTION(PX_AVBD_SLANG_DEVICE "Enable portable Slang AVBD Vulkan/WebGPU compute backends without requiring CUDA" ON)
+
+SET(avbd_kernel_dir "${LLDYNAMICS_BASE_DIR}/src/avbd")
+SET(avbd_slang_dir "${avbd_kernel_dir}/slang")
+SET(avbd_slang_out "${CMAKE_CURRENT_BINARY_DIR}/avbd_slang")
+FIND_PROGRAM(AVBD_SLANGC NAMES slangc
+	HINTS "$ENV{AVBD_SLANGC_DIR}" "${PHYSX_ROOT_DIR}/buildtools/slang/bin")
+
+IF(PX_GENERATE_GPU_PROJECTS)
+	SET(avbd_ptx_dir "${CMAKE_CURRENT_BINARY_DIR}/avbd_cuda")
+	SET(avbd_ptx "${avbd_ptx_dir}/prediction.ptx")
+	SET(avbd_image "${avbd_ptx_dir}/DyAvbdPredictionPtx.h")
+	IF(CUDAToolkit_VERSION VERSION_LESS 13)
+		SET(avbd_virtual_arch compute_70)
+	ELSE()
+		SET(avbd_virtual_arch compute_75)
+	ENDIF()
+	ADD_CUSTOM_COMMAND(OUTPUT "${avbd_image}"
+		BYPRODUCTS "${avbd_ptx}"
+		COMMAND ${CMAKE_COMMAND} -E make_directory "${avbd_ptx_dir}"
+		COMMAND "${CMAKE_CUDA_COMPILER}" --ptx --std=c++17 --gpu-architecture=${avbd_virtual_arch}
+			-MD -MT "${avbd_image}" -MF "${avbd_ptx_dir}/prediction.d"
+			-ccbin "${CMAKE_CXX_COMPILER}" -DNDEBUG "-I${PHYSX_ROOT_DIR}/include"
+			"${avbd_kernel_dir}/DyAvbdRigidPrediction.cu" -o "${avbd_ptx}"
+		COMMAND ${CMAKE_COMMAND} "-DINPUT=${avbd_ptx}" "-DOUTPUT=${avbd_image}"
+			-P "${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedPtx.cmake"
+		DEPENDS "${avbd_kernel_dir}/DyAvbdRigidPrediction.cu" "${avbd_kernel_dir}/DyAvbdRigidPrediction.h"
+			"${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedPtx.cmake"
+		DEPFILE "${avbd_ptx_dir}/prediction.d"
+		VERBATIM)
+	TARGET_SOURCES(LowLevelDynamics PRIVATE "${avbd_image}")
+	TARGET_INCLUDE_DIRECTORIES(LowLevelDynamics PRIVATE "${avbd_ptx_dir}")
+	SET_PROPERTY(SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
+		APPEND PROPERTY COMPILE_DEFINITIONS PX_AVBD_CUDA_PREDICTION)
+	SET_PROPERTY(SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
+		APPEND PROPERTY COMPILE_DEFINITIONS PX_USE_PORTABLE_CUDA_DRIVER)
+	SET_PROPERTY(SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
+		APPEND PROPERTY INCLUDE_DIRECTORIES "${CUDAToolkit_INCLUDE_DIRS}")
+	IF(MSVC)
+		SET_PROPERTY(SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
+			APPEND PROPERTY COMPILE_OPTIONS /utf-8)
+	ENDIF()
+
+	# Slang AVBD CUDA PTX kernels (S1). The same Slang source compiles to CUDA
+	# PTX for same-card A/B and to SPIR-V / WGSL below without needing CUDA.
+	IF(AVBD_SLANGC)
+		GET_FILENAME_COMPONENT(avbd_slang_include "${AVBD_SLANGC}" DIRECTORY)
+		GET_FILENAME_COMPONENT(avbd_slang_include "${avbd_slang_include}" DIRECTORY)
+		SET(avbd_slang_include "${avbd_slang_include}/include")
+		SET(avbd_slang_cu "${avbd_slang_out}/avbd_kernels.cu")
+		SET(avbd_slang_ptx "${avbd_slang_out}/avbd_kernels.ptx")
+		SET(avbd_slang_image "${avbd_slang_out}/DyAvbdSlangPtx.h")
+		SET(avbd_slang_entries
+			avbdPredictRigidBatch avbdContactPredict avbdContactCondition avbdContactPrimal
+			avbdContactDual avbdVelocityStart avbdVelocityPrepare avbdVelocityIslands
+			avbdVelocityTiles avbdVelocityColor avbdVelocityCheck avbdVelocityGrid
+			avbdVelocityFinish)
+		SET(avbd_slang_entry_args "")
+		FOREACH(avbd_entry ${avbd_slang_entries})
+			LIST(APPEND avbd_slang_entry_args -entry ${avbd_entry} -stage compute)
+		ENDFOREACH()
+		ADD_CUSTOM_COMMAND(OUTPUT "${avbd_slang_image}"
+			BYPRODUCTS "${avbd_slang_cu}" "${avbd_slang_ptx}"
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${avbd_slang_out}"
+			COMMAND "${AVBD_SLANGC}" "${avbd_slang_dir}/avbd_kernels.slang"
+				-target cuda ${avbd_slang_entry_args} -o "${avbd_slang_cu}"
+			COMMAND ${CMAKE_COMMAND} "-DSLANG_CU=${avbd_slang_cu}"
+				-P "${CMAKE_CURRENT_LIST_DIR}/AvbdSlangPrelude.cmake"
+			COMMAND "${CMAKE_CUDA_COMPILER}" --ptx --std=c++17 --gpu-architecture=${avbd_virtual_arch}
+				-DNDEBUG "-I${PHYSX_ROOT_DIR}/include" "-I${avbd_slang_include}"
+				"${avbd_slang_cu}" -o "${avbd_slang_ptx}"
+			COMMAND ${CMAKE_COMMAND} "-DINPUT=${avbd_slang_ptx}" "-DOUTPUT=${avbd_slang_image}"
+				"-DNAME=avbdSlangPtx"
+				-P "${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedPtx.cmake"
+			DEPENDS "${avbd_slang_dir}/avbd_kernels.slang" "${avbd_slang_dir}/abi.slang"
+				"${avbd_slang_dir}/avbd_math.slang" "${avbd_slang_dir}/avbd_prediction.slang"
+				"${avbd_slang_dir}/avbd_contact.slang" "${avbd_slang_dir}/avbd_velocity.slang"
+				"${CMAKE_CURRENT_LIST_DIR}/AvbdSlangPrelude.cmake"
+				"${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedPtx.cmake"
+			VERBATIM)
+		TARGET_SOURCES(LowLevelDynamics PRIVATE "${avbd_slang_image}")
+		TARGET_INCLUDE_DIRECTORIES(LowLevelDynamics PRIVATE "${avbd_slang_out}")
+		SET_PROPERTY(SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
+			APPEND PROPERTY COMPILE_DEFINITIONS PX_AVBD_SLANG_KERNELS)
+	ENDIF()
+ENDIF()
+
+IF(PX_AVBD_SLANG_DEVICE AND AVBD_SLANGC AND NOT PX_GENERATE_GPU_PROJECTS_ONLY)
+	IF(MSVC)
+		SET_PROPERTY(SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
+			APPEND PROPERTY COMPILE_OPTIONS /utf-8)
+	ENDIF()
+	SET(avbd_slang_portable_entries
+		avbdPredictRigidBatch avbdContactPredict avbdContactCondition avbdContactPrimal
+		avbdContactDual avbdVelocityStart avbdVelocityPrepare avbdVelocityIslands
+		avbdVelocityTiles avbdVelocityColor avbdVelocityCheck avbdVelocityFinish)
+	SET(avbd_slang_portable_entry_args "")
+	FOREACH(avbd_entry ${avbd_slang_portable_entries})
+		LIST(APPEND avbd_slang_portable_entry_args -entry ${avbd_entry} -stage compute)
+	ENDFOREACH()
+
+	# Portable SPIR-V modules for the gpudevice Vulkan compute backend (P1 + no-f64 fallback).
+	SET(avbd_vulkan_hints "$ENV{VULKAN_SDK}/Include")
+	IF(WIN32)
+		FILE(GLOB avbd_vulkan_sdks LIST_DIRECTORIES true "C:/VulkanSDK/*")
+		LIST(SORT avbd_vulkan_sdks ORDER DESCENDING)
+		FOREACH(avbd_vk_sdk ${avbd_vulkan_sdks})
+			LIST(APPEND avbd_vulkan_hints "${avbd_vk_sdk}/Include")
+		ENDFOREACH()
+	ENDIF()
+	FIND_PATH(AVBD_VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h HINTS ${avbd_vulkan_hints})
+	IF(AVBD_VULKAN_INCLUDE_DIR)
+		SET(avbd_slang_spv "${avbd_slang_out}/avbd_kernels.spv")
+		SET(avbd_slang_spv_header "${avbd_slang_out}/DyAvbdSlangSpv.h")
+		SET(avbd_slang_tile256_spv "${avbd_slang_out}/avbd_tile256.spv")
+		SET(avbd_slang_tile256_header "${avbd_slang_out}/DyAvbdSlangTile256Spv.h")
+		SET(avbd_slang_nof64_spv "${avbd_slang_out}/avbd_nof64_tile256.spv")
+		SET(avbd_slang_nof64_header "${avbd_slang_out}/DyAvbdSlangNoF64Spv.h")
+		ADD_CUSTOM_COMMAND(OUTPUT "${avbd_slang_spv_header}" "${avbd_slang_tile256_header}" "${avbd_slang_nof64_header}"
+			BYPRODUCTS "${avbd_slang_spv}" "${avbd_slang_tile256_spv}" "${avbd_slang_nof64_spv}"
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${avbd_slang_out}"
+			COMMAND "${AVBD_SLANGC}" "${avbd_slang_dir}/avbd_kernels.slang"
+				-target spirv -fp-mode precise -D AVBD_TARGET_SPIRV=1 -fvk-use-entrypoint-name
+				${avbd_slang_portable_entry_args} -o "${avbd_slang_spv}"
+			COMMAND ${CMAKE_COMMAND} "-DINPUT=${avbd_slang_spv}" "-DOUTPUT=${avbd_slang_spv_header}"
+				"-DNAME=avbdSlangSpv"
+				-P "${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedSpv.cmake"
+			COMMAND "${AVBD_SLANGC}" "${avbd_slang_dir}/avbd_kernels.slang"
+				-target spirv -fp-mode precise -D AVBD_TARGET_SPIRV=1 -D AVBD_TILE_THREAD_COUNT=256 -D AVBD_TILE_CAPACITY=256
+				-fvk-use-entrypoint-name -entry avbdVelocityTiles -stage compute
+				-o "${avbd_slang_tile256_spv}"
+			COMMAND ${CMAKE_COMMAND} "-DINPUT=${avbd_slang_tile256_spv}" "-DOUTPUT=${avbd_slang_tile256_header}"
+				"-DNAME=avbdSlangTile256Spv"
+				-P "${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedSpv.cmake"
+			COMMAND "${AVBD_SLANGC}" "${avbd_slang_dir}/avbd_kernels.slang"
+				-target spirv -fp-mode precise -D AVBD_TARGET_SPIRV=1 -D AVBD_NO_FLOAT64=1 -D AVBD_TILE_THREAD_COUNT=256 -D AVBD_TILE_CAPACITY=256
+				-fvk-use-entrypoint-name ${avbd_slang_portable_entry_args} -o "${avbd_slang_nof64_spv}"
+			COMMAND ${CMAKE_COMMAND} "-DINPUT=${avbd_slang_nof64_spv}" "-DOUTPUT=${avbd_slang_nof64_header}"
+				"-DNAME=avbdSlangNoF64Spv"
+				-P "${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedSpv.cmake"
+			DEPENDS "${avbd_slang_dir}/avbd_kernels.slang" "${avbd_slang_dir}/abi.slang"
+				"${avbd_slang_dir}/avbd_math.slang" "${avbd_slang_dir}/avbd_prediction.slang"
+				"${avbd_slang_dir}/avbd_contact.slang" "${avbd_slang_dir}/avbd_velocity.slang"
+				"${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedSpv.cmake"
+			VERBATIM)
+		TARGET_SOURCES(LowLevelDynamics PRIVATE "${avbd_slang_spv_header}" "${avbd_slang_tile256_header}" "${avbd_slang_nof64_header}")
+		TARGET_INCLUDE_DIRECTORIES(LowLevelDynamics PRIVATE "${avbd_slang_out}")
+		SET_PROPERTY(SOURCE
+			${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
+			${PHYSX_SOURCE_DIR}/gpudevice/src/PxVulkanCompute.cpp
+			APPEND PROPERTY COMPILE_DEFINITIONS PX_AVBD_SLANG_VULKAN)
+		SET_PROPERTY(SOURCE
+			${PHYSX_SOURCE_DIR}/gpudevice/src/PxVulkanCompute.cpp
+			APPEND PROPERTY INCLUDE_DIRECTORIES "${AVBD_VULKAN_INCLUDE_DIR}")
+	ENDIF()
+
+	FIND_PROGRAM(AVBD_PYTHON NAMES python3 python)
+	SET(avbd_webgpu_hints "$ENV{WGPU_NATIVE_DIR}/include" "${PHYSX_ROOT_DIR}/buildtools/webgpu/include")
+	FIND_PATH(AVBD_WEBGPU_INCLUDE_DIR NAMES webgpu/wgpu.h HINTS ${avbd_webgpu_hints})
+	IF(AVBD_WEBGPU_INCLUDE_DIR AND AVBD_PYTHON)
+		SET(avbd_slang_wgsl_header "${avbd_slang_out}/DyAvbdSlangWgsl.h")
+		ADD_CUSTOM_COMMAND(OUTPUT "${avbd_slang_wgsl_header}"
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${avbd_slang_out}"
+			COMMAND "${AVBD_PYTHON}" "${PHYSX_ROOT_DIR}/../tools/gen_avbd_wgsl_header.py"
+				--slangc "${AVBD_SLANGC}"
+				--input "${avbd_slang_dir}/avbd_kernels.slang"
+				--output "${avbd_slang_wgsl_header}"
+			DEPENDS "${avbd_slang_dir}/avbd_kernels.slang" "${avbd_slang_dir}/abi.slang"
+				"${avbd_slang_dir}/avbd_math.slang" "${avbd_slang_dir}/avbd_prediction.slang"
+				"${avbd_slang_dir}/avbd_contact.slang" "${avbd_slang_dir}/avbd_velocity.slang"
+				"${PHYSX_ROOT_DIR}/../tools/gen_avbd_wgsl_header.py"
+			VERBATIM)
+		TARGET_SOURCES(LowLevelDynamics PRIVATE "${avbd_slang_wgsl_header}")
+		TARGET_INCLUDE_DIRECTORIES(LowLevelDynamics PRIVATE "${avbd_slang_out}")
+		SET_PROPERTY(SOURCE
+			${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
+			${PHYSX_SOURCE_DIR}/gpudevice/src/PxWebGpuCompute.cpp
+			APPEND PROPERTY COMPILE_DEFINITIONS PX_AVBD_SLANG_WEBGPU)
+		SET_PROPERTY(SOURCE
+			${PHYSX_SOURCE_DIR}/gpudevice/src/PxWebGpuCompute.cpp
+			APPEND PROPERTY INCLUDE_DIRECTORIES "${AVBD_WEBGPU_INCLUDE_DIR}")
+		IF(WIN32)
+			SET(_avbd_wgpu_dlls "")
+			FIND_FILE(AVBD_WEBGPU_RUNTIME_DLL NAMES wgpu_native.dll
+				HINTS "$ENV{WGPU_NATIVE_DIR}/lib" "$ENV{WGPU_NATIVE_DIR}/bin"
+				"${PHYSX_ROOT_DIR}/buildtools/webgpu/lib" "${PHYSX_ROOT_DIR}/buildtools/webgpu/bin")
+			IF(AVBD_WEBGPU_RUNTIME_DLL)
+				LIST(APPEND _avbd_wgpu_dlls "${AVBD_WEBGPU_RUNTIME_DLL}")
+			ENDIF()
+			FILE(GLOB _avbd_dxc_dirs LIST_DIRECTORIES true "C:/Program Files (x86)/Windows Kits/10/bin/*/x64")
+			LIST(SORT _avbd_dxc_dirs ORDER DESCENDING)
+			FOREACH(_dxc_dir ${_avbd_dxc_dirs})
+				IF(EXISTS "${_dxc_dir}/dxcompiler.dll" AND EXISTS "${_dxc_dir}/dxil.dll")
+					LIST(APPEND _avbd_wgpu_dlls "${_dxc_dir}/dxcompiler.dll" "${_dxc_dir}/dxil.dll")
+					BREAK()
+				ENDIF()
+			ENDFOREACH()
+			SET(PX_AVBD_WEBGPU_RUNTIME_DLLS "${_avbd_wgpu_dlls}" CACHE INTERNAL "Runtime DLLs for AVBD WebGPU")
+		ENDIF()
+	ENDIF()
+
+	# Layout gate: Slang reflection must match sizeof/offsetof of the host structs.
+	ADD_EXECUTABLE(avbd_slang_abi "${avbd_slang_dir}/abi_probe.cpp")
+	TARGET_INCLUDE_DIRECTORIES(avbd_slang_abi PRIVATE
+		"${PHYSX_ROOT_DIR}/include" "${avbd_kernel_dir}")
+	SET_TARGET_PROPERTIES(avbd_slang_abi PROPERTIES FOLDER "PhysX/Source/LowLevelDynamics")
+	IF(AVBD_PYTHON)
+		ADD_CUSTOM_TARGET(avbd_slang_abi_check
+			COMMAND "${AVBD_PYTHON}" "${PHYSX_ROOT_DIR}/../tools/slang_abi_check.py"
+				--slangc "${AVBD_SLANGC}" --probe "$<TARGET_FILE:avbd_slang_abi>"
+				--target all
+			DEPENDS avbd_slang_abi
+			WORKING_DIRECTORY "${PHYSX_ROOT_DIR}/.."
+			COMMENT "Checking Slang AVBD ABI against the PhysX host structs"
+			VERBATIM)
+	ENDIF()
+ENDIF()
+
 GET_TARGET_PROPERTY(PHYSXFOUNDATION_INCLUDES PhysXFoundation INTERFACE_INCLUDE_DIRECTORIES)
 
 TARGET_INCLUDE_DIRECTORIES(LowLevelDynamics 
@@ -224,6 +456,7 @@ TARGET_INCLUDE_DIRECTORIES(LowLevelDynamics
 	PRIVATE ${PHYSX_SOURCE_DIR}/lowleveldynamics/src
 	
 	PRIVATE ${PHYSX_SOURCE_DIR}/physxgpu/include
+	PRIVATE ${PHYSX_SOURCE_DIR}/gpudevice/include
 )
 
 # Use generator expressions to set config specific preprocessor definitions
@@ -259,6 +492,10 @@ IF(PX_EXPORT_LOWLEVEL_PDB)
 ENDIF()
 
 IF(PX_GENERATE_SOURCE_DISTRO)
+	LIST(APPEND SOURCE_DISTRO_FILE_LIST ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidPrediction.cu
+		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidContactKernels.cuh
+		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidVelocityKernels.cuh
+		${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedPtx.cmake)
 	LIST(APPEND SOURCE_DISTRO_FILE_LIST ${LLDYNAMICS_INCLUDES})
 	LIST(APPEND SOURCE_DISTRO_FILE_LIST ${LLDYNAMICS_SHARED})
 	LIST(APPEND SOURCE_DISTRO_FILE_LIST ${LLDYNAMICS_SOURCE})	

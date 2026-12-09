@@ -117,6 +117,7 @@ void Sc::DeformableSurfaceSim::attachShapeCore(ShapeCore* core)
 PxBounds3 Sc::DeformableSurfaceSim::getWorldBounds(PxReal* maximumSpeed) const
 {
     if(maximumSpeed)*maximumSpeed=0;
+#if !PX_SUPPORT_GPU_PHYSX
 	if(mLLDeformableSurface)
 	{
 		const Dy::DeformableSurfaceCore& core = mLLDeformableSurface->getCore();
@@ -135,6 +136,7 @@ PxBounds3 Sc::DeformableSurfaceSim::getWorldBounds(PxReal* maximumSpeed) const
 				return bounds;
 		}
 	}
+#endif
 	const PxTriangleMeshGeometry& triGeom = static_cast<const PxTriangleMeshGeometry&>(mShapeSim.getCore().getGeometry());
 
 	// PT: are you sure you want to go through the Px API here?

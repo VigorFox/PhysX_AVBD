@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "avbd/DyAvbdInternal.h"
+#include "avbd/DyAvbdPredictionBatch.h"
 #include "foundation/PxHash.h"
 #include "avbd/DyAvbdOgc.h"
 #include "avbd/DyAvbdContactWarmIndex.h"
@@ -16,6 +17,7 @@
 #include "PxsSimpleIslandManager.h"
 #include "PxContact.h"
 #include "geometry/PxTetrahedronMesh.h"
+#include "foundation/PxTime.h"
 #include <cstdlib>
 #include <cstdio>
 
@@ -55,17 +57,423 @@ static bool avbdCompileNpShape(AvbdNpDomain& domain,PxU32 side,
     return count!=0;
 }
 
-void AvbdDynamicsContext::buildContactRows()
+PX_FORCE_INLINE void AvbdDynamicsContext::writeContactPoint(const NpPoint& in, const PxArray<AvbdContactWarm>& prev,
+    const AvbdContactWarmIndex& warmIndex, PxArray<PxU8>& prevUsed, bool deviceHistory,
+    PxU64& candidates, PxU64& matchTicks, PxU32& samples)
 {
-	AvbdBodyIndex bodyIndices;bodyIndices.build(mBodies);
+    const PxU32 ia = in.a, ib = in.b, materialKey = in.material;
+    const PxVec3& n = in.n;
+    const PxReal maxImp=in.maxImpulse, mu=in.friction, rest=in.restitution;
+	const PxU32 slot = in.slot;
+	auto row = mRows[slot];
+	auto& scalar = row.scalar();
+	scalar.sphereSupports = 0;
+	row.header().bodyA = ia;
+	row.header().bodyB = ib;
+	scalar.n = n;
+	avbdOrthonormalBasis(n,scalar.t0,scalar.t1);
+	// The contact AL Hessian starts at the dimensionless floor; a stiff
+	// initial penalty made a contact row one hundred times stiffer than
+	// the reference hard-joint block and allowed a heavy projectile to
+	// stretch a spherical-joint graph.
+	scalar.rho = AVBD_CONTACT_PENALTY_MIN;
+	scalar.rhoT0 = AVBD_CONTACT_PENALTY_MIN;
+	scalar.rhoT1 = AVBD_CONTACT_PENALTY_MIN;
+	scalar.lambda = 0.0f;
+	scalar.lambdaT0 = 0.0f;
+	scalar.lambdaT1 = 0.0f;
+	scalar.mu = mu;
+	// Passive Coulomb tangents remain Position-AL coordinates even when
+	// an endpoint belongs to a hard-joint/articulation program.  Endpoint
+	// velocity ownership is compiled later; it must not erase geometry's
+	// two tangential coordinates.
+	scalar.positionTangent = 1;
+	scalar.restitution = rest;
+	scalar.minLambda = -PX_MAX_REAL;
+	if(maxImp < 1.0e15f && mDt > 0.0f)
+		scalar.minLambda = -maxImp / mDt;
+	scalar.maxLambda = 0.0f;
+	row.header().flags = PxU8(eAVBD_ROW_UNILATERAL | eAVBD_ROW_CONTACT);
+	scalar.reactionOutput = in.report;
+
+	const PxVec3& point = in.point;
+	if(ia != PX_MAX_U32)
+		scalar.rA = mBodies[ia].q.rotateInv(point - mBodies[ia].p);
+	else
+		scalar.rA = point;
+
+	if(ib != PX_MAX_U32)
+		scalar.rB = mBodies[ib].q.rotateInv(point - mBodies[ib].p);
+	else
+		scalar.rB = point;
+	scalar.ogcRA = scalar.rA;
+	scalar.ogcRB = scalar.rB;
+
+	// Default rigid NP rows rest at the authored rest distance.
+	// The explicit complete-domain trial may compile an offset law
+	// below after checking the entire pair's response policy.
+	const PxReal rawInitialC0 = in.separation - in.restDistance;
+	scalar.contactOffset = rawInitialC0;
+	PxVec3 normalPoints[2];
+	if(PxsContactGeometry::normalWitnesses(in.pointShape,point,n,in.separation,normalPoints))
+	{
+		// Separate surface witnesses have the same initial gap and
+		// normal Jacobian as the common point, but rotate correctly.
+		scalar.ogcRA=ia!=PX_MAX_U32?mBodies[ia].q.rotateInv(normalPoints[0]-mBodies[ia].p):normalPoints[0];
+		scalar.ogcRB=ib!=PX_MAX_U32?mBodies[ib].q.rotateInv(normalPoints[1]-mBodies[ib].p):normalPoints[1];
+		scalar.contactOffset=-in.restDistance;
+	}
+	scalar.contactRadius = 0.0f;
+	if(in.spheres)
+	{
+		const PxU32 ids[2] = {ia, ib};
+		for(PxU32 side=0; side<2; ++side)
+		{
+			if(!(in.spheres & (1u << side)))
+				continue;
+			// Keep the measured DCD separation. Only the offset of the
+			// sphere center from the COM can give a normal force a torque.
+			PxVec3& arm = side ? scalar.ogcRB : scalar.ogcRA;
+			const PxVec3 center = in.centers[side];
+			const PxReal radial = n.dot(mBodies[ids[side]].q.rotate(arm-center));
+			scalar.contactOffset += side ? -radial : radial;
+			arm = center;
+			scalar.sphereSupports |= PxU8(1u << side);
+		}
+	}
+	scalar.contactStiffness = 0.0f;
+	if(ia == PX_MAX_U32 || ib == PX_MAX_U32)
+	{
+		scalar.rho *= AVBD_PEN_SCALE_BODY_VS_STATIC;
+		scalar.rhoT0 *= AVBD_PEN_SCALE_BODY_VS_STATIC;
+		scalar.rhoT1 *= AVBD_PEN_SCALE_BODY_VS_STATIC;
+	}
+	const PxVec3 detectionRA = scalar.rA, detectionRB = scalar.rB;
+	bool persistentPointMatched = false;
+	const bool sampleMatch = mProfileCudaHost && !(slot % 16);
+	const PxU64 matchBegin = sampleMatch ? PxTime::getCurrentCounterValue() : 0;
+	PxU32 matchedWarm = PX_MAX_U32;
+	PxReal matchedScore = PX_MAX_F32;
+
+	for(PxU32 w=warmIndex.first(in.manager, slot);w!=PX_MAX_U32;w=warmIndex.next[w])
+	{
+		++candidates;
+		if(prevUsed[w] || prev[w].cm != in.manager ||
+			prev[w].materialKey != materialKey)
+			continue;
+		// AVBD_2 persistence gate (matchAvbdPersistentManifold):
+		// dual state only survives an exact geometric match of the
+		// preceding frame's point. Cached anchors are body-local,
+		// re-expressed at the current pose, so persistent contacts
+		// on moving bodies still match while a reshuffled manifold
+		// does not. Stream-index identity alone re-applies an
+		// impact-scale lambda to a different point: a stale 1e6 N
+		// force ejects a resting pair at lambda*h/M tens of m/s
+		// and the impulse cascades through the pile.
+		const PxVec3 oldWorldA = (ia != PX_MAX_U32)
+			? mBodies[ia].p + mBodies[ia].q.rotate(prev[w].detectionRA)
+			: prev[w].detectionRA;
+		const PxVec3 oldWorldB = (ib != PX_MAX_U32)
+			? mBodies[ib].p + mBodies[ib].q.rotate(prev[w].detectionRB)
+			: prev[w].detectionRB;
+		const PxReal score = 0.5f *
+			((oldWorldA - point).magnitudeSquared() +
+			 (oldWorldB - point).magnitudeSquared());
+		const PxReal corr =
+			0.025f * PxMax(getLengthScale(), 1.0e-6f);
+		const PxReal normalGate = 0.9659258f; // cos(15 deg)
+		if(prev[w].n.dot(scalar.n) < normalGate ||
+			!PxIsFinite(score) || score > corr * corr ||
+			score >= matchedScore)
+			continue;
+		matchedScore = score;
+		matchedWarm = w;
+	}
+	if(matchedWarm != PX_MAX_U32)
+	{
+		const PxU32 w = matchedWarm;
+		prevUsed[w] = 1;
+		// A sticking material point owns one inseparable tuple: both local
+		// anchors and their normal offset.  Matching uses the fresh detection
+		// anchors above; retaining only the dual while rebasing this tuple at
+		// every NP refresh erases the elastic displacement stored by Position-AL.
+		if(prev[w].stick && mu > 0.0f)
+		{
+			const PxVec3 oldA = ia != PX_MAX_U32 ?
+				mBodies[ia].p + mBodies[ia].q.rotate(prev[w].rA) : prev[w].rA;
+			const PxVec3 oldB = ib != PX_MAX_U32 ?
+				mBodies[ib].p + mBodies[ib].q.rotate(prev[w].rB) : prev[w].rB;
+			const PxVec3 oldDelta = oldA - oldB;
+			const PxVec3 tangentDrift = oldDelta - scalar.n * oldDelta.dot(scalar.n);
+			const PxReal corr = 0.025f * PxMax(getLengthScale(), 1.0e-6f);
+			if(prev[w].n.dot(scalar.n) >= 0.999f &&
+				tangentDrift.magnitudeSquared() <= corr * corr)
+			{
+				scalar.rA = prev[w].rA;
+				scalar.rB = prev[w].rB;
+			}
+		}
+		// demo3d Eq. 19: lambda <- alpha*gamma*lambda through the
+		// geometric persistence gate only.
+		if(!deviceHistory || prev[w].deviceSlot == PX_MAX_U32)
+			avbdRestoreHostContactDual(row.scalar(), prev[w]);
+		persistentPointMatched = true;
+	}
+	if(sampleMatch)
+	{
+	    matchTicks += PxTime::getCurrentCounterValue() - matchBegin;
+	    ++samples;
+	}
+	if(!persistentPointMatched)
+	    row.header().flags = PxU8(row.header().flags | eAVBD_ROW_FRESH);
+	// C0 is the signed solve-start continuation.  Clamping a negative
+	// value to zero reclassifies every persistent overlap as displacement
+	// created by this step; the pose solve then repeats full depenetration
+	// and writes that geometric recovery back as impact velocity.  Match
+	// the reference contract: retain signed C0, with only a continuous
+	// attenuation for a fresh, pathologically deep point.
+	PxReal conditionedC0 = rawInitialC0;
+	if(!persistentPointMatched)
+	{
+		const PxReal lengthScale = PxMax(getLengthScale(), 1.0e-6f);
+		const PxReal threshold = 0.05f * lengthScale;
+		const PxReal maxDepth = 0.20f * lengthScale;
+		if(conditionedC0 < -threshold)
+		{
+			const PxReal t = PxClamp((maxDepth + conditionedC0) /
+				(maxDepth - threshold), 0.0f, 1.0f);
+			conditionedC0 *= t;
+		}
+	}
+	scalar.C0 = conditionedC0;
+	PxVec3 initialA = scalar.rA;
+	PxVec3 initialB = scalar.rB;
+	if(ia != PX_MAX_U32)
+		initialA = mBodies[ia].pStart + mBodies[ia].qStart.rotate(scalar.rA);
+	if(ib != PX_MAX_U32)
+		initialB = mBodies[ib].pStart + mBodies[ib].qStart.rotate(scalar.rB);
+	const PxVec3 initialDelta = initialA - initialB;
+	scalar.tangentC0 = initialDelta.dot(scalar.t0);
+	scalar.tangentC1 = initialDelta.dot(scalar.t1);
+	auto& warm = mContactWarm[slot];
+	warm.proofAxis = PxVec3d(0);
+	warm.deviceSlot = deviceHistory && persistentPointMatched ? prev[matchedWarm].deviceSlot : PX_MAX_U32;
+	warm.cm = in.manager;
+	warm.materialKey = materialKey;
+	warm.n = scalar.n;
+	warm.detectionRA = detectionRA;
+	warm.detectionRB = detectionRB;
+	warm.rA = scalar.rA;
+	warm.rB = scalar.rB;
+	warm.t0 = scalar.t0;
+	warm.t1 = scalar.t1;
+	warm.lambda = scalar.lambda;
+	warm.lambdaT0 = scalar.lambdaT0;
+	warm.lambdaT1 = scalar.lambdaT1;
+	warm.rho = scalar.rho;
+	warm.rhoT0 = scalar.rhoT0;
+	warm.rhoT1 = scalar.rhoT1;
+	warm.contactOffset = scalar.contactOffset;
+	warm.stick = 0;
+}
+
+void AvbdDynamicsContext::packContactRange(PxU32 id)
+{
+    auto& range = mNpPackRanges[id];
+    if(mProfileCudaHost) range.started = PxTime::getCurrentCounterValue();
+    PxU64 candidates = 0;
+    for(PxU32 i=range.begin; i<range.end; ++i)
+    {
+        auto& point = range.gathered ? range.gathered[i] : mNpPackPoints[i];
+        if(range.gathered) point.slot=range.base+i;
+        writeContactPoint(point,mPreviousCudaWarm,mCudaWarmIndex,mNpPackUsed,true,
+            candidates,range.matchTicks,range.samples);
+        avbdStageCudaRow(mCudaPrediction,mBodies,mRows,mContactWarm[point.slot],point.slot);
+    }
+    if(mProfileCudaHost) range.finished = PxTime::getCurrentCounterValue();
+}
+
+template<class CoreAt>
+static PX_FORCE_INLINE bool indexedRigidEndpoints(const PxsIndexedContactManager& cm, const PxcNpWorkUnit& unit,
+    CoreAt coreAt, PxU32 bodyCount, PxU32& ia, PxU32& ib)
+{
+    if(cm.indexType0 == PxsIndexedInteraction::eBODY &&
+        (cm.indexType1 == PxsIndexedInteraction::eBODY || cm.indexType1 == PxsIndexedInteraction::eWORLD))
+    {
+        const auto a = cm.solverBody0;
+        const bool world = cm.indexType1 == PxsIndexedInteraction::eWORLD;
+        const auto b = world ? PxsNodeType(PX_MAX_U32) : cm.solverBody1;
+        if(a < bodyCount && (world || b < bodyCount))
+        {
+            const PxU32 first = PxU32(a), second = PxU32(b);
+            const auto* firstCore=coreAt(first);
+            const auto* secondCore=world ? NULL : coreAt(second);
+            if(firstCore == unit.mRigidCore0 && (world || secondCore == unit.mRigidCore1))
+            {
+                ia = first; ib = second; return true;
+            }
+            else if(firstCore == unit.mRigidCore1 && (world || secondCore == unit.mRigidCore0))
+            {
+                ia = second; ib = first; return true;
+            }
+        }
+    }
+    return false;
+}
+
+template<class Point, class Emit>
+static PX_FORCE_INLINE bool readNpManifold(const PxsIndexedContactManager& cm, const PxcNpWorkUnit& unit,
+    const PxsContactManagerOutput& output, PxU32 ia, PxU32 ib, PxReal cap, Point& facts, Emit emit)
+{
+	// Iterator, not raw PxContact*: modifiable/extended streams have a
+	// different stride. targetVelocity and inv-mass scale are intentionally
+	// unread (documented unsupported; smoke PASS unsupported).
+	PxContactStreamIterator iter(output.contactPatches, output.contactPoints,
+		output.getInternalFaceIndice(), output.nbPatches, output.nbContacts);
+	PxU32 streamIndex = 0;
+	// Freeze pair facts once while the Host owns the NP stream. A
+	// modifier can still restrict or suppress each individual point.
+    facts.slot = 0; facts.a = ia; facts.b = ib; facts.manager = cm.contactManager;
+    facts.restDistance = unit.mRestDistance;
+	const auto* geometry = output.geometry;
+	facts.pointShape = geometry ? geometry->manifoldPointShape : PX_MAX_U32;
+	const PxU32 liveSides = PxU32(ia != PX_MAX_U32) | (PxU32(ib != PX_MAX_U32) << 1);
+	facts.spheres = geometry && !(unit.mFlags & PxcNpWorkUnitFlag::eMODIFIABLE_CONTACT)
+		? geometry->sphereMask & liveSides : 0;
+	facts.centers[0] = facts.spheres & 1 ? geometry->sphereCenter[0] : PxVec3(0);
+	facts.centers[1] = facts.spheres & 2 ? geometry->sphereCenter[1] : PxVec3(0);
+	bool domainPolicy=(unit.mFlags & (PxcNpWorkUnitFlag::eMODIFIABLE_CONTACT |
+		PxcNpWorkUnitFlag::eDISABLE_RESPONSE))==0 && unit.mRestDistance>=0;
+	while(iter.hasNextPatch())
+	{
+		iter.nextPatch();
+		if(iter.patch && (iter.patch->internalFlags & PxContactPatch::eFORCE_NO_RESPONSE))
+		{
+			domainPolicy=false;
+			while(iter.hasNextContact())
+			{
+				iter.nextContact();
+				++streamIndex;
+			}
+			continue;
+		}
+		PxVec3 n = iter.getContactNormal();
+		if(n.normalize() < 1.0e-8f)
+		{
+			while(iter.hasNextContact())
+			{
+				iter.nextContact();
+				++streamIndex;
+			}
+			continue;
+		}
+		const PxReal mu = PxMax(iter.getStaticFriction(), iter.getDynamicFriction());
+		const PxReal rest = PxClamp(iter.getRestitution(), 0.0f, 1.0f);
+		const PxU32 materialKey = PxU32(iter.patch->materialIndex0) |
+			(PxU32(iter.patch->materialIndex1) << 16);
+
+		facts.n = n; facts.material = materialKey;
+		facts.friction = mu; facts.restitution = rest;
+		while(iter.hasNextContact())
+		{
+			iter.nextContact();
+			const PxU32 idx = streamIndex++;
+			const PxReal maxImp = PxMin(iter.getMaxImpulse(),cap);
+			if(maxImp<1.0e15f) domainPolicy=false;
+			if(maxImp <= 0.0f)
+				continue;
+			// C = separation - restDistance (AVBD_2 processedSeparation).
+			const PxReal d = iter.getSeparation();
+
+            facts.maxImpulse = maxImp;
+            facts.report = output.contactForces ? output.contactForces + idx : NULL;
+            facts.point = iter.getContactPoint(); facts.separation = d;
+            emit(facts);
+		}
+	}
+    return domainPolicy;
+}
+
+void AvbdDynamicsContext::captureManagers(HostCollectRange& r,PxU32 begin,PxU32 end)
+{
+    r.points.clear(); r.reports.clear(); r.touches.clear(); r.splits.clear();
+    r.capturedEnd=begin;
+    PxU32 rangeStart=0;
+    // Bound reads and allocation even when most patch points are suppressed.
+    const auto& sim=mIslandManager.getAccurateIslandSim();
+    const auto* active=sim.getActiveNodes(IG::Node::eRIGID_BODY_TYPE);
+    const auto coreAt=[&](PxU32 i) -> const PxsBodyCore* {
+        // A peer range may still be filling the body array. IG remains read-only.
+        return mIslandEdgeEnds.empty() ? mBodyCoreArray[i] : &getRigidBodyFromIG(sim,active[i])->getCore();
+    };
+    PxU32 examined=0;
+    for(PxU32 i=begin; i<end; ++i)
+    {
+        const auto& cm=mContactList[i];
+        if(cm.contactManager)
+        {
+            const auto& u=cm.contactManager->getWorkUnit();
+            if(!(u.mFlags & PxcNpWorkUnitFlag::eSOFT_BODY) && u.mRigidCore0 && u.mRigidCore1)
+            {
+                const auto& out=mOutputIterator.getContactManagerOutput(u.mNpIndex);
+                if(out.contactPatches && out.contactPoints && out.nbContacts)
+                {
+                    PxU32 a=PX_MAX_U32,b=PX_MAX_U32;
+                    if(out.nbContacts>NpPointsPerRange || examined+out.nbContacts>4*NpPointsPerRange ||
+                        !indexedRigidEndpoints(cm,u,coreAt,mBodies.size(),a,b)) break;
+                    examined+=out.nbContacts;
+                    if(r.points.size()-rangeStart+out.nbContacts>NpPointsPerRange)
+                    {
+                        r.splits.pushBack(r.points.size());
+                        rangeStart=r.points.size();
+                    }
+                    const PxReal cap=PxMin(a==PX_MAX_U32?PX_MAX_REAL:static_cast<const PxsBodyCore*>(u.mRigidCore0)->maxContactImpulse,
+                                          b==PX_MAX_U32?PX_MAX_REAL:static_cast<const PxsBodyCore*>(u.mRigidCore1)->maxContactImpulse);
+                    NpPoint facts;
+                    const PxU32 first=r.points.size();
+                    readNpManifold(cm,u,out,a,b,cap,facts,[&](const NpPoint& p){r.points.pushBack(p);});
+                    if(r.points.size()>first) r.touches.pushBack({a,b});
+                }
+                if(out.contactForces) r.reports.pushBack({out.contactForces,out.nbContacts});
+            }
+        }
+        r.capturedEnd=i+1;
+    }
+    if(rangeStart<r.points.size()) r.splits.pushBack(r.points.size());
+}
+
+void AvbdDynamicsContext::recordBodyTouch(PxU32 ia,PxU32 ib)
+{
+    if(ia!=PX_MAX_U32)
+    {
+        mBodies[ia].hasContact=1;
+        if(ib==PX_MAX_U32) mBodies[ia].hasStaticTouch=1;
+    }
+    if(ib!=PX_MAX_U32)
+    {
+        mBodies[ib].hasContact=1;
+        if(ia==PX_MAX_U32) mBodies[ib].hasStaticTouch=1;
+    }
+}
+
+void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
+{
+	mContactMatchTicks = 0;
+    mContactMatchSamples = 0;
+	AvbdBodyIndex bodyIndices;
+    bool haveBodyIndex = !previous;
+    if(haveBodyIndex) bodyIndices.build(mBodies);
 	PxArray<AvbdContactWarm> prev;
 	prev.swap(mContactWarm);
-    const AvbdContactWarmIndex warmIndex(prev);
+	if(previous) mContactWarm.swap(*previous);
+    AvbdContactWarmIndex transientIndex;
+    auto& warmIndex = previous ? mCudaWarmIndex : transientIndex;
+    if(previous) warmIndex.update(prev); else warmIndex.build(prev);
     PxU64 warmCandidates=0,warmGlobalCandidates=0;
-	PxArray<PxU8> prevUsed(prev.size());
-	for(PxU32 i = 0; i < prevUsed.size(); ++i)
-		prevUsed[i] = 0;
-	mRows.truncate(0);
+	PxArray<PxU8> transientUsed;
+    auto& prevUsed = previous ? mNpPackUsed : transientUsed;
+    prevUsed.resizeUninitialized(prev.size());
+    if(!prevUsed.empty()) PxMemZero(prevUsed.begin(),prevUsed.size());
     mNpImpulseOutputs.clear();
 	mContactPlaneGeometry.clear();
 	mContactFrameGeometry.clear();
@@ -74,6 +482,23 @@ void AvbdDynamicsContext::buildContactRows()
 	mNpDomainAxisRecovered=0;
 	const char* domainMode=std::getenv("PHYSX_NP_GEOMETRY_CERTIFICATES");
 	mNpDomainMode=mStep.hasParticleBlocks || (domainMode && domainMode[0]=='2')?2u:(domainMode && domainMode[0]=='1'?1u:0u);
+	// Only an accepted ordinary CUDA program leaves plain writable scalar slots.
+	// Refresh every per-step witness, material and warm seed even when the slot survives.
+	mRows.truncate(previous && !mNpDomainMode ? PxMin(mReusableContactRows,mRows.size()) : 0);
+	// Each island edge occurs once. Keep a manager's points together so only
+    // one task consumes its previous witnesses. Oversized manifolds use the
+    // same scalar writer inline. Row tasks only read the captured facts.
+    mNpPackPoints.clear();
+    mNpPackRanges.clear();
+    const bool parallel = previous && mReusableContactRows && !mNpDomainMode &&
+        mStep.workers > 1 && mContactList.size() >= 2*NpPointsPerRange;
+    if(parallel)
+        mNpPackPoints.reserve(mReusableContactRows);
+    else
+        mContactWarm.clear();
+    PxU32 captured = 0, gathered = 0;
+    PxU32 rangeStart = 0;
+    mReusableContactRows = 0;
 	const PxU32 nb = mContactList.size();
 	PxU32 jointRows=0;
     for(const auto& src:mJoints)
@@ -84,6 +509,46 @@ void AvbdDynamicsContext::buildContactRows()
 
 	for(PxU32 i = 0; i < nb; ++i)
 	{
+        if(parallel && mStep.hostRangeCount && i%HostManagersPerRange==0)
+        {
+            auto& part=mHostRanges[i/HostManagersPerRange];
+            if(part.capturedEnd>i)
+            {
+                for(const auto& report:part.reports) mNpImpulseOutputs.pushBack(report);
+                for(const auto& touch:part.touches) recordBodyTouch(touch.a,touch.b);
+                PxU32 first=0;
+                for(PxU32 stop:part.splits)
+                {
+                    NpPackRange range={first,stop};
+                    range.gathered=part.points.begin(); range.base=captured;
+                    mNpPackRanges.pushBack(range);
+                    first=stop;
+                }
+                captured+=first; gathered+=first;
+                if(mContactWarm.size()<captured) mContactWarm.resize(captured);
+                while(mRows.size()<captured) mRows.appendScalar();
+                i=part.capturedEnd-1;
+                continue;
+            }
+        }
+        // Overlap the dependent Host manager, output and NP stream loads.
+        if(parallel && nb-i>24)
+        {
+            const auto* farManager = mContactList[i+24].contactManager;
+            if(farManager) PxPrefetchLine(&farManager->getWorkUnit());
+            const auto* nearManager = mContactList[i+8].contactManager;
+            if(nearManager)
+            {
+                const auto& u = nearManager->getWorkUnit();
+                if(!(u.mFlags & PxcNpWorkUnitFlag::eSOFT_BODY) && u.mRigidCore0 && u.mRigidCore1)
+                {
+                    const auto& next = mOutputIterator.getContactManagerOutput(u.mNpIndex);
+                    if(next.contactPatches) PxPrefetchLine(next.contactPatches);
+                    if(next.contactPoints) PxPrefetchLine(next.contactPoints);
+                    if(next.geometry) PxPrefetchLine(next.geometry);
+                }
+            }
+        }
 		const PxsIndexedContactManager& cm = mContactList[i];
 		if(!cm.contactManager)
 			continue;
@@ -104,299 +569,43 @@ void AvbdDynamicsContext::buildContactRows()
 		// speculative contacts: it carries no force while C > 0 and stops the
 		// pair on the linearized plane when the step would cross it.
 
-		const PxU32 ia = contactBody(cm, 0,bodyIndices);
-		const PxU32 ib = contactBody(cm, 1,bodyIndices);
+		// IG already mapped dynamic endpoints into this step's body array.
+        // NP may order the pair differently. Verify the two endpoint cores
+        // before using the remap; other programs retain the general lookup.
+        PxU32 ia = PX_MAX_U32, ib = PX_MAX_U32;
+        const bool resolved = previous && indexedRigidEndpoints(cm,unit,[&](PxU32 j){return mBodyCoreArray[j];},mBodies.size(),ia,ib);
+        if(!resolved)
+        {
+            if(!haveBodyIndex) { bodyIndices.build(mBodies); haveBodyIndex = true; }
+            ia = contactBody(cm,0,bodyIndices);
+            ib = contactBody(cm,1,bodyIndices);
+        }
 		if(ia == PX_MAX_U32 && ib == PX_MAX_U32)
 			continue;
 
-		// Iterator, not raw PxContact*: modifiable/extended streams have a
-		// different stride. targetVelocity and inv-mass scale are intentionally
-		// unread (documented unsupported; smoke PASS unsupported).
-		PxContactStreamIterator iter(output.contactPatches, output.contactPoints,
-			output.getInternalFaceIndice(), output.nbPatches, output.nbContacts);
-		PxU32 streamIndex = 0;
-		const PxU32 firstRow=mRows.size();
-		bool domainPolicy=(unit.mFlags & (PxcNpWorkUnitFlag::eMODIFIABLE_CONTACT |
-			PxcNpWorkUnitFlag::eDISABLE_RESPONSE))==0 && unit.mRestDistance>=0;
-		while(iter.hasNextPatch())
-		{
-			iter.nextPatch();
-			if(iter.patch && (iter.patch->internalFlags & PxContactPatch::eFORCE_NO_RESPONSE))
-			{
-				domainPolicy=false;
-				while(iter.hasNextContact())
-				{
-					iter.nextContact();
-					++streamIndex;
-				}
-				continue;
-			}
-			PxVec3 n = iter.getContactNormal();
-			if(n.normalize() < 1.0e-8f)
-			{
-				while(iter.hasNextContact())
-				{
-					iter.nextContact();
-					++streamIndex;
-				}
-				continue;
-			}
-			PxVec3 t0, t1;
-			avbdOrthonormalBasis(n, t0, t1);
-			const PxReal mu = PxMax(iter.getStaticFriction(), iter.getDynamicFriction());
-			const PxReal rest = PxClamp(iter.getRestitution(), 0.0f, 1.0f);
-			const PxU32 materialKey = PxU32(iter.patch->materialIndex0) |
-				(PxU32(iter.patch->materialIndex1) << 16);
-
-			while(iter.hasNextContact())
-			{
-				iter.nextContact();
-				const PxU32 idx = streamIndex++;
-				PxReal maxImp = iter.getMaxImpulse();
-				// Match PhysX contact preparation: the per-point modifier and
-				// both public body limits restrict the same normal impulse.
-				if(ia<mBodies.size() && mBodies[ia].core)
-					maxImp=PxMin(maxImp,mBodies[ia].core->maxContactImpulse);
-				if(ib<mBodies.size() && mBodies[ib].core)
-					maxImp=PxMin(maxImp,mBodies[ib].core->maxContactImpulse);
-				if(maxImp<1.0e15f) domainPolicy=false;
-				if(maxImp <= 0.0f)
-					continue;
-				// C = separation - restDistance (AVBD_2 processedSeparation).
-				const PxReal d = iter.getSeparation();
-
-				AvbdRowBuilder row;
-				PxMemZero(&row, sizeof(row));
-				row.header().bodyA = ia;
-				row.header().bodyB = ib;
-				row.scalar().n = n;
-				row.scalar().t0 = t0;
-				row.scalar().t1 = t1;
-				// The contact AL Hessian starts at the dimensionless floor; a stiff
-				// initial penalty made a contact row one hundred times stiffer than
-				// the reference hard-joint block and allowed a heavy projectile to
-				// stretch a spherical-joint graph.
-				row.scalar().rho = AVBD_CONTACT_PENALTY_MIN;
-				row.scalar().rhoT0 = AVBD_CONTACT_PENALTY_MIN;
-				row.scalar().rhoT1 = AVBD_CONTACT_PENALTY_MIN;
-				row.scalar().lambda = 0.0f;
-				row.scalar().lambdaT0 = 0.0f;
-				row.scalar().lambdaT1 = 0.0f;
-				row.scalar().mu = mu;
-				// Passive Coulomb tangents remain Position-AL coordinates even when
-				// an endpoint belongs to a hard-joint/articulation program.  Endpoint
-				// velocity ownership is compiled later; it must not erase geometry's
-				// two tangential coordinates.
-				row.scalar().positionTangent = 1;
-				row.scalar().restitution = rest;
-				row.scalar().minLambda = -PX_MAX_REAL;
-				if(maxImp < 1.0e15f && mDt > 0.0f)
-					row.scalar().minLambda = -maxImp / mDt;
-				row.scalar().maxLambda = 0.0f;
-				row.header().flags = PxU8(eAVBD_ROW_UNILATERAL | eAVBD_ROW_CONTACT);
-				row.scalar().reactionOutput =
-					output.contactForces ? output.contactForces + idx : NULL;
-
-				const PxVec3 point = iter.getContactPoint();
-				if(ia != PX_MAX_U32)
-					row.scalar().rA = mBodies[ia].q.rotateInv(point - mBodies[ia].p);
-				else
-					row.scalar().rA = point;
-
-				if(ib != PX_MAX_U32)
-					row.scalar().rB = mBodies[ib].q.rotateInv(point - mBodies[ib].p);
-				else
-					row.scalar().rB = point;
-				row.scalar().ogcRA = row.scalar().rA;
-				row.scalar().ogcRB = row.scalar().rB;
-
-				// Default rigid NP rows rest at the authored rest distance.
-				// The explicit complete-domain trial may compile an offset law
-				// below after checking the entire pair's response policy.
-				const PxReal rawInitialC0 = d - unit.mRestDistance;
-				row.scalar().contactOffset = rawInitialC0;
-				PxVec3 normalPoints[2];
-				if(output.geometry && output.geometry->normalWitnesses(point,n,d,normalPoints))
-				{
-					// Separate surface witnesses have the same initial gap and
-					// normal Jacobian as the common point, but rotate correctly.
-					row.scalar().ogcRA=ia!=PX_MAX_U32?mBodies[ia].q.rotateInv(normalPoints[0]-mBodies[ia].p):normalPoints[0];
-					row.scalar().ogcRB=ib!=PX_MAX_U32?mBodies[ib].q.rotateInv(normalPoints[1]-mBodies[ib].p):normalPoints[1];
-					row.scalar().contactOffset=-unit.mRestDistance;
-				}
-				row.scalar().contactRadius = 0.0f;
-				if(output.geometry && !(unit.mFlags & PxcNpWorkUnitFlag::eMODIFIABLE_CONTACT))
-				{
-					const PxU32 ids[2] = {ia, ib};
-					for(PxU32 side=0; side<2; ++side)
-					{
-						const auto& shape = output.geometry->shapes[side];
-						if(ids[side]>=mBodies.size() || shape.kind!=PxsContactShapeGeometry::eSPHERE)
-							continue;
-						// Keep the measured DCD separation. Only the offset of the
-						// sphere center from the COM can give a normal force a torque.
-						PxVec3& arm = side ? row.scalar().ogcRB : row.scalar().ogcRA;
-						const PxVec3 center = shape.shapeToBody.p;
-						const PxReal radial = n.dot(mBodies[ids[side]].q.rotate(arm-center));
-						row.scalar().contactOffset += side ? -radial : radial;
-						arm = center;
-						row.scalar().sphereSupports |= PxU8(1u << side);
-					}
-				}
-				row.scalar().contactStiffness = 0.0f;
-				if(ia == PX_MAX_U32 || ib == PX_MAX_U32)
-				{
-					row.scalar().rho *= AVBD_PEN_SCALE_BODY_VS_STATIC;
-					row.scalar().rhoT0 *= AVBD_PEN_SCALE_BODY_VS_STATIC;
-					row.scalar().rhoT1 *= AVBD_PEN_SCALE_BODY_VS_STATIC;
-				}
-				bool persistentPointMatched = false;
-				PxU32 matchedWarm = PX_MAX_U32;
-				PxReal matchedScore = PX_MAX_F32;
-                warmGlobalCandidates+=prev.size();
-				for(PxU32 w=warmIndex.first(cm.contactManager);w!=PX_MAX_U32;w=warmIndex.next[w])
-				{
-                    ++warmCandidates;
-					if(prevUsed[w] || prev[w].cm != cm.contactManager ||
-						prev[w].materialKey != materialKey)
-						continue;
-					// AVBD_2 persistence gate (matchAvbdPersistentManifold):
-					// dual state only survives an exact geometric match of the
-					// preceding frame's point. Cached anchors are body-local,
-					// re-expressed at the current pose, so persistent contacts
-					// on moving bodies still match while a reshuffled manifold
-					// does not. Stream-index identity alone re-applies an
-					// impact-scale lambda to a different point: a stale 1e6 N
-					// force ejects a resting pair at lambda*h/M tens of m/s
-					// and the impulse cascades through the pile.
-					const PxVec3 oldWorldA = (ia != PX_MAX_U32)
-						? mBodies[ia].p + mBodies[ia].q.rotate(prev[w].detectionRA)
-						: prev[w].detectionRA;
-					const PxVec3 oldWorldB = (ib != PX_MAX_U32)
-						? mBodies[ib].p + mBodies[ib].q.rotate(prev[w].detectionRB)
-						: prev[w].detectionRB;
-					const PxReal score = 0.5f *
-						((oldWorldA - point).magnitudeSquared() +
-						 (oldWorldB - point).magnitudeSquared());
-					const PxReal corr =
-						0.025f * PxMax(getLengthScale(), 1.0e-6f);
-					const PxReal normalGate = 0.9659258f; // cos(15 deg)
-					if(prev[w].n.dot(row.scalar().n) < normalGate ||
-						!PxIsFinite(score) || score > corr * corr ||
-						score >= matchedScore)
-						continue;
-					matchedScore = score;
-					matchedWarm = w;
-				}
-				if(matchedWarm != PX_MAX_U32)
-				{
-					const PxU32 w = matchedWarm;
-					prevUsed[w] = 1;
-					const PxReal warm = AVBD_ALPHA * AVBD_GAMMA;
-					row.scalar().rho = PxMax(row.scalar().rho, PxClamp(prev[w].rho * AVBD_GAMMA,
-						AVBD_CONTACT_PENALTY_MIN, AVBD_CONTACT_PENALTY_MAX));
-					row.scalar().rhoT0 = PxMax(row.scalar().rhoT0, PxClamp(prev[w].rhoT0 * AVBD_GAMMA,
-						AVBD_CONTACT_PENALTY_MIN, AVBD_CONTACT_PENALTY_MAX));
-					row.scalar().rhoT1 = PxMax(row.scalar().rhoT1, PxClamp(prev[w].rhoT1 * AVBD_GAMMA,
-						AVBD_CONTACT_PENALTY_MIN, AVBD_CONTACT_PENALTY_MAX));
-					// A sticking material point owns one inseparable tuple: both local
-					// anchors and their normal offset.  Matching uses the fresh detection
-					// anchors above; retaining only the dual while rebasing this tuple at
-					// every NP refresh erases the elastic displacement stored by Position-AL.
-					if(prev[w].stick && mu > 0.0f)
-					{
-						const PxVec3 oldA = ia != PX_MAX_U32 ?
-							mBodies[ia].p + mBodies[ia].q.rotate(prev[w].rA) : prev[w].rA;
-						const PxVec3 oldB = ib != PX_MAX_U32 ?
-							mBodies[ib].p + mBodies[ib].q.rotate(prev[w].rB) : prev[w].rB;
-						const PxVec3 oldDelta = oldA - oldB;
-						const PxVec3 tangentDrift = oldDelta - row.scalar().n * oldDelta.dot(row.scalar().n);
-						const PxReal corr = 0.025f * PxMax(getLengthScale(), 1.0e-6f);
-						if(prev[w].n.dot(row.scalar().n) >= 0.999f &&
-							tangentDrift.magnitudeSquared() <= corr * corr)
-						{
-							row.scalar().rA = prev[w].rA;
-							row.scalar().rB = prev[w].rB;
-						}
-					}
-					// demo3d Eq. 19: lambda <- alpha*gamma*lambda through the
-					// geometric persistence gate only.
-					row.scalar().lambda = PxMin(0.0f, prev[w].lambda * warm);
-					const PxVec3 ft = prev[w].t0 * prev[w].lambdaT0
-						+ prev[w].t1 * prev[w].lambdaT1;
-					row.scalar().lambdaT0 = row.scalar().t0.dot(ft) * warm;
-					row.scalar().lambdaT1 = row.scalar().t1.dot(ft) * warm;
-					avbdProjectCoulomb(row.scalar().lambda, row.scalar().mu, row.scalar().lambdaT0, row.scalar().lambdaT1);
-					persistentPointMatched = true;
-				}
-				if(!persistentPointMatched)
-					row.header().flags = PxU8(row.header().flags | eAVBD_ROW_FRESH);
-				// C0 is the signed solve-start continuation.  Clamping a negative
-				// value to zero reclassifies every persistent overlap as displacement
-				// created by this step; the pose solve then repeats full depenetration
-				// and writes that geometric recovery back as impact velocity.  Match
-				// the reference contract: retain signed C0, with only a continuous
-				// attenuation for a fresh, pathologically deep point.
-				PxReal conditionedC0 = rawInitialC0;
-				if(!persistentPointMatched)
-				{
-					const PxReal lengthScale = PxMax(getLengthScale(), 1.0e-6f);
-					const PxReal threshold = 0.05f * lengthScale;
-					const PxReal maxDepth = 0.20f * lengthScale;
-					if(conditionedC0 < -threshold)
-					{
-						const PxReal t = PxClamp((maxDepth + conditionedC0) /
-							(maxDepth - threshold), 0.0f, 1.0f);
-						conditionedC0 *= t;
-					}
-				}
-				row.scalar().C0 = conditionedC0;
-				PxVec3 initialA = row.scalar().rA;
-				PxVec3 initialB = row.scalar().rB;
-				if(ia != PX_MAX_U32)
-					initialA = mBodies[ia].pStart + mBodies[ia].qStart.rotate(row.scalar().rA);
-				if(ib != PX_MAX_U32)
-					initialB = mBodies[ib].pStart + mBodies[ib].qStart.rotate(row.scalar().rB);
-				const PxVec3 initialDelta = initialA - initialB;
-				row.scalar().tangentC0 = initialDelta.dot(row.scalar().t0);
-				row.scalar().tangentC1 = initialDelta.dot(row.scalar().t1);
-				AvbdContactWarm warm;
-				warm.cm = cm.contactManager;
-				warm.materialKey = materialKey;
-				warm.n = row.scalar().n;
-				warm.detectionRA = ia != PX_MAX_U32 ?
-					mBodies[ia].q.rotateInv(point - mBodies[ia].p) : point;
-				warm.detectionRB = ib != PX_MAX_U32 ?
-					mBodies[ib].q.rotateInv(point - mBodies[ib].p) : point;
-				warm.rA = row.scalar().rA;
-				warm.rB = row.scalar().rB;
-				warm.t0 = row.scalar().t0;
-				warm.t1 = row.scalar().t1;
-				warm.lambda = row.scalar().lambda;
-				warm.lambdaT0 = row.scalar().lambdaT0;
-				warm.lambdaT1 = row.scalar().lambdaT1;
-				warm.rho = row.scalar().rho;
-				warm.rhoT0 = row.scalar().rhoT0;
-				warm.rhoT1 = row.scalar().rhoT1;
-				warm.contactOffset = row.scalar().contactOffset;
-				warm.stick = 0;
-				mContactWarm.pushBack(warm);
-				mRows.pushBack(row);
-
-				if(ia != PX_MAX_U32)
-				{
-					mBodies[ia].hasContact = 1;
-					if(ib == PX_MAX_U32)
-						mBodies[ia].hasStaticTouch = 1;
-				}
-				if(ib != PX_MAX_U32)
-				{
-					mBodies[ib].hasContact = 1;
-					if(ia == PX_MAX_U32)
-						mBodies[ib].hasStaticTouch = 1;
-				}
-			}
-		}
+		const PxU32 firstRow=parallel ? captured : mContactWarm.size();
+        const bool deferManager = parallel && output.nbContacts <= NpPointsPerRange;
+        if(deferManager && mNpPackPoints.size()-rangeStart+output.nbContacts > NpPointsPerRange)
+        {
+            mNpPackRanges.pushBack({rangeStart,mNpPackPoints.size()});
+            rangeStart = mNpPackPoints.size();
+        }
+        NpPoint facts;
+        const PxReal cap = PxMin(ia < mBodies.size() && mBodies[ia].core ? mBodies[ia].maxContactImpulse : PX_MAX_REAL,
+            ib < mBodies.size() && mBodies[ib].core ? mBodies[ib].maxContactImpulse : PX_MAX_REAL);
+        const bool domainPolicy = readNpManifold(cm,unit,output,ia,ib,cap,facts,[&](NpPoint& point)
+        {
+            const PxU32 slot = parallel ? captured++ : mContactWarm.size();
+            if(slot == mContactWarm.size()) mContactWarm.insert();
+            if(slot == mRows.size()) mRows.appendScalar();
+            point.slot=slot;
+            if(deferManager) mNpPackPoints.pushBack(point);
+            warmGlobalCandidates += prev.size();
+            if(!deferManager)
+                writeContactPoint(point,prev,warmIndex,prevUsed,previous && !mNpDomainMode,
+                    warmCandidates,mContactMatchTicks,mContactMatchSamples);
+        });
+        if((parallel ? captured : mContactWarm.size()) > firstRow) recordBodyTouch(ia,ib);
 		if(!mNpDomainMode) continue;
 		if(!domainPolicy) { ++mNpDomainPolicyExcluded;continue; }
 		if(firstRow==mRows.size()) continue;
@@ -525,6 +734,19 @@ void AvbdDynamicsContext::buildContactRows()
 				mRows[r].scalar().contactStiffness=mOgc.contactStiffness;
 			}
 	}
+    if(previous)
+    {
+        // For a short stream each worker already has at most one range.
+        // Writing a full extra wire row costs as much as direct encoding
+        // after the join. Keep the ordinary NP row work parallel in both cases.
+        const bool stageWire = parallel && mNpPackPoints.size()+gathered==captured &&
+            captured > NpPointsPerRange * PxMin(mStep.workers,32u);
+        avbdSizeCudaRowStaging(mCudaPrediction,stageWire ? captured : 0);
+    }
+    if(parallel) mContactWarm.resize(captured);
+    if(rangeStart < mNpPackPoints.size())
+        mNpPackRanges.pushBack({rangeStart,mNpPackPoints.size()});
+	mRows.truncate(mContactWarm.size());
 	mContactRowCount = mRows.size();
     if(mStep.commonProgram && std::getenv("PHYSX_AVBD_COMMON_STATS"))
     {
@@ -539,6 +761,7 @@ void AvbdDynamicsContext::buildContactRows()
             static_cast<unsigned long long>(PxU64(warmIndex.next.size())*sizeof(PxU32)));
     }
 
+	if(previous) previous->swap(prev);
 }
 
 void AvbdDynamicsContext::compileNodalContactRows()

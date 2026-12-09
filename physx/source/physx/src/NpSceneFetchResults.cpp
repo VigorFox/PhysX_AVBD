@@ -233,8 +233,9 @@ bool NpScene::fetchResults(bool block, PxU32* errorState)
 		PX_PROFILE_STOP_CROSSTHREAD("Basic.fetchResults", getContextId());
 		PX_PROFILE_STOP_CROSSTHREAD("Basic.simulate", getContextId());
 
+		const PxU32 deviceError = mScene.getDynamicsContext()->takeStepHardwareError();
 		if(errorState)
-			*errorState = 0;
+			*errorState = deviceError;
 
 #if PX_SUPPORT_OMNI_PVD
 		OmniPvdPxSampler* omniPvdSampler = NpPhysics::getInstance().mOmniPvdSampler;
@@ -666,8 +667,9 @@ void NpScene::fetchResultsFinish(PxU32* errorState)
 		
 		fetchResultsPostContactCallbacks();
 
+		const PxU32 deviceError = mScene.getDynamicsContext()->takeStepHardwareError();
 		if (errorState)
-			*errorState = 0;
+			*errorState = deviceError;
 
 		PX_PROFILE_STOP_CROSSTHREAD("Basic.fetchResults", getContextId());
 		PX_PROFILE_STOP_CROSSTHREAD("Basic.simulate", getContextId());

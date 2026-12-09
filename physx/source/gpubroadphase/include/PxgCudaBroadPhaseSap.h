@@ -74,14 +74,14 @@ class PxgCudaBroadPhaseSap : public Bp::BroadPhase
 
 	virtual			const Bp::BroadPhasePair*	getCreatedPairs(PxU32& nbCreatedPairs)		const 		PX_OVERRIDE
 												{
-													nbCreatedPairs = mFoundActorPairsMapped.size();
-													return reinterpret_cast<const Bp::BroadPhasePair*>(mFoundActorPairsMapped.begin());
+													nbCreatedPairs = mCreatedActorPairs.size();
+													return reinterpret_cast<const Bp::BroadPhasePair*>(mCreatedActorPairs.begin());
 												}
 
 	virtual			const Bp::BroadPhasePair*	getDeletedPairs(PxU32& nbDeletedPairs)		const 		PX_OVERRIDE
 												{
-													nbDeletedPairs = mLostActorPairsMapped.size();
-													return reinterpret_cast<const Bp::BroadPhasePair*>(mLostActorPairsMapped.begin());
+													nbDeletedPairs = mDeletedActorPairs.size();
+													return reinterpret_cast<const Bp::BroadPhasePair*>(mDeletedActorPairs.begin());
 												}
 
 	virtual			void						freeBuffers()						PX_OVERRIDE;
@@ -106,6 +106,7 @@ class PxgCudaBroadPhaseSap : public Bp::BroadPhase
 
 	// PT: TODO: wait, why is this in the BP?
 	PX_FORCE_INLINE	void						sortPairs(Cm::PinnableArray<PxgBroadPhasePair>& pairs)	{ sortBuffer(pairs.begin(), pairs.size());	}
+	PX_FORCE_INLINE	void						sortPairs(PxArray<PxgBroadPhasePair>& pairs)			{ sortBuffer(pairs.begin(), pairs.size());	}
 	PX_FORCE_INLINE	void						setGPUAABBManager(PxgAABBManager* manager)			{ mAABBManager = manager;					}
 
 #if PX_ENABLE_SIM_STATS
@@ -142,7 +143,7 @@ class PxgCudaBroadPhaseSap : public Bp::BroadPhase
 					void						updateRadixSortDesc(PxgRadixSortDesc* rsDesc);
 					void						runRadixSort(const PxU32 numOfKeys, CUdeviceptr radixSortDescBuf);
 
-					void						purgeDuplicates(Cm::PinnableArray<PxgBroadPhasePair>& pairs);
+					void						purgeDuplicates(const Cm::PinnableArray<PxgBroadPhasePair>& srcPairs, PxArray<PxgBroadPhasePair>& dstPairs);
 	
 					void						runCopyResultsKernel(PxgBroadPhaseDesc& desc);
 					void						sortBuffer(PxgBroadPhasePair* reportBuffer, PxU32 size);
@@ -254,6 +255,8 @@ class PxgCudaBroadPhaseSap : public Bp::BroadPhase
 					// needs to be device mapped memory
 					Cm::PinnableArray<PxgBroadPhasePair>	mFoundActorPairsMapped;
 					Cm::PinnableArray<PxgBroadPhasePair>	mLostActorPairsMapped;
+					PxArray<PxgBroadPhasePair>				mCreatedActorPairs;
+					PxArray<PxgBroadPhasePair>				mDeletedActorPairs;
 
 					PxU32						mMaxFoundLostPairs;
 					PxU32						mMaxAggFoundLostPairs;

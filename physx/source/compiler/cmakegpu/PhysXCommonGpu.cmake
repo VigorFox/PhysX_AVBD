@@ -68,11 +68,15 @@ SET(PHYXGPU_COMMON_HEADERS
 )
 SOURCE_GROUP("common include" FILES ${PHYXGPU_COMMON_HEADERS})
 
-SET(PHYXGPU_COMMON_CUDA_KERNELS
-	${GPU_COMMON_SOURCE_DIR}/CUDA/MemCopyBalanced.cu
-	${GPU_COMMON_SOURCE_DIR}/CUDA/radixSortImpl.cu
-    ${GPU_COMMON_SOURCE_DIR}/CUDA/utility.cu
-)
+IF(PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
+	SET(PHYXGPU_COMMON_CUDA_KERNELS
+		${GPU_COMMON_SOURCE_DIR}/CUDA/MemCopyBalanced.cu
+		${GPU_COMMON_SOURCE_DIR}/CUDA/radixSortImpl.cu
+		${GPU_COMMON_SOURCE_DIR}/CUDA/utility.cu
+	)
+ELSE()
+	SET(PHYXGPU_COMMON_CUDA_KERNELS "")
+ENDIF()
 SOURCE_GROUP("common kernels/CUDA" FILES ${PHYXGPU_COMMON_CUDA_KERNELS})
 
 SET(PHYXGPU_COMMON_CUDA_INCLUDE
@@ -105,6 +109,59 @@ SET(PHYXGPU_COMMON_SOURCE
 )
 SOURCE_GROUP("common src" FILES ${PHYXGPU_COMMON_SOURCE})
 
+# Slang device kernels (S2). The same source compiles to CUDA PTX for
+# same-card A/B and to SPIR-V for the portable targets.
+SET(pxg_slang_dir "${PHYSX_SOURCE_DIR}/gpucommon/slang")
+FIND_PROGRAM(PXG_SLANGC NAMES slangc
+	HINTS "$ENV{AVBD_SLANGC_DIR}" "${PHYSX_ROOT_DIR}/buildtools/slang/bin")
+IF((PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY) AND PXG_SLANGC)
+	GET_FILENAME_COMPONENT(pxg_slang_include "${PXG_SLANGC}" DIRECTORY)
+	GET_FILENAME_COMPONENT(pxg_slang_include "${pxg_slang_include}" DIRECTORY)
+	SET(pxg_slang_include "${pxg_slang_include}/include")
+	SET(pxg_slang_out "${CMAKE_CURRENT_BINARY_DIR}/pxg_slang")
+	SET(pxg_slang_cu "${pxg_slang_out}/pxg_common.cu")
+	SET(pxg_slang_ptx "${pxg_slang_out}/pxg_common.ptx")
+	SET(pxg_slang_image "${pxg_slang_out}/PxgSlangPtx.h")
+	IF(CUDAToolkit_VERSION VERSION_LESS 13)
+		SET(pxg_virtual_arch compute_70)
+	ELSE()
+		SET(pxg_virtual_arch compute_75)
+	ENDIF()
+	SET(pxg_slang_entries
+		MemCopyBalanced clampMaxValue clampMaxValues
+		radixSortMultiBlockLaunch radixSortMultiCalculateRanksLaunch
+		radixSortMultiBlockLaunchWithoutCount radixSortMultiCalculateRanksLaunchWithoutCount
+		radixSortMultiBlockLaunchWithCount radixSortMultiCalculateRanksLaunchWithCount
+		radixSortCopyHigh32Bits radixSortDoubleCopyHigh32Bits radixSortCopy radixSortDoubleCopy
+		radixSortCopyBits2 radixSortCopy2
+		interleaveBuffers normalVectorsAreaWeighted zeroNormals normalizeNormals
+		interpolateSkinnedClothVertices interpolateSkinnedSoftBodyVertices)
+	SET(pxg_slang_entry_args "")
+	FOREACH(pxg_entry ${pxg_slang_entries})
+		LIST(APPEND pxg_slang_entry_args -entry ${pxg_entry} -stage compute)
+	ENDFOREACH()
+	ADD_CUSTOM_COMMAND(OUTPUT "${pxg_slang_image}"
+		BYPRODUCTS "${pxg_slang_cu}" "${pxg_slang_ptx}"
+		COMMAND ${CMAKE_COMMAND} -E make_directory "${pxg_slang_out}"
+		COMMAND "${PXG_SLANGC}" "${pxg_slang_dir}/pxg_common.slang"
+			-target cuda ${pxg_slang_entry_args} -o "${pxg_slang_cu}"
+		COMMAND ${CMAKE_COMMAND} "-DSLANG_CU=${pxg_slang_cu}"
+			-P "${PHYSX_ROOT_DIR}/source/compiler/cmake/AvbdSlangPrelude.cmake"
+		COMMAND "${CMAKE_CUDA_COMPILER}" --ptx --std=c++17 --use_fast_math --gpu-architecture=${pxg_virtual_arch}
+			-DNDEBUG "-I${PHYSX_ROOT_DIR}/include" "-I${pxg_slang_include}"
+			"${pxg_slang_cu}" -o "${pxg_slang_ptx}"
+		COMMAND ${CMAKE_COMMAND} "-DINPUT=${pxg_slang_ptx}" "-DOUTPUT=${pxg_slang_image}"
+			"-DNAME=pxgSlangPtx"
+			-P "${PHYSX_ROOT_DIR}/source/compiler/cmake/AvbdEmbedPtx.cmake"
+		DEPENDS "${pxg_slang_dir}/pxg_common.slang" "${pxg_slang_dir}/pxg_runtime.slang"
+			"${PHYSX_SOURCE_DIR}/gpudevice/slang/pxg_runtime.slang"
+			"${pxg_slang_dir}/pxg_copy.slang" "${pxg_slang_dir}/pxg_sort.slang"
+			"${pxg_slang_dir}/pxg_sort_copy.slang" "${pxg_slang_dir}/pxg_utility.slang"
+			"${PHYSX_ROOT_DIR}/source/compiler/cmake/AvbdSlangPrelude.cmake"
+			"${PHYSX_ROOT_DIR}/source/compiler/cmake/AvbdEmbedPtx.cmake"
+		VERBATIM)
+ENDIF()
+
 ADD_LIBRARY(PhysXCommonGpu ${PHYSXCOMMONGPU_LIBTYPE}
 	# GPU common
 	${PHYXGPU_COMMON_HEADERS}
@@ -114,7 +171,7 @@ ADD_LIBRARY(PhysXCommonGpu ${PHYSXCOMMONGPU_LIBTYPE}
 )
 
 TARGET_INCLUDE_DIRECTORIES(PhysXCommonGpu
-	PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+	PRIVATE ${PXG_CUDA_OR_COMPAT_INCLUDES}
 	PRIVATE ${PHYSX_ROOT_DIR}/include
 	PRIVATE ${PHYSX_SOURCE_DIR}/common/include
 	PRIVATE ${PHYSX_SOURCE_DIR}/common/src
@@ -170,13 +227,38 @@ TARGET_COMPILE_DEFINITIONS(PhysXCommonGpu
 	PRIVATE ${PHYSXCOMMONGPU_COMPILE_DEFS}
 )
 
-# Since we are setting the C++ standard explicitly for Linux
-# we need to do this for CUDA as well.
-IF(TARGET_BUILD_PLATFORM STREQUAL "linux")
-	TARGET_COMPILE_FEATURES(PhysXCommonGpu PRIVATE cuda_std_11)
+IF((PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY) AND PXG_SLANGC)
+	TARGET_SOURCES(PhysXCommonGpu PRIVATE "${pxg_slang_image}")
+	TARGET_INCLUDE_DIRECTORIES(PhysXCommonGpu PRIVATE "${pxg_slang_out}")
+	SET_PROPERTY(SOURCE ${PHYSX_SOURCE_DIR}/gpucommon/src/PxgKernelWrangler.cpp
+		APPEND PROPERTY COMPILE_DEFINITIONS PX_GPU_SLANG_COMMON PX_GPU_SLANG_BROADPHASE)
+
+	# Layout gate: Slang reflection must match sizeof/offsetof of the host structs.
+	ADD_EXECUTABLE(pxg_slang_abi "${pxg_slang_dir}/abi_probe.cpp")
+	TARGET_INCLUDE_DIRECTORIES(pxg_slang_abi PRIVATE
+		"${PHYSX_ROOT_DIR}/include" "${PHYSX_SOURCE_DIR}/gpucommon/include")
+	SET_TARGET_PROPERTIES(pxg_slang_abi PROPERTIES FOLDER "PhysX/Source/GPUCommon")
+	FIND_PROGRAM(PXG_PYTHON NAMES python3 python)
+	IF(PXG_PYTHON)
+		ADD_CUSTOM_TARGET(pxg_slang_abi_check
+			COMMAND "${PXG_PYTHON}" "${PHYSX_ROOT_DIR}/../tools/pxg_slang_abi_check.py"
+				--slangc "${PXG_SLANGC}" --probe "$<TARGET_FILE:pxg_slang_abi>"
+			DEPENDS pxg_slang_abi
+			WORKING_DIRECTORY "${PHYSX_ROOT_DIR}/.."
+			COMMENT "Checking Slang gpucommon ABI against the PhysX host structs"
+			VERBATIM)
+	ENDIF()
 ENDIF()
 
-TARGET_COMPILE_OPTIONS(PhysXCommonGpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${ARCH_CODE_LIST}>)
+# Since we are setting the C++ standard explicitly for Linux
+# we need to do this for CUDA as well.
+IF(PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
+	IF(TARGET_BUILD_PLATFORM STREQUAL "linux")
+		TARGET_COMPILE_FEATURES(PhysXCommonGpu PRIVATE cuda_std_11)
+	ENDIF()
+
+	TARGET_COMPILE_OPTIONS(PhysXCommonGpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${ARCH_CODE_LIST}>)
+ENDIF()
 
 IF(PX_GENERATE_SOURCE_DISTRO)
 	LIST(APPEND SOURCE_DISTRO_FILE_LIST ${PHYXGPU_COMMON_HEADERS})

@@ -24,6 +24,15 @@ namespace physx
 namespace Dy
 {
 
+inline void avbdRestoreHostContactDual(AvbdScalarRowPayload& s, const AvbdContactWarm& old)
+{
+	PxVec3 force, penalty(s.rho, s.rhoT0, s.rhoT1);
+	avbdRestoreContactDual(force, penalty, PxVec3(old.lambda, old.lambdaT0, old.lambdaT1),
+		PxVec3(old.rho, old.rhoT0, old.rhoT1), old.t0, old.t1, s.t0, s.t1, s.mu);
+	s.lambda = force.x; s.lambdaT0 = force.y; s.lambdaT1 = force.z;
+	s.rho = penalty.x; s.rhoT0 = penalty.y; s.rhoT1 = penalty.z;
+}
+
 template<class PoseView>
 PX_INLINE bool avbdNpCandidateAdmissible(const AvbdRowConstRef& row,
     const PxArray<AvbdNpDomain>& domains,const PxArray<AvbdSolverBody>& bodies,
@@ -80,23 +89,11 @@ static const PxReal AVBD_NP_JOINT_CLOSURE_REL_TOL = 4.0e-4f;
 static const PxReal AVBD_JOINT_BETA_ANGULAR_SCALE = 0.01f;
 static const PxReal AVBD_RHO_MAX = 1.0e8f;
 static const PxReal AVBD_RHO_T_MIN = 1.0f;
-// PhysX_AVBD_2 keeps the contact AL penalty independent from the OGC query
-// stiffness.  The query decides whether a row exists; this value conditions
-// the position objective and is the warm-start lower bound.
-static const PxReal AVBD_CONTACT_PENALTY_MIN = 1.0e2f;
-static const PxReal AVBD_CONTACT_PENALTY_MAX = 1.0e9f;
 static const PxReal AVBD_CONTACT_JOINT_BOOST_FRACTION = 0.005f;
 static const PxReal AVBD_BETA = 1000.0f;
-static const PxReal AVBD_ALPHA = 0.99f;
-static const PxReal AVBD_GAMMA = 0.999f;
 // Spectral-radius estimate used by the AVBD_2 fixed-point accelerator.  It
 // accelerates the same in-place GS map; it is not a constraint stiffness.
 static const PxReal AVBD_JOINT_CHEBYSHEV_RHO = 0.92f;
-// AVBD_2 green contact conditioning: rho >= 2 / (J M^-1 J^T dt^2).
-// HelloWorld he=2 density-10 boxes have M/dt^2 ~ 2e6; packing rho at
-// 1e4-1e5 leaves the stack a soft spring whose BDF1 residual is the
-// 1cm overlap / 5.6cm top bounce in the pose log (PGS overlap=0).
-static const PxReal AVBD_CONTACT_CONDITIONING = 2.0f;
 static const PxReal AVBD_PEN_SCALE_BODY_VS_STATIC = 2.0f;
 static const PxU32 AVBD_ITERS_CONTACT = 10;
 static const PxU32 AVBD_ITERS_JOINT = 8;
@@ -107,11 +104,6 @@ static const PxU32 AVBD_ITERS_ARTIC_MAX = 128;
 // migrated together with its operator.  The 128-sweep limit is only a guard.
 static const PxReal AVBD_ARTIC_POSITION_REL_TOL = 1.0e-5f;
 static const PxReal AVBD_ARTIC_ROTATION_TOL = 1.0e-5f;
-// Material iterations terminate on the velocity natural-map certificate.
-// The cap is only a finite-work guard for extreme mass-ratio manifolds.
-static const PxU32 AVBD_MATERIAL_MAX_ITERS = 32;
-static const PxReal AVBD_BOUNCE_SOR = 0.5f;
-static const PxReal AVBD_REG = 1.0e-6f;
 static const PxReal AVBD_SOFT_RIGID_WAKE_COUNTER = 20.0f * 0.02f;
 
 
@@ -524,17 +516,7 @@ PX_FORCE_INLINE PxReal avbdEndpointAxisResponse(const AvbdSolverBody& b,
 {
 	if(!avbdBodyResponds(b))
 		return 0.0f;
-	PxReal w = b.invMass;
-	// The contact Jacobian belongs to the live nonlinear pose while the
-	// inverse-inertia metric is frozen at solve start.  Freezing the arm as
-	// well conditions Position-AL with a Hessian from a different pose and is
-	// especially visible on large-deformation joint graphs such as chainmail.
-	const PxVec3 jAng = b.q.rotate(rLocal).cross(axis);
-	const PxVec3 jAngLocal = b.qStart.rotateInv(jAng);
-	w += jAngLocal.x * jAngLocal.x * b.invInertia.x;
-	w += jAngLocal.y * jAngLocal.y * b.invInertia.y;
-	w += jAngLocal.z * jAngLocal.z * b.invInertia.z;
-	return w;
+	return avbdLiveAxisResponse(b.invMass,b.invInertia,b.qStart,b.q,axis,rLocal);
 }
 
 PX_FORCE_INLINE PxReal avbdEndpointCrossResponse(const AvbdSolverBody& b,
@@ -586,15 +568,12 @@ PX_FORCE_INLINE void avbdFloorContactRho(AvbdRowRef row,
 	if(w <= 0.0f)
 		return;
 	const PxReal floorRho = AVBD_CONTACT_CONDITIONING / (w * dt * dt);
-	if(!PxIsFinite(floorRho) || floorRho <= 0.0f)
-		return;
 	// The reference cold-start sentinel is replaced by the spatial floor even
 	// when the latter is lower.  Once adaptive AL growth has moved above the
 	// sentinel, the penalty is monotone.  Using max() unconditionally makes a
 	// light endpoint inherit an arbitrary 1e3 stiffness in extreme mass-ratio
 	// pairs and destroys the per-body BCD conditioning below.
-	if(row.scalar().rho <= AVBD_CONTACT_PENALTY_MIN || row.scalar().rho < floorRho)
-		row.scalar().rho = PxMin(AVBD_CONTACT_PENALTY_MAX, floorRho);
+	avbdApplyContactPenaltyFloor(row.scalar().rho, floorRho);
 }
 
 PX_FORCE_INLINE void avbdFloorLoadedContactTangentRho(AvbdRowRef row,
@@ -610,12 +589,8 @@ PX_FORCE_INLINE void avbdFloorLoadedContactTangentRho(AvbdRowRef row,
 	const PxReal invH2 = 1.0f / (dt * dt);
 	const PxReal floor0 = AVBD_CONTACT_CONDITIONING * invH2 / w0;
 	const PxReal floor1 = AVBD_CONTACT_CONDITIONING * invH2 / w1;
-	if(PxIsFinite(floor0) && floor0 > 0.0f &&
-		(row.scalar().rhoT0 <= AVBD_CONTACT_PENALTY_MIN || row.scalar().rhoT0 < floor0))
-		row.scalar().rhoT0 = PxMin(AVBD_CONTACT_PENALTY_MAX, floor0);
-	if(PxIsFinite(floor1) && floor1 > 0.0f &&
-		(row.scalar().rhoT1 <= AVBD_CONTACT_PENALTY_MIN || row.scalar().rhoT1 < floor1))
-		row.scalar().rhoT1 = PxMin(AVBD_CONTACT_PENALTY_MAX, floor1);
+	avbdApplyContactPenaltyFloor(row.scalar().rhoT0, floor0);
+	avbdApplyContactPenaltyFloor(row.scalar().rhoT1, floor1);
 }
 
 PX_FORCE_INLINE void avbdApplyAxisImpulse(AvbdSolverBody& b, const PxVec3& axis,
@@ -677,16 +652,6 @@ PX_FORCE_INLINE void avbdOrthonormalBasis(const PxVec3& n, PxVec3& t0, PxVec3& t
 	t0 = n.cross(tmp);
 	t0.normalize();
 	t1 = n.cross(t0);
-}
-
-template<class Pose>
-PX_FORCE_INLINE void avbdApplyDelta(Pose& b, const PxVec3& dp,
-	const PxVec3& dth)
-{
-	b.p += dp;
-	const PxQuat dq(dth.x * 0.5f, dth.y * 0.5f, dth.z * 0.5f, 0.0f);
-	b.q = b.q + dq * b.q;
-	b.q.normalize();
 }
 
 PX_FORCE_INLINE void avbdProjectLockedDelta(const AvbdSolverBody& b,
@@ -754,16 +719,6 @@ PX_FORCE_INLINE PxVec3 avbdQuatLogWorld(const PxQuat& q0, const PxQuat& q1)
 	if(s <= 1.0e-6f)
 		return PxVec3(0.0f);
 	return PxVec3(qerr.x, qerr.y, qerr.z) * (2.0f * PxAtan2(s, w) / s);
-}
-
-// Inverse of avbdApplyDelta's first-order left multiply q += (dth/2)*q.
-// 1D residual must use this chart, not the geodesic log.
-PX_FORCE_INLINE PxVec3 avbdQuatDeltaApply(const PxQuat& q0, const PxQuat& q1)
-{
-	PxQuat qerr = q1 * q0.getConjugate();
-	if(qerr.w < 0.0f)
-		qerr = -qerr;
-	return PxVec3(qerr.x * 2.0f, qerr.y * 2.0f, qerr.z * 2.0f);
 }
 
 template<class Pose>

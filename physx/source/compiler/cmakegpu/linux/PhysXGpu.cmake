@@ -59,15 +59,8 @@ SET(PHYSXGPU_LINK_FLAGS_PROFILE " ")
 SET(PHYSXGPU_LINK_FLAGS_RELEASE " ")
 
 IF(PX_GENERATE_GPU_STATIC_LIBRARIES)
-	SET(PHYSXGPU_PLATFORM_OBJECT_FILES
-		$<TARGET_OBJECTS:PhysXBroadphaseGpu>
-		$<TARGET_OBJECTS:PhysXNarrowphaseGpu>
-		$<TARGET_OBJECTS:PhysXSimulationControllerGpu>
-		$<TARGET_OBJECTS:PhysXSolverGpu>
-		$<TARGET_OBJECTS:PhysXCommonGpu>
-		$<TARGET_OBJECTS:PhysXCudaContextManager>
-		$<TARGET_OBJECTS:PhysXArticulationGpu>
-	)
+	# PhysXGpu.cmake already adds the static GPU module object libraries directly.
+	SET(PHYSXGPU_PLATFORM_OBJECT_FILES "")
 ELSE()
 	SET(PHYSXGPU_PRIVATE_PLATFORM_LINKED_LIBS
 		PhysXBroadphaseGpu

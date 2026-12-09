@@ -43,7 +43,7 @@ ENDIF()
 # Common Flags
 # PT: changed /Ox to /O2 because "the /Ox compiler option enables only a subset of the speed optimization options enabled by /O2."
 # See https://docs.microsoft.com/en-us/cpp/build/reference/ox-full-optimization?view=vs-2019
-SET(PHYSX_COMMON_FLAGS "/std:c++14 /d2Zi+ /MP /WX /W4 /GF /GS- /Gd ${PHYSX_FP_MODE} /Oy ${PHYSX_WARNING_DISABLES}")
+SET(PHYSX_COMMON_FLAGS "/std:c++14 /d2Zi+ /MP /WX /W4 /GF /GS- /Gd /utf-8 ${PHYSX_FP_MODE} /Oy ${PHYSX_WARNING_DISABLES}")
 SET(PHYSX_COMMON_FLAGS_DEBUG "/Od ${WINCRT_DEBUG} /RTCu /Zi")
 SET(PHYSX_COMMON_FLAGS_CHECKED "/O2 ${WINCRT_NDEBUG} /Zi")
 SET(PHYSX_COMMON_FLAGS_PROFILE "/O2 ${WINCRT_NDEBUG} /Zi")
@@ -114,10 +114,16 @@ ELSE()
 	SET(NVTX_FLAG "PX_NVTX=0")
 ENDIF()
 
-IF(NOT PX_GENERATE_GPU_PROJECTS_ONLY AND NOT PX_GENERATE_GPU_PROJECTS)
+IF(NOT PX_GENERATE_GPU_PROJECTS_ONLY AND NOT PX_GENERATE_GPU_PROJECTS AND NOT PX_PHYSX_GPU_SLANG)
   # CMake automatically adds the appropriate prefix (/D for MSVC) when the definition
   # is added to the target via target_compile_definitions or add_definitions
   SET(DISABLE_CUDA_DEF "DISABLE_CUDA_PHYSX")
+ENDIF()
+IF(PX_PHYSX_GPU_SLANG)
+  LIST(APPEND DISABLE_CUDA_DEF "PX_PHYSX_GPU_SLANG=1")
+  IF(NOT PX_GENERATE_GPU_PROJECTS AND NOT PX_GENERATE_GPU_PROJECTS_ONLY)
+    LIST(APPEND DISABLE_CUDA_DEF "PX_PHYSX_NO_CUDA=1")
+  ENDIF()
 ENDIF()
 
 # Now set PHYSX_WINDOWS_COMPILE_DEFS including the additional definition if applicable.

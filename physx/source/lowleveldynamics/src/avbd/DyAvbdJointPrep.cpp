@@ -29,6 +29,13 @@ void AvbdDynamicsContext::invalidateConstraint(const Constraint* constraint)
 void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
 	const IG::IslandId* islandIds)
 {
+    const IG::IslandSim& islandSim = mIslandManager.getAccurateIslandSim();
+    if(!islandSim.getNbActiveEdges(IG::Edge::eCONSTRAINT))
+    {
+        mJoints.clear();
+        mJointStates.clear();
+        return;
+    }
 	PxArray<AvbdJointSrc> prev;
 	prev.swap(mJoints);
 	PxArray<AvbdJointState> previousStates;
@@ -41,7 +48,6 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
 		previousSources.insert(prev[p].constraint, p);
 	AvbdBodyIndex bodyIndices;bodyIndices.build(mBodies);
 	PxHashSet<const Constraint*> visited;
-	const IG::IslandSim& islandSim = mIslandManager.getAccurateIslandSim();
 	for(PxU32 i = 0; i < nbIslands; ++i)
 	{
 		const IG::Island& island = islandSim.getIsland(islandIds[i]);

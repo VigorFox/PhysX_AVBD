@@ -37,7 +37,7 @@ namespace physx
 
 	void createPxgCommon()
 	{
-#if !PX_PHYSX_GPU_EXPORTS
+#if !PX_PHYSX_GPU_EXPORTS && !defined(PX_PHYSX_NO_CUDA)
 		//this call is needed to force PhysXCommonGpu linkage as Static Library!
 		initCommonKernels0();
 		initCommonKernels1();

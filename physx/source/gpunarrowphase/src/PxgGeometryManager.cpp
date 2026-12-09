@@ -62,9 +62,10 @@ static PxU64 computeTriMeshByteSize(const TriangleMesh& triMesh);
 static PxU64 computeHeightfieldByteSize(const HeightFieldData& hf);
 static void layOutBoxHull(void* mem);
 static void layOutHull(void* mem, const ConvexHullData& hull, PxU32 numPolyVertices);
-static PxgMeshTextureData layOutTriMesh(void* mem, const TriangleMesh& triMesh, CUstream stream);
+static PxgMeshTextureData layOutTriMesh(void* mem, const TriangleMesh& triMesh, PxgHeapMemoryAllocator& deviceAlloc, PxCudaContext& cudaContext, CUstream stream);
 static void layOutHeightfield(void* mem, const HeightFieldData& hf);
 template<typename T> static void createTextureObject(CUarray_format format, CUtexObject*& texture, CUarray& cuArray, PxU32 width, PxU32 height, PxU32 depth, const T* data, CUstream stream);
+template<typename T> static void createLinearTextureObject(PxU32 formatId, CUtexObject*& texture, void*& linearDevPtr, PxU32 width, PxU32 height, PxU32 depth, const T* data, PxgHeapMemoryAllocator& deviceAlloc, PxCudaContext& cudaContext);
 
 // PxgGeometryManager definitions
 PxgGeometryManager::PxgGeometryManager(PxgAllocatorDesc& allocDesc): 
@@ -169,14 +170,22 @@ void PxgGeometryManager::removeGeometry(PxU32 idx)
 
 	if (pair)
 	{
-		cuArrayDestroy(pair->second.cuArray);
-		cuTexObjectDestroy(pair->second.cuTexRef);
-
+#if !defined(PX_PHYSX_NO_CUDA)
+		if (pair->second.cuArray)
+		{
+			cuArrayDestroy(pair->second.cuArray);
+			cuTexObjectDestroy(pair->second.cuTexRef);
+		}
 		if (pair->second.cuArraySubgrids)
 		{
 			cuArrayDestroy(pair->second.cuArraySubgrids);
 			cuTexObjectDestroy(pair->second.cuTexRefSubgrids);
 		}
+#endif
+		if (pair->second.linearTexDevPtr)
+			mDeviceAlloc.deallocate(pair->second.linearTexDevPtr);
+		if (pair->second.linearSubgridTexDevPtr)
+			mDeviceAlloc.deallocate(pair->second.linearSubgridTexDevPtr);
 
 		mMeshToTextureMap.erase(geometryToRemove.mDeviceMemPointer);
 	}
@@ -217,9 +226,9 @@ void PxgGeometryManager::scheduleCopyHtoD(PxgCopyManager& copyMan, PxCudaContext
 		{
 			case UploadGeometryType::eTRIANGLEMESH:
 				{
-					PxgMeshTextureData texData = layOutTriMesh(mem, *reinterpret_cast<const TriangleMesh*>(it->mGeometryPtr), stream);
+					PxgMeshTextureData texData = layOutTriMesh(mem, *reinterpret_cast<const TriangleMesh*>(it->mGeometryPtr), mDeviceAlloc, cudaContext, stream);
 
-					if (texData.cuArray)
+					if (texData.cuArray || texData.linearTexDevPtr)
 					{
 						PX_ASSERT(it->mHullOrTrimeshIdx < mGeometryData.size());
 						mMeshToTextureMap.insert(mGeometryData[it->mHullOrTrimeshIdx].mDeviceMemPointer, texData);
@@ -246,6 +255,12 @@ void PxgGeometryManager::scheduleCopyHtoD(PxgCopyManager& copyMan, PxCudaContext
 		PX_ASSERT(it->mHullOrTrimeshIdx < mGeometryData.size());
 		mGeometryData[it->mHullOrTrimeshIdx].mCopyDescIndex = HullOrMeshData::INVALID_COPY_DESC_INDEX;	
 		copyMan.pushDeferredHtoD(it->mCopyDesc);
+	}
+
+	if (mHostMemoryMapped)
+	{
+		cudaContext.setMappedHostCpuToGpuOnly(mHostMemoryMapped, true);
+		cudaContext.markMappedHostDirty(mHostMemoryMapped);
 	}
 
 	mScheduledCopies.forceSize_Unsafe(0);
@@ -536,8 +551,9 @@ static void layOutHull(void* mem, const ConvexHullData& hull, PxU32 numPolyVerti
 	//m += sizeof(PxU8) * numPolyVertices;
 }
 
-static PxgMeshTextureData layOutTriMesh(void* mem, const TriangleMesh& triMesh, CUstream stream)
+static PxgMeshTextureData layOutTriMesh(void* mem, const TriangleMesh& triMesh, PxgHeapMemoryAllocator& deviceAlloc, PxCudaContext& cudaContext, CUstream stream)
 {
+	PX_UNUSED(stream);
 	const PxU32 numTris = triMesh.getNbTrianglesFast();
 	const PxU32 numVerts = triMesh.getNbVerticesFast();
 
@@ -648,14 +664,20 @@ static PxgMeshTextureData layOutTriMesh(void* mem, const TriangleMesh& triMesh, 
 
 		if (sdfData.mSubgridSize == 0)
 		{
-			CUarray cuArray;
-			createTextureObject<PxReal>(CU_AD_FORMAT_FLOAT, pTexture, cuArray, sdfData.mDims.x, sdfData.mDims.y, sdfData.mDims.z, sdfData.mSdf, stream);
+#if !defined(PX_PHYSX_NO_CUDA)
+			if (cudaContext.supportsHardwareTex3D())
+			{
+				CUarray cuArray;
+				createTextureObject<PxReal>(CU_AD_FORMAT_FLOAT, pTexture, cuArray, sdfData.mDims.x, sdfData.mDims.y, sdfData.mDims.z, sdfData.mSdf, stream);
 
-			result.cuArray = cuArray;
-			result.cuTexRef = *pTexture;
-
-			result.cuArraySubgrids = 0;
-			result.cuTexRefSubgrids = 0;
+				result.cuArray = cuArray;
+				result.cuTexRef = *pTexture;
+			}
+			else
+#endif
+			{
+				createLinearTextureObject<PxReal>(0u, pTexture, result.linearTexDevPtr, sdfData.mDims.x, sdfData.mDims.y, sdfData.mDims.z, sdfData.mSdf, deviceAlloc, cudaContext);
+			}
 		}
 		else
 		{
@@ -663,44 +685,63 @@ static PxgMeshTextureData layOutTriMesh(void* mem, const TriangleMesh& triMesh, 
 			PxU32 y = sdfData.mDims.y / sdfData.mSubgridSize;
 			PxU32 z = sdfData.mDims.z / sdfData.mSubgridSize;
 
-			CUarray cuArray;
-			createTextureObject<PxReal>(CU_AD_FORMAT_FLOAT, pTexture, cuArray, x + 1, y + 1, z + 1, sdfData.mSdf, stream);
-
-			CUarray cuArraySubgrids = 0;
-			switch(sdfData.mBytesPerSparsePixel)
+#if !defined(PX_PHYSX_NO_CUDA)
+			if (cudaContext.supportsHardwareTex3D())
 			{
-			case 1:
-				createTextureObject<PxU8>(CU_AD_FORMAT_UNSIGNED_INT8, pTextureSubgrids, cuArraySubgrids,
-					sdfData.mSdfSubgrids3DTexBlockDim.x * (sdfData.mSubgridSize + 1),
-					sdfData.mSdfSubgrids3DTexBlockDim.y * (sdfData.mSubgridSize + 1),
-					sdfData.mSdfSubgrids3DTexBlockDim.z * (sdfData.mSubgridSize + 1), sdfData.mSubgridSdf, stream);
-				break;
-			case 2:
-				createTextureObject<PxU16>(CU_AD_FORMAT_UNSIGNED_INT16, pTextureSubgrids, cuArraySubgrids,
-					sdfData.mSdfSubgrids3DTexBlockDim.x * (sdfData.mSubgridSize + 1),
-					sdfData.mSdfSubgrids3DTexBlockDim.y * (sdfData.mSubgridSize + 1),
-					sdfData.mSdfSubgrids3DTexBlockDim.z * (sdfData.mSubgridSize + 1), reinterpret_cast<PxU16*>(sdfData.mSubgridSdf), stream);
-				break;
-			case 4:
-				createTextureObject<PxReal>(CU_AD_FORMAT_FLOAT, pTextureSubgrids, cuArraySubgrids,
-					sdfData.mSdfSubgrids3DTexBlockDim.x * (sdfData.mSubgridSize + 1),
-					sdfData.mSdfSubgrids3DTexBlockDim.y * (sdfData.mSubgridSize + 1),
-					sdfData.mSdfSubgrids3DTexBlockDim.z * (sdfData.mSubgridSize + 1), reinterpret_cast<PxReal*>(sdfData.mSubgridSdf), stream);
-				break;
-			}
+				CUarray cuArray;
+				createTextureObject<PxReal>(CU_AD_FORMAT_FLOAT, pTexture, cuArray, x + 1, y + 1, z + 1, sdfData.mSdf, stream);
 
-			result.cuArray = cuArray;
-			result.cuTexRef = *pTexture;
+				CUarray cuArraySubgrids = 0;
+				switch(sdfData.mBytesPerSparsePixel)
+				{
+				case 1:
+					createTextureObject<PxU8>(CU_AD_FORMAT_UNSIGNED_INT8, pTextureSubgrids, cuArraySubgrids,
+						sdfData.mSdfSubgrids3DTexBlockDim.x * (sdfData.mSubgridSize + 1),
+						sdfData.mSdfSubgrids3DTexBlockDim.y * (sdfData.mSubgridSize + 1),
+						sdfData.mSdfSubgrids3DTexBlockDim.z * (sdfData.mSubgridSize + 1), sdfData.mSubgridSdf, stream);
+					break;
+				case 2:
+					createTextureObject<PxU16>(CU_AD_FORMAT_UNSIGNED_INT16, pTextureSubgrids, cuArraySubgrids,
+						sdfData.mSdfSubgrids3DTexBlockDim.x * (sdfData.mSubgridSize + 1),
+						sdfData.mSdfSubgrids3DTexBlockDim.y * (sdfData.mSubgridSize + 1),
+						sdfData.mSdfSubgrids3DTexBlockDim.z * (sdfData.mSubgridSize + 1), reinterpret_cast<PxU16*>(sdfData.mSubgridSdf), stream);
+					break;
+				case 4:
+					createTextureObject<PxReal>(CU_AD_FORMAT_FLOAT, pTextureSubgrids, cuArraySubgrids,
+						sdfData.mSdfSubgrids3DTexBlockDim.x * (sdfData.mSubgridSize + 1),
+						sdfData.mSdfSubgrids3DTexBlockDim.y * (sdfData.mSubgridSize + 1),
+						sdfData.mSdfSubgrids3DTexBlockDim.z * (sdfData.mSubgridSize + 1), reinterpret_cast<PxReal*>(sdfData.mSubgridSdf), stream);
+					break;
+				}
 
-			if (cuArraySubgrids)
-			{
-				result.cuArraySubgrids = cuArraySubgrids;
-				result.cuTexRefSubgrids = *pTextureSubgrids;
+				result.cuArray = cuArray;
+				result.cuTexRef = *pTexture;
+
+				if (cuArraySubgrids)
+				{
+					result.cuArraySubgrids = cuArraySubgrids;
+					result.cuTexRefSubgrids = *pTextureSubgrids;
+				}
 			}
 			else
+#endif
 			{
-				result.cuArraySubgrids = 0;
-				result.cuTexRefSubgrids = 0;
+				createLinearTextureObject<PxReal>(0u, pTexture, result.linearTexDevPtr, x + 1, y + 1, z + 1, sdfData.mSdf, deviceAlloc, cudaContext);
+				const PxU32 sgW = sdfData.mSdfSubgrids3DTexBlockDim.x * (sdfData.mSubgridSize + 1);
+				const PxU32 sgH = sdfData.mSdfSubgrids3DTexBlockDim.y * (sdfData.mSubgridSize + 1);
+				const PxU32 sgD = sdfData.mSdfSubgrids3DTexBlockDim.z * (sdfData.mSubgridSize + 1);
+				switch (sdfData.mBytesPerSparsePixel)
+				{
+				case 1:
+					createLinearTextureObject<PxU8>(1u, pTextureSubgrids, result.linearSubgridTexDevPtr, sgW, sgH, sgD, sdfData.mSubgridSdf, deviceAlloc, cudaContext);
+					break;
+				case 2:
+					createLinearTextureObject<PxU16>(2u, pTextureSubgrids, result.linearSubgridTexDevPtr, sgW, sgH, sgD, reinterpret_cast<PxU16*>(sdfData.mSubgridSdf), deviceAlloc, cudaContext);
+					break;
+				case 4:
+					createLinearTextureObject<PxReal>(0u, pTextureSubgrids, result.linearSubgridTexDevPtr, sgW, sgH, sgD, reinterpret_cast<PxReal*>(sdfData.mSubgridSdf), deviceAlloc, cudaContext);
+					break;
+				}
 			}
 		}
 	}
@@ -729,6 +770,42 @@ static void layOutHeightfield(void* mem, const HeightFieldData& hf)
 	*((PxU16*)m) = hf.flags;
 }
 
+template<typename T>
+static void createLinearTextureObject(PxU32 formatId, CUtexObject*& texture, void*& linearDevPtr, PxU32 width, PxU32 height, PxU32 depth, const T* data, PxgHeapMemoryAllocator& deviceAlloc, PxCudaContext& cudaContext)
+{
+	if (width == 0 || height == 0 || depth == 0)
+	{
+		*texture = 0;
+		linearDevPtr = NULL;
+		return;
+	}
+
+	const PxU64 voxelCount = PxU64(width) * PxU64(height) * PxU64(depth);
+	const PxU64 voxelBytes = voxelCount * sizeof(T);
+	const PxU64 totalBytes = 16u + voxelBytes;
+	const PxU64 allocBytes = (totalBytes + 255u) & ~PxU64(255u);
+
+	linearDevPtr = deviceAlloc.allocate(allocBytes, PxsHeapStats::eNARROWPHASE, PX_FL);
+	if (!linearDevPtr)
+	{
+		*texture = 0;
+		return;
+	}
+
+	PxArray<PxU8> staging;
+	staging.resize(PxU32(totalBytes));
+	PxU32* hdr = reinterpret_cast<PxU32*>(staging.begin());
+	hdr[0] = width;
+	hdr[1] = height;
+	hdr[2] = depth;
+	hdr[3] = formatId;
+	PxMemCopy(staging.begin() + 16, data, voxelBytes);
+
+	cudaContext.memcpyHtoD(reinterpret_cast<CUdeviceptr>(linearDevPtr), staging.begin(), totalBytes);
+	*texture = reinterpret_cast<CUtexObject>(linearDevPtr);
+}
+
+#if !defined(PX_PHYSX_NO_CUDA)
 template<typename T>
 static void createTextureObject(CUarray_format format, CUtexObject*& texture, CUarray& cuArray, PxU32 width, PxU32 height, PxU32 depth, const T* data, CUstream stream)
 {
@@ -780,3 +857,4 @@ static void createTextureObject(CUarray_format format, CUtexObject*& texture, CU
 	r = cuTexObjectCreate(texture, &resDesc, &texDesc, NULL);
 	PX_ASSERT(r == CUDA_SUCCESS);
 }
+#endif

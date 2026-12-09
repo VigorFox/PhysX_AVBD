@@ -36,7 +36,9 @@ int main(int argc,char** argv)
     PxSceneDesc desc(physics->getTolerancesScale());desc.solverType=PxSolverType::eAVBD;
     desc.gravity=PxVec3(0);desc.cpuDispatcher=dispatcher;desc.filterShader=PxDefaultSimulationFilterShader;
     auto* scene=physics->createScene(desc);PxTriangleMesh* mesh=NULL;PxDeformableSurfaceMaterial* material=NULL;
-    auto* surface=SurfaceAvbdSnippet::createDrapedSurface(*physics,*scene,mesh,material,0,SurfaceAvbdSnippet::kReferenceDrapeGrid);
+    const PxReal friction=impact?(frictionless?0.f:.6f):.08f;
+    auto* surface=SurfaceAvbdSnippet::createDrapedSurface(*physics,*scene,mesh,material,0,
+        SurfaceAvbdSnippet::kReferenceDrapeGrid,PxVec3(0),friction);
     if(!surface)return 2;
     surface->setSolverIterationCounts(4,1);
     surface->setLinearDamping(0);surface->setDeformableBodyFlag(PxDeformableBodyFlag::eDISABLE_SELF_COLLISION,true);
@@ -45,7 +47,6 @@ int main(int argc,char** argv)
     PxRigidDynamic* box=NULL;
     if(impact)
     {
-        const PxReal friction=frictionless?0.f:.6f;
         auto* rigidMaterial=physics->createMaterial(friction,friction,0);
         const PxReal x=argc>3?PxReal(std::atof(argv[3])):.1f,z=argc>4?PxReal(std::atof(argv[4])):.1f;
         box=PxCreateDynamic(*physics,PxTransform(PxVec3(x,5,z)),PxBoxGeometry(.3f,.3f,.3f),
@@ -54,7 +55,6 @@ int main(int argc,char** argv)
         PxShape* shape=NULL;box->getShapes(&shape,1);shape->setContactOffset(.04f);shape->setRestOffset(0);
         box->setLinearDamping(0);box->setAngularDamping(0);box->setLinearVelocity(PxVec3(0,-2,0));
         box->setSolverIterationCounts(4,1);
-        material->setDynamicFriction(friction);
         if(!scene->addActor(*box))return 2;
     }
     PxDeformableSurfaceDataFlags dirty(PxDeformableSurfaceDataFlag::ePOSITION_INVMASS);

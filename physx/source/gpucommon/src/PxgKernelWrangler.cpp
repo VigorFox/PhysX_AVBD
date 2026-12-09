@@ -30,6 +30,9 @@
 #include "CudaKernelWrangler.h"
 #include "foundation/PxAllocator.h"
 #include "cudamanager/PxCudaContext.h"
+#if defined(PX_GPU_SLANG_COMMON) && !defined(PX_PHYSX_NO_CUDA)
+#include "PxgSlangPtx.h"
+#endif
 
 using namespace physx;
 
@@ -40,10 +43,114 @@ static const char* kernelNames[]
 #undef KERNEL_DEF
 };
 
+#ifdef PX_GPU_SLANG_COMMON
+static const char* const sGpuCommonSlangEntries[] =
+{
+	"MemCopyBalanced",
+	"clampMaxValue",
+	"clampMaxValues",
+	"radixSortMultiBlockLaunch",
+	"radixSortMultiCalculateRanksLaunch",
+	"radixSortMultiBlockLaunchWithoutCount",
+	"radixSortMultiCalculateRanksLaunchWithoutCount",
+	"radixSortMultiBlockLaunchWithCount",
+	"radixSortMultiCalculateRanksLaunchWithCount",
+	"radixSortCopyHigh32Bits",
+	"radixSortDoubleCopyHigh32Bits",
+	"radixSortCopy",
+	"radixSortDoubleCopy",
+	"radixSortCopyBits2",
+	"radixSortCopy2",
+	"interleaveBuffers",
+	"normalVectorsAreaWeighted",
+	"zeroNormals",
+	"normalizeNormals",
+	"interpolateSkinnedClothVertices",
+	"interpolateSkinnedSoftBodyVertices"
+};
+#endif
+
+#if defined(PX_GPU_SLANG_BROADPHASE) && !defined(PX_PHYSX_NO_CUDA)
+namespace physx
+{
+	extern const unsigned char* getPxgBroadphaseSlangPtx();
+}
+
+static const char* const sGpuBroadphaseSlangEntries[] =
+{
+	"translateAABBsLaunch",
+	"markRemovedPairsLaunch",
+	"markRemovedPairsProjectionsLaunch",
+	"markCreatedPairsLaunch",
+	"initializeSapBox1DLaunch",
+	"markUpdatedPairsLaunch",
+	"markUpdatedPairsLaunch2",
+	"computeEndPtsHistogram",
+	"outputEndPtsHistogram",
+	"createRegionsKernel",
+	"computeStartRegionsHistogram",
+	"outputStartRegionsHistogram",
+	"computeRegionsHistogram",
+	"outputRegionsHistogram",
+	"writeOutStartAndActiveRegionHistogram",
+	"computeStartAndActiveRegionHistogram",
+	"outputOrderedActiveRegionHistogram",
+	"writeOutOverlapChecksForInsertedBoundsRegionsHistogram",
+	"computeOverlapChecksForRegionsHistogram",
+	"outputOverlapChecksForRegionHistogram",
+	"performIncrementalSAP",
+	"generateFoundPairsForNewBoundsRegion",
+	"clearNewFlagLaunch",
+	"computeIncrementalComparisonHistograms_Stage1",
+	"computeIncrementalComparisonHistograms_Stage2",
+	"initializeRadixRanks",
+	"updateHandles",
+	"accumulateReportsStage_1",
+	"accumulateReportsStage_2",
+	"copyReports",
+	"bpSignalComplete",
+	"updateDirtyAggregate",
+	"clearDirtyAggregates",
+	"markAggregateBoundsUpdatedBitmap",
+	"updateAggregateBounds",
+	"sortAndUpdateAggregateProjections",
+	"doSelfCollision",
+	"doAggPairCollisions",
+	"aggCopyReports",
+	"addAggPairsStage1",
+	"addAggPairsStage2",
+	"removeAggPairsStage1",
+	"removeAggPairsStage2",
+	"removeAggPairsStage3",
+	"markAddedAndDeletedAggregatedBounds"
+};
+#endif
+
 PxgCudaKernelWranglerManager::PxgCudaKernelWranglerManager(PxCudaContextManager& cudaContextManager, PxErrorCallback& errorCallback)
 {
 	mCudaContextManager = &cudaContextManager;
+#if defined(PX_GPU_SLANG_COMMON) || defined(PX_GPU_SLANG_BROADPHASE)
+	SlangModuleOverride overrides[2] = {};
+	uint32_t numOverrides = 0;
+#if defined(PX_GPU_SLANG_COMMON) && !defined(PX_PHYSX_NO_CUDA)
+	overrides[numOverrides].name = "gpucommon";
+	overrides[numOverrides].ptx = pxgSlangPtx;
+	overrides[numOverrides].entries = sGpuCommonSlangEntries;
+	overrides[numOverrides].entryCount = uint32_t(sizeof(sGpuCommonSlangEntries) / sizeof(sGpuCommonSlangEntries[0]));
+	++numOverrides;
+#endif
+#if defined(PX_GPU_SLANG_BROADPHASE) && !defined(PX_PHYSX_NO_CUDA)
+	overrides[numOverrides].name = "gpubroadphase";
+	overrides[numOverrides].ptx = getPxgBroadphaseSlangPtx();
+	overrides[numOverrides].entries = sGpuBroadphaseSlangEntries;
+	overrides[numOverrides].entryCount = uint32_t(sizeof(sGpuBroadphaseSlangEntries) / sizeof(sGpuBroadphaseSlangEntries[0]));
+	++numOverrides;
+#endif
+	mKernelWrangler = PX_NEW(KernelWrangler)(cudaContextManager, errorCallback, kernelNames, sizeof(kernelNames) / sizeof(char*),
+		overrides, numOverrides);
+#else
 	mKernelWrangler = PX_NEW(KernelWrangler)(cudaContextManager, errorCallback, kernelNames, sizeof(kernelNames) / sizeof(char*));
+#endif
 }
 
 PxgCudaKernelWranglerManager::~PxgCudaKernelWranglerManager()

@@ -117,7 +117,7 @@ namespace physx
 
 	void createPxgSimulationController()
 	{
-#if !PX_PHYSX_GPU_EXPORTS
+#if !PX_PHYSX_GPU_EXPORTS && !defined(PX_PHYSX_NO_CUDA)
 		//this call is needed to force PhysXSimulationControllerGpu linkage as Static Library!
 		initSimulationControllerKernels0();
 		initSimulationControllerKernels1();

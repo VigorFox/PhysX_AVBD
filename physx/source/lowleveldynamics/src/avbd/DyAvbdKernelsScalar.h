@@ -27,9 +27,10 @@ PX_FORCE_INLINE void avbdKernelRestrict6(PxReal H[6][6],PxReal g[6],PxU32 locked
     }
 }
 
-static const PxReal AVBD_KERNEL_LDLT_REG = 1.0e-6f;
+static constexpr PxReal AVBD_REG = 1.0e-6f;
+static constexpr PxReal AVBD_KERNEL_LDLT_REG = 1.0e-6f;
 
-PX_FORCE_INLINE void avbdKernelFactor6(const PxReal A[6][6], PxReal L[6][6])
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdKernelFactor6(const PxReal A[6][6], PxReal L[6][6])
 {
 	for(PxU32 i = 0; i < 6; ++i)
 		for(PxU32 j = 0; j < 6; ++j)
@@ -53,7 +54,7 @@ PX_FORCE_INLINE void avbdKernelFactor6(const PxReal A[6][6], PxReal L[6][6])
 	}
 }
 
-PX_FORCE_INLINE bool avbdKernelBacksolve6(const PxReal L[6][6], const PxReal b[6], PxReal x[6])
+PX_CUDA_CALLABLE PX_FORCE_INLINE bool avbdKernelBacksolve6(const PxReal L[6][6], const PxReal b[6], PxReal x[6])
 {
 	PxReal y[6];
 	for(PxU32 i = 0; i < 6; ++i)
@@ -78,7 +79,7 @@ PX_FORCE_INLINE bool avbdKernelBacksolve6(const PxReal L[6][6], const PxReal b[6
 	return true;
 }
 
-PX_FORCE_INLINE bool avbdKernelLdlt6(PxReal A[6][6], const PxReal b[6], PxReal x[6])
+PX_CUDA_CALLABLE PX_FORCE_INLINE bool avbdKernelLdlt6(PxReal A[6][6], const PxReal b[6], PxReal x[6])
 {
 	PxReal L[6][6];
 	avbdKernelFactor6(A,L);

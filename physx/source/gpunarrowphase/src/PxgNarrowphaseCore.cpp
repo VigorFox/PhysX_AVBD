@@ -341,8 +341,20 @@ void PxgGpuNarrowphaseCore::compactLostFoundPairs(PxgGpuContactManagers& gpuMana
 	CUresult result;
 
 	PxU32* tempRunsum = (PxU32*)gpuManagers.mTempRunsumArray2.getDevicePtr();
-	PxsContactManagerOutputCounts* lostFoundOutputs = (PxsContactManagerOutputCounts*)gpuManagers.mLostFoundPairsOutputData.getDevicePtr();
-	PxsContactManager** lostFoundCms = (PxsContactManager**)gpuManagers.mLostFoundPairsCms.getDevicePtr();
+	if (mCudaContext->usesWgslLayout())
+	{
+		mCudaContext->setMappedHostGpuToCpuOnly(gpuManagers.mLostFoundPairsOutputDataMapped.begin(), true);
+		mCudaContext->setMappedHostActiveBytes(gpuManagers.mLostFoundPairsOutputDataMapped.begin(), numTests * sizeof(PxsContactManagerOutputCounts));
+		mCudaContext->setMappedHostGpuToCpuOnly(gpuManagers.mLostFoundPairsCmsMapped.begin(), true);
+		mCudaContext->setMappedHostActiveBytes(gpuManagers.mLostFoundPairsCmsMapped.begin(), numTests * sizeof(PxsContactManager*));
+		mCudaContext->setMappedHostGpuToCpuOnly(gpuManagers.mLostAndTotalReportedPairsCountMapped.data(), true);
+	}
+	PxsContactManagerOutputCounts* lostFoundOutputs = mCudaContext->usesWgslLayout()
+		? reinterpret_cast<PxsContactManagerOutputCounts*>(getMappedDevicePtr(mCudaContext, gpuManagers.mLostFoundPairsOutputDataMapped.begin()))
+		: (PxsContactManagerOutputCounts*)gpuManagers.mLostFoundPairsOutputData.getDevicePtr();
+	PxsContactManager** lostFoundCms = mCudaContext->usesWgslLayout()
+		? reinterpret_cast<PxsContactManager**>(getMappedDevicePtr(mCudaContext, gpuManagers.mLostFoundPairsCmsMapped.begin()))
+		: (PxsContactManager**)gpuManagers.mLostFoundPairsCms.getDevicePtr();
 	PxU32* blockAccumArray = (PxU32*)gpuManagers.mBlockAccumulationArray.getDevicePtr();
 	uint2* lostAndTotalReportedPairsCount = reinterpret_cast<uint2*>(getMappedDevicePtr(mCudaContext, gpuManagers.mLostAndTotalReportedPairsCountMapped.data()));
 	PxsContactManager** cmArray = (PxsContactManager**)gpuManagers.mCpuContactManagerMapping.getDevicePtr();
@@ -712,7 +724,6 @@ void PxgGpuNarrowphaseCore::testSDKConvexConvexGjkEpaGpu(
 
 		result = mCudaContext->launchKernel(kernelFunctionFinishContacts, numBlocksFinishContacts, 1, 1, WARP_SIZE, numWarpsPerBlockFinishContacts,
 			1, 0, mStream, kernelParamsFinishContacts, sizeof(kernelParamsFinishContacts), 0, PX_FL);
-
 		if(result != CUDA_SUCCESS)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL,"GPU kernelFunctionFinishContacts fail to launch kernel!!\n");
 
@@ -1488,15 +1499,23 @@ static void fetchLostFoundPatchData(PxgGpuContactManagers& gpuContactManagers, P
 		PxsContactManagerOutputCounts* p = &lostFoundPairsOutputData[touchChangeOffset];
 		PxsContactManager** p2 = &lostFoundPairsCms[touchChangeOffset];
 
-		// AD: DtoH memcopy marker, needs to be safe in case we skip!
-		cudaContext->memcpyDtoHAsync(p, 
-			gpuContactManagers.mLostFoundPairsOutputData.getDevicePtr(),
-			sizeof(PxsContactManagerOutputCounts) * count, stream);
+		if(cudaContext->usesWgslLayout())
+		{
+			PxMemCopy(p, gpuContactManagers.mLostFoundPairsOutputDataMapped.begin(), sizeof(PxsContactManagerOutputCounts) * count);
+			PxMemCopy(p2, gpuContactManagers.mLostFoundPairsCmsMapped.begin(), sizeof(PxsContactManager*) * count);
+		}
+		else
+		{
+			// AD: DtoH memcopy marker, needs to be safe in case we skip!
+			cudaContext->memcpyDtoHAsync(p, 
+				gpuContactManagers.mLostFoundPairsOutputData.getDevicePtr(),
+				sizeof(PxsContactManagerOutputCounts) * count, stream);
 
-		// AD: DtoH memcopy marker, needs to be safe in case we skip!
-		cudaContext->memcpyDtoHAsync(p2, 
-			gpuContactManagers.mLostFoundPairsCms.getDevicePtr(),
-			sizeof(PxsContactManager*) * count, stream);
+			// AD: DtoH memcopy marker, needs to be safe in case we skip!
+			cudaContext->memcpyDtoHAsync(p2, 
+				gpuContactManagers.mLostFoundPairsCms.getDevicePtr(),
+				sizeof(PxsContactManager*) * count, stream);
+		}
 
 		touchChangeOffset += count;
 	}
@@ -1515,19 +1534,37 @@ static void fetchLostFoundPatchData(PxgGpuContactManagers& gpuContactManagers, P
 		PxsContactManagerOutputCounts* p = &lostFoundPairsOutputData[patchChangeOffset];
 		PxsContactManager** p2 = &lostFoundPairsCms[patchChangeOffset];
 
-		// AD: DtoH memcopy marker, needs to be safe in case we skip!
-		cudaContext->memcpyDtoHAsync(p, 
-			gpuContactManagers.mLostFoundPairsOutputData.getDevicePtr() + gpuContactManagers.mLostAndTotalReportedPairsCountMapped.get().x * sizeof(PxsContactManagerOutputCounts),
-			sizeof(PxsContactManagerOutputCounts) * count, stream);
+		if(cudaContext->usesWgslLayout())
+		{
+			const PxU32 baseOff = gpuContactManagers.mLostAndTotalReportedPairsCountMapped.get().x;
+			PxMemCopy(p, gpuContactManagers.mLostFoundPairsOutputDataMapped.begin() + baseOff, sizeof(PxsContactManagerOutputCounts) * count);
+			PxMemCopy(p2, gpuContactManagers.mLostFoundPairsCmsMapped.begin() + baseOff, sizeof(PxsContactManager*) * count);
+		}
+		else
+		{
+			// AD: DtoH memcopy marker, needs to be safe in case we skip!
+			cudaContext->memcpyDtoHAsync(p, 
+				gpuContactManagers.mLostFoundPairsOutputData.getDevicePtr() + gpuContactManagers.mLostAndTotalReportedPairsCountMapped.get().x * sizeof(PxsContactManagerOutputCounts),
+				sizeof(PxsContactManagerOutputCounts) * count, stream);
 
 
-		// AD: DtoH memcopy marker, needs to be safe in case we skip!
-		cudaContext->memcpyDtoHAsync(p2, 
-			gpuContactManagers.mLostFoundPairsCms.getDevicePtr() + gpuContactManagers.mLostAndTotalReportedPairsCountMapped.get().x * sizeof(PxsContactManager*),
-			sizeof(PxsContactManager*) * count, stream);
+			// AD: DtoH memcopy marker, needs to be safe in case we skip!
+			cudaContext->memcpyDtoHAsync(p2, 
+				gpuContactManagers.mLostFoundPairsCms.getDevicePtr() + gpuContactManagers.mLostAndTotalReportedPairsCountMapped.get().x * sizeof(PxsContactManager*),
+				sizeof(PxsContactManager*) * count, stream);
+		}
 
 		patchChangeOffset += count;
 	}
+}
+
+bool PxgGpuNarrowphaseCore::needsHostContactStreamReadback() const
+{
+	if(mGpuContext->getSimulationController()->getEnableOVDCollisionReadback())
+		return true;
+	if(mGpuContext->getEnableDirectGPUAPI())
+		return false;
+	return mNphaseImplContext->hasContactStreamConsumers() || (mNphaseImplContext->getContext().getRenderScale() > 0.0f);
 }
 
 CUstream PxgGpuNarrowphaseCore::getStream()
@@ -1700,8 +1737,10 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 
 		for (PxU32 i = GPU_BUCKET_ID::eConvex; i < GPU_BUCKET_ID::eCount; ++i)
 		{
-			totalLostFoundPairs += mGpuContactManagers[i]->getTotalLostFoundPairs();
-			patchChangeOffset += mGpuContactManagers[i]->getTotalLostFoundPatches(); // this actually gets the touchchange counts to figure out where we should start wit the patch change counts.
+			const PxU32 lf = mGpuContactManagers[i]->getTotalLostFoundPairs();
+			const PxU32 lp = mGpuContactManagers[i]->getTotalLostFoundPatches();
+			totalLostFoundPairs += lf;
+			patchChangeOffset += lp; // this actually gets the touchchange counts to figure out where we should start wit the patch change counts.
 		}
 
 		mLostFoundPairsOutputData.forceSize_Unsafe(0);
@@ -1780,7 +1819,7 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 	size_t cpuForceOffset = (forceStreamPool->mDataStreamSize - forceStreamPool->mSharedDataIndex);
 
 	mCudaContext->memcpyHtoDAsync(mForceAndIndiceStream + cpuForceOffset,
-		forceStreamPool->mDataStream + cpuForceOffset,
+		forceStreamPool->mHostDataStream + cpuForceOffset,
 		size_t(forceStreamPool->mSharedDataIndex),
 		mSolverStream);
 
@@ -1858,7 +1897,7 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 	}
 	
 	// finally we copy the GPU contact stream data to the CPU.
-	if (!mGpuContext->getEnableDirectGPUAPI() || mGpuContext->getSimulationController()->getEnableOVDCollisionReadback())
+	if (needsHostContactStreamReadback())
 	{
 		PxU32 numNewContactBytes = patchAndContactCountersReadback.contactsBytes;
 		PxU32 numNewPatchBytes = patchAndContactCountersReadback.patchesBytes;
@@ -1867,7 +1906,7 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 		if (numNewContactBytes)
 		{
 			// AD: DtoH memcopy marker, needs to be safe in case we skip!
-			mCudaContext->memcpyDtoHAsync(contactStreamPool->mDataStream,
+			mCudaContext->memcpyDtoHAsync(contactStreamPool->mHostDataStream,
 				mContactStream,
 				numNewContactBytes, mStream);
 		}
@@ -1875,7 +1914,7 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 		if (numNewPatchBytes)
 		{
 			// AD: DtoH memcopy marker, needs to be safe in case we skip!
-			mCudaContext->memcpyDtoHAsync(patchStreamPool->mDataStream,
+			mCudaContext->memcpyDtoHAsync(patchStreamPool->mHostDataStream,
 				mPatchStream,
 				numNewPatchBytes, mStream);
 		}
@@ -2013,6 +2052,7 @@ void PxgGpuNarrowphaseCore::testSDKSphereTriMeshSATGpu(PxgGpuContactManagers& gp
 
 		CUfunction kernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::SPHERE_TRIMESH_CORE);
 
+		mCudaContext->setMappedHostGpuToCpuOnly(mMaxConvexMeshTempMemoryMapped.data(), true);
 		void* mappedMaxConvexMeshTempMemory = getMappedDevicePtr(mCudaContext, mMaxConvexMeshTempMemoryMapped.data());
 
 		PxCudaKernelParam kernelParams[] =
@@ -2318,6 +2358,7 @@ void PxgGpuNarrowphaseCore::testSDKSphereHeightfieldGpu(PxgGpuContactManagers& g
 
 		CUfunction kernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::SPHERE_HEIGHTFIELD_CORE);
 
+		mCudaContext->setMappedHostGpuToCpuOnly(mMaxConvexMeshTempMemoryMapped.data(), true);
 		void* mappedMaxConvexMeshTempMemory = getMappedDevicePtr(mCudaContext, mMaxConvexMeshTempMemoryMapped.data());
 
 		PxCudaKernelParam kernelParams[] =
@@ -2624,6 +2665,7 @@ void PxgGpuNarrowphaseCore::testSDKConvexTriMeshSATGpu(PxgGpuContactManagers& gp
 			
 		CUfunction kernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CONVEX_TRIMESH_CORE);
 
+		mCudaContext->setMappedHostGpuToCpuOnly(mMaxConvexMeshTempMemoryMapped.data(), true);
 		void* mappedMaxConvexMeshTempMemory = getMappedDevicePtr(mCudaContext, mMaxConvexMeshTempMemoryMapped.data());
 
 		PxCudaKernelParam kernelParams[] =
@@ -2930,6 +2972,7 @@ void PxgGpuNarrowphaseCore::testSDKConvexHeightfieldGpu(PxgGpuContactManagers& g
 
 		CUfunction kernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CONVEX_HEIGHTFIELD_CORE);
 
+		mCudaContext->setMappedHostGpuToCpuOnly(mMaxConvexMeshTempMemoryMapped.data(), true);
 		void* mappedMaxConvexMeshTempMemory = getMappedDevicePtr(mCudaContext, mMaxConvexMeshTempMemoryMapped.data());
 
 		PxCudaKernelParam kernelParams[] =
@@ -4169,8 +4212,8 @@ void PxgGpuNarrowphaseCore::softbodyFemContactApplyCollisionToSimMeshMapping(
 	};
 
 	PxU32 gridYDim = 2;
-	PxU32 numWarpsPerBlock = 4;
-	PxU32 numBlocks = 8192;
+	PxU32 numWarpsPerBlock = 16;
+	PxU32 numBlocks = 2048;
 	
 	if(isCloth)
 	{
@@ -4475,7 +4518,7 @@ void PxgGpuNarrowphaseCore::testSDKSoftbodies(PxgGpuContactManagers& gpuManagers
 		};
 
 		PxU32 numWarpsPerBlock = MIDPHASE_WARPS_PER_BLOCK;
-		PxU32 numBlocks = PxgSoftBodyKernelGridDim::SB_SBMIDPHASE;
+		PxU32 numBlocks = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_SBMIDPHASE) : 64u;
 		//blockIdx.y deal with one test. 
 		result = mCudaContext->launchKernel(sbsbMidphaseFirstkernelFunction, numBlocks, numTests, 2, WARP_SIZE, numWarpsPerBlock, 1, 0, softbodyStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 
@@ -8060,7 +8103,7 @@ void PxgGpuNarrowphaseCore::createGpuStreamsAndEvents()
 	PxScopedCudaLock lock(*mCudaContextManager);
 
 	int leastPriority, mostPriority;
-	cuCtxGetStreamPriorityRange(&leastPriority, &mostPriority);
+	mCudaContext->ctxGetStreamPriorityRange(&leastPriority, &mostPriority);
 
 	//KS - choose midpoint between least/most priority. On Volta/Turing, there are 3 priorities, so this will pick the middle priority.
 	//On devices with only 2 priorities, this will choose the lowest priority.
@@ -8121,8 +8164,7 @@ void PxgGpuNarrowphaseCore::appendContactManagersGpu(PxU32 nbExistingManagers, P
 	const PxU32 oldSize = nbExistingManagers;
 	const PxU32 newSize = nbNewManagers + oldSize;
 
-	gpuContactManagers.mLostFoundPairsOutputData.allocate(2 * newSize * sizeof(PxsContactManagerOutputCounts), PX_FL);
-	gpuContactManagers.mLostFoundPairsCms.allocate(2 * newSize * sizeof(PxsContactManager*), PX_FL);
+	gpuContactManagers.allocateLostFoundPairs(mCudaContext, 2 * newSize, PX_FL);
 
 	gpuContactManagers.mTempRunsumArray.allocate(2 * newSize * sizeof(PxU32), PX_FL);
 	gpuContactManagers.mTempRunsumArray2.allocate(2 * newSize * sizeof(PxU32), PX_FL);
@@ -8205,8 +8247,7 @@ void PxgGpuNarrowphaseCore::prepareTempContactManagers(PxgGpuContactManagers& gp
 	gpuManagers.mRestDistances.allocate(sizeof(PxReal) * nbNewManagers, PX_FL);
 	gpuManagers.mTorsionalProperties.allocate(sizeof(PxsTorsionalFrictionData) * nbNewManagers, PX_FL);
 
-	gpuManagers.mLostFoundPairsOutputData.allocate(2 * nbNewManagers * sizeof(PxsContactManagerOutputCounts), PX_FL);
-	gpuManagers.mLostFoundPairsCms.allocate(2 * nbNewManagers * sizeof(PxsContactManager*), PX_FL);
+	gpuManagers.allocateLostFoundPairs(mCudaContext, 2 * nbNewManagers, PX_FL);
 	gpuManagers.mTempRunsumArray.allocate(2 * nbNewManagers * sizeof(PxU32), PX_FL);
 	gpuManagers.mTempRunsumArray2.allocate(2 * nbNewManagers * sizeof(PxU32), PX_FL);
 	
@@ -8262,8 +8303,7 @@ void PxgGpuNarrowphaseCore::prepareTempContactManagers(PxgGpuContactManagers& gp
 	gpuManagers.mTorsionalProperties.allocate(sizeof(PxsTorsionalFrictionData) * nbNewManagers, PX_FL);
 
 	//we don't need all these for particle but just keep it first
-	gpuManagers.mLostFoundPairsOutputData.allocate(2 * nbNewManagers * sizeof(PxsContactManagerOutputCounts), PX_FL);
-	gpuManagers.mLostFoundPairsCms.allocate(2 * nbNewManagers * sizeof(PxsContactManager*), PX_FL);
+	gpuManagers.allocateLostFoundPairs(mCudaContext, 2 * nbNewManagers, PX_FL);
 	gpuManagers.mTempRunsumArray.allocate(2 * nbNewManagers * sizeof(PxU32), PX_FL);
 	gpuManagers.mTempRunsumArray2.allocate(2 * nbNewManagers * sizeof(PxU32), PX_FL);
 

@@ -1,0 +1,1741 @@
+"""Build, verify, and serve browser-openable WebGPU versions of official PhysX GPU snippets.
+
+Usage:
+    python tools/build_webgpu_snippets.py --verify
+    python tools/build_webgpu_snippets.py --no-build --serve --port 8090
+    python tools/build_webgpu_snippets.py --snippets hellogrb,pbf --serve
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import functools
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+PHYSX_ROOT = ROOT / "physx"
+SNIPPETS_ROOT = PHYSX_ROOT / "snippets"
+DEFAULT_EMSDK = PHYSX_ROOT / "buildtools" / "emsdk"
+DEFAULT_WGSL_DIR = (
+    PHYSX_ROOT / "compiler" / "vc17win64-slang-gpu" / "out" / "bin"
+    / "win.x86_64.vc143.md" / "checked" / "pxg_wgsl"
+)
+DEFAULT_OUT_DIR = PHYSX_ROOT / "compiler" / "emscripten-wasm64" / "webgpu_snippets"
+DEFAULT_CHROME = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+
+SNIPPETS: list[dict] = [
+    {
+        "id": "hellogrb",
+        "title": "HelloGRB · GPU 刚体堆栈",
+        "subtitle": "PxRigidDynamic + GPU 宽相/窄相/TGS 求解器",
+        "desc": "40 座 20 层金字塔刚体方块堆与大质量撞击球（8,401 个动态刚体，完整官方 CUDA 规模），支持相机视角发射球体与动态新增方块堆。",
+        "tags": ["GPU Broadphase", "GPU PGS/TGS", "Rigid Bodies"],
+        "sources": [
+            "snippethellogrb/SnippetHelloGRB.cpp",
+            "snippethellogrb/SnippetHelloGRBRender.cpp",
+        ],
+        "actions": [
+            {"key": " ", "label": "Space · 发射撞击球"},
+            {"key": "B", "label": "B · 新增方块堆"},
+        ],
+    },
+    {
+        "id": "rb_direct_gpu",
+        "title": "RBDirectGPUAPI · GPU 直接刚体接口",
+        "subtitle": "getRigidDynamicData / setRigidDynamicData",
+        "desc": "开启 eENABLE_DIRECT_GPU_API 直接从 GPU 读取 8,401 个刚体位姿渲染，按 R 通过 GPU 接口原地重置所有方块位置与速度。",
+        "tags": ["Direct GPU API", "Zero-Actor Readback"],
+        "sources": [
+            "snippetrbdirectgpuapi/SnippetRBDirectGPUAPI.cpp",
+            "snippetrbdirectgpuapi/SnippetRBDirectGPUAPIRender.cpp",
+        ],
+        "actions": [
+            {"key": "R", "label": "R · GPU 直接重置"},
+        ],
+    },
+    {
+        "id": "articulation_direct_gpu",
+        "title": "Articulation · 剪刀升降台 + D6 闭环",
+        "subtitle": "PxArticulationReducedCoordinate Direct GPU API",
+        "desc": "多连杆剪刀式升降机构（含 D6 闭环约束与滑动驱动器），在 GPU 上驱动升降平台托起 8 个货箱。",
+        "tags": ["ArticulationRC", "D6 Loop", "Direct GPU API"],
+        "sources": [
+            "snippetdirectgpuapiarticulation/SnippetDirectGPUAPIArticulation.cpp",
+            "snippetdirectgpuapiarticulation/SnippetDirectGPUAPIArticulationRender.cpp",
+        ],
+        "actions": [],
+    },
+    {
+        "id": "deformable_volume",
+        "title": "DeformableVolume · 有限元四面体软体",
+        "subtitle": "PxDeformableVolume + Tetrahedral FEM",
+        "desc": "四面体网格构成的立方体、球体与圆锥体软体在重力下相互碰撞、大变形与弹性回弹。",
+        "tags": ["FEM Soft Body", "Tetrahedral Mesh", "GPU Solver"],
+        "sources": [
+            "snippetdeformablevolume/SnippetDeformableVolume.cpp",
+            "snippetdeformablevolume/SnippetDeformableVolumeRender.cpp",
+        ],
+        "actions": [],
+    },
+    {
+        "id": "deformable_surface",
+        "title": "DeformableSurface · 有限元布料与自碰撞",
+        "subtitle": "PxDeformableSurface + 旋转运动学球体",
+        "desc": "启用布料弯曲刚度与自碰撞过滤（200×200 网格），垂落在下方旋转的运动学球体上自然褶皱滑动。",
+        "tags": ["FEM Cloth", "Self-Collision", "Deformable Surface"],
+        "sources": [
+            "snippetdeformablesurface/SnippetDeformablesurface.cpp",
+            "snippetdeformablesurface/SnippetDeformableSurfaceRender.cpp",
+        ],
+        "actions": [],
+    },
+    {
+        "id": "pbf",
+        "title": "PBF · GPU 粒子流体与泡沫",
+        "subtitle": "PxPBDParticleSystem + Diffuse Foam + 造波挡板",
+        "desc": "位置动力学流体粒子（45 万流体粒子 + 50 万泡沫白水粒子，总计 95 万粒子）与表面张力/粘性模拟，搭配运动造波墙、悬浮刚体木箱与官方点云渲染。",
+        "tags": ["PBD Fluid", "Diffuse Particles", "Fluid-Rigid Coupling"],
+        "sources": [
+            "snippetpbf/SnippetPBF.cpp",
+            "snippetpbf/SnippetPBFRender.cpp",
+        ],
+        "actions": [
+            {"key": "P", "label": "P · 切换流体运行"},
+            {"key": "O", "label": "O · 流体单步"},
+        ],
+    },
+    {
+        "id": "sdf",
+        "title": "SDF · GPU 有向距离场凹面碗堆叠",
+        "subtitle": "PxTriangleMesh SDF + eENABLE_GYROSCOPIC_FORCES",
+        "desc": "24 个精细凹面三角网格碗通过烘焙后的 GPU SDF 精确嵌套与碰撞堆叠。",
+        "tags": ["GPU SDF", "Triangle Mesh", "Concave Dynamic"],
+        "sources": [
+            "snippetsdf/SnippetSDF.cpp",
+            "snippetsdf/SnippetSDFRender.cpp",
+        ],
+        "actions": [],
+    },
+]
+
+COMMON_SOURCES = [
+    "snippetcommon/ClassicMain.cpp",
+    "snippetutils/SnippetUtils.cpp",
+    "snippetrender/SnippetCamera.cpp",
+    "snippetrender/SnippetRenderWeb.cpp",
+]
+
+
+def em_env(empp: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    for bad in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "INCLUDE", "LIB"):
+        env.pop(bad, None)
+    emsdk_root = empp.parents[2]
+    env["EMSDK"] = str(emsdk_root)
+    node_dirs = list((emsdk_root / "node").glob("*/bin")) or list((emsdk_root / "node").glob("*"))
+    if node_dirs:
+        nexe = node_dirs[0] / ("node.exe" if os.name == "nt" else "node")
+        if nexe.exists():
+            env["EMSDK_NODE"] = str(nexe)
+    py_dirs = list((emsdk_root / "python").glob("*"))
+    if py_dirs:
+        pexe = py_dirs[0] / ("python.exe" if os.name == "nt" else "python")
+        if pexe.exists():
+            env["EMSDK_PYTHON"] = str(pexe)
+    env["PATH"] = str(empp.parent) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def common_cxx_flags() -> list[str]:
+    return [
+        "-O3",
+        "-std=c++17",
+        "-sMEMORY64=1",
+        "-msimd128",
+        "-msse2",
+        "-DRENDER_SNIPPET=1",
+        "-DPX_PHYSX_STATIC_LIB",
+        "-DPX_PHYSX_GPU_STATIC",
+        "-DPX_PHYSX_GPU_SLANG=1",
+        "-DNDEBUG",
+        "-DPX_CHECKED=1",
+        "-Wno-error",
+        "-Wno-unused-command-line-argument",
+        f"-I{PHYSX_ROOT / 'include'}",
+        f"-I{PHYSX_ROOT / 'include' / 'cudamanager'}",
+        f"-I{PHYSX_ROOT / 'source' / 'foundation' / 'include'}",
+    ]
+
+
+def find_static_libs(build_dir: Path) -> list[Path]:
+    lib_dir = PHYSX_ROOT / "lib" / "bin" / "emscripten.wasm64" / "checked"
+    if not lib_dir.exists():
+        raise FileNotFoundError(f"Missing emscripten static lib dir: {lib_dir}")
+    libs = sorted(lib_dir.glob("*.a"))
+    if not libs:
+        raise FileNotFoundError(f"No static .a libs found under {lib_dir}")
+    return libs
+
+
+def run_cmd(cmd: list[str], env: dict[str, str], label: str) -> None:
+    r = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    if r.returncode != 0:
+        print(f"[SNIPPETS_ERR] {label} failed (exit {r.returncode}):\n{r.stdout}", flush=True)
+        raise RuntimeError(f"{label} failed")
+
+
+def build_all(empp: Path, out_dir: Path, wgsl_dir: Path, target_ids: set[str] | None) -> list[dict]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    obj_dir = out_dir / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    env = em_env(empp)
+    flags = common_cxx_flags()
+    libs = find_static_libs(PHYSX_ROOT / "compiler" / "emscripten-wasm64")
+
+    selected = [s for s in SNIPPETS if target_ids is None or s["id"] in target_ids]
+    if not selected:
+        raise ValueError("No matching snippets selected")
+
+    # Gather unique .cpp files to compile
+    all_cpps: dict[str, Path] = {}
+    for rel in COMMON_SOURCES:
+        all_cpps[rel] = obj_dir / (rel.replace("/", "_").replace(".cpp", ".o"))
+    for s in selected:
+        for rel in s["sources"]:
+            all_cpps[rel] = obj_dir / (rel.replace("/", "_").replace(".cpp", ".o"))
+
+    def compile_one(item: tuple[str, Path]) -> None:
+        rel, obj = item
+        src = SNIPPETS_ROOT / rel
+        if obj.exists() and obj.stat().st_mtime >= src.stat().st_mtime:
+            return
+        print(f"[CC] {rel}", flush=True)
+        run_cmd([str(empp), "-c", str(src), "-o", str(obj), *flags], env, f"compile {rel}")
+
+    with ThreadPoolExecutor(max_workers=min(8, len(all_cpps))) as ex:
+        list(ex.map(compile_one, all_cpps.items()))
+
+    common_objs = [str(all_cpps[rel]) for rel in COMMON_SOURCES]
+
+    def link_one(s: dict) -> None:
+        sid = s["id"]
+        out_js = out_dir / f"{sid}.js"
+        objs = [*common_objs, *[str(all_cpps[rel]) for rel in s["sources"]]]
+        cmd = [
+            str(empp),
+            *objs,
+            "-o", str(out_js),
+            "-O3",
+            "-std=c++17",
+            "-sMEMORY64=1",
+            "-msimd128",
+            "-msse2",
+            "-sJSPI=1",
+            "-sALLOW_MEMORY_GROWTH=1",
+            "-sINITIAL_MEMORY=268435456",
+            "-sMAXIMUM_MEMORY=4294967296",
+            "-sSTACK_SIZE=4194304",
+            "-sEXIT_RUNTIME=1",
+            "-sEXPORTED_RUNTIME_METHODS=['ENV']",
+            "-Wl,--start-group",
+            *[str(p) for p in libs],
+            "-Wl,--end-group",
+            "--preload-file", f"{wgsl_dir}@/pxg_wgsl",
+        ]
+        print(f"[LINK] {sid} -> {out_js.name}", flush=True)
+        run_cmd(cmd, env, f"link {sid}")
+
+    with ThreadPoolExecutor(max_workers=min(4, len(selected))) as ex:
+        list(ex.map(link_one, selected))
+
+    return selected
+
+
+INDEX_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>PhysX 5.9 WebGPU GPU Snippets Gallery</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0f17;
+    --panel: #121826;
+    --card: #182032;
+    --card-active: #1f2b44;
+    --border: #26314a;
+    --accent: #4cc2ff;
+    --accent2: #76e4a8;
+    --text: #e6ecf5;
+    --muted: #93a1ba;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    overflow: hidden;
+  }
+  .layout { display: grid; grid-template-columns: 330px 1fr; height: 100vh; }
+  .sidebar {
+    background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .header {
+    padding: 16px 18px 12px; border-bottom: 1px solid var(--border);
+  }
+  .header h1 {
+    margin: 0 0 4px; font-size: 16px; font-weight: 700; letter-spacing: 0.2px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .badge {
+    font-size: 11px; padding: 2px 7px; border-radius: 999px;
+    background: rgba(76, 194, 255, 0.16); color: var(--accent); font-weight: 600;
+  }
+  .header p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.45; }
+  .list { flex: 1; overflow-y: auto; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 8px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 11px 12px; cursor: pointer; text-align: left; color: inherit;
+    transition: border-color 0.15s, background 0.15s, transform 0.1s;
+  }
+  .card:hover { border-color: #3d527d; background: #1c263b; }
+  .card.active { border-color: var(--accent); background: var(--card-active); box-shadow: 0 0 0 1px rgba(76, 194, 255, 0.25); }
+  .card-title { font-size: 13.5px; font-weight: 650; margin-bottom: 3px; color: #f4f7fc; }
+  .card-sub { font-size: 11px; color: var(--accent); margin-bottom: 6px; font-family: ui-monospace, Consolas, monospace; }
+  .card-desc { font-size: 11.5px; color: var(--muted); line-height: 1.45; margin-bottom: 7px; }
+  .tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tag {
+    font-size: 10px; padding: 2px 6px; border-radius: 4px;
+    background: rgba(255,255,255,0.06); color: #b7c4da;
+  }
+  .footer {
+    padding: 10px 14px; border-top: 1px solid var(--border);
+    font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; align-items: center;
+  }
+  .footer a { color: var(--accent); text-decoration: none; }
+  .footer a:hover { text-decoration: underline; }
+  .main { position: relative; background: #090d14; }
+  iframe { width: 100%; height: 100%; border: 0; display: block; }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="header">
+      <h1>PhysX 5.9 WebGPU <span class="badge">WASM64</span></h1>
+      <p>官方 GPU Snippets 直接通过 Slang → WGSL + Chrome WebGPU 运行。</p>
+    </div>
+    <div class="list" id="snippetList"></div>
+    <div class="footer">
+      <span id="gpuSupportText">检测浏览器 WebGPU…</span>
+      <a id="standaloneLink" href="#" target="_blank" rel="noopener">新标签页打开 ↗</a>
+    </div>
+  </aside>
+  <main class="main">
+    <iframe id="viewerFrame" title="PhysX WebGPU Snippet Viewer"></iframe>
+  </main>
+</div>
+<script>
+const SNIPPETS = __SNIPPETS_JSON__;
+const listEl = document.getElementById('snippetList');
+const frameEl = document.getElementById('viewerFrame');
+const standaloneEl = document.getElementById('standaloneLink');
+const supportEl = document.getElementById('gpuSupportText');
+
+if (navigator.gpu) {
+  supportEl.textContent = 'WebGPU API 就绪';
+  supportEl.style.color = '#76e4a8';
+} else {
+  supportEl.textContent = '当前浏览器未开启 navigator.gpu';
+  supportEl.style.color = '#ff7b7b';
+}
+
+function selectSnippet(id) {
+  const url = 'viewer.html?snippet=' + encodeURIComponent(id);
+  // Force full reload of iframe so WASM64 module tears down cleanly between demos
+  frameEl.src = 'about:blank';
+  setTimeout(() => { frameEl.src = url; }, 30);
+  standaloneEl.href = url;
+  if (history.replaceState) {
+    history.replaceState(null, '', '?snippet=' + encodeURIComponent(id));
+  }
+  document.querySelectorAll('.card').forEach((el) => {
+    el.classList.toggle('active', el.dataset.id === id);
+  });
+}
+
+for (const s of SNIPPETS) {
+  const btn = document.createElement('button');
+  btn.className = 'card';
+  btn.dataset.id = s.id;
+  btn.innerHTML =
+    '<div class="card-title">' + s.title + '</div>' +
+    '<div class="card-sub">' + s.subtitle + '</div>' +
+    '<div class="card-desc">' + s.desc + '</div>' +
+    '<div class="tags">' + s.tags.map((t) => '<span class="tag">' + t + '</span>').join('') + '</div>';
+  btn.addEventListener('click', () => selectSnippet(s.id));
+  listEl.appendChild(btn);
+}
+
+const params = new URLSearchParams(location.search);
+const initId = params.get('snippet') || (SNIPPETS[0] && SNIPPETS[0].id) || 'hellogrb';
+selectSnippet(SNIPPETS.some((s) => s.id === initId) ? initId : SNIPPETS[0].id);
+</script>
+</body>
+</html>
+"""
+
+VIEWER_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>PhysX WebGPU Snippet Viewer</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #0c111b; color: #e8eef8;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .hud-top {
+    position: fixed; top: 12px; left: 12px; right: 12px;
+    display: flex; justify-content: space-between; align-items: flex-start;
+    pointer-events: none; gap: 12px; z-index: 10;
+  }
+  .pill {
+    pointer-events: auto;
+    background: rgba(14, 20, 32, 0.82); backdrop-filter: blur(8px);
+    border: 1px solid rgba(110, 145, 205, 0.28); border-radius: 10px;
+    padding: 9px 13px; font-size: 12px; line-height: 1.5;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+  }
+  .title-main { font-size: 14px; font-weight: 700; color: #ffffff; margin-bottom: 2px; }
+  .stats-grid {
+    display: grid; grid-template-columns: repeat(4, auto); gap: 4px 14px;
+    font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; color: #b9c7df;
+  }
+  .val { color: #7ae5b0; font-weight: 600; }
+  .val.warn { color: #ffd166; }
+  .val.err { color: #ff6b6b; }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button.ctrl {
+    pointer-events: auto; cursor: pointer;
+    background: rgba(29, 41, 64, 0.92); color: #e8eef8;
+    border: 1px solid rgba(120, 160, 225, 0.35); border-radius: 7px;
+    padding: 6px 10px; font-size: 12px; font-weight: 600;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button.ctrl:hover { background: rgba(45, 65, 102, 0.96); border-color: #4cc2ff; }
+  button.ctrl.active { background: #1e4b6e; border-color: #4cc2ff; color: #ffffff; }
+  .hud-bottom {
+    position: fixed; bottom: 12px; left: 12px; right: 12px;
+    display: flex; justify-content: space-between; align-items: center;
+    pointer-events: none; z-index: 10;
+  }
+  .overlay {
+    position: fixed; inset: 0; background: rgba(9, 13, 21, 0.90);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    z-index: 30; text-align: center; padding: 24px;
+  }
+  .overlay.hidden { display: none; }
+  .spinner {
+    width: 36px; height: 36px; border: 3px solid rgba(76, 194, 255, 0.25);
+    border-top-color: #4cc2ff; border-radius: 50%; animation: spin 0.9s linear infinite;
+    margin-bottom: 14px;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<canvas id="glCanvas"></canvas>
+
+<div class="hud-top">
+  <div class="pill">
+    <div class="title-main" id="snippetTitle">加载中…</div>
+    <div class="stats-grid">
+      <span>FPS: <b class="val" id="sFps">--</b></span>
+      <span>Step: <b class="val" id="sStepMs">--</b></span>
+      <span>Pipelines: <b class="val" id="sPipes">--</b></span>
+      <span>Dispatches: <b class="val" id="sDisp">--</b></span>
+      <span>Subgroups: <b class="val" id="sSg">--</b></span>
+      <span>Submits/f: <b class="val" id="sSub">--</b></span>
+      <span>Objs/Pts: <b class="val" id="sGeo">--</b></span>
+      <span>Errors: <b class="val" id="sErr">0</b></span>
+    </div>
+  </div>
+  <div class="pill controls" id="ctrlBar">
+    <button class="ctrl" id="btnPause">暂停</button>
+    <button class="ctrl" id="btnStep">单步</button>
+    <button class="ctrl" id="btnWire">线框</button>
+    <button class="ctrl" id="btnResetCam">重置视角</button>
+    <button class="ctrl" id="btnReload">重载场景</button>
+  </div>
+</div>
+
+<div class="hud-bottom">
+  <div class="pill" style="font-size:11.5px; color:#9db0ce;" id="helpText">
+    操作：左键拖拽旋转视角 · 右键/中键拖拽平移 · 滚轮缩放 · WASD/QE 飞行 · 适配器：<b id="sAdapter" style="color:#4cc2ff">-</b>
+  </div>
+</div>
+
+<div class="overlay" id="overlay">
+  <div class="spinner" id="spinner"></div>
+  <div style="font-size:15px; font-weight:650; margin-bottom:6px;" id="ovTitle">正在初始化 WebGPU &amp; WASM64…</div>
+  <div style="font-size:12.5px; color:#95a6c4; max-width:520px;" id="ovSub">正在预热 WGSL Compute 管线并加载物理场景，请稍候</div>
+</div>
+
+<script>
+const SNIPPETS = __SNIPPETS_JSON__;
+const qs = new URLSearchParams(location.search);
+const snippetId = qs.get('snippet') || 'hellogrb';
+const autorunFrames = parseInt(qs.get('autorun') || '0', 10) || 0;
+const wantScreenshot = qs.get('screenshot') === '1';
+const snippetCfg = SNIPPETS.find((s) => s.id === snippetId) || SNIPPETS[0];
+
+const ov = document.getElementById('overlay');
+const ovTitle = document.getElementById('ovTitle');
+const ovSub = document.getElementById('ovSub');
+const spinnerEl = document.getElementById('spinner');
+document.getElementById('snippetTitle').textContent = snippetCfg.title;
+
+const ctrlBar = document.getElementById('ctrlBar');
+const pendingKeys = [];
+for (const act of (snippetCfg.actions || [])) {
+  const b = document.createElement('button');
+  b.className = 'ctrl';
+  b.textContent = act.label;
+  b.addEventListener('click', () => {
+    pendingKeys.push(act.key.charCodeAt(0));
+  });
+  ctrlBar.appendChild(b);
+}
+
+let paused = false;
+let stepOnce = false;
+let showWire = false;
+let wantQuit = false;
+
+const btnPause = document.getElementById('btnPause');
+const btnStep = document.getElementById('btnStep');
+const btnWire = document.getElementById('btnWire');
+const btnResetCam = document.getElementById('btnResetCam');
+const btnReload = document.getElementById('btnReload');
+
+btnPause.addEventListener('click', () => {
+  paused = !paused;
+  btnPause.textContent = paused ? '继续' : '暂停';
+  btnPause.classList.toggle('active', paused);
+});
+btnStep.addEventListener('click', () => {
+  paused = true;
+  btnPause.textContent = '继续';
+  btnPause.classList.add('active');
+  stepOnce = true;
+});
+btnWire.addEventListener('click', () => {
+  showWire = !showWire;
+  btnWire.classList.toggle('active', showWire);
+});
+btnReload.addEventListener('click', () => location.reload());
+
+// ---- Math Helpers (column-major 4x4) ----
+function normalize3(v) {
+  const l = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / l, v[1] / l, v[2] / l];
+}
+function cross3(a, b) {
+  return [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+}
+function dot3(a, b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+function mat4Perspective(fovRad, aspect, near, far) {
+  const f = 1.0 / Math.tan(fovRad * 0.5);
+  const nf = 1.0 / (near - far);
+  const out = new Float32Array(16);
+  out[0] = f / aspect;
+  out[5] = f;
+  out[10] = (far + near) * nf;
+  out[11] = -1;
+  out[14] = (2 * far * near) * nf;
+  return out;
+}
+function mat4LookAt(eye, center, up) {
+  const z = normalize3([eye[0] - center[0], eye[1] - center[1], eye[2] - center[2]]);
+  let x = cross3(up, z);
+  if (Math.hypot(x[0], x[1], x[2]) < 1e-5) x = [1, 0, 0];
+  x = normalize3(x);
+  const y = cross3(z, x);
+  const out = new Float32Array(16);
+  out[0] = x[0]; out[4] = x[1]; out[8]  = x[2]; out[12] = -dot3(x, eye);
+  out[1] = y[0]; out[5] = y[1]; out[9]  = y[2]; out[13] = -dot3(y, eye);
+  out[2] = z[0]; out[6] = z[1]; out[10] = z[2]; out[14] = -dot3(z, eye);
+  out[15] = 1;
+  return out;
+}
+function mat4Mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; ++c) {
+    const b0 = b[c*4+0], b1 = b[c*4+1], b2 = b[c*4+2], b3 = b[c*4+3];
+    o[c*4+0] = a[0]*b0 + a[4]*b1 + a[8]*b2 + a[12]*b3;
+    o[c*4+1] = a[1]*b0 + a[5]*b1 + a[9]*b2 + a[13]*b3;
+    o[c*4+2] = a[2]*b0 + a[6]*b1 + a[10]*b2 + a[14]*b3;
+    o[c*4+3] = a[3]*b0 + a[7]*b1 + a[11]*b2 + a[15]*b3;
+  }
+  return o;
+}
+
+// ---- Geometry Builders ----
+function createBoxMesh() {
+  const faces = [
+    [[ 1,0,0], [ 1,-1,-1],[ 1, 1,-1],[ 1, 1, 1],[ 1,-1, 1]],
+    [[-1,0,0], [-1,-1, 1],[-1, 1, 1],[-1, 1,-1],[-1,-1,-1]],
+    [[0, 1,0], [-1, 1,-1],[-1, 1, 1],[ 1, 1, 1],[ 1, 1,-1]],
+    [[0,-1,0], [-1,-1, 1],[-1,-1,-1],[ 1,-1,-1],[ 1,-1, 1]],
+    [[0,0, 1], [-1,-1, 1],[ 1,-1, 1],[ 1, 1, 1],[-1, 1, 1]],
+    [[0,0,-1], [ 1,-1,-1],[-1,-1,-1],[-1, 1,-1],[ 1, 1,-1]],
+  ];
+  const v = [];
+  for (const [n, a, b, c, d] of faces) {
+    for (const p of [a, b, c, a, c, d]) v.push(p[0], p[1], p[2], n[0], n[1], n[2]);
+  }
+  return new Float32Array(v);
+}
+
+function createSphereMesh(segU = 18, segV = 12) {
+  const v = [];
+  const pt = (u, w) => {
+    const phi = u * Math.PI * 2;
+    const th = w * Math.PI;
+    const x = Math.sin(th) * Math.cos(phi);
+    const y = Math.cos(th);
+    const z = Math.sin(th) * Math.sin(phi);
+    return [x, y, z, x, y, z];
+  };
+  for (let j = 0; j < segV; ++j) {
+    const v0 = j / segV, v1 = (j + 1) / segV;
+    for (let i = 0; i < segU; ++i) {
+      const u0 = i / segU, u1 = (i + 1) / segU;
+      const p00 = pt(u0, v0), p10 = pt(u1, v0), p11 = pt(u1, v1), p01 = pt(u0, v1);
+      v.push(...p00, ...p10, ...p11, ...p00, ...p11, ...p01);
+    }
+  }
+  return new Float32Array(v);
+}
+
+function createCylinderXMesh(seg = 20) {
+  const v = [];
+  for (let i = 0; i < seg; ++i) {
+    const a0 = (i / seg) * Math.PI * 2;
+    const a1 = ((i + 1) / seg) * Math.PI * 2;
+    const c0 = Math.cos(a0), s0 = Math.sin(a0);
+    const c1 = Math.cos(a1), s1 = Math.sin(a1);
+    const p00 = [-1, c0, s0, 0, c0, s0];
+    const p10 = [ 1, c0, s0, 0, c0, s0];
+    const p11 = [ 1, c1, s1, 0, c1, s1];
+    const p01 = [-1, c1, s1, 0, c1, s1];
+    v.push(...p00, ...p10, ...p11, ...p00, ...p11, ...p01);
+  }
+  return new Float32Array(v);
+}
+
+// ---- WebGL2 Renderer ----
+const canvas = document.getElementById('glCanvas');
+const gl = canvas.getContext('webgl2', { antialias: true, powerPreference: 'high-performance' });
+
+function compileProg(vsSrc, fsSrc) {
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, vsSrc); gl.compileShader(vs);
+  if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(vs));
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, fsSrc); gl.compileShader(fs);
+  if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(fs));
+  const p = gl.createProgram();
+  gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+
+const instProg = compileProg(`#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec4 iCol0;
+layout(location=3) in vec4 iCol1;
+layout(location=4) in vec4 iCol2;
+layout(location=5) in vec4 iCol3;
+layout(location=6) in vec3 iScale;
+layout(location=7) in vec3 iColor;
+uniform mat4 uVP;
+uniform mat4 uShadowMat;
+uniform float uShadowPass;
+out vec3 vNorm;
+out vec3 vColor;
+out vec3 vWorldPos;
+void main() {
+  mat4 M = mat4(iCol0, iCol1, iCol2, iCol3);
+  vec4 wp = M * vec4(aPos * iScale, 1.0);
+  if (uShadowPass > 0.5) {
+    wp = uShadowMat * wp;
+    wp.y = 0.004;
+    gl_Position = uVP * wp;
+    vNorm = vec3(0.0, 1.0, 0.0);
+    vColor = vec3(0.05, 0.07, 0.10);
+    vWorldPos = wp.xyz;
+    return;
+  }
+  vec3 scaledN = aNorm / max(iScale, vec3(1e-5));
+  vNorm = normalize(mat3(M) * scaledN);
+  vColor = iColor;
+  vWorldPos = wp.xyz;
+  gl_Position = uVP * wp;
+}`, `#version 300 es
+precision highp float;
+in vec3 vNorm;
+in vec3 vColor;
+in vec3 vWorldPos;
+uniform vec3 uEye;
+uniform float uShadowPass;
+uniform float uWirePass;
+out vec4 oColor;
+void main() {
+  if (uWirePass > 0.5) { oColor = vec4(0.03, 0.04, 0.06, 0.75); return; }
+  if (uShadowPass > 0.5) { oColor = vec4(0.03, 0.05, 0.08, 0.30); return; }
+  vec3 N = normalize(vNorm);
+  if (!gl_FrontFacing) N = -N;
+  vec3 L1 = normalize(vec3(0.55, 0.85, 0.42));
+  vec3 L2 = normalize(vec3(-0.45, 0.35, -0.60));
+  vec3 V = normalize(uEye - vWorldPos);
+  vec3 H = normalize(L1 + V);
+  float diff1 = max(dot(N, L1), 0.0);
+  float diff2 = max(dot(N, L2), 0.0) * 0.25;
+  float hemi = 0.32 + 0.16 * N.y;
+  float spec = pow(max(dot(N, H), 0.0), 32.0) * 0.20;
+  vec3 col = vColor * (hemi + 0.72 * diff1 + diff2) + vec3(spec);
+  float dist = length(vWorldPos - uEye);
+  float fog = clamp(1.0 - exp(-dist * 0.0022), 0.0, 0.75);
+  vec3 sky = vec3(0.07, 0.10, 0.16);
+  oColor = vec4(mix(col, sky, fog), 1.0);
+}`);
+
+const groundProg = compileProg(`#version 300 es
+layout(location=0) in vec2 aXZ;
+uniform mat4 uVP;
+out vec3 vWorldPos;
+void main() {
+  vec4 wp = vec4(aXZ.x * 600.0, 0.0, aXZ.y * 600.0, 1.0);
+  vWorldPos = wp.xyz;
+  gl_Position = uVP * wp;
+}`, `#version 300 es
+precision highp float;
+in vec3 vWorldPos;
+uniform vec3 uEye;
+out vec4 oColor;
+void main() {
+  vec2 p = vWorldPos.xz;
+  vec2 cell = floor(p * 0.5);
+  float chk = mod(cell.x + cell.y, 2.0);
+  vec2 g = abs(fract(p - 0.5) - 0.5) / fwidth(p);
+  float line = 1.0 - min(min(g.x, g.y), 1.0);
+  vec3 base = mix(vec3(0.14, 0.17, 0.23), vec3(0.18, 0.22, 0.29), chk);
+  vec3 col = mix(base, vec3(0.28, 0.35, 0.46), line * 0.45);
+  float dist = length(vWorldPos - uEye);
+  float fog = clamp(1.0 - exp(-dist * 0.0045), 0.0, 1.0);
+  vec3 sky = vec3(0.07, 0.10, 0.16);
+  oColor = vec4(mix(col, sky, fog), 1.0);
+}`);
+
+const dynProg = compileProg(`#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec3 aColor;
+uniform mat4 uVP;
+out vec3 vNorm;
+out vec3 vColor;
+out vec3 vWorldPos;
+void main() {
+  vNorm = aNorm;
+  vColor = aColor;
+  vWorldPos = aPos;
+  gl_Position = uVP * vec4(aPos, 1.0);
+}`, `#version 300 es
+precision highp float;
+in vec3 vNorm;
+in vec3 vColor;
+in vec3 vWorldPos;
+uniform vec3 uEye;
+out vec4 oColor;
+void main() {
+  vec3 N = normalize(vNorm);
+  if (!gl_FrontFacing) N = -N;
+  vec3 L1 = normalize(vec3(0.55, 0.85, 0.42));
+  vec3 V = normalize(uEye - vWorldPos);
+  vec3 H = normalize(L1 + V);
+  float diff = max(dot(N, L1), 0.0);
+  float hemi = 0.34 + 0.15 * N.y;
+  float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.22;
+  vec3 col = vColor * (hemi + 0.72 * diff) + vec3(spec);
+  oColor = vec4(col, 1.0);
+}`);
+
+const ptProg = compileProg(`#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in float aRadius;
+layout(location=2) in vec3 aColor;
+uniform mat4 uView;
+uniform mat4 uProj;
+uniform float uPointScale;
+out vec3 vColor;
+void main() {
+  gl_Position = uProj * (uView * vec4(aPos, 1.0));
+  gl_PointSize = max(1.5, aRadius * 40.0 * uPointScale);
+  vColor = aColor;
+}`, `#version 300 es
+precision highp float;
+in vec3 vColor;
+out vec4 oColor;
+void main() { oColor = vec4(vColor, 1.0); }`);
+
+const ptBatchProg = compileProg(`#version 300 es
+layout(location=0) in vec3 aPos;
+uniform mat4 uVP;
+uniform float uPointSize;
+void main() {
+  gl_Position = uVP * vec4(aPos, 1.0);
+  gl_PointSize = uPointSize;
+}`, `#version 300 es
+precision highp float;
+uniform vec3 uColor;
+out vec4 oColor;
+void main() { oColor = vec4(uColor, 1.0); }`);
+
+const lineProg = compileProg(`#version 300 es
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aColor;
+uniform mat4 uVP;
+out vec3 vColor;
+void main() { vColor = aColor; gl_Position = uVP * vec4(aPos, 1.0); }`,
+`#version 300 es
+precision highp float;
+in vec3 vColor;
+out vec4 oColor;
+void main() { oColor = vec4(vColor, 1.0); }`);
+
+const shadowMat = new Float32Array([
+  1,0,0,0,  -0.55/0.85,0,-0.42/0.85,0,  0,0,1,0,  0,0,0,1
+]);
+
+function makeInstancedVao(vertsF32) {
+  const vao = gl.createVertexArray();
+  const vbo = gl.createBuffer();
+  const ivbo = gl.createBuffer();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, vertsF32, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, ivbo);
+  gl.bufferData(gl.ARRAY_BUFFER, 4096, gl.DYNAMIC_DRAW);
+  const stride = 24 * 4;
+  for (let k = 0; k < 4; ++k) {
+    gl.enableVertexAttribArray(2 + k);
+    gl.vertexAttribPointer(2 + k, 4, gl.FLOAT, false, stride, k * 16);
+    gl.vertexAttribDivisor(2 + k, 1);
+  }
+  gl.enableVertexAttribArray(6);
+  gl.vertexAttribPointer(6, 3, gl.FLOAT, false, stride, 64);
+  gl.vertexAttribDivisor(6, 1);
+  gl.enableVertexAttribArray(7);
+  gl.vertexAttribPointer(7, 3, gl.FLOAT, false, stride, 76);
+  gl.vertexAttribDivisor(7, 1);
+  gl.bindVertexArray(null);
+  return { vao, vbo, ivbo, vertCount: vertsF32.length / 6 };
+}
+
+const primMeshes = [
+  makeInstancedVao(createBoxMesh()),
+  makeInstancedVao(createSphereMesh()),
+  makeInstancedVao(createCylinderXMesh()),
+];
+const staticMeshes = new Map();
+
+const groundVao = gl.createVertexArray();
+{
+  const gb = gl.createBuffer();
+  gl.bindVertexArray(groundVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gb);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.bindVertexArray(null);
+}
+
+const dynVao = gl.createVertexArray();
+const dynVbo = gl.createBuffer();
+{
+  gl.bindVertexArray(dynVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynVbo);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 36, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 36, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 36, 24);
+  gl.bindVertexArray(null);
+}
+
+const dynIdxVao = gl.createVertexArray();
+const dynIdxVbo = gl.createBuffer();
+const dynIdxEbo = gl.createBuffer();
+{
+  gl.bindVertexArray(dynIdxVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynIdxVbo);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, dynIdxEbo);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 36, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 36, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 36, 24);
+  gl.bindVertexArray(null);
+}
+
+const ptBatchGpu = [];
+function getPtBatchGpu(idx, strideFloats) {
+  let g = ptBatchGpu[idx];
+  if (!g) {
+    const vao = gl.createVertexArray();
+    const vbo = gl.createBuffer();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, strideFloats * 4, 0);
+    gl.bindVertexArray(null);
+    g = { vao, vbo, capBytes: 0, strideFloats };
+    ptBatchGpu[idx] = g;
+  } else if (g.strideFloats !== strideFloats) {
+    gl.bindVertexArray(g.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, g.vbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, strideFloats * 4, 0);
+    gl.bindVertexArray(null);
+    g.strideFloats = strideFloats;
+  }
+  return g;
+}
+
+const ptVao = gl.createVertexArray();
+const ptVbo = gl.createBuffer();
+{
+  gl.bindVertexArray(ptVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, ptVbo);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 28, 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 28, 16);
+  gl.bindVertexArray(null);
+}
+
+const lineVao = gl.createVertexArray();
+const lineVbo = gl.createBuffer();
+{
+  gl.bindVertexArray(lineVao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, lineVbo);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  gl.bindVertexArray(null);
+}
+
+// ---- Camera & Input State ----
+let initEye = [15, 12, 15], initDir = [-0.6, -0.3, -0.7];
+const cam = {
+  eye: [15, 12, 15],
+  dir: normalize3([-0.6, -0.3, -0.7]),
+  yaw: 0, pitch: 0,
+  fov: 60, near: 1.0, far: 10000.0,
+  changed: false,
+};
+const heldKeys = new Set();
+
+function syncAnglesFromDir(d) {
+  const dn = normalize3(d);
+  cam.dir = dn;
+  cam.pitch = Math.asin(Math.max(-0.99, Math.min(0.99, dn[1])));
+  cam.yaw = Math.atan2(dn[0], dn[2]);
+}
+function updateDirFromAngles() {
+  const cp = Math.cos(cam.pitch);
+  cam.dir = normalize3([cp * Math.sin(cam.yaw), Math.sin(cam.pitch), cp * Math.cos(cam.yaw)]);
+}
+
+btnResetCam.addEventListener('click', () => {
+  cam.eye = initEye.slice();
+  syncAnglesFromDir(initDir);
+  cam.changed = true;
+});
+
+let dragMode = 0; // 1 = rotate, 2 = pan
+let lastMx = 0, lastMy = 0;
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+canvas.addEventListener('mousedown', (e) => {
+  dragMode = (e.button === 0 && !e.shiftKey) ? 1 : 2;
+  lastMx = e.clientX; lastMy = e.clientY;
+});
+window.addEventListener('mouseup', () => { dragMode = 0; });
+window.addEventListener('mousemove', (e) => {
+  if (!dragMode) return;
+  const dx = e.clientX - lastMx, dy = e.clientY - lastMy;
+  lastMx = e.clientX; lastMy = e.clientY;
+  if (dragMode === 1) {
+    cam.yaw -= dx * 0.0055;
+    cam.pitch = Math.max(-1.48, Math.min(1.48, cam.pitch - dy * 0.0055));
+    updateDirFromAngles();
+  } else {
+    const right = normalize3(cross3(cam.dir, [0, 1, 0]));
+    const up = cross3(right, cam.dir);
+    const panScale = 0.045;
+    cam.eye[0] -= (right[0] * dx - up[0] * dy) * panScale;
+    cam.eye[1] -= (right[1] * dx - up[1] * dy) * panScale;
+    cam.eye[2] -= (right[2] * dx - up[2] * dy) * panScale;
+  }
+  cam.changed = true;
+});
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const s = -Math.sign(e.deltaY) * Math.max(0.8, Math.hypot(...cam.eye) * 0.06);
+  cam.eye[0] += cam.dir[0] * s;
+  cam.eye[1] += cam.dir[1] * s;
+  cam.eye[2] += cam.dir[2] * s;
+  cam.changed = true;
+}, { passive: false });
+
+window.addEventListener('keydown', (e) => {
+  if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+  const ch = e.key.toUpperCase();
+  if (['W','A','S','D','Q','E'].includes(ch)) { heldKeys.add(ch); return; }
+  if (e.key === ' ') { e.preventDefault(); pendingKeys.push(32); return; }
+  if (e.key.length === 1) pendingKeys.push(e.key.charCodeAt(0));
+});
+window.addEventListener('keyup', (e) => heldKeys.delete(e.key.toUpperCase()));
+
+function applyFlyCamera(dtSec) {
+  if (heldKeys.size === 0) return;
+  const spd = 22.0 * dtSec;
+  const fwd = cam.dir;
+  const right = normalize3(cross3(fwd, [0, 1, 0]));
+  if (heldKeys.has('W')) { cam.eye[0]+=fwd[0]*spd; cam.eye[1]+=fwd[1]*spd; cam.eye[2]+=fwd[2]*spd; cam.changed = true; }
+  if (heldKeys.has('S')) { cam.eye[0]-=fwd[0]*spd; cam.eye[1]-=fwd[1]*spd; cam.eye[2]-=fwd[2]*spd; cam.changed = true; }
+  if (heldKeys.has('D')) { cam.eye[0]+=right[0]*spd; cam.eye[1]+=right[1]*spd; cam.eye[2]+=right[2]*spd; cam.changed = true; }
+  if (heldKeys.has('A')) { cam.eye[0]-=right[0]*spd; cam.eye[1]-=right[1]*spd; cam.eye[2]-=right[2]*spd; cam.changed = true; }
+  if (heldKeys.has('E')) { cam.eye[1]+=spd; cam.changed = true; }
+  if (heldKeys.has('Q')) { cam.eye[1]-=spd; cam.changed = true; }
+}
+
+// ---- Frame Data Store ----
+const frameData = {
+  primBuckets: [[], [], []],
+  meshBuckets: new Map(),
+  dynVerts: null, dynVertCount: 0, dynScratch: null,
+  dynIdxVerts: null, dynIdxVertCount: 0, dynIdxVertScratch: null,
+  dynTriIndices: null, dynTriIdxCount: 0, dynTriIdxScratch: null,
+  ptVerts: null, ptCount: 0, ptScratch: null,
+  ptBatches: [], ptBatchCount: 0,
+  lineVerts: null, lineVertCount: 0, lineScratch: null,
+  lastPrimCount: 0, lastMeshCount: 0,
+};
+
+let prevDispatches = 0, prevSubmissions = 0;
+let fpsFrames = 0, fpsLastTime = performance.now(), curFps = 0;
+let lastFrameTime = performance.now();
+const stepTimes = [];
+let autorunDone = false;
+
+globalThis.__pxSnippetViewer = {
+  configure: (title, eye, dir, nearClip, farClip, fov) => {
+    initEye = eye.slice(); initDir = dir.slice();
+    cam.eye = eye.slice();
+    syncAnglesFromDir(dir);
+    cam.near = nearClip; cam.far = farClip; cam.fov = fov;
+    cam.changed = true;
+  },
+  registerStaticMesh: (meshId, vertsCopy, vertCount) => {
+    staticMeshes.set(meshId, makeInstancedVao(vertsCopy));
+  },
+  resetPointBatches: () => {
+    frameData.ptBatchCount = 0;
+  },
+  pushPointBatch: (subArr, count, strideFloats, r, g, b, scale) => {
+    const idx = frameData.ptBatchCount++;
+    const gpu = getPtBatchGpu(idx, strideFloats);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gpu.vbo);
+    const needBytes = subArr.byteLength;
+    if (needBytes > gpu.capBytes) {
+      gpu.capBytes = Math.max(needBytes, gpu.capBytes * 2);
+      gl.bufferData(gl.ARRAY_BUFFER, gpu.capBytes, gl.DYNAMIC_DRAW);
+    }
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, subArr);
+    let slot = frameData.ptBatches[idx];
+    if (!slot) {
+      slot = { idx: idx, count: 0, strideFloats: 4, r: 1, g: 1, b: 1, scale: 2, subArr: null };
+      frameData.ptBatches[idx] = slot;
+    }
+    slot.count = count;
+    slot.strideFloats = strideFloats;
+    slot.r = r; slot.g = g; slot.b = b; slot.scale = scale;
+    slot.subArr = subArr;
+  },
+  submitFrame: (primArr, primCount, meshArr, meshCount, dynArr, dynVertCount, dynIdxVertArr, dynIdxVertCount, dynTriIdxArr, dynTriIdxCount, ptArr, ptCount, lineArr, lineVertCount) => {
+    frameData.lastPrimCount = primCount;
+    frameData.lastMeshCount = meshCount;
+    for (const b of frameData.primBuckets) b.length = 0;
+    if (primArr && primCount > 0) {
+      for (let i = 0; i < primCount; ++i) {
+        const off = i * 24;
+        const kind = primArr[off + 22] | 0;
+        if (kind >= 0 && kind < 3) {
+          const b = frameData.primBuckets[kind];
+          for (let k = 0; k < 24; ++k) b.push(primArr[off + k]);
+        }
+      }
+    }
+    frameData.meshBuckets.clear();
+    if (meshArr && meshCount > 0) {
+      for (let i = 0; i < meshCount; ++i) {
+        const off = i * 24;
+        const mid = meshArr[off + 22] | 0;
+        let b = frameData.meshBuckets.get(mid);
+        if (!b) { b = []; frameData.meshBuckets.set(mid, b); }
+        for (let k = 0; k < 24; ++k) b.push(meshArr[off + k]);
+      }
+    }
+    const copyScratch = (arr, needCount, key) => {
+      if (!arr || !needCount) return null;
+      let buf = frameData[key];
+      if (!buf || buf.length < arr.length) {
+        buf = new Float32Array(arr.length);
+        frameData[key] = buf;
+      }
+      buf.set(arr);
+      return buf.subarray(0, arr.length);
+    };
+    const copyScratchU32 = (arr, needCount, key) => {
+      if (!arr || !needCount) return null;
+      let buf = frameData[key];
+      if (!buf || buf.length < arr.length) {
+        buf = new Uint32Array(arr.length);
+        frameData[key] = buf;
+      }
+      buf.set(arr);
+      return buf.subarray(0, arr.length);
+    };
+    frameData.dynVertCount = dynVertCount;
+    frameData.dynVerts = copyScratch(dynArr, dynVertCount, 'dynScratch');
+    frameData.dynIdxVertCount = dynIdxVertCount;
+    frameData.dynIdxVerts = copyScratch(dynIdxVertArr, dynIdxVertCount, 'dynIdxVertScratch');
+    frameData.dynTriIdxCount = dynTriIdxCount;
+    frameData.dynTriIndices = copyScratchU32(dynTriIdxArr, dynTriIdxCount, 'dynTriIdxScratch');
+    frameData.ptCount = ptCount;
+    frameData.ptVerts = copyScratch(ptArr, ptCount, 'ptScratch');
+    frameData.lineVertCount = lineVertCount;
+    frameData.lineVerts = copyScratch(lineArr, lineVertCount, 'lineScratch');
+  },
+  pollInput: (maxKeys) => {
+    const now = performance.now();
+    const dtSec = Math.min(0.1, (now - lastFrameTime) * 0.001);
+    lastFrameTime = now;
+    applyFlyCamera(dtSec);
+    const outKeys = pendingKeys.splice(0, maxKeys);
+    const doStep = !paused || stepOnce;
+    stepOnce = false;
+    const w = canvas.clientWidth || 1280;
+    const h = canvas.clientHeight || 720;
+    return {
+      eye: cam.eye, dir: cam.dir, camChanged: cam.changed,
+      doStep, keys: outKeys, quit: wantQuit, width: w, height: h,
+    };
+  },
+  drawFrame: (stepMs, frameIdx, stepped) => {
+    cam.changed = false;
+    if (ov && !ov.classList.contains('hidden')) ov.classList.add('hidden');
+    if (stepped) {
+      stepTimes.push(stepMs);
+      fpsFrames++;
+    }
+    const now = performance.now();
+    if (now - fpsLastTime >= 400) {
+      curFps = Math.round((fpsFrames * 1000) / (now - fpsLastTime));
+      fpsFrames = 0;
+      fpsLastTime = now;
+    }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0.07, 0.10, 0.16, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+
+    const view = mat4LookAt(cam.eye, [cam.eye[0]+cam.dir[0], cam.eye[1]+cam.dir[1], cam.eye[2]+cam.dir[2]], [0, 1, 0]);
+    const proj = mat4Perspective(cam.fov * Math.PI / 180, w / h, cam.near, cam.far);
+    const vp = mat4Mul(proj, view);
+
+    // 1. Ground checkerboard
+    gl.useProgram(groundProg);
+    gl.uniformMatrix4fv(gl.getUniformLocation(groundProg, 'uVP'), false, vp);
+    gl.uniform3fv(gl.getUniformLocation(groundProg, 'uEye'), cam.eye);
+    gl.bindVertexArray(groundVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // 2. Instanced primitives & static meshes + planar shadow pass
+    const drawBuckets = (shadowPass, wirePass) => {
+      gl.useProgram(instProg);
+      gl.uniformMatrix4fv(gl.getUniformLocation(instProg, 'uVP'), false, vp);
+      gl.uniformMatrix4fv(gl.getUniformLocation(instProg, 'uShadowMat'), false, shadowMat);
+      gl.uniform3fv(gl.getUniformLocation(instProg, 'uEye'), cam.eye);
+      gl.uniform1f(gl.getUniformLocation(instProg, 'uShadowPass'), shadowPass ? 1.0 : 0.0);
+      gl.uniform1f(gl.getUniformLocation(instProg, 'uWirePass'), wirePass ? 1.0 : 0.0);
+      for (let k = 0; k < 3; ++k) {
+        const b = frameData.primBuckets[k];
+        if (!b.length) continue;
+        const m = primMeshes[k];
+        gl.bindVertexArray(m.vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, m.ivbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(b), gl.DYNAMIC_DRAW);
+        gl.drawArraysInstanced(wirePass ? gl.LINE_STRIP : gl.TRIANGLES, 0, m.vertCount, b.length / 24);
+      }
+      for (const [mid, b] of frameData.meshBuckets.entries()) {
+        if (!b.length) continue;
+        const m = staticMeshes.get(mid);
+        if (!m) continue;
+        gl.bindVertexArray(m.vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, m.ivbo);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(b), gl.DYNAMIC_DRAW);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, m.vertCount, b.length / 24);
+      }
+    };
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    drawBuckets(true, false);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    drawBuckets(false, false);
+    if (showWire) {
+      gl.enable(gl.POLYGON_OFFSET_LINE || 0x2A02);
+      drawBuckets(false, true);
+    }
+
+    // 3. Dynamic deformable meshes
+    if (frameData.dynVerts && frameData.dynVertCount > 0) {
+      gl.useProgram(dynProg);
+      gl.uniformMatrix4fv(gl.getUniformLocation(dynProg, 'uVP'), false, vp);
+      gl.uniform3fv(gl.getUniformLocation(dynProg, 'uEye'), cam.eye);
+      gl.bindVertexArray(dynVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, dynVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, frameData.dynVerts, gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.TRIANGLES, 0, frameData.dynVertCount);
+    }
+    if (frameData.dynIdxVerts && frameData.dynIdxVertCount > 0 && frameData.dynTriIndices && frameData.dynTriIdxCount > 0) {
+      gl.useProgram(dynProg);
+      gl.uniformMatrix4fv(gl.getUniformLocation(dynProg, 'uVP'), false, vp);
+      gl.uniform3fv(gl.getUniformLocation(dynProg, 'uEye'), cam.eye);
+      gl.bindVertexArray(dynIdxVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, dynIdxVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, frameData.dynIdxVerts, gl.DYNAMIC_DRAW);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, dynIdxEbo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, frameData.dynTriIndices, gl.DYNAMIC_DRAW);
+      gl.drawElements(showWire ? gl.LINES : gl.TRIANGLES, frameData.dynTriIdxCount, gl.UNSIGNED_INT, 0);
+    }
+
+    // 4. Particles (official flat unlit GL_POINTS)
+    if (frameData.ptBatchCount > 0) {
+      gl.useProgram(ptBatchProg);
+      gl.uniformMatrix4fv(gl.getUniformLocation(ptBatchProg, 'uVP'), false, vp);
+      for (let bi = 0; bi < frameData.ptBatchCount; ++bi) {
+        const b = frameData.ptBatches[bi];
+        if (!b || b.count <= 0) continue;
+        const gpu = ptBatchGpu[b.idx];
+        if (!gpu) continue;
+        gl.uniform1f(gl.getUniformLocation(ptBatchProg, 'uPointSize'), Math.max(1.0, b.scale * dpr));
+        gl.uniform3f(gl.getUniformLocation(ptBatchProg, 'uColor'), b.r, b.g, b.b);
+        gl.bindVertexArray(gpu.vao);
+        gl.drawArrays(gl.POINTS, 0, b.count);
+      }
+    }
+    if (frameData.ptVerts && frameData.ptCount > 0) {
+      gl.useProgram(ptProg);
+      gl.uniformMatrix4fv(gl.getUniformLocation(ptProg, 'uView'), false, view);
+      gl.uniformMatrix4fv(gl.getUniformLocation(ptProg, 'uProj'), false, proj);
+      gl.uniform1f(gl.getUniformLocation(ptProg, 'uPointScale'), dpr);
+      gl.bindVertexArray(ptVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, ptVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, frameData.ptVerts, gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.POINTS, 0, frameData.ptCount);
+    }
+
+    // 5. Debug lines
+    if (frameData.lineVerts && frameData.lineVertCount > 0) {
+      gl.useProgram(lineProg);
+      gl.uniformMatrix4fv(gl.getUniformLocation(lineProg, 'uVP'), false, vp);
+      gl.bindVertexArray(lineVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, lineVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, frameData.lineVerts, gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.LINES, 0, frameData.lineVertCount);
+    }
+    gl.bindVertexArray(null);
+
+    // HUD Update
+    const gpuStats = globalThis.__pxWebGpu ? globalThis.__pxWebGpu.getStats() : null;
+    document.getElementById('sFps').textContent = curFps ? String(curFps) : '--';
+    if (stepped) {
+      document.getElementById('sStepMs').textContent = stepMs.toFixed(1) + 'ms';
+      if (gpuStats) {
+        const dd = gpuStats.dispatches - prevDispatches;
+        const ds = gpuStats.submissions - prevSubmissions;
+        prevDispatches = gpuStats.dispatches;
+        prevSubmissions = gpuStats.submissions;
+        document.getElementById('sDisp').textContent = String(dd);
+        document.getElementById('sSub').textContent = String(ds);
+      }
+    }
+    if (gpuStats) {
+      document.getElementById('sPipes').textContent = String(gpuStats.pipelinesCompiled);
+      document.getElementById('sSg').textContent = gpuStats.subgroups ? '32-wide' : 'shared';
+      const errEl = document.getElementById('sErr');
+      errEl.textContent = String(gpuStats.uncapturedErrors);
+      if (gpuStats.uncapturedErrors > 0) errEl.className = 'val err';
+      document.getElementById('sAdapter').textContent = gpuStats.adapter || 'WebGPU';
+    }
+    const geoParts = [];
+    const totalInst = frameData.lastPrimCount + frameData.lastMeshCount;
+    if (totalInst > 0) geoParts.push(totalInst + ' inst');
+    const totalDynTris = Math.floor(frameData.dynVertCount / 3) + Math.floor(frameData.dynTriIdxCount / 3);
+    if (totalDynTris > 0) geoParts.push(totalDynTris + ' tri');
+    let batchPts = 0;
+    for (let bi = 0; bi < frameData.ptBatchCount; ++bi) batchPts += frameData.ptBatches[bi].count;
+    const totalPts = frameData.ptCount + batchPts;
+    if (totalPts > 0) geoParts.push(totalPts + ' pt');
+    document.getElementById('sGeo').textContent = geoParts.join(' ') || '0';
+
+    if (autorunFrames > 0 && !autorunDone && frameIdx >= autorunFrames) {
+      autorunDone = true;
+      wantQuit = true;
+      const steady = stepTimes.slice(1);
+      const avgMs = steady.length ? steady.reduce((a,b) => a+b, 0) / steady.length : (stepTimes[0] || 0);
+      const steadyTail = stepTimes.length > 20 ? stepTimes.slice(-Math.min(60, stepTimes.length - 10)) : steady;
+      const tailAvgMs = steadyTail.length ? steadyTail.reduce((a,b) => a+b, 0) / steadyTail.length : avgMs;
+      const makeBox = () => ({ minX: 1e30, minY: 1e30, minZ: 1e30, maxX: -1e30, maxY: -1e30, maxZ: -1e30, nans: 0, count: 0 });
+      const pushPt = (b, x, y, z) => {
+        b.count++;
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) { b.nans++; return; }
+        if (x < b.minX) b.minX = x; if (y < b.minY) b.minY = y; if (z < b.minZ) b.minZ = z;
+        if (x > b.maxX) b.maxX = x; if (y > b.maxY) b.maxY = y; if (z > b.maxZ) b.maxZ = z;
+      };
+      const finBox = (b, extra) => {
+        if (b.count === 0 || b.minX > b.maxX) return { count: b.count, nans: b.nans, ...(extra || {}) };
+        return {
+          count: b.count, nans: b.nans,
+          minX: +b.minX.toFixed(3), minY: +b.minY.toFixed(3), minZ: +b.minZ.toFixed(3),
+          maxX: +b.maxX.toFixed(3), maxY: +b.maxY.toFixed(3), maxZ: +b.maxZ.toFixed(3),
+          ...(extra || {}),
+        };
+      };
+      const pb = makeBox();
+      for (let k = 0; k < 3; ++k) {
+        const arr = frameData.primBuckets[k];
+        for (let off = 0; off + 23 < arr.length; off += 24) pushPt(pb, arr[off + 12], arr[off + 13], arr[off + 14]);
+      }
+      const mb = makeBox();
+      const meshYSet = new Set();
+      for (const arr of frameData.meshBuckets.values()) {
+        for (let off = 0; off + 23 < arr.length; off += 24) {
+          const y = arr[off + 13];
+          pushPt(mb, arr[off + 12], y, arr[off + 14]);
+          if (Number.isFinite(y)) meshYSet.add(Math.round(y * 20) / 20);
+        }
+      }
+      const db = makeBox();
+      if (frameData.dynVerts && frameData.dynVertCount > 0) {
+        const dv = frameData.dynVerts;
+        for (let i = 0; i < frameData.dynVertCount && i * 9 + 2 < dv.length; ++i) {
+          pushPt(db, dv[i * 9 + 0], dv[i * 9 + 1], dv[i * 9 + 2]);
+        }
+      }
+      if (frameData.dynIdxVerts && frameData.dynIdxVertCount > 0) {
+        const dv = frameData.dynIdxVerts;
+        for (let i = 0; i < frameData.dynIdxVertCount && i * 9 + 2 < dv.length; ++i) {
+          pushPt(db, dv[i * 9 + 0], dv[i * 9 + 1], dv[i * 9 + 2]);
+        }
+      }
+      const ptb = makeBox();
+      if (frameData.ptVerts && frameData.ptCount > 0) {
+        const pv = frameData.ptVerts;
+        for (let i = 0; i < frameData.ptCount && i * 7 + 2 < pv.length; ++i) {
+          pushPt(ptb, pv[i * 7 + 0], pv[i * 7 + 1], pv[i * 7 + 2]);
+        }
+      }
+      for (let bi = 0; bi < frameData.ptBatchCount; ++bi) {
+        const b = frameData.ptBatches[bi];
+        if (!b || !b.subArr || b.count <= 0) continue;
+        const pv = b.subArr;
+        const sf = b.strideFloats || 4;
+        for (let i = 0; i < b.count && i * sf + 2 < pv.length; ++i) {
+          pushPt(ptb, pv[i * sf + 0], pv[i * sf + 1], pv[i * sf + 2]);
+        }
+      }
+      const payload = {
+        snippet: snippetCfg.id,
+        ok: gpuStats ? gpuStats.uncapturedErrors === 0 : false,
+        frames: frameIdx,
+        step0Ms: +(stepTimes[0] || 0).toFixed(2),
+        avgStepMs: +avgMs.toFixed(2),
+        tailAvgMs: +tailAvgMs.toFixed(2),
+        submissionsPerFrame: gpuStats && frameIdx > 0 ? +(gpuStats.submissions / frameIdx).toFixed(2) : 0,
+        dispatchesPerFrame: gpuStats && frameIdx > 0 ? +(gpuStats.dispatches / frameIdx).toFixed(1) : 0,
+        prims: frameData.lastPrimCount,
+        meshes: frameData.lastMeshCount,
+        dynVerts: frameData.dynVertCount + frameData.dynIdxVertCount,
+        points: totalPts,
+        bounds: {
+          prim: finBox(pb),
+          mesh: finBox(mb, { uniqueY: meshYSet.size }),
+          dyn: finBox(db),
+          pt: finBox(ptb),
+        },
+        compiledKernels: globalThis.__pxWebGpu ? globalThis.__pxWebGpu.getCompiledKernels() : [],
+        screenshotDataUrl: wantScreenshot ? canvas.toDataURL('image/png') : undefined,
+        stats: gpuStats,
+      };
+      fetch('/report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }).catch(() => {});
+    }
+  },
+  waitNextFrame: async () => {
+    if (autorunDone) return 1;
+    await new Promise((r) => requestAnimationFrame(() => r()));
+    return 0;
+  },
+};
+
+(async () => {
+  try {
+    if (!navigator.gpu) {
+      spinnerEl.style.display = 'none';
+      ovTitle.textContent = '浏览器未启用 WebGPU';
+      ovSub.textContent = '请使用 Chrome / Edge 113+（支持 JSPI 与 WebGPU）打开本页面。';
+      return;
+    }
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('未能获取 WebGPU GPUAdapter');
+    const info = adapter.info || {};
+    const wantSg = !!(adapter.features && adapter.features.has('subgroups') &&
+      info.subgroupMinSize === 32 && info.subgroupMaxSize === 32);
+    const al = adapter.limits;
+    const dev = await adapter.requestDevice({
+      requiredFeatures: wantSg ? ['subgroups'] : [],
+      requiredLimits: {
+        maxStorageBuffersPerShaderStage: Math.min(al.maxStorageBuffersPerShaderStage || 8, 16),
+        maxStorageBufferBindingSize: al.maxStorageBufferBindingSize,
+        maxBufferSize: al.maxBufferSize,
+        maxComputeWorkgroupStorageSize: al.maxComputeWorkgroupStorageSize,
+        maxComputeInvocationsPerWorkgroup: al.maxComputeInvocationsPerWorkgroup,
+        maxComputeWorkgroupSizeX: al.maxComputeWorkgroupSizeX,
+        maxComputeWorkgroupSizeY: al.maxComputeWorkgroupSizeY,
+        maxComputeWorkgroupSizeZ: al.maxComputeWorkgroupSizeZ,
+      },
+    });
+    const preInfo = {
+      vendor: info.vendor || '',
+      architecture: info.architecture || '',
+      device: info.device || '',
+      description: info.description || '',
+      type: info.type || '',
+      subgroupMinSize: info.subgroupMinSize || 0,
+      subgroupMaxSize: info.subgroupMaxSize || 0,
+    };
+
+    let prewarmList = null;
+    try {
+      const mr = await fetch('prewarm_manifest.json');
+      if (mr.ok) {
+        const mj = await mr.json();
+        if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
+      }
+    } catch (_e) {}
+
+    ovSub.textContent = prewarmList
+      ? ('正在并行预热 ' + prewarmList.length + ' 条 WGSL 管线并加载 ' + snippetCfg.id + '.wasm…')
+      : ('正在加载 ' + snippetCfg.id + '.wasm（首次未预热着色器会在运行初期延迟编译）…');
+
+    globalThis.Module = {
+      preinitializedWebGPUDevice: dev,
+      preinitializedWebGPUAdapterInfo: preInfo,
+      prewarmWebGPUKernels: prewarmList,
+      print: (t) => {
+        console.log('[PX]', t);
+        if (autorunFrames > 0) fetch('/log', { method: 'POST', body: '[OUT] ' + t }).catch(() => {});
+      },
+      printErr: (t) => {
+        console.error('[PX_ERR]', t);
+        if (autorunFrames > 0) fetch('/log', { method: 'POST', body: '[ERR] ' + t }).catch(() => {});
+      },
+      onAbort: (w) => {
+        spinnerEl.style.display = 'none';
+        ov.classList.remove('hidden');
+        ovTitle.textContent = 'WASM 运行中止';
+        ovSub.textContent = String(w);
+        if (autorunFrames > 0) {
+          fetch('/report', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ snippet: snippetCfg.id, ok: false, abort: String(w) }),
+          }).catch(() => {});
+        }
+      },
+    };
+    const s = document.createElement('script');
+    s.src = snippetCfg.id + '.js';
+    s.onerror = () => {
+      spinnerEl.style.display = 'none';
+      ovTitle.textContent = '加载失败';
+      ovSub.textContent = '找不到 ' + snippetCfg.id + '.js / .wasm / .data，请确认是否已构建。';
+    };
+    document.body.appendChild(s);
+  } catch (e) {
+    spinnerEl.style.display = 'none';
+    ov.classList.remove('hidden');
+    ovTitle.textContent = '初始化错误';
+    ovSub.textContent = String(e && e.stack ? e.stack : e);
+  }
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def write_web_ui(out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sj = json.dumps(SNIPPETS, ensure_ascii=False)
+    (out_dir / "index.html").write_text(INDEX_HTML.replace("__SNIPPETS_JSON__", sj), encoding="utf-8")
+    (out_dir / "viewer.html").write_text(VIEWER_HTML.replace("__SNIPPETS_JSON__", sj), encoding="utf-8")
+
+
+class CoopCoepHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, report_holder=None, report_event=None, **kwargs):
+        self._report_holder = report_holder
+        self._report_event = report_event
+        super().__init__(*args, **kwargs)
+
+    def end_headers(self):
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def do_POST(self):
+        if self.path == "/log":
+            ln = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(ln)
+            msg = raw.decode("utf-8", errors="replace")
+            if self._report_holder is not None:
+                self._report_holder.setdefault("logs", []).append(msg)
+            print(f"[CHROME_LOG] {msg}", flush=True)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        if self.path == "/report" and self._report_holder is not None:
+            ln = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(ln)
+            self._report_holder["data"] = json.loads(raw.decode("utf-8"))
+            if self._report_event is not None:
+                self._report_event.set()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, fmt, *args):
+        return
+
+
+def verify_one_snippet(
+    chrome: Path, out_dir: Path, sid: str, frames: int = 15, timeout_s: int = 360, screenshot: bool = False
+) -> dict:
+    holder: dict = {}
+    ev = threading.Event()
+    handler = functools.partial(CoopCoepHandler, directory=str(out_dir), report_holder=holder, report_event=ev)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    prof = tempfile.mkdtemp(prefix=f"pxg_snip_{sid}_")
+    url = f"http://127.0.0.1:{port}/viewer.html?snippet={sid}&autorun={frames}" + ("&screenshot=1" if screenshot else "")
+    cmd = [
+        str(chrome),
+        "--headless=new",
+        "--no-first-run",
+        "--window-size=1280,720",
+        "--disable-gpu-sandbox",
+        "--disable-background-timer-throttling",
+        "--enable-unsafe-webgpu",
+        "--enable-experimental-web-assembly-features",
+        "--js-flags=--experimental-wasm-jspi --experimental-wasm-memory64",
+        f"--user-data-dir={prof}",
+        url,
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ok_wait = ev.wait(timeout=timeout_s)
+    try:
+        proc.terminate()
+        proc.wait(timeout=10)
+    except Exception:
+        proc.kill()
+    srv.shutdown()
+    srv.server_close()
+    shutil.rmtree(prof, ignore_errors=True)
+    if not ok_wait or "data" not in holder:
+        return {"snippet": sid, "ok": False, "error": f"timeout after {timeout_s}s", "logs": holder.get("logs", [])}
+    rep = holder["data"]
+    rep["logs"] = holder.get("logs", [])
+    return rep
+
+
+def verify_all(
+    chrome: Path, out_dir: Path, selected: list[dict], frames: int = 15, screenshots_dir: Path | None = None
+) -> bool:
+    manifest_path = out_dir / "prewarm_manifest.json"
+    manifest: dict[str, list[str]] = {}
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {}
+
+    if screenshots_dir is not None:
+        screenshots_dir.mkdir(parents=True, exist_ok=True)
+
+    fatal_markers = (
+        " : out of memory :",
+        " : internal error :",
+        " : invalid parameter :",
+        " : invalid operation :",
+        " : abort :",
+    )
+
+    all_ok = True
+    for s in selected:
+        sid = s["id"]
+        print(f"[VERIFY] launching Chrome 158 for {sid} ({frames} frames)...", flush=True)
+        res = verify_one_snippet(chrome, out_dir, sid, frames=frames, screenshot=(screenshots_dir is not None))
+        shot_url = res.pop("screenshotDataUrl", None)
+        if screenshots_dir is not None and isinstance(shot_url, str) and shot_url.startswith("data:image/png;base64,"):
+            png_bytes = base64.b64decode(shot_url.split(",", 1)[1])
+            (screenshots_dir / f"{sid}.png").write_bytes(png_bytes)
+        ok = bool(res.get("ok"))
+        geo = f"prims={res.get('prims',0)} meshes={res.get('meshes',0)} dynVerts={res.get('dynVerts',0)} pts={res.get('points',0)}"
+        st = res.get("stats") or {}
+        logs = res.get("logs") or []
+        bad_logs = [ln for ln in logs if any(m in ln for m in fatal_markers)]
+        geo_total = res.get("prims", 0) + res.get("meshes", 0) + res.get("dynVerts", 0) + res.get("points", 0)
+        pipes = int(st.get("pipelinesCompiled", 0))
+        dispatches = int(st.get("dispatches", 0))
+        errs = int(st.get("uncapturedErrors", 0))
+        bounds = res.get("bounds") or {}
+        bparts = []
+        total_nans = 0
+        for bname in ("prim", "mesh", "dyn", "pt"):
+            b = bounds.get(bname) or {}
+            total_nans += int(b.get("nans", 0))
+            if int(b.get("count", 0)) > 0 and "minY" in b:
+                extra = f" uniqY={b['uniqueY']}" if "uniqueY" in b else ""
+                bparts.append(
+                    f"{bname}[y={b['minY']}..{b['maxY']} x={b['minX']}..{b['maxX']} z={b['minZ']}..{b['maxZ']}{extra}]"
+                )
+        bstr = " ".join(bparts)
+        print(
+            f"[VERIFY] {sid}: ok={ok} frames={res.get('frames')} "
+            f"step0Ms={res.get('step0Ms')} avgStepMs={res.get('avgStepMs')} tailAvgMs={res.get('tailAvgMs')} "
+            f"sub/f={res.get('submissionsPerFrame')} disp/f={res.get('dispatchesPerFrame')} "
+            f"pipes={pipes} dispatches={dispatches} sg={st.get('subgroups')} "
+            f"errs={errs} nans={total_nans} {geo}" + (f" {bstr}" if bstr else ""),
+            flush=True,
+        )
+        if not ok or geo_total == 0 or pipes <= 0 or dispatches <= 0 or errs != 0 or total_nans != 0 or bad_logs:
+            summary = {k: v for k, v in res.items() if k != "logs"}
+            if bad_logs:
+                summary["fatalLogSample"] = bad_logs[:5]
+            print(f"[VERIFY_FAIL] {sid}: {summary}", flush=True)
+            all_ok = False
+        kernels = res.get("compiledKernels") or []
+        if kernels:
+            manifest[sid] = kernels
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    print(f"[VERIFY] saved prewarm_manifest.json ({len(manifest)} snippets)", flush=True)
+    return all_ok
+
+
+def serve(out_dir: Path, port: int) -> None:
+    handler = functools.partial(CoopCoepHandler, directory=str(out_dir))
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+    print(f"[SERVE] PhysX WebGPU Snippets Gallery running at http://127.0.0.1:{port}/", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    ap.add_argument("--wgsl-dir", type=Path, default=DEFAULT_WGSL_DIR)
+    ap.add_argument("--emsdk", type=Path, default=DEFAULT_EMSDK)
+    ap.add_argument("--chrome", type=Path, default=Path(os.environ.get("PX_CHROME_EXE", str(DEFAULT_CHROME))))
+    ap.add_argument("--snippets", default=None, help="Comma-separated snippet ids (default: all 7)")
+    ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--verify-frames", type=int, default=15)
+    ap.add_argument("--save-screenshots", type=Path, default=None)
+    ap.add_argument("--serve", action="store_true")
+    ap.add_argument("--port", type=int, default=8090)
+    args = ap.parse_args()
+
+    target_ids = set(x.strip() for x in args.snippets.split(",") if x.strip()) if args.snippets else None
+    selected = [s for s in SNIPPETS if target_ids is None or s["id"] in target_ids]
+    empp = args.emsdk / "upstream" / "emscripten" / ("em++.bat" if os.name == "nt" else "em++")
+
+    write_web_ui(args.out_dir)
+    if not args.no_build:
+        build_all(empp, args.out_dir, args.wgsl_dir, target_ids)
+
+    if args.verify:
+        if not verify_all(args.chrome, args.out_dir, selected, frames=args.verify_frames, screenshots_dir=args.save_screenshots):
+            return 1
+
+    if args.serve:
+        serve(args.out_dir, args.port)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

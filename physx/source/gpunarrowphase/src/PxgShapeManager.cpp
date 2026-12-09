@@ -104,6 +104,11 @@ PxgShapeManager::PxgShapeManager(PxgAllocatorDesc& allocDesc) :
 
 void PxgShapeManager::initialize(PxCudaContext* cudaContext, CUstream stream)
 {
+	cudaContext->setMappedHostCpuToGpuOnly(mHostShapesMapped.begin(), true);
+	cudaContext->setMappedHostCpuToGpuOnly(mHostShapesRemapTableMapped.begin(), true);
+	cudaContext->setMappedHostCpuToGpuOnly(mHostTransformCacheIdToActorTableMapped.begin(), true);
+	cudaContext->setMappedHostCpuToGpuOnly(mHostShapeIdTableMapped.begin(), true);
+
 	cudaContext->memsetD32Async(mGpuShapesRemapTableBuffer.getDevicePtr(), 0xFFFFFFFF, mGpuShapesRemapTableBuffer.getSize()/sizeof(PxU32), stream);
 	cudaContext->memsetD32Async(mGpuRigidIndiceBuffer.getDevicePtr(), 0xFFFFFFFF, mGpuRigidIndiceBuffer.getSize() / sizeof(PxU32), stream);
 	cudaContext->memsetD32Async(mGpuShapeIndiceBuffer.getDevicePtr(), 0xFFFFFFFF, mGpuShapeIndiceBuffer.getSize() / sizeof(PxU32), stream);
@@ -244,6 +249,9 @@ void PxgShapeManager::scheduleCopyHtoD(PxgCopyManager& copyManager, PxCudaContex
 			mResizeRequired = false;
 		}
 
+		cudaContext->setMappedHostCpuToGpuOnly(mHostShapesMapped.begin(), true);
+		cudaContext->markMappedHostDirty(mHostShapesMapped.begin());
+
 		const PxU32* bits = mDirtyShapeMap.getWords();
 		if (bits)
 		{
@@ -355,6 +363,13 @@ void PxgShapeManager::scheduleCopyHtoD(PxgCopyManager& copyManager, PxCudaContex
 				mHostTransformCacheIdToActorTableMapped[i] = NULL;
 			}
 		}
+
+		cudaContext->setMappedHostCpuToGpuOnly(mHostShapesRemapTableMapped.begin(), true);
+		cudaContext->setMappedHostCpuToGpuOnly(mHostShapeIdTableMapped.begin(), true);
+		cudaContext->setMappedHostCpuToGpuOnly(mHostTransformCacheIdToActorTableMapped.begin(), true);
+		cudaContext->markMappedHostDirty(mHostShapesRemapTableMapped.begin());
+		cudaContext->markMappedHostDirty(mHostShapeIdTableMapped.begin());
+		cudaContext->markMappedHostDirty(mHostTransformCacheIdToActorTableMapped.begin());
 
 		const PxU32* bits = mDirtyTransformCacheMap.getWords();
 
@@ -519,12 +534,15 @@ void PxgMaterialManager::scheduleCopyHtoD(PxgCopyManager& copyManager, PxCudaCon
 		return;
 	}
 
+	cudaContext->setMappedHostCpuToGpuOnly(mHostMaterialMapped.begin(), true);
+
 	const PxU32* bits = mDirtyMaterialMap.getWords();
 
 	const PxU32 maxGrouping = 16;
 
 	if (bits)
 	{
+		cudaContext->markMappedHostDirty(mHostMaterialMapped.begin());
 		// PT: ### bitmap iterator pattern
 		const PxU32 lastSetBit = mDirtyMaterialMap.findLast();
 		for (PxU32 w = 0; w <= lastSetBit >> 5; ++w)
@@ -605,12 +623,15 @@ void PxgFEMMaterialManager::scheduleCopyHtoD(PxgCopyManager& copyManager, PxCuda
 		return;
 	}
 
+	cudaContext->setMappedHostCpuToGpuOnly(mHostMaterialMapped.begin(), true);
+
 	const PxU32* bits = mDirtyMaterialMap.getWords();
 
 	const PxU32 maxGrouping = 16;
 
 	if (bits)
 	{
+		cudaContext->markMappedHostDirty(mHostMaterialMapped.begin());
 		// PT: ### bitmap iterator pattern
 		const PxU32 lastSetBit = mDirtyMaterialMap.findLast();
 		for (PxU32 w = 0; w <= lastSetBit >> 5; ++w)

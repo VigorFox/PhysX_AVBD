@@ -62,7 +62,11 @@ Per-thread context used by contact generation routines.
 
 struct PxcDataStreamPool
 {
+	// mDataStream is the device address handed to kernels; mHostDataStream is
+	// the CPU-mapped pointer used for host readbacks. CUDA's unified addressing
+	// makes them equal, Vulkan's does not.
 	PxU8* mDataStream;
+	PxU8* mHostDataStream;
 	PxI32 mSharedDataIndex;
 	PxU32 mDataStreamSize;
 	PxU32 mSharedDataIndexGPU;

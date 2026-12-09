@@ -114,6 +114,7 @@ void Sc::DeformableVolumeSim::attachShapeCore(ShapeCore* core)
 PxBounds3 Sc::DeformableVolumeSim::getWorldBounds(PxReal* maximumSpeed) const
 {
     if(maximumSpeed)*maximumSpeed=0;
+#if !PX_SUPPORT_GPU_PHYSX
 	if(mLLDeformableVolume)
 	{
 		const Dy::DeformableVolumeCore& core = mLLDeformableVolume->getCore();
@@ -133,6 +134,7 @@ PxBounds3 Sc::DeformableVolumeSim::getWorldBounds(PxReal* maximumSpeed) const
 				return b;
 		}
 	}
+#endif
 
 	const PxTetrahedronMeshGeometry& tetGeom = static_cast<const PxTetrahedronMeshGeometry&>(mShapeSim.getCore().getGeometry());
 

@@ -36,7 +36,7 @@
 #pragma clang diagnostic ignored "-Wdocumentation"
 #pragma clang diagnostic ignored "-Wdisabled-macro-expansion"
 #endif
-#include <cuda.h>
+#include "cudamanager/PxCudaDriverApi.h"
 #if PX_LINUX && PX_CLANG
 #pragma clang diagnostic pop
 #endif
@@ -219,6 +219,13 @@ void PxgPinnedHostLinearMemoryAllocator::reserveAndGrow(const PxU64 size)
 		const PxU64 newSize = PxMax(size, PxU64(PxCeil(mTotalSize * 1.5f))); 
 
 		mStart = reinterpret_cast<PxU8*>(PxgPinnedMemoryAllocate(*mCudaContext, newSize, CU_MEMHOSTALLOC_PORTABLE, PX_FL));
+		mDeviceStart = mStart;
+		if(mStart && !mCudaContext->usesWgslLayout())
+		{
+			CUdeviceptr devAddr = 0;
+			if(mCudaContext->memHostGetDevicePointer(&devAddr, mStart, 0).value == 0 && devAddr)
+				mDeviceStart = reinterpret_cast<PxU8*>(devAddr);
+		}
 		mTotalSize = newSize;
 		mCurrentSize = 0;
 	}
@@ -229,6 +236,13 @@ void PxgPinnedHostLinearMemoryAllocator::reserve(const PxU64 size)
 	PX_COMPILE_TIME_ASSERT(sizeof(size_t) == sizeof(PxU64));
 
 	mStart = reinterpret_cast<PxU8*>(PxgPinnedMemoryAllocate(*mCudaContext, size, CU_MEMHOSTALLOC_PORTABLE, PX_FL));
+	mDeviceStart = mStart;
+	if(mStart && !mCudaContext->usesWgslLayout())
+	{
+		CUdeviceptr devAddr = 0;
+		if(mCudaContext->memHostGetDevicePointer(&devAddr, mStart, 0).value == 0 && devAddr)
+			mDeviceStart = reinterpret_cast<PxU8*>(devAddr);
+	}
 	mTotalSize = size;
 	mCurrentSize = 0;
 }
@@ -236,6 +250,8 @@ void PxgPinnedHostLinearMemoryAllocator::reserve(const PxU64 size)
 void PxgPinnedHostLinearMemoryAllocator::reset()
 {
 	mCurrentSize = 0;
+	if(mStart)
+		mCudaContext->setMappedHostActiveBytes(mStart, 0u);
 }
 
 void* PxgPinnedHostLinearMemoryAllocator::allocate(const PxU64 size, const PxU64 alignment)
@@ -254,6 +270,7 @@ void* PxgPinnedHostLinearMemoryAllocator::allocate(const PxU64 size, const PxU64
 		// this takes baseOffset again because of the atomic.
 		uintptr_t startAddress = (uintptr_t(mStart)) + (baseOffset - alignedSize);
 		startAddress = (startAddress + alignment-1) & (~(alignment - 1));
+		mCudaContext->setMappedHostActiveBytes(mStart, static_cast<size_t>(PxMin<PxU64>(baseOffset, mTotalSize)));
 		return (void*)startAddress;
 	}
 	return NULL;
@@ -263,4 +280,6 @@ void PxgPinnedHostLinearMemoryAllocator::deallocate()
 {
 	if(mTotalSize && mStart)
 		PxgPinnedMemoryDeallocate(*mCudaContext, mStart);
+	mStart = NULL;
+	mDeviceStart = NULL;
 }

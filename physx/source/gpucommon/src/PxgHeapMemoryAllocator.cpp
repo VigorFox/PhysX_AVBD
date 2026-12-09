@@ -32,6 +32,7 @@
 #include "common/PxProfileZone.h"
 #include "PxgMemoryManager.h"
 #include "cudamanager/PxCudaTypes.h"
+#include "cudamanager/PxCudaContext.h"
 
 using namespace physx;
 
@@ -504,15 +505,18 @@ PxU64 PxgHeapMemoryAllocator::getTotalSize()
 
 PxgHeapMemoryAllocatorManager::PxgHeapMemoryAllocatorManager(PxU32 heapCapacity, PxgMemoryManager& memoryManager)
 {
-	mDeviceMemoryAllocator = PX_NEW(PxgHeapMemoryAllocator)(heapCapacity, *memoryManager.getCudaDeviceMemoryAllocator());
+	PxgCudaAllocatorCallbackBase* devAlloc = memoryManager.getCudaDeviceMemoryAllocator();
+	mDeviceMemoryAllocator = PX_NEW(PxgHeapMemoryAllocator)(heapCapacity, *devAlloc);
 
-	const bool debugMode = (heapCapacity == 0);
-	if(debugMode) 
+	const bool separateMapped = (heapCapacity == 0) || devAlloc->mCudaContext.usesWgslLayout();
+	if(separateMapped) 
 	{
 		const PxU32 defaultFlags = CU_MEMHOSTALLOC_PORTABLE;
 		const PxU32 mappedFlags = CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP;
+		const PxU32 mappedSlabCap = (heapCapacity == 0 || devAlloc->mCudaContext.usesWgslLayout())
+			? 0u : PxMin<PxU32>(heapCapacity, 1024u * 1024u);
 		mPinnedHostMemoryAllocator = PX_NEW(PxgHeapMemoryAllocator)(heapCapacity, *memoryManager.getCudaHostMemoryAllocator(defaultFlags));
-		mPinnedHostMappedMemoryAllocator = PX_NEW(PxgHeapMemoryAllocator)(heapCapacity, *memoryManager.getCudaHostMemoryAllocator(mappedFlags));
+		mPinnedHostMappedMemoryAllocator = PX_NEW(PxgHeapMemoryAllocator)(mappedSlabCap, *memoryManager.getCudaHostMemoryAllocator(mappedFlags));
 	}
 	else
 	{

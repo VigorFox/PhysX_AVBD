@@ -22,7 +22,7 @@ template<class T> struct AvbdNodalShellRestT
     PxU32 kind=Membrane;
     PxVec3T<T> shape[3]={PxVec3T<T>(0),PxVec3T<T>(0),PxVec3T<T>(0)};
     T area=0,length=0,restCos=T(1),restSin=T(0);
-    PxU32 arity()const{return kind==Membrane?3:4;}
+    PX_CUDA_CALLABLE PxU32 arity()const{return kind==Membrane?3:4;}
 };
 typedef AvbdNodalShellRestT<AvbdNodalReal> AvbdNodalShellRest;
 template<class T> struct AvbdNodalWorkT
@@ -38,7 +38,7 @@ template<class T> struct AvbdNodalShellSampleT
     PxMat33T<T> metric=PxMat33T<T>(PxZero);
     bool valid=false;
 };
-template<class T> inline PxMat33T<T> avbdNodalOuter(const PxVec3T<T>& a,const PxVec3T<T>& b)
+template<class T> PX_CUDA_CALLABLE inline PxMat33T<T> avbdNodalOuter(const PxVec3T<T>& a,const PxVec3T<T>& b)
 {return PxMat33T<T>(a*b.x,a*b.y,a*b.z);}
 template<class T> inline PxMat33T<T> avbdNodalSkew(const PxVec3T<T>& a)
 {return PxMat33T<T>(PxVec3T<T>(0,a.z,-a.y),PxVec3T<T>(-a.z,0,a.x),PxVec3T<T>(a.y,-a.x,0));}
@@ -57,7 +57,7 @@ template<class T> inline bool avbdNodalTrianglePath(const PxVec3T<T>& startNorma
 
 // With all vertices moving, the area vector is a quadratic Bezier curve.
 // A strict separating plane for its three controls certifies the full step.
-template<class T> inline bool avbdMembranePath(const PxVec3T<T> (&x)[3],const PxVec3T<T> (&y)[3])
+template<class T> PX_CUDA_CALLABLE inline bool avbdMembranePath(const PxVec3T<T> (&x)[3],const PxVec3T<T> (&y)[3])
 {
     const auto e=x[1]-x[0],f=x[2]-x[0],g=y[1]-y[0],h=y[2]-y[0];
     const auto a=e.cross(f),b=(e.cross(h)+g.cross(f))*T(.5),c=g.cross(h);
@@ -76,7 +76,7 @@ template<class T> inline bool avbdMembranePath(const PxVec3T<T> (&x)[3],const Px
 // One element, one requested 3-DOF destination. Outside supports are read-only
 // boundary values. A sentinel destination requests energy only, without a tangent.
 // mu/lambda are plane-stress coefficients integrated through the sheet thickness.
-template<class T> inline AvbdNodalShellSampleT<T> avbdSampleNodalShell(
+template<class T> PX_CUDA_CALLABLE inline AvbdNodalShellSampleT<T> avbdSampleNodalShell(
     const AvbdNodalShellRestT<T>& rest,const PxVec3T<T>* x,T mu,T lambda,T bend,PxU32 corner,const T* weights=NULL,
     AvbdNodalWorkT<T>* work=NULL)
 {
@@ -142,7 +142,7 @@ template<class T> inline AvbdNodalShellSampleT<T> avbdSampleNodalShell(
 
 // A true 3x3 SPD solve. Fixed work and nine matrix coefficients; no rotational
 // inertia, dummy angular unknowns, global correction, or iterative inner solve.
-template<class T> inline bool avbdFactorNodal3(const PxMat33T<T>& A,T (&L)[3][3])
+template<class T> PX_CUDA_CALLABLE inline bool avbdFactorNodal3(const PxMat33T<T>& A,T (&L)[3][3])
 {
     for(PxU32 i=0;i<3;++i)for(PxU32 j=0;j<=i;++j)
     {
@@ -152,7 +152,7 @@ template<class T> inline bool avbdFactorNodal3(const PxMat33T<T>& A,T (&L)[3][3]
     }
     return true;
 }
-template<class T> inline bool avbdSolveFactoredNodal3(const T (&L)[3][3],const PxVec3T<T>& g,PxVec3T<T>& step)
+template<class T> PX_CUDA_CALLABLE inline bool avbdSolveFactoredNodal3(const T (&L)[3][3],const PxVec3T<T>& g,PxVec3T<T>& step)
 {
     T y[3];
     for(PxU32 i=0;i<3;++i){T v=-g[i];for(PxU32 j=0;j<i;++j)v-=L[i][j]*y[j];y[i]=v/L[i][i];}
@@ -187,7 +187,7 @@ template<class T> struct AvbdNodalPlaneRangeT
 };
 typedef AvbdNodalPlaneRangeT<AvbdNodalReal> AvbdNodalPlaneRange;
 
-template<class T> inline bool avbdSolveNodal3(const PxMat33T<T>& A,const PxVec3T<T>& g,PxVec3T<T>& step,
+template<class T> PX_CUDA_CALLABLE inline bool avbdSolveNodal3(const PxMat33T<T>& A,const PxVec3T<T>& g,PxVec3T<T>& step,
     const AvbdNodalPlaneRangeT<T>* range=NULL)
 {
     T L[3][3];if(!avbdFactorNodal3(A,L) || !avbdSolveFactoredNodal3(L,g,step))return false;
@@ -269,7 +269,7 @@ template<class T> inline bool avbdSolveNodalPair(const PxMat33T<T>& A,const PxMa
 // Position response of a membrane at an inertial trial pose. The local Newton
 // system is in the three independent Green strain coordinates (including
 // engineering shear). A returned nodal force has zero net force and torque.
-template<class T> inline bool avbdMembraneTrialForce(const AvbdNodalShellRestT<T>& rest,
+template<class T> PX_CUDA_CALLABLE inline bool avbdMembraneTrialForce(const AvbdNodalShellRestT<T>& rest,
     const PxVec3T<T> (&x)[3],const T (&mobility)[3],const PxVec3T<T> (&previous)[3],
     T mu,T lambda,PxVec3T<T> (&force)[3])
 {
@@ -292,6 +292,34 @@ template<class T> inline bool avbdMembraneTrialForce(const AvbdNodalShellRestT<T
     if(!avbdSolveNodal3(response,strain,stress))return false;
     for(PxU32 i=0;i<3;++i)force[i]=gradient[i]*stress;
     return true;
+}
+// Returns the accepted positions in the same chart as the material assembly.
+// Zero mobility fixes a node and contributes no inertial energy.
+template<class T> PX_CUDA_CALLABLE inline bool avbdAcceptMembraneTrial(const AvbdNodalShellRestT<T>& rest,
+    const PxVec3T<T> (&x)[3],const T (&mobility)[3],const PxVec3T<T> (&previous)[3],
+    const PxVec3T<T> (&force)[3],T mu,T lambda,T bending,PxVec3T<T> (&y)[3])
+{
+    using V=PxVec3T<T>;
+    const auto merit=[&](const V (&position)[3])
+    {
+        auto sample=avbdSampleNodalShell(rest,position,mu,lambda,bending,PX_MAX_U32);
+        if(!sample.valid)return std::numeric_limits<T>::infinity();
+        for(PxU32 i=0;i<3;++i)if(mobility[i]>0)
+            sample.energy+=(previous[i]+(position[i]-x[i])).magnitudeSquared()/(2*mobility[i]);
+        return sample.energy;
+    };
+    const T base=merit(x);
+    const V a=x[1]-x[0],b=x[2]-x[0],normal=a.cross(b);
+    V direction[3];
+    for(PxU32 i=0;i<3;++i)direction[i]=force[i]*mobility[i]-previous[i];
+    for(PxU32 trial=0;trial<16;++trial)
+    {
+        const T fraction=T(1)/T(1u<<trial);
+        for(PxU32 i=0;i<3;++i)y[i]=x[i]+direction[i]*fraction;
+        const V e=y[1]-y[0],f=y[2]-y[0];
+        if(normal.dot(e.cross(b)+a.cross(f))>0 && normal.dot(e.cross(f))>0 && merit(y)<=base)return true;
+    }
+    return false;
 }
 struct AvbdMembranePrimalArgs
 {

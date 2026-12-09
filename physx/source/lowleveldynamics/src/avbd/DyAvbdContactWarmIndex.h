@@ -12,7 +12,9 @@ struct AvbdContactWarmIndex
 {
     PxHashMap<const void*,PxU32> heads;
     PxArray<PxU32> next;
-    template<class History> explicit AvbdContactWarmIndex(const History& previous)
+    AvbdContactWarmIndex() = default;
+    template<class History> explicit AvbdContactWarmIndex(const History& previous) { build(previous); }
+    template<class History> void build(const History& previous)
     {
         next.resize(previous.size(),PX_MAX_U32);
         for(PxU32 end=previous.size();end>0;--end)
@@ -23,8 +25,49 @@ struct AvbdContactWarmIndex
             heads[key]=i;
         }
     }
+    // Update only manager lists whose row indices changed. Endpoints and
+    // witnesses are still verified by the narrow-phase matcher at every step.
+    template<class History> void update(const History& previous)
+    {
+        const PxU32 old = keys.size(), count = previous.size(), extent = PxMax(old,count);
+        if(count > old)
+        {
+            keys.resize(count,NULL);
+            next.resize(count,PX_MAX_U32);
+            before.resize(count,PX_MAX_U32);
+        }
+        for(PxU32 end=extent; end>0; --end)
+        {
+            const PxU32 i=end-1;
+            const void* key=i<count ? previous[i].cm : NULL;
+            if(keys[i]==key) continue;
+            if(keys[i])
+            {
+                if(before[i]!=PX_MAX_U32) next[before[i]]=next[i];
+                else if(next[i]!=PX_MAX_U32) heads[keys[i]]=next[i];
+                else heads.erase(keys[i]);
+                if(next[i]!=PX_MAX_U32) before[next[i]]=before[i];
+            }
+            keys[i]=key;
+            if(key)
+            {
+                next[i]=first(key);
+                before[i]=PX_MAX_U32;
+                if(next[i]!=PX_MAX_U32) before[next[i]]=i;
+                heads[key]=i;
+            }
+        }
+        keys.resize(count); next.resize(count); before.resize(count);
+    }
+    PxU32 first(const void* key, PxU32 hint) const
+    {
+        return hint<keys.size() && keys[hint]==key && before[hint]==PX_MAX_U32 ? hint : first(key);
+    }
     PxU32 first(const void* key) const
     {const auto* found=heads.find(key);return found?found->second:PX_MAX_U32;}
+private:
+    PxArray<const void*> keys;
+    PxArray<PxU32> before;
 };
 } }
 #endif

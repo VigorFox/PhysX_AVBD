@@ -51,6 +51,20 @@ static PxMaterial*				gMaterial			= NULL;
 static PxPvd*					gPvd				= NULL;
 static bool						gIsRunning			= true;
 PxArray<TestSurface>			gTestSurfaces;
+#if PX_EMSCRIPTEN
+class DeformableSurfacePostSolveCallback : public PxPostSolveCallback
+{
+public:
+	virtual void onPostSolve(CUevent) PX_OVERRIDE
+	{
+		for (PxU32 i = 0; i < gTestSurfaces.size(); i++)
+		{
+			gTestSurfaces[i].copyDeformedVerticesFromGPUAsync(0);
+		}
+	}
+};
+static DeformableSurfacePostSolveCallback gSurfacePostSolveCallback;
+#endif
 
 PxRigidDynamic* sphere;
 
@@ -219,8 +233,9 @@ static void createScene(PxCookingParams& cookingParams)
 	PxDeformableSurfaceMaterial* deformableSurfaceMaterial = gPhysics->createDeformableSurfaceMaterial(1.e10f, 0.3f, 0.5f, thickness, bendingStiffness);
 
 	PxReal size = 15.0f;
+	const PxU32 gridRes = 200;
 	PxDeformableSurface* deformableSurface = addQuadDeformableSurface(*gPhysics, cookingParams, 
-		PxTransform(PxVec3(-0.5f * size, 10.0f, -0.5f * size)), 200, 200, size, size, &deformableSurfaceMaterial, 1, gCudaContextManager, thickness, 500.0f);
+		PxTransform(PxVec3(-0.5f * size, 10.0f, -0.5f * size)), gridRes, gridRes, size, size, &deformableSurfaceMaterial, 1, gCudaContextManager, thickness, 500.0f);
 	if (deformableSurface)
 	{
 		deformableSurface->setSelfCollisionFilterDistance(thickness * 2.5f);
@@ -287,7 +302,25 @@ void initPhysics(bool /*interactive*/)
 
 	sceneDesc.solverType = PxSolverType::eTGS;
 
+#if PX_EMSCRIPTEN
+	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 16 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 65536;
+	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 16384;
+	sceneDesc.gpuDynamicsConfig.heapCapacity = 16 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 32768;
+	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 524288;
+	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 65536;
+	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 65536;
+	sceneDesc.gpuDynamicsConfig.collisionStackSize = 32 * 1024 * 1024;
+#endif
+
 	gScene = gPhysics->createScene(sceneDesc);
+#if PX_EMSCRIPTEN
+	if (gScene)
+		gScene->setDeformableSurfaceGpuPostSolveCallback(&gSurfacePostSolveCallback);
+#endif
 	PxPvdSceneClient* pvdClient = gScene->getScenePvdClient();
 	if(pvdClient)
 	{
@@ -322,11 +355,13 @@ void stepPhysics(bool /*interactive*/)
 		gScene->simulate(dt);
 		gScene->fetchResults(true);
 		
+#if !PX_EMSCRIPTEN
 		for (PxU32 i = 0; i < gTestSurfaces.size(); i++)
 		{
 			TestSurface* c = &gTestSurfaces[i];
 			c->copyDeformedVerticesFromGPU();
 		}
+#endif
 
 		simTime += dt;
 	}

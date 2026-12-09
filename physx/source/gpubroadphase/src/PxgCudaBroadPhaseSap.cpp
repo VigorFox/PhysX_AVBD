@@ -63,7 +63,7 @@
 // - most of these functions don't need to be member functions
 
 #define GPU_BP_DEBUG 0
-#define USE_NEW_LAUNCH_FUNCTION 1
+#define USE_NEW_LAUNCH_FUNCTION 0
 
 #if GPU_BP_DEBUG
 	#define GPU_DEBUG_STREAM(s, x)									\
@@ -210,6 +210,10 @@ PxgCudaBroadPhaseSap::PxgCudaBroadPhaseSap(const PxGpuBroadPhaseDesc& desc, PxgC
 		mCudaContext->setAbortMode(true);
 		return;
 	}
+	mCudaContext->setMappedHostGpuToCpuOnly(mFoundActorPairsMapped.begin(), true);
+	mCudaContext->setMappedHostGpuToCpuOnly(mLostActorPairsMapped.begin(), true);
+	mCudaContext->setMappedHostActiveBytes(mFoundActorPairsMapped.begin(), 0u);
+	mCudaContext->setMappedHostActiveBytes(mLostActorPairsMapped.begin(), 0u);
 
 	createGpuStreamsAndEvents();
 }
@@ -229,7 +233,7 @@ void PxgCudaBroadPhaseSap::release()
 void PxgCudaBroadPhaseSap::createGpuStreamsAndEvents()
 {
 	int leastPriority, mostPriority;
-	cuCtxGetStreamPriorityRange(&leastPriority, &mostPriority);
+	mCudaContext->ctxGetStreamPriorityRange(&leastPriority, &mostPriority);
 
 	CUresult result = mCudaContext->streamCreateWithPriority(&mStream, CU_STREAM_NON_BLOCKING, mostPriority);
 
@@ -246,6 +250,10 @@ void PxgCudaBroadPhaseSap::createGpuStreamsAndEvents()
 	{
 		outputError<PxErrorCode::eOUT_OF_MEMORY>(__LINE__, "PxgCudaBroadPhaseSap: failed to allocate pinned event");
 		mCudaContext->setAbortMode(true);
+	}
+	else
+	{
+		mCudaContext->setMappedHostGpuToCpuOnly(mEventMapped, true);
 	}
 }
 
@@ -396,6 +404,8 @@ void PxgCudaBroadPhaseSap::freeBuffers()
 {
 	mLostActorPairsMapped.forceSize_Unsafe(0);
 	mFoundActorPairsMapped.forceSize_Unsafe(0);
+	mCreatedActorPairs.forceSize_Unsafe(0);
+	mDeletedActorPairs.forceSize_Unsafe(0);
 }
 
 void PxgCudaBroadPhaseSap::runCopyResultsKernel(PxgBroadPhaseDesc& /*desc*/)
@@ -447,7 +457,7 @@ void PxgCudaBroadPhaseSap::gpuDMABack(const PxgBroadPhaseDesc& desc)
 		//mCudaContext->streamSynchronize(mStream);
 		volatile PxU32* eventPtr = mEventMapped;
 
-		if (!spinWait(*eventPtr, 0.1f))
+		if (!mCudaContext->usesCoherentPinnedEvent() || !spinWait(*eventPtr, 0.1f))
 			mCudaContext->streamSynchronize(mStream);
 	}
 
@@ -490,14 +500,25 @@ void PxgCudaBroadPhaseSap::gpuDMABack(const PxgBroadPhaseDesc& desc)
 	// AD: safety in case copyReports did not run due to abort mode
 	if(!mCudaContext->isInAbortMode())
 	{
-		mFoundActorPairsMapped.forceSize_Unsafe(PxMin(mMaxFoundLostPairs, desc.sharedFoundPairIndex) - desc.sharedFoundAggPairIndex);
-		mLostActorPairsMapped.forceSize_Unsafe(PxMin(mMaxFoundLostPairs, desc.sharedLostPairIndex) - desc.sharedLostAggPairIndex);
+		// Both counts come from the GPU. The aggregate index is only lower than the total by
+		// construction, so saturate rather than let an inconsistent pair wrap around and index
+		// the arrays with a near-2^32 element count downstream.
+		const PxU32 foundTotal = PxMin(mMaxFoundLostPairs, desc.sharedFoundPairIndex);
+		const PxU32 lostTotal = PxMin(mMaxFoundLostPairs, desc.sharedLostPairIndex);
+		mFoundActorPairsMapped.forceSize_Unsafe(foundTotal >= desc.sharedFoundAggPairIndex
+			? foundTotal - desc.sharedFoundAggPairIndex : 0u);
+		mLostActorPairsMapped.forceSize_Unsafe(lostTotal >= desc.sharedLostAggPairIndex
+			? lostTotal - desc.sharedLostAggPairIndex : 0u);
 	}
 	else
 	{
 		mFoundActorPairsMapped.forceSize_Unsafe(0);
 		mLostActorPairsMapped.forceSize_Unsafe(0);
+		mCreatedActorPairs.forceSize_Unsafe(0);
+		mDeletedActorPairs.forceSize_Unsafe(0);
 	}
+	mCudaContext->setMappedHostActiveBytes(mFoundActorPairsMapped.begin(), 0u);
+	mCudaContext->setMappedHostActiveBytes(mLostActorPairsMapped.begin(), 0u);
 }
 
 struct ReportMore
@@ -591,49 +612,54 @@ void PxgCudaBroadPhaseSap::sortBuffer(PxgBroadPhasePair* PX_RESTRICT reportBuffe
 #endif
 }
 
-void PxgCudaBroadPhaseSap::purgeDuplicates(Cm::PinnableArray<PxgBroadPhasePair>& pairs)
+void PxgCudaBroadPhaseSap::purgeDuplicates(const Cm::PinnableArray<PxgBroadPhasePair>& srcPairs, PxArray<PxgBroadPhasePair>& dstPairs)
 {
 	PX_PROFILE_ZONE("PxgCudaBroadPhaseSap.purgeDuplicates", mContextID);
 
-	const PxU32 nbPairs = pairs.size();
-	sortBuffer(pairs.begin(), nbPairs);
+	const PxU32 nbPairs = srcPairs.size();
+	dstPairs.forceSize_Unsafe(0);
+	if (!nbPairs)
+		return;
 
-	if (nbPairs)
+	if (dstPairs.capacity() < nbPairs)
+		dstPairs.reserve(nbPairs);
+	dstPairs.forceSize_Unsafe(nbPairs);
+	PxMemCopy(dstPairs.begin(), srcPairs.begin(), nbPairs * sizeof(PxgBroadPhasePair));
+	sortBuffer(dstPairs.begin(), nbPairs);
+
+	PxU32 actor0 = dstPairs[0].mVolA;
+	PxU32 actor1 = dstPairs[0].mVolB;
+	PxU32 count = 1;
+	for (PxU32 i = 1; i < nbPairs; i++)
 	{
-		PxU32 actor0 = pairs[0].mVolA;
-		PxU32 actor1 = pairs[0].mVolB;
-		PxU32 count = 1;
-		for (PxU32 i = 1; i < nbPairs; i++)
+		const PxgBroadPhasePair& report1 = dstPairs[i];
+
+		const PxU32 newActor0 = report1.mVolA;
+		const PxU32 newActor1 = report1.mVolB;
+
+		if (newActor0 != actor0 || newActor1 != actor1)
 		{
-			PxgBroadPhasePair& report1 = pairs[i];
-
-			PxU32 newActor0 = report1.mVolA;
-			PxU32 newActor1 = report1.mVolB;
-
-			if (newActor0 != actor0 || newActor1 != actor1)
+			if (count != i)
 			{
-				if (count != i)
-				{
-					pairs[count].mVolA = newActor0;
-					pairs[count].mVolB = newActor1;
-				}
-				actor0 = newActor0;
-				actor1 = newActor1;
-				count++;
+				dstPairs[count].mVolA = newActor0;
+				dstPairs[count].mVolB = newActor1;
 			}
+			actor0 = newActor0;
+			actor1 = newActor1;
+			count++;
 		}
-		pairs.forceSize_Unsafe(count);
 	}
+	dstPairs.forceSize_Unsafe(count);
 }
 
 void PxgCudaBroadPhaseSap::purgeDuplicateFoundPairs()
 {
-	purgeDuplicates(mFoundActorPairsMapped);
+	purgeDuplicates(mFoundActorPairsMapped, mCreatedActorPairs);
 }
 
 void PxgCudaBroadPhaseSap::purgeDuplicateLostPairs()
 {
-	purgeDuplicates(mLostActorPairsMapped);
+	purgeDuplicates(mLostActorPairsMapped, mDeletedActorPairs);
 }
 
 void PxgCudaBroadPhaseSap::runRadixSort(const PxU32 numOfKeys, CUdeviceptr radixSortDescBuf)
@@ -1037,6 +1063,8 @@ void PxgCudaBroadPhaseSap::updateDescriptor(PxgBroadPhaseDesc& desc)
 	desc.foundActorPairReport	= reinterpret_cast<PxgBroadPhasePair*>(mFoundActorBuf.getDevicePtr());
 	desc.lostActorPairReport	= reinterpret_cast<PxgBroadPhasePair*>(mLostActorBuf.getDevicePtr());
 
+	mCudaContext->setMappedHostActiveBytes(mFoundActorPairsMapped.begin(), mMaxFoundLostPairs * sizeof(PxgBroadPhasePair));
+	mCudaContext->setMappedHostActiveBytes(mLostActorPairsMapped.begin(), mMaxFoundLostPairs * sizeof(PxgBroadPhasePair));
 	desc.foundPairReportMap	= reinterpret_cast<PxgBroadPhasePair*>(getMappedDevicePtr(mCudaContext, mFoundActorPairsMapped.begin()));
 	desc.lostPairReportMap	= reinterpret_cast<PxgBroadPhasePair*>(getMappedDevicePtr(mCudaContext, mLostActorPairsMapped.begin()));
 

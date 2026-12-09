@@ -61,6 +61,7 @@
 #include "PxgArticulationCoreDesc.h"
 #include "DyConstraintPrep.h"
 #include "PxgIslandContext.h"
+#include "PxgNarrowphaseCore.h"
 
 #include "cudamanager/PxCudaContext.h"
 
@@ -142,6 +143,10 @@ void PxgCudaSolverCore::createStreams()
 	{
 		PxGetFoundation().error(PxErrorCode::eOUT_OF_MEMORY, PX_FL, "PxgCudaSolverCore: failed to allocate pinned event");
 		mCudaContext->setAbortMode(true);
+	}
+	else
+	{
+		mCudaContext->setMappedHostGpuToCpuOnly(mEventMapped, true);
 	}
 }
 
@@ -399,7 +404,7 @@ void PxgCudaSolverCore::gpuMemDMAUpContactData(PxgPinnedHostLinearMemoryAllocato
 
 #if GPU_DEBUG
 
-	CUresult result = cuStreamSynchronize(mStream);
+	CUresult result = mCudaContext->streamSynchronize(mStream);
 	if (result != CUDA_SUCCESS)
 		PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU DMA up cpu joint data fail!!\n");
 #endif
@@ -440,6 +445,14 @@ void PxgCudaSolverCore::gpuMemDmaUpBodyData(Cm::PinnableArray<PxgSolverBodyData>
 	//Allocate solver body pool
 	mSolverBodyPool.allocate(sizeof(float4) * (mSolverBodyOutputVelocityOffset + numBodyOutputBuffers), PX_FL);
 	mTempStaticBodyOutputPool.allocate(sizeof(float4)*numSolverBodies*nbStaticSlabs * 2, PX_FL);
+
+	// ZeroBodies() only clears the mirror slots for the *dynamic* batch counts, but the mirror
+	// region is sized from the *total* (dynamic + static + self) counts, so the static-rigid and
+	// static/self-articulation mirror slots are never initialised. integrateCoreParallel reads
+	// them as accumulated deltaV, so an uninitialised read there is a vendor-dependent result.
+	mCudaContext->memsetD32Async(mSolverBodyPool.getDevicePtr(), 0,
+		(size_t)(sizeof(float4) * (mSolverBodyOutputVelocityOffset + numBodyOutputBuffers)) / 4u, mStream);
+
 
 	const PxU32 numEncodedReferenceCount = numSolverBodies * ((PxMax(1u, nbSlabs) + 31) / 32);
 	mSolverEncodedReferenceCount.allocate(sizeof(PxU32) * numEncodedReferenceCount, PX_FL);
@@ -597,8 +610,21 @@ void PxgCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& hostAllo
 	mContactBlockStream.allocate(totalContactBlocks * sizeof(PxgBlockSolverContactPoint), PX_FL);
 	mFrictionBlockStream.allocate(totalFrictionBlocks * sizeof(PxgBlockSolverContactFriction), PX_FL);
 
+	// The prep kernels only write lanes below a batch's mDescStride; the remaining lanes of
+	// these 32-wide blocks are still reachable through the batch mask. Zero them so those
+	// reads see a defined value instead of whatever the allocation happened to hold (NVIDIA
+	// returns zeroed pages, Intel returns NaN).
+	mCudaContext->memsetD32Async(mContactHeaderBlockStream.getDevicePtr(), 0,
+		(size_t)(totalContactBatches * sizeof(PxgBlockSolverContactHeader)) / 4u, mStream);
+	mCudaContext->memsetD32Async(mFrictionHeaderBlockStream.getDevicePtr(), 0,
+		(size_t)(totalContactBatches * sizeof(PxgBlockSolverFrictionHeader)) / 4u, mStream);
+	mCudaContext->memsetD32Async(mContactBlockStream.getDevicePtr(), 0,
+		(size_t)(totalContactBlocks * sizeof(PxgBlockSolverContactPoint)) / 4u, mStream);
+	mCudaContext->memsetD32Async(mFrictionBlockStream.getDevicePtr(), 0,
+		(size_t)(totalFrictionBlocks * sizeof(PxgBlockSolverContactFriction)) / 4u, mStream);
+
 	mGpuContactBlockBuffer.allocate(totalContactBlocks * sizeof(PxgBlockContactPoint), PX_FL);
-		
+
 	mContactHeaderStream.allocate(numArtiContactBatches * sizeof(PxgSolverContactHeader), PX_FL);
 	mFrictionHeaderStream.allocate(numArtiContactBatches * sizeof(PxgSolverFrictionHeader), PX_FL);
 	mContactStream.allocate(numArtiContactBlocks * sizeof(PxgSolverContactPointExt), PX_FL);
@@ -716,14 +742,16 @@ void PxgCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 for
 
 	mCudaContext->memcpyDtoHAsync(mSolverCoreDesc, mSolverCoreDescd, sizeof(PxgSolverCoreDesc), mStream2);
 
-	if (copyAllToHost)
+	if ((copyAllToHost || mGpuContext->enforceConstraintWriteBackToHostCopy()) && writeBackSize)
 	{
-		if (writeBackSize)
-		{
-			//dma back constraint writeback
-			mCudaContext->memcpyDtoHAsync(reinterpret_cast<void*>(constraintWriteBack), mConstraintWriteBackBuffer.getDevicePtr(), writeBackSize*sizeof(Dy::ConstraintWriteback), mStream2);
-		}
+		//dma back constraint writeback
+		mCudaContext->memcpyDtoHAsync(reinterpret_cast<void*>(constraintWriteBack), mConstraintWriteBackBuffer.getDevicePtr(), writeBackSize*sizeof(Dy::ConstraintWriteback), mStream2);
+	}
 
+	const bool copyStreamsToHost = copyAllToHost &&
+		(!mGpuContext->getNarrowphaseCore() || mGpuContext->getNarrowphaseCore()->needsHostContactStreamReadback());
+	if (copyStreamsToHost)
+	{
 		//ML : upper part is the cpu force buffer, which the cpu narrow phase fill in the contact face index. Then solver fill in the force in the force buffer 
 		if(forceBufferUpperPartSize)
 			mCudaContext->memcpyDtoHAsync(forceBufferPool + forceBufferOffset, mForceBuffer.getDevicePtr() + forceBufferOffset, forceBufferUpperPartSize, mStream2);
@@ -731,14 +759,6 @@ void PxgCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 for
 		//ML : lower part is the gpu force buffer, which the gpu narrow phase fill in contact face index. The solver fill in the force in the force buffer
 		if(forceBufferLowerPartSize)
 			mCudaContext->memcpyDtoHAsync(forceBufferPool, mForceBuffer.getDevicePtr(), forceBufferLowerPartSize, mStream2);
-	}
-	else if (mGpuContext->enforceConstraintWriteBackToHostCopy())
-	{
-		if (writeBackSize)
-		{
-			//dma back constraint writeback
-			mCudaContext->memcpyDtoHAsync(reinterpret_cast<void*>(constraintWriteBack), mConstraintWriteBackBuffer.getDevicePtr(), writeBackSize*sizeof(Dy::ConstraintWriteback), mStream2);
-		}
 	}
 
 	if(hasForceThresholds)
@@ -761,14 +781,14 @@ void PxgCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 for
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU constraintPartition fail to launch kernel!!\n");
 	}
 
-	if (copyAllToHost)
+	if (copyStreamsToHost)
 	{
 		PxcDataStreamPool& frictionPatchesStreamPool = mGpuContext->getFrictionPatchStreamPool();
 		if (frictionPatchesStreamPool.mSharedDataIndexGPU > 0)
-			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mDataStream, mFrictionPatches.getDevicePtr(),
+			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mHostDataStream, mFrictionPatches.getDevicePtr(),
 				frictionPatchesStreamPool.mSharedDataIndexGPU, mStream2);
 		if (frictionPatchesStreamPool.mSharedDataIndex > 0)
-			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mDataStream + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,
+			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mHostDataStream + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,
 				mFrictionPatches.getDevicePtr() + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,
 				frictionPatchesStreamPool.mSharedDataIndex, mStream2);
 	}
@@ -792,7 +812,7 @@ void PxgCudaSolverCore::syncDmaBack(PxU32& nbChangedThresholdElements)
 	PX_ASSERT(result == CUDA_SUCCESS);*/
 		
 	volatile PxU32* pEvent = mEventMapped;
-	if (!spinWait(*pEvent, 0.1f))
+	if (!mCudaContext->usesCoherentPinnedEvent() || !spinWait(*pEvent, 0.1f))
 		mCudaContext->streamSynchronize(mStream);
 
 	PX_ASSERT(PxU32(mSolverCoreDesc->sharedThresholdStreamIndex) >= mSolverCoreDesc->nbExceededThresholdElements);
@@ -1047,7 +1067,7 @@ void PxgCudaSolverCore::artiContactConstraintPrepare(PxU32 nbArtiContactBatches)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU artiContactConstraintPrepare fail to launch kernel!!\n");
 
 #if GPU_DEBUG
-		result = cuStreamSynchronize(mStream);
+		result = mCudaContext->streamSynchronize(mStream);
 		if (result != CUDA_SUCCESS)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU artiContactConstraintPrepare fail!!\n");
 #endif
@@ -1175,7 +1195,6 @@ void PxgCudaSolverCore::solvePartitions(PxgIslandContext* islandContexts, Cm::Pi
 			if (result != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL,
 					"GPU solveBlockPartitionFunction fail to launch kernel!!\n");
-
 #if GPU_DEBUG
 			result = mCudaContext->streamSynchronize(mStream);
 			if (result != CUDA_SUCCESS)
@@ -1193,15 +1212,15 @@ void PxgCudaSolverCore::solvePartitions(PxgIslandContext* islandContexts, Cm::Pi
 			};
 
 			CUresult result = mCudaContext->launchKernel(
-			    artiSolveBlockPartitionFunction, nbArtiBlocks, 1, 1, numThreadsPerWarp, numWarpsPerBlock, 1, 0, mStream,
-			    artiBlockPartitionkernelParams, sizeof(artiBlockPartitionkernelParams), 0, PX_FL);
+				artiSolveBlockPartitionFunction, nbArtiBlocks, 1, 1, numThreadsPerWarp, numWarpsPerBlock, 1, 0, mStream,
+				artiBlockPartitionkernelParams, sizeof(artiBlockPartitionkernelParams), 0, PX_FL);
 
 			if(result != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL,
 				                        "GPU artiSolveBlockPartitionFunction fail to launch kernel!!\n");
 
 #if GPU_DEBUG
-			result = cuStreamSynchronize(mStream);
+			result = mCudaContext->streamSynchronize(mStream);
 			if(result != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL,
 				                        "GPU artiSolveBlockPartitionFunction kernel fail!\n");
@@ -1221,8 +1240,8 @@ void PxgCudaSolverCore::solvePartitions(PxgIslandContext* islandContexts, Cm::Pi
 		{
 			CUresult result =
 				mCudaContext->launchKernel(computeBodiesAverageVelocitiesFunction, nbBlocksRequired, 1, 1, 32,
-					PxgKernelBlockDim::COMPUTE_BODIES_AVERAGE_VELOCITY / 32, 1, 0, mStream,
-					defaultKernelParams, sizeof(defaultKernelParams), 0, PX_FL);
+				                           PxgKernelBlockDim::COMPUTE_BODIES_AVERAGE_VELOCITY / 32, 1, 0, mStream,
+				                           defaultKernelParams, sizeof(defaultKernelParams), 0, PX_FL);
 
 			if(result != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL,
@@ -1559,7 +1578,7 @@ void PxgCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandC
 				const PxU32 nbBlocksRequired = (context.mBodyCount * 32 + PxgKernelBlockDim::COMPUTE_BODIES_AVERAGE_VELOCITY - 1) / PxgKernelBlockDim::COMPUTE_BODIES_AVERAGE_VELOCITY;
 				if (nbBlocksRequired)
 				{
-					CUresult result = mCudaContext->launchKernel(propagateVelocitiesFunction, nbBlocksRequired, 1, 1, PxgKernelBlockDim::COMPUTE_BODIES_AVERAGE_VELOCITY, 1, 1, 0, mStream, defaultKernelParams, sizeof(defaultKernelParams), 0, PX_FL);
+				CUresult result = mCudaContext->launchKernel(propagateVelocitiesFunction, nbBlocksRequired, 1, 1, PxgKernelBlockDim::COMPUTE_BODIES_AVERAGE_VELOCITY, 1, 1, 0, mStream, defaultKernelParams, sizeof(defaultKernelParams), 0, PX_FL);
 					if (result != CUDA_SUCCESS)
 						PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU mComputeBodiesAverageVelocitiesFunction fail to launch kernel!!\n");
 #if GPU_DEBUG

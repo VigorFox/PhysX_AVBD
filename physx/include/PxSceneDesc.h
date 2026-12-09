@@ -1185,6 +1185,9 @@ PX_INLINE bool PxSceneDesc::isValid() const
 	if(!sanityBounds.isValid())
 		return false;
 
+	if(solverType == PxSolverType::eAVBD && (flags & PxSceneFlag::eENABLE_GPU_DYNAMICS))
+		return false;
+
 	if(solverType == PxSolverType::ePGS && (flags & PxSceneFlag::eENABLE_EXTERNAL_FORCES_EVERY_ITERATION_TGS))
 		return false;
 

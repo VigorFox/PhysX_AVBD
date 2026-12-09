@@ -67,7 +67,7 @@ namespace physx
 
 	void createPxgSoftBody()
 	{
-#if !PX_PHYSX_GPU_EXPORTS
+#if !PX_PHYSX_GPU_EXPORTS && !defined(PX_PHYSX_NO_CUDA)
 		//this call is needed to force PhysXSimulationControllerGpu linkage as Static Library!
 		initSoftBodyKernels0();
 		initSoftBodyKernels1();
@@ -97,7 +97,7 @@ namespace physx
 		PxScopedCudaLock _lock(*mCudaContextManager);
 		
 		int leastPriority, mostPriority;
-		cuCtxGetStreamPriorityRange(&leastPriority, &mostPriority);
+		mCudaContext->ctxGetStreamPriorityRange(&leastPriority, &mostPriority);
 
 		mCudaContext->streamCreateWithPriority(&mStream, CU_STREAM_NON_BLOCKING, leastPriority);
 
@@ -413,7 +413,7 @@ namespace physx
 			};
 
 			PxU32 numWarpsPerBlock = MIDPHASE_WARPS_PER_BLOCK;
-			PxU32 numBlocks = PxgSoftBodyKernelGridDim::SB_SBMIDPHASE;
+			PxU32 numBlocks = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_SBMIDPHASE) : 64u;
 
 			CUresult result = mCudaContext->launchKernel(scMidphaseFunction, numBlocks, nbActiveSelfCollisionSoftbodies, 1, WARP_SIZE, numWarpsPerBlock, 1, 0, mStream, scMidphaseKernelParams, sizeof(scMidphaseKernelParams), 0, PX_FL);
 			if (result != CUDA_SUCCESS)
@@ -493,18 +493,23 @@ namespace physx
 		PxgDevicePointer<PxU32> outputKeyd = mTempContactBuf.getTypedDevicePtr();
 		PxgDevicePointer<PxU32> outputRankd = mTempContactRemapBuf.getTypedDevicePtr();
 
+		const bool hasParticles = mSimController->getBodySimManager().mActivePBDParticleSystems.size() > 0;
+
 		updateGPURadixSortBlockDesc(mStream, inputKeyd, inputRankd, outputKeyd, outputRankd, mRadixCountTotalBuf.getDevicePtr(),
 			totalRSContactCountsd, &mRSDesc[2 * nbActiveSoftbodies], mRadixSortDescBuf[0].getDevicePtr(), mRadixSortDescBuf[1].getDevicePtr());
 
-		//sorted contacts based on particle id
-		PxgDevicePointer<PxU32> inputKeyd2 = mTempContactByParticleBitBuf.getTypedDevicePtr();
-		PxgDevicePointer<PxU32> inputRankd2 = mContactRemapSortedByParticleBuf.getTypedDevicePtr();
-		PxgDevicePointer<PxU32> outputKeyd2 = mTempContactBuf2.getTypedDevicePtr();
-		PxgDevicePointer<PxU32> outputRankd2 = mTempContactRemapBuf2.getTypedDevicePtr();
+		if (hasParticles)
+		{
+			//sorted contacts based on particle id
+			PxgDevicePointer<PxU32> inputKeyd2 = mTempContactByParticleBitBuf.getTypedDevicePtr();
+			PxgDevicePointer<PxU32> inputRankd2 = mContactRemapSortedByParticleBuf.getTypedDevicePtr();
+			PxgDevicePointer<PxU32> outputKeyd2 = mTempContactBuf2.getTypedDevicePtr();
+			PxgDevicePointer<PxU32> outputRankd2 = mTempContactRemapBuf2.getTypedDevicePtr();
 
-		updateGPURadixSortBlockDesc(mStream, inputKeyd2, inputRankd2, outputKeyd2, outputRankd2, mRadixCountTotalBuf.getDevicePtr() + mRadixCountSize,
-			totalSPContactCountsd, &mRSDesc[2 * nbActiveSoftbodies + 2], mRadixSortDescBuf[0].getDevicePtr() + sizeof(PxgRadixSortBlockDesc),
-			mRadixSortDescBuf[1].getDevicePtr() + sizeof(PxgRadixSortBlockDesc));
+			updateGPURadixSortBlockDesc(mStream, inputKeyd2, inputRankd2, outputKeyd2, outputRankd2, mRadixCountTotalBuf.getDevicePtr() + mRadixCountSize,
+				totalSPContactCountsd, &mRSDesc[2 * nbActiveSoftbodies + 2], mRadixSortDescBuf[0].getDevicePtr() + sizeof(PxgRadixSortBlockDesc),
+				mRadixSortDescBuf[1].getDevicePtr() + sizeof(PxgRadixSortBlockDesc));
+		}
 
 		PxgCudaBuffer* radixSortDescBuf = mRadixSortDescBuf.begin();
 
@@ -514,6 +519,7 @@ namespace physx
 		{
 			PxU32 startBit = 0;
 			const PxU32 numPass = 8;
+			const PxU32 sortGridDimY = hasParticles ? 2u : 1u;
 
 			for (PxU32 i = 0; i < numPass; ++i)
 			{
@@ -527,11 +533,11 @@ namespace physx
 					PX_CUDA_KERNEL_PARAM(startBit)
 				};
 
-				CUresult resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 2, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
+				CUresult resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, sortGridDimY, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
 				if (resultR != CUDA_SUCCESS)
 					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sortSoftBodyContacts fail to launch kernel!!\n");
 
-				resultR = mCudaContext->launchKernel(calculateRanksFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 2, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
+				resultR = mCudaContext->launchKernel(calculateRanksFunction, PxgRadixSortKernelGridDim::RADIX_SORT, sortGridDimY, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
 				if (resultR != CUDA_SUCCESS)
 					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sortSoftBodyContacts fail to launch kernel!!\n");
 
@@ -546,6 +552,8 @@ namespace physx
 		}
 
 		PxgDevicePointer<PxNodeIndex> contactByRigidd = mContactByRigidBuf.getTypedDevicePtr();
+		const bool hasArticulations = mSimController->getBodySimManager().mTotalNumArticulations > 0;
+		if (hasArticulations)
 		{
 			//copy the higher 32 bit to the team contact rigid index buffer
 			PxgDevicePointer<PxU32> tempContactByRigidd = mTempContactByRigidBitBuf.getTypedDevicePtr();
@@ -570,9 +578,7 @@ namespace physx
 			if (resultR != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU radixSortCopyBits fail!!\n");
 #endif
-		}
 		
-		{
 			//sort tempContactByRidid again
 			PxU32 startBit = 0;
 			const PxU32 numPass = 8;
@@ -589,7 +595,7 @@ namespace physx
 					PX_CUDA_KERNEL_PARAM(startBit)
 				};
 		
-				CUresult  resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
+				resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
 				if (resultR != CUDA_SUCCESS)
 					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sortParticleContacts fail to launch kernel!!\n");
 		
@@ -630,8 +636,9 @@ namespace physx
 
 		reorderRigidContacts();
 
-
-		PxgDevicePointer<PxU64> contactByParticled = mContactSortedByParticleBuf.getTypedDevicePtr();
+		if (hasParticles)
+		{
+			PxgDevicePointer<PxU64> contactByParticled = mContactSortedByParticleBuf.getTypedDevicePtr();
 		{
 			//copy the higher 32 bit to the team contact rigid index buffer
 			PxgDevicePointer<PxU32> tempContactByParticled = mTempContactByParticleBitBuf.getTypedDevicePtr();
@@ -724,6 +731,7 @@ namespace physx
 			if (resultR != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sb_reorderPSContactsLaunch fail!!\n");
 #endif
+		}
 		}
 	}
 
@@ -955,7 +963,8 @@ namespace physx
 				const PxU32 numBlocks = (nbActiveSoftbodies + numThreadsPerBlock - 1) / numThreadsPerBlock;
 				CUfunction softBodySleepingFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::SB_SLEEPING);
 
-				PxU32* stateChanged = core->getActiveSBStateChangedMap().getWords();
+				PxU32* stateChangedHost = core->getActiveSBStateChangedMap().getWords();
+				void* stateChanged = stateChangedHost ? getMappedDevicePtr(mCudaContext, stateChangedHost) : NULL;
 				PxgDevicePointer<PxReal> wakeCountersGPU = core->getActiveSBWakeCountsGPU();
 				PxReal* wakeCountersCPU = core->getActiveSBWakeCountsCPU();
 
@@ -1081,7 +1090,8 @@ namespace physx
 				PX_CUDA_KERNEL_PARAM(rigidBodyMaterials)
 			};
 
-			CUresult result = mCudaContext->launchKernel(solveOutputRigidDeltaKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, solverStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+			const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 64u;
+			CUresult result = mCudaContext->launchKernel(solveOutputRigidDeltaKernelFunction, contactGridDim, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, solverStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
 
@@ -1150,7 +1160,8 @@ namespace physx
 				PX_CUDA_KERNEL_PARAM(rigidBodyMaterials)
 			};
 
-			CUresult result = mCudaContext->launchKernel(solveOutputRigidDeltaKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, solverStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+			const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 64u;
+			CUresult result = mCudaContext->launchKernel(solveOutputRigidDeltaKernelFunction, contactGridDim, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, solverStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
 
@@ -1425,7 +1436,8 @@ namespace physx
 				PX_CUDA_KERNEL_PARAM(materials)
 			};
 
-			CUresult result = mCudaContext->launchKernel(solveOutputSoftBodyDeltaKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+			const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 64u;
+			CUresult result = mCudaContext->launchKernel(solveOutputSoftBodyDeltaKernelFunction, contactGridDim, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
 
@@ -1647,7 +1659,8 @@ namespace physx
 				PX_CUDA_KERNEL_PARAM(materials)
 			};
 
-			CUresult result = mCudaContext->launchKernel(solveOutputSoftBodyDeltaKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+			const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 64u;
+			CUresult result = mCudaContext->launchKernel(solveOutputSoftBodyDeltaKernelFunction, contactGridDim, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
 
@@ -1714,7 +1727,8 @@ namespace physx
 				PX_CUDA_KERNEL_PARAM(lambdaNs)
 			};
 
-			CUresult result = mCudaContext->launchKernel(solveOutputSoftBodyDeltaKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+			const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 64u;
+			CUresult result = mCudaContext->launchKernel(solveOutputSoftBodyDeltaKernelFunction, contactGridDim, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
 
@@ -1787,7 +1801,8 @@ namespace physx
 											 PX_CUDA_KERNEL_PARAM(lambdaNs),
 											 PX_CUDA_KERNEL_PARAM(femRigidContactCount) };
 
-		CUresult result = mCudaContext->launchKernel(kernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1,
+		const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 64u;
+		CUresult result = mCudaContext->launchKernel(kernelFunction, contactGridDim, 1, 1,
 			PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, solverStream, kernelParams,
 			sizeof(kernelParams), 0, PX_FL);
 		PX_ASSERT(result == CUDA_SUCCESS);
@@ -1827,7 +1842,8 @@ namespace physx
 		};
 
 		const PxU32 numThreadsPerBlock = PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION;
-		const PxU32 numBlocks = PxgSoftBodyKernelGridDim::SB_UPDATEROTATION;
+		const PxU32 numBlocks = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION)
+			: PxMin<PxU32>(64u, (nbRigidAttachments + numThreadsPerBlock - 1u) / numThreadsPerBlock);
 		CUresult result = mCudaContext->launchKernel(kernelFunction, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, 0,
 			solverStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 		PX_ASSERT(result == CUDA_SUCCESS);
@@ -1872,7 +1888,8 @@ namespace physx
 				};
 
 				const PxU32 numThreadsPerBlock = PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION;
-				const PxU32 numBlocks = PxgSoftBodyKernelGridDim::SB_UPDATEROTATION;
+				const PxU32 numBlocks = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION)
+					: PxMin<PxU32>(64u, (nbRigidAttachments + numThreadsPerBlock - 1u) / numThreadsPerBlock);
 				CUresult result = mCudaContext->launchKernel(solvePCRigidKernelFunction, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, 0, solverStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 				PX_ASSERT(result == CUDA_SUCCESS);
 				PX_UNUSED(result);
@@ -1939,7 +1956,8 @@ namespace physx
 				};
 
 				const PxU32 numThreadsPerBlock = PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION;
-				const PxU32 numBlocks = PxgSoftBodyKernelGridDim::SB_UPDATEROTATION;
+				const PxU32 numBlocks = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION)
+					: PxMin<PxU32>(64u, (nbRigidAttachments + numThreadsPerBlock - 1u) / numThreadsPerBlock);
 				CUresult result = mCudaContext->launchKernel(solvePCRigidKernelFunction, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, 0, solverStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 				PX_ASSERT(result == CUDA_SUCCESS);
 				PX_UNUSED(result);
@@ -1987,7 +2005,8 @@ namespace physx
 				};
 
 				const PxU32 numThreadsPerBlock = PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION;
-				const PxU32 numBlocks = PxgSoftBodyKernelGridDim::SB_UPDATEROTATION;
+				const PxU32 numBlocks = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION)
+					: PxMin<PxU32>(64u, (nbSoftBodyAttachments + numThreadsPerBlock - 1u) / numThreadsPerBlock);
 				CUresult result = mCudaContext->launchKernel(solvePCRigidKernelFunction, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 				PX_ASSERT(result == CUDA_SUCCESS);
 				PX_UNUSED(result);
@@ -2028,7 +2047,8 @@ namespace physx
 				};
 
 				const PxU32 numThreadsPerBlock = PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION;
-				const PxU32 numBlocks = PxgSoftBodyKernelGridDim::SB_UPDATEROTATION;
+				const PxU32 numBlocks = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION)
+					: PxMin<PxU32>(64u, (nbClothAttachments + numThreadsPerBlock - 1u) / numThreadsPerBlock);
 				CUresult result = mCudaContext->launchKernel(solvePCRigidKernelFunction, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 				PX_ASSERT(result == CUDA_SUCCESS);
 				PX_UNUSED(result);
@@ -2081,7 +2101,8 @@ namespace physx
 				};
 
 				const PxU32 numThreadsPerBlock = PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION;
-				const PxU32 numBlocks = PxgSoftBodyKernelGridDim::SB_UPDATEROTATION;
+				const PxU32 numBlocks = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION)
+					: PxMin<PxU32>(64u, (nbRigidAttachments + numThreadsPerBlock - 1u) / numThreadsPerBlock);
 				CUresult result = mCudaContext->launchKernel(prepAttachmentKernelFunction, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, 0, stream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 				PX_ASSERT(result == CUDA_SUCCESS);
 				PX_UNUSED(result);
@@ -2125,7 +2146,8 @@ namespace physx
 				};
 
 				const PxU32 numThreadsPerBlock = PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION;
-				const PxU32 numBlocks = PxgSoftBodyKernelGridDim::SB_UPDATEROTATION;
+				const PxU32 numBlocks = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION)
+					: PxMin<PxU32>(64u, (nbSoftBodyAttachments + numThreadsPerBlock - 1u) / numThreadsPerBlock);
 				CUresult result = mCudaContext->launchKernel(prepAttachmentKernelFunction, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, 0, stream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 				PX_ASSERT(result == CUDA_SUCCESS);
 				PX_UNUSED(result);
@@ -2170,7 +2192,8 @@ namespace physx
 				};
 
 				const PxU32 numThreadsPerBlock = PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION;
-				const PxU32 numBlocks = PxgSoftBodyKernelGridDim::SB_UPDATEROTATION;
+				const PxU32 numBlocks = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION)
+					: PxMin<PxU32>(64u, (nbClothAttachments + numThreadsPerBlock - 1u) / numThreadsPerBlock);
 				CUresult result = mCudaContext->launchKernel(prepAttachmentKernelFunction, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, 0, stream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 				PX_ASSERT(result == CUDA_SUCCESS);
 				PX_UNUSED(result);
@@ -2233,7 +2256,8 @@ namespace physx
 				PX_CUDA_KERNEL_PARAM(isTGS)
 			};
 
-			CUresult result = mCudaContext->launchKernel(rigidContactPrepKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, solverStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+			const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 64u;
+			CUresult result = mCudaContext->launchKernel(rigidContactPrepKernelFunction, contactGridDim, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, solverStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
 
@@ -2291,7 +2315,8 @@ namespace physx
 					PX_CUDA_KERNEL_PARAM(particleAppliedForced)
 				};
 
-				CUresult result = mCudaContext->launchKernel(softbodyContactPrepKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+				const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 64u;
+				CUresult result = mCudaContext->launchKernel(softbodyContactPrepKernelFunction, contactGridDim, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 				PX_ASSERT(result == CUDA_SUCCESS);
 				PX_UNUSED(result);
 
@@ -2465,7 +2490,8 @@ namespace physx
 				PX_CUDA_KERNEL_PARAM(clothMaterials)
 			};
 
-			CUresult result = mCudaContext->launchKernel(softbodyClothContactPrepKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+			const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 64u;
+			CUresult result = mCudaContext->launchKernel(softbodyClothContactPrepKernelFunction, contactGridDim, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
 
@@ -2522,7 +2548,8 @@ namespace physx
 			PX_CUDA_KERNEL_PARAM(mMaxContacts)
 		};
 
-		CUresult result = mCudaContext->launchKernel(softbodyContactPrepKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+		const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 64u;
+		CUresult result = mCudaContext->launchKernel(softbodyContactPrepKernelFunction, contactGridDim, 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 		PX_ASSERT(result == CUDA_SUCCESS);
 		PX_UNUSED(result);
 
@@ -2696,10 +2723,13 @@ namespace physx
 
 		{
 			//solve soft body attachment at soft body stream
-			solveSoftBodyAttachmentDelta();
+			if (core->getNbSoftBodySoftBodyAttachments() > 0)
+			{
+				solveSoftBodyAttachmentDelta();
 
-			//This function is going to update the pos and vel for the FEM verts
-			applyExternalTetraDeltaGM(nbActiveSoftbodies, dt, mStream);
+				//This function is going to update the pos and vel for the FEM verts
+				applyExternalTetraDeltaGM(nbActiveSoftbodies, dt, mStream);
+			}
 
 			//solve soft body vs soft body and soft body selfcollision
 			solveSSContactsOutputSoftBodyDelta(dt, contactBiasCoefficient, true);
@@ -2850,10 +2880,13 @@ namespace physx
 		{
 
 			//solve soft body attachment at soft body stream
-			solveSoftBodyAttachmentDelta();
+			if (core->getNbSoftBodySoftBodyAttachments() > 0)
+			{
+				solveSoftBodyAttachmentDelta();
 
-			//This function is going to update the pos and vel for the FEM verts
-			applyExternalTetraDeltaGM(nbActiveSoftbodies, dt, mStream);
+				//This function is going to update the pos and vel for the FEM verts
+				applyExternalTetraDeltaGM(nbActiveSoftbodies, dt, mStream);
+			}
 
 			//solve soft body vs soft body and soft body selfcollision
 			solveSSContactsOutputSoftBodyDelta(dt, 1.f/dt, false);

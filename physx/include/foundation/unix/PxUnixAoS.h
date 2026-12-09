@@ -35,7 +35,7 @@
 #error Vector intrinsics should not be included when using scalar implementation.
 #endif
 
-#if PX_INTEL_FAMILY
+#if PX_INTEL_FAMILY || PX_SSE2
 #include "foundation/unix/sse2/PxUnixSse2AoS.h"
 #elif PX_NEON
 #include "foundation/unix/neon/PxUnixNeonAoS.h"

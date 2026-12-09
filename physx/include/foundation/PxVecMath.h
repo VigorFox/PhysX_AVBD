@@ -46,7 +46,7 @@
 
 // enable/disable SIMD
 #if !defined(PX_SIMD_DISABLED)
-#if PX_INTEL_FAMILY && (!defined(__EMSCRIPTEN__) || defined(__SSE2__))
+#if (PX_INTEL_FAMILY || PX_WASM64) && (!defined(__EMSCRIPTEN__) || defined(__SSE2__))
 	#define COMPILE_VECTOR_INTRINSICS 1
 #elif PX_SWITCH
 	#define COMPILE_VECTOR_INTRINSICS 1
@@ -57,7 +57,7 @@
 	#define COMPILE_VECTOR_INTRINSICS 0
 #endif
 
-#if COMPILE_VECTOR_INTRINSICS && PX_INTEL_FAMILY && PX_UNIX_FAMILY
+#if COMPILE_VECTOR_INTRINSICS && (PX_INTEL_FAMILY || PX_SSE2) && PX_UNIX_FAMILY
 // only SSE2 compatible platforms should reach this
 #if PX_EMSCRIPTEN
 	#include <emmintrin.h>

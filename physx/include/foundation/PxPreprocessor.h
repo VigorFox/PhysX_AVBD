@@ -108,6 +108,8 @@ Architecture defines, see http://sourceforge.net/p/predef/wiki/Architectures/
 */
 #if defined(__x86_64__) || defined(_M_X64)
 	#define PX_X64 1
+#elif defined(__wasm64__)
+	#define PX_WASM64 1
 #elif defined(__i386__) || defined(_M_IX86) || defined (__EMSCRIPTEN__)
 	#define PX_X86 1
 #elif defined(__arm64__) || defined(__aarch64__) || defined(_M_ARM64)
@@ -164,6 +166,9 @@ define anything not defined on this platform to 0
 #endif
 #ifndef PX_X64
 	#define PX_X64 0
+#endif
+#ifndef PX_WASM64
+	#define PX_WASM64 0
 #endif
 #ifndef PX_X86
 	#define PX_X86 0
@@ -227,7 +232,7 @@ family shortcuts
 // architecture
 #define PX_INTEL_FAMILY (PX_X64 || PX_X86)
 #define PX_ARM_FAMILY (PX_ARM || PX_A64)
-#define PX_P64_FAMILY (PX_X64 || PX_A64) // shortcut for 64-bit architectures
+#define PX_P64_FAMILY (PX_X64 || PX_A64 || PX_WASM64) // shortcut for 64-bit architectures
 
 /**
 C++ standard library defines
@@ -518,8 +523,8 @@ protected:                  \
 
 //#define DISABLE_CUDA_PHYSX
 #ifndef DISABLE_CUDA_PHYSX
-	//CUDA is currently supported on x86_64 windows and linux, and ARM_64 linux
-	#define PX_SUPPORT_GPU_PHYSX ((PX_X64 && (PX_WINDOWS_FAMILY || PX_LINUX)) || (PX_A64 && PX_LINUX))
+	//CUDA is currently supported on x86_64 windows and linux, ARM_64 linux, and Slang/WebGPU on wasm64 Emscripten
+	#define PX_SUPPORT_GPU_PHYSX ((PX_X64 && (PX_WINDOWS_FAMILY || PX_LINUX)) || (PX_A64 && PX_LINUX) || (PX_WASM64 && PX_EMSCRIPTEN))
 #else
 	#define PX_SUPPORT_GPU_PHYSX 0
 #endif

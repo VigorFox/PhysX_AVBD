@@ -40,7 +40,7 @@
 #pragma clang diagnostic ignored "-Wdocumentation"
 #pragma clang diagnostic ignored "-Wdisabled-macro-expansion"
 #endif
-#include <cuda.h>
+#include "cudamanager/PxCudaDriverApi.h"
 #if PX_LINUX && PX_CLANG
 #pragma clang diagnostic pop
 #endif
@@ -50,17 +50,26 @@ namespace physx
 	class PxCudaContextManager;
 	class PxCudaContext;
 
+struct SlangModuleOverride
+{
+	const char* name;
+	const unsigned char* ptx;
+	const char* const* entries;
+	uint32_t entryCount;
+};
+
 class KernelWrangler : public PxUserAllocated
 {
 	PX_NOCOPY(KernelWrangler)
 public:
-	KernelWrangler(PxCudaContextManager& cudaContextManager, PxErrorCallback& errorCallback, const char** funcNames, uint16_t numFuncs);
-	virtual ~KernelWrangler() {}
+	KernelWrangler(PxCudaContextManager& cudaContextManager, PxErrorCallback& errorCallback, const char** funcNames, uint16_t numFuncs,
+		const SlangModuleOverride* slangOverrides = NULL, uint32_t numSlangOverrides = 0);
+	virtual ~KernelWrangler();
 
 	PX_FORCE_INLINE	CUfunction getCuFunction(uint16_t funcIndex) const
 	{
 		CUfunction func = mCuFunctions[ funcIndex ];
-		PX_ASSERT(func);
+		PX_ASSERT(func || mAllowUnresolvedFuncs);
 		return func;
 	}
 
@@ -70,8 +79,10 @@ public:
 
 protected:
 	bool					mError;
+	bool					mAllowUnresolvedFuncs;
 	const char**			mKernelNames;
 	PxArray<CUfunction>		mCuFunctions;
+	PxArray<CUmodule>		mSlangModules;
 	PxCudaContextManager&	mCudaContextManager;
 	PxCudaContext*			mCudaContext;
 	PxErrorCallback&		mErrorCallback;

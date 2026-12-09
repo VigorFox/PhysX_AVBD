@@ -188,6 +188,15 @@ public:
         {PX_ASSERT(mHeaders[i-1].scalarIndex==mScalars.size());mScalars.popBack();}
         mHeaders.forceSize_Unsafe(count);
     }
+    AvbdRowRef appendScalar()
+    {
+        AvbdRow* header = mHeaders.insert();
+        AvbdScalarRowPayload* scalar = mScalars.insert();
+        PxMemZero(header,sizeof(*header));
+        PxMemZero(scalar,sizeof(*scalar));
+        header->scalarIndex=mScalars.size();
+        return AvbdRowRef(*header,scalar);
+    }
     void pushBack(const AvbdRowBuilder& source)
     {
         AvbdRow h=source;h.scalarIndex=0;

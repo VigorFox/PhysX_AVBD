@@ -34,6 +34,7 @@ set(PHYSX_PRESET "" CACHE STRING "PhysX build preset (e.g., vc17win64, linux-gcc
 
 # GPU options must be set before project() to determine CUDA language requirement
 option(PX_GENERATE_GPU_PROJECTS "Generate GPU projects" ON)
+option(PX_PHYSX_GPU_SLANG "Build PhysXGpu via Slang (Vulkan/WebGPU) without requiring CUDA" OFF)
 
 # Apply preset switches (PX_GENERATE_GPU_PROJECTS, etc.) BEFORE project() so that
 # cpu-only presets can disable CUDA without requiring a separate command-line flag.
@@ -174,7 +175,7 @@ option(PX_CMAKE_SUPPRESS_REGENERATION "Disable zero_check projects" OFF)
 
 # Guard against invalid configuration: static PhysX + static PhysXGpu causes
 # duplicate symbol linker errors (e.g., generateContacts compiled in both libraries).
-if(PX_GENERATE_STATIC_LIBRARIES AND PX_GENERATE_GPU_STATIC_LIBRARIES)
+if(PX_GENERATE_STATIC_LIBRARIES AND PX_GENERATE_GPU_STATIC_LIBRARIES AND NOT EMSCRIPTEN)
   message(FATAL_ERROR
     "PX_GENERATE_STATIC_LIBRARIES=ON and PX_GENERATE_GPU_STATIC_LIBRARIES=ON is not supported.\n"
     "This combination causes duplicate symbol linker errors.\n"
@@ -361,7 +362,7 @@ else()
 endif()
 
 # Conditionally add GPU source if GPU projects are enabled
-if(PX_GENERATE_GPU_PROJECTS)
+if(PX_GENERATE_GPU_PROJECTS OR PX_PHYSX_GPU_SLANG)
   message(STATUS "Adding PhysX GPU source...")
   if(PX_ENABLE_INSTALL)
     add_subdirectory(${PHYSX_ROOT_DIR}/source/compiler/cmakegpu ${CMAKE_CURRENT_BINARY_DIR}/sdk_gpu_source_bin)
@@ -370,7 +371,7 @@ if(PX_GENERATE_GPU_PROJECTS)
   endif()
 
   # Link PhysXGpu against CUDA driver library
-  if(TARGET PhysXGpu)
+  if(TARGET PhysXGpu AND PX_GENERATE_GPU_PROJECTS)
     message(STATUS "=== Configuring PhysXGpu CUDA linking ===")
     
     # Use PUBLIC linkage for static libs (dependencies must propagate to consumers)
@@ -459,7 +460,7 @@ endif()
 
 # Record the two build-output directories as CMake variables
 set(PHYSX_SDK_SOURCE_BIN_DIR "${CMAKE_CURRENT_BINARY_DIR}/sdk_source_bin"   CACHE INTERNAL "PhysX SDK core binary dir")
-if(PX_GENERATE_GPU_PROJECTS)
+if(PX_GENERATE_GPU_PROJECTS OR PX_PHYSX_GPU_SLANG)
   set(PHYSX_SDK_GPU_SOURCE_BIN_DIR "${CMAKE_CURRENT_BINARY_DIR}/sdk_gpu_source_bin" CACHE INTERNAL "PhysX SDK GPU binary dir")
 else()
   set(PHYSX_SDK_GPU_SOURCE_BIN_DIR "" CACHE INTERNAL "PhysX SDK GPU binary dir (disabled)")
@@ -492,8 +493,14 @@ foreach(lib IN ITEMS PhysX PhysXCommon PhysXFoundation PhysXExtensions PhysXPvdS
     
     # Add DISABLE_CUDA_PHYSX to each library's interface when GPU is disabled
     # This ensures consumers (both FetchContent and find_package) get the definition
-    if(NOT PX_GENERATE_GPU_PROJECTS)
+    if(NOT PX_GENERATE_GPU_PROJECTS AND NOT PX_PHYSX_GPU_SLANG)
       target_compile_definitions(${lib} INTERFACE DISABLE_CUDA_PHYSX)
+    endif()
+    if(PX_PHYSX_GPU_SLANG)
+      target_compile_definitions(${lib} INTERFACE PX_PHYSX_GPU_SLANG=1)
+      if(NOT PX_GENERATE_GPU_PROJECTS AND NOT PX_GENERATE_GPU_PROJECTS_ONLY)
+        target_compile_definitions(${lib} INTERFACE PX_PHYSX_NO_CUDA=1)
+      endif()
     endif()
   endif()
 endforeach()
@@ -565,7 +572,7 @@ foreach(lib IN LISTS PHYSX_LIBS)
 endforeach()
 
 # GPU and CUDA integration
-if(NOT CMAKE_CROSSCOMPILING AND (TARGET_BUILD_PLATFORM STREQUAL "windows" OR TARGET_BUILD_PLATFORM STREQUAL "linux"))
+if((NOT CMAKE_CROSSCOMPILING OR EMSCRIPTEN) AND (TARGET_BUILD_PLATFORM STREQUAL "windows" OR TARGET_BUILD_PLATFORM STREQUAL "linux"))
   if(TARGET PhysXGpu)
     message(STATUS "Linking physx_lib with PhysXGpu")
     target_link_libraries(physx_lib INTERFACE PhysXGpu)

@@ -449,6 +449,7 @@ PxgNphaseImplementationContext::PxgNphaseImplementationContext(
 	mUpdateCMsSecondPassTask		(this),
 	mUpdateFallbackPairs			(this),
 	mContactManagerOutputs			(allocDesc.hostAlloc, PxsHeapStats::eNARROWPHASE),
+	mNbContactStreamConsumers		(0),
 	mTotalNbPairs					(0),
 	mBounds							(bounds),
 	mUseGPUBP						(useGPUBP)
@@ -1574,6 +1575,29 @@ static internalMethod gTable[][PxGeometryType::eGEOMETRY_COUNT] =
 };
 PX_COMPILE_TIME_ASSERT(sizeof(gTable) / sizeof(gTable[0]) == PxGeometryType::eGEOMETRY_COUNT);
 
+void PxgNphaseImplementationContext::updateContactStreamConsumer(PxsContactManager* cm, bool registered)
+{
+	const PxU32 idx = cm->getIndex();
+	const PxU16 flags = cm->getWorkUnit().mFlags;
+	const bool wantsStream = registered && ((flags &
+		(PxcNpWorkUnitFlag::eOUTPUT_CONTACTS | PxcNpWorkUnitFlag::eFORCE_THRESHOLD | PxcNpWorkUnitFlag::eMODIFIABLE_CONTACT)) != 0);
+	if(wantsStream)
+	{
+		if(idx >= mContactStreamConsumerBitMap.size())
+			mContactStreamConsumerBitMap.resize((2 * idx + 256) & ~255);
+		if(!mContactStreamConsumerBitMap.test(idx))
+		{
+			mContactStreamConsumerBitMap.set(idx);
+			++mNbContactStreamConsumers;
+		}
+	}
+	else if(idx < mContactStreamConsumerBitMap.size() && mContactStreamConsumerBitMap.test(idx))
+	{
+		mContactStreamConsumerBitMap.reset(idx);
+		--mNbContactStreamConsumers;
+	}
+}
+
 void PxgNphaseImplementationContext::registerContactManager(PxsContactManager* cm, const Sc::ShapeInteraction* shapeInteraction, PxI32 touching, PxU32 patchCount)
 {
 	mTotalNbPairs++;
@@ -1643,11 +1667,13 @@ void PxgNphaseImplementationContext::registerContactManager(PxsContactManager* c
 		mGpuContactManagerBitMap[GPU_BUCKET_ID::eFallback].set(cm->getIndex());
 		mNbPairCount[GPU_BUCKET_ID::eFallback]++;
 	}
+	updateContactStreamConsumer(cm, true);
 }
 
 void PxgNphaseImplementationContext::unregisterContactManager(PxsContactManager* cm)
 {
 	mTotalNbPairs--;
+	updateContactStreamConsumer(cm, false);
 
 	if (mGpuContactManagerBitMap[0].test(cm->getIndex()))
 	{
@@ -1696,6 +1722,7 @@ void PxgNphaseImplementationContext::refreshContactManager(PxsContactManager* cm
 			}
 		}
 	}
+	updateContactStreamConsumer(cm, true);
 }
 
 PxsContactManagerOutput& PxgNphaseImplementationContext::getNewContactManagerOutput(PxU32 npId)

@@ -722,7 +722,7 @@ Sc::Scene::Scene(const PxSceneDesc& desc, PxU64 contextID) :
 	mIsDirectGPUAPIInitialized		(false),
 	mOnSleepingStateChanged			(NULL)
 #if PX_SUPPORT_GPU_PHYSX
-	mParticleSystems				("sceneParticleSystems")
+	,mParticleSystems				("sceneParticleSystems")
 #endif
 	,mDeformableSurfaces			("sceneDeformableSurfaces")
 #if PX_SUPPORT_DEFORMABLE_VOLUME
@@ -899,7 +899,7 @@ Sc::Scene::Scene(const PxSceneDesc& desc, PxU64 contextID) :
 		{
 			mDynamicsContext = createAVBDDynamicsContext(&mLLContext->getNpMemBlockPool(), mLLContext->getTaskPool(), mLLContext->getSimStats(),
 														*allocator, &getMaterialManager(), *mSimpleIslandManager, contextID,
-														desc.maxBiasCoefficient, desc.getTolerancesScale().length, mPublicFlags);
+														desc.maxBiasCoefficient, desc.getTolerancesScale().length, mPublicFlags, desc.cudaContextManager);
 		}
 		else
 		{

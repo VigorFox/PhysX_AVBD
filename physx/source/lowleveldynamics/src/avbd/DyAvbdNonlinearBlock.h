@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #ifndef DY_AVBD_NONLINEAR_BLOCK_H
 #define DY_AVBD_NONLINEAR_BLOCK_H
+#include "DyAvbdContactPotential.h"
 #include "DyAvbdCurvatureMetric.h"
 #include "DyAvbdElasticFrame.h"
 
@@ -10,7 +11,7 @@ namespace physx { namespace Dy {
 // augmented primal force still uses rho. No multiplier decay is introduced,
 // so an unsaturated fixed point still requires C=0, independent of rho.
 inline double avbdInertialDualStep(double rho,double mobility,double dt)
-{return rho/(1+rho*dt*dt*mobility);}
+{return avbdInertialPenalty(rho,mobility,dt);}
 
 // One actual nonlinear block sample. No pose, dual or integrator is owned here.
 // K retains signed curvature; M supplies units only for nonpositive modes.

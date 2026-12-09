@@ -27,6 +27,7 @@
 // Copyright (c) 2001-2004 NovodeX AG. All rights reserved.  
 
 #include "PxgPhysXGpu.h"
+#include "PxGpuCooperativeLaunch.h"
 #include "PxgMemoryManager.h"
 #include "PxgHeapMemAllocator.h"
 #include "PxgKernelWrangler.h"
@@ -65,6 +66,26 @@ PxgPhysXGpu* PxgPhysXGpu::sInstance = NULL;
 
 //----------------------------------------------------------------------------//
 void PxGpuReleasePhysicsGpu();
+
+PX_C_EXPORT PX_PHYSX_GPU_API PxU32 PX_CALL_CONV PxGpuLaunchCooperative1D(PxCudaContextManager& manager, CUfunction kernel, CUstream stream,
+	PxU32 lanes, PxU32 wantedBlocks, PxU32& residentBlocks, void** args)
+{
+	if (!manager.getCudaContext() || !manager.getCudaContext()->isCudaBackend())
+		return PxU32(CUDA_ERROR_INVALID_VALUE);
+	if(residentBlocks == PX_MAX_U32)
+	{
+		int enabled = 0, perSM = 0;
+		CUresult error = cuDeviceGetAttribute(&enabled, CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, manager.getDevice());
+		if(error == CUDA_SUCCESS && enabled)
+			error = cuOccupancyMaxActiveBlocksPerMultiprocessor(&perSM, kernel, int(lanes), 0);
+		if(error != CUDA_SUCCESS)
+			return PxU32(error);
+		residentBlocks = PxU32(perSM) * manager.getMultiprocessorCount();
+	}
+	if(!residentBlocks)
+		return 0;
+	return PxU32(cuLaunchCooperativeKernel(kernel, PxMin(wantedBlocks, residentBlocks), 1, 1, lanes, 1, 1, 0, stream, args));
+}
 
 void PxgPhysXGpu::release()
 {
@@ -233,7 +254,7 @@ Dy::Context* PxgPhysXGpu::createGpuDynamicsContext(Cm::FlushPool& taskPool, PxsK
 	PxReal maxBiasCoefficient, PxU32 /*gpuComputeVersion*/, PxvSimStats& simStats, PxsHeapMemoryAllocatorManager& heapMemoryManager,
 	PxSolverType::Enum solverType, PxReal lengthScale, PxU64 contextID, PxSceneFlags sceneFlags)
 {
-	if(!gpuKernelWrangler || !cudaContextManager)
+	if(!gpuKernelWrangler || !cudaContextManager || (solverType != PxSolverType::ePGS && solverType != PxSolverType::eTGS))
 		return NULL;
 
 	PxgAllocatorDesc allocDesc = PxgCreateAllocatorDesc(static_cast<PxgHeapMemoryAllocatorManager&>(heapMemoryManager));

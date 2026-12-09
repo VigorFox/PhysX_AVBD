@@ -37,6 +37,11 @@
 	#pragma warning(disable: 4505)
 	#include <GL/glew.h>
 	#include <GL/freeglut.h>
+#elif PX_EMSCRIPTEN
+	typedef unsigned int GLuint;
+	typedef unsigned char GLubyte;
+	extern "C" void pxSnippetWebMainLoop();
+	inline void glutMainLoop() { pxSnippetWebMainLoop(); }
 #elif PX_LINUX_FAMILY
 	#if PX_CLANG
 		#pragma clang diagnostic push

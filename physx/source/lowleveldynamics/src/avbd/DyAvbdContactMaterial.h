@@ -4,6 +4,7 @@
 #ifndef DY_AVBD_CONTACT_MATERIAL_H
 #define DY_AVBD_CONTACT_MATERIAL_H
 
+#include "DyAvbdVelocityContact.h"
 #include "foundation/PxArray.h"
 #include "foundation/PxVec3.h"
 #include "foundation/PxBitUtils.h"
@@ -12,57 +13,6 @@
 #endif
 
 namespace physx { namespace Dy {
-
-// The projection scale also bounds the tangential Jacobian at fixed load:
-// identity in stick, rank-one times bound/length in slip, zero on release.
-PX_FORCE_INLINE PxReal avbdProjectCoulomb(PxReal Fn, PxReal mu, PxReal& Ft0, PxReal& Ft1)
-{
-	if(mu <= 0.0f || Fn == 0.0f)
-	{
-		Ft0 = 0.0f;
-		Ft1 = 0.0f;
-		return 0.f;
-	}
-	const PxReal bound = PxAbs(Fn) * mu;
-	const PxReal len = PxSqrt(Ft0 * Ft0 + Ft1 * Ft1);
-	if(len > bound && len > 1.0e-20f)
-	{
-		const PxReal s = bound / len;
-		Ft0 *= s;
-		Ft1 *= s;
-		return s;
-	}
-	return 1.f;
-}
-
-struct AvbdMaterialRow
-{
-	PxU32 rowIndex;
-	// One common finalized-pose application point, expressed as a world arm
-	// from each endpoint COM.  Equal/opposite material impulses at distinct
-	// persistent AL anchors would manufacture an internal couple.
-	PxVec3 armA;
-	PxVec3 armB;
-	// Normal load already supplied by the accepted OGC pose objective. It
-	// contributes Coulomb capacity and the public maxImpulse budget, but is not
-	// scattered a second time by the velocity complementarity solve.
-	PxReal positionNormalImpulse;
-	PxReal normalImpulse;
-	PxReal normalCapacity;
-	PxReal tangentImpulse0;
-	PxReal tangentImpulse1;
-	PxReal normalTarget;
-	PxReal normalEffectiveMass;
-	PxReal maxNormalImpulse;
-	PxReal tangentStep;
-    // Inverse of the 2D tangential mobility in the frozen contact frame.
-    PxVec3 tangentInverse;
-	PxU8 solveNormal;
-	PxU8 solveTangent;
-	// Joint-coupled fallback normal uses the COM projection until the generic
-	// hard-joint Schur mobility is available; tangents retain spatial response.
-	PxU8 normalLinearOnly;
-};
 
 struct AvbdMaterialVelocityDelta
 {
@@ -80,47 +30,12 @@ struct AvbdMaterialVelocityDelta
     PxVec3 angularPx() const {return PxVec3(PxReal(coordinate[0][1]),PxReal(coordinate[1][1]),PxReal(coordinate[2][1]));}
 };
 
-struct AvbdMaterialAxis
-{
-    // Lanes are linear A, angular A, linear B, angular B (including signs).
-    // Gather uses J. Scatter uses M^-1 J^T prepared at the material epoch.
-    PxReal jacobian[3][4], response[3][4];
-    double baseSpeed;
-
-    void setEndpoint(PxU32 side, const PxVec3& direction, const PxVec3& angular,
-        const PxVec3& angularResponse, PxReal inverseMass)
-    {
-        const PxReal sign=side ? -1.f : 1.f;
-        for(PxU32 k=0;k<3;++k)
-        {
-            jacobian[k][2*side]=sign*direction[k];
-            response[k][2*side]=jacobian[k][2*side]*inverseMass;
-            jacobian[k][2*side+1]=sign*angular[k];
-            response[k][2*side+1]=inverseMass>0.f ? sign*angularResponse[k] : 0.f;
-        }
-    }
-};
-
-struct AvbdMaterialPoint
-{
-    AvbdMaterialAxis axes[3];
-    PxU32 state;
-    PxReal friction;
-};
-
 // A span only shares writable endpoints. Every point retains its own arms,
 // Jacobians, force limit, two tangents and original NP row identity.
 struct AvbdMaterialPatch
 {
     PxU32 begin, count, body[2];
     PxReal invMass[2];
-};
-
-struct AvbdMaterialResidual
-{
-    PxReal error = 0, scale = 1;
-    bool converged() const { return error <= 1.0e-5f * scale; }
-    void include(PxReal e, PxReal s) { error=PxMax(error,e); scale=PxMax(scale,s); }
 };
 
 struct AvbdMaterialComponent
@@ -410,51 +325,7 @@ inline void visit(AvbdContactMaterial& p, const AvbdMaterialPatch& patch,
     {
         const AvbdMaterialPoint& point=p.points[i];
         AvbdMaterialRow& state=states[point.state];
-        if(state.solveNormal)
-        {
-            const PxReal gap=v.speed(point.axes[0])-state.normalTarget;
-            if(Measure)
-            {
-                // At the authored impulse limit, a closing residual satisfies
-                // the upper-bound KKT condition. A zero-width interval is fixed.
-                PxReal e=state.normalImpulse>1e-8f ? PxAbs(gap) : PxMax(0.f,-gap);
-                if(state.normalImpulse>=state.maxNormalImpulse)
-                    e=state.maxNormalImpulse==0 ? 0.f : PxMax(0.f,gap);
-                residual.include(e,PxMax(PxAbs(gap),PxAbs(state.normalTarget)));
-            }
-            else
-            {
-                const PxReal old=state.normalImpulse;
-                state.normalImpulse=PxClamp(old-gap*state.normalEffectiveMass,0.f,state.maxNormalImpulse);
-                state.normalCapacity=state.positionNormalImpulse+state.normalImpulse;
-                v.scatter(point.axes[0],state.normalImpulse-old);
-            }
-        }
-        if(Friction && state.solveTangent)
-        {
-            const PxReal vt0=v.speed(point.axes[1]), vt1=v.speed(point.axes[2]);
-            PxReal j0=state.tangentImpulse0-state.tangentStep*vt0;
-            PxReal j1=state.tangentImpulse1-state.tangentStep*vt1;
-            bool stick=false;
-            if(!Measure && state.tangentInverse.x>0)
-            {
-                const PxVec3& inv=state.tangentInverse;
-                const PxReal a=state.tangentImpulse0-inv.x*vt0-inv.y*vt1;
-                const PxReal b=state.tangentImpulse1-inv.y*vt0-inv.z*vt1;
-                const double radius=double(state.normalCapacity)*point.friction;
-                stick=PxIsFinite(a) && PxIsFinite(b) && double(a)*a+double(b)*b<=radius*radius;
-                if(stick){j0=a; j1=b;}
-            }
-            if(!stick) avbdProjectCoulomb(state.normalCapacity,point.friction,j0,j1);
-            const PxReal d0=j0-state.tangentImpulse0, d1=j1-state.tangentImpulse1;
-            if(Measure)
-                residual.include(PxSqrt(d0*d0+d1*d1)/state.tangentStep,PxSqrt(vt0*vt0+vt1*vt1));
-            else
-            {
-                state.tangentImpulse0=j0; state.tangentImpulse1=j1;
-                v.scatter(point.axes[1],d0); v.scatter(point.axes[2],d1);
-            }
-        }
+        visitPoint<Measure,Friction>(v,state,point,residual);
     }
     if(!Measure) v.store();
 }

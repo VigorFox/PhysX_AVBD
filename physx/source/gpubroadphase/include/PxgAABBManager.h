@@ -32,6 +32,7 @@
 #include "BpAABBManagerBase.h"
 #include "PxgCudaBuffer.h"
 #include "PxgAggregate.h"
+#include "PxgWgslMirror.h"
 #include "PxgAggregateBuffer.h"
 #include "PxgAggregateDesc.h"
 #include "PxgBoundTransformUpdate.h"
@@ -139,10 +140,15 @@ namespace physx
 		Cm::PinnableArray<PxgAggregatePair>		mAggregatePairs;
 		Cm::PinnableArray<Bp::AggregateHandle>	mDirtyAggregateIndices;
 		Cm::PinnableArray<PxgAggregate>			mDirtyAggregates;
+		// WebGPU consumes the 32-bit-widened mirror (PxgWgslMirror.h); the packed
+		// array above stays the CPU-side source of truth.
+		PxArray<PxgAggregateWgsl>				mDirtyAggregatesWgsl;
 
 		//found and lost pairs for agg vs agg and agg vs actor, need to be device mapped memory
 		Cm::PinnableArray<PxgBroadPhasePair>	mFoundPairsMapped;
 		Cm::PinnableArray<PxgBroadPhasePair>	mLostPairsMapped;
+		PxArray<PxgBroadPhasePair>				mSortedFoundPairs;
+		PxArray<PxgBroadPhasePair>				mSortedLostPairs;
 
 		Cm::PinnableArray<PxU32>				mDirtyBoundIndices;
 		Cm::PinnableArray<PxU32>				mDirtyBoundStartIndices; //start index of each aggregate in the dirty bound indices list

@@ -49,18 +49,30 @@ IF(PUBLIC_RELEASE)
     SET(CUDACONTEXTMANAGER_SOURCE
         ${LL_SOURCE_DIR}/src/CudaContextManager.cpp
         ${LL_SOURCE_DIR}/src/CudaKernelWrangler.cpp
+        ${LL_SOURCE_DIR}/src/PxCudaDriverApi.cpp
+        ${LL_SOURCE_DIR}/src/VulkanCudaContext.cpp
+        ${LL_SOURCE_DIR}/src/WebGpuCudaContext.cpp
+        ${PHYSX_SOURCE_DIR}/gpudevice/src/PxWebGpuCompute.cpp
     )
 
     SET(CUDACONTEXTMANAGER_SOURCE_HEADERS
         ${LL_SOURCE_DIR}/include/CudaContextManager.h
         ${LL_SOURCE_DIR}/include/CudaKernelWrangler.h
         ${LL_SOURCE_DIR}/include/PxgMemoryTracker.h
+        ${LL_SOURCE_DIR}/include/PxgSlangSpvPak.h
+        ${LL_SOURCE_DIR}/include/VulkanCudaContext.h
+        ${LL_SOURCE_DIR}/include/WebGpuCudaContext.h
+        ${PHYSX_SOURCE_DIR}/gpudevice/include/PxWebGpuCompute.h
         ${PHYSX_SOURCE_DIR}/physx/src/opensource/cudamanager/include/PhysXDeviceSettings.h
     )
 ELSE()
     SET(CUDACONTEXTMANAGER_SOURCE
         ${LL_SOURCE_DIR}/src/CudaContextManager.cpp
         ${LL_SOURCE_DIR}/src/CudaKernelWrangler.cpp
+        ${LL_SOURCE_DIR}/src/PxCudaDriverApi.cpp
+        ${LL_SOURCE_DIR}/src/VulkanCudaContext.cpp
+        ${LL_SOURCE_DIR}/src/WebGpuCudaContext.cpp
+        ${PHYSX_SOURCE_DIR}/gpudevice/src/PxWebGpuCompute.cpp
         ${PHYSX_SOURCE_DIR}/physx/src/internal/cudamanager/src/PhysXDeviceSettings.cpp
     )
 
@@ -68,6 +80,10 @@ ELSE()
         ${LL_SOURCE_DIR}/include/CudaContextManager.h
         ${LL_SOURCE_DIR}/include/CudaKernelWrangler.h
         ${LL_SOURCE_DIR}/include/PxgMemoryTracker.h
+        ${LL_SOURCE_DIR}/include/PxgSlangSpvPak.h
+        ${LL_SOURCE_DIR}/include/VulkanCudaContext.h
+        ${LL_SOURCE_DIR}/include/WebGpuCudaContext.h
+        ${PHYSX_SOURCE_DIR}/gpudevice/include/PxWebGpuCompute.h
         ${PHYSX_SOURCE_DIR}/physx/src/internal/cudamanager/include/PhysXDevice.h
         ${PHYSX_SOURCE_DIR}/physx/src/internal/cudamanager/include/PhysXDeviceSettings.h
     )
@@ -90,13 +106,14 @@ ENDIF()
 # Target specific compile options
 
 TARGET_INCLUDE_DIRECTORIES(PhysXCudaContextManager
-	PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+	PRIVATE ${PXG_CUDA_OR_COMPAT_INCLUDES}
 	PRIVATE ${PHYSX_SOURCE_DIR}/task/include
 	PRIVATE ${PHYSX_SOURCE_DIR}/cudamanager/include
 	PRIVATE ${LL_SOURCE_DIR}/include
 	PRIVATE ${PHYSX_ROOT_DIR}/include
 	PRIVATE ${CUDACONTEXTMANAGER_PLAFORM_HEADERS}
 	PRIVATE ${PHYSX_SOURCE_DIR}/physxgpu/include
+	PRIVATE ${PHYSX_SOURCE_DIR}/gpudevice/include
 )
 
 # Add CUDA manager include directory
@@ -109,6 +126,42 @@ ENDIF()
 TARGET_COMPILE_DEFINITIONS(PhysXCudaContextManager
 	PRIVATE ${CUDACONTEXTMANAGER_COMPILE_DEFS}
 )
+
+IF(EMSCRIPTEN)
+	SET_PROPERTY(SOURCE
+		${LL_SOURCE_DIR}/src/WebGpuCudaContext.cpp
+		${PHYSX_SOURCE_DIR}/gpudevice/src/PxWebGpuCompute.cpp
+		APPEND PROPERTY COMPILE_DEFINITIONS PX_PHYSX_WEBGPU=1)
+ELSE()
+	SET(pxg_vulkan_hints "$ENV{VULKAN_SDK}/Include")
+	IF(WIN32)
+		FILE(GLOB pxg_vulkan_sdks LIST_DIRECTORIES true "C:/VulkanSDK/*")
+		LIST(SORT pxg_vulkan_sdks ORDER DESCENDING)
+		FOREACH(pxg_vk_sdk ${pxg_vulkan_sdks})
+			LIST(APPEND pxg_vulkan_hints "${pxg_vk_sdk}/Include")
+		ENDFOREACH()
+	ENDIF()
+	FIND_PATH(PXG_VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h HINTS ${pxg_vulkan_hints})
+	IF(PXG_VULKAN_INCLUDE_DIR)
+		TARGET_INCLUDE_DIRECTORIES(PhysXCudaContextManager PRIVATE "${PXG_VULKAN_INCLUDE_DIR}")
+		TARGET_COMPILE_DEFINITIONS(PhysXCudaContextManager PRIVATE PX_PHYSX_SLANG_VULKAN=1)
+	ENDIF()
+	FIND_PATH(PXG_WEBGPU_INCLUDE_DIR NAMES webgpu/wgpu.h
+		HINTS "$ENV{WGPU_NATIVE_DIR}/include" "${PHYSX_ROOT_DIR}/buildtools/webgpu/include")
+	IF(PXG_WEBGPU_INCLUDE_DIR)
+		TARGET_INCLUDE_DIRECTORIES(PhysXCudaContextManager PRIVATE "${PXG_WEBGPU_INCLUDE_DIR}")
+		SET_PROPERTY(SOURCE
+			${LL_SOURCE_DIR}/src/WebGpuCudaContext.cpp
+			${PHYSX_SOURCE_DIR}/gpudevice/src/PxWebGpuCompute.cpp
+			APPEND PROPERTY COMPILE_DEFINITIONS PX_PHYSX_WEBGPU=1)
+	ENDIF()
+ENDIF()
+IF(MSVC)
+	SET_PROPERTY(SOURCE ${LL_SOURCE_DIR}/src/VulkanCudaContext.cpp APPEND PROPERTY COMPILE_OPTIONS /utf-8 /EHsc)
+	SET_PROPERTY(SOURCE ${LL_SOURCE_DIR}/src/CudaKernelWrangler.cpp APPEND PROPERTY COMPILE_OPTIONS /utf-8)
+	SET_PROPERTY(SOURCE ${LL_SOURCE_DIR}/src/WebGpuCudaContext.cpp APPEND PROPERTY COMPILE_OPTIONS /utf-8 /EHsc)
+	SET_PROPERTY(SOURCE ${PHYSX_SOURCE_DIR}/gpudevice/src/PxWebGpuCompute.cpp APPEND PROPERTY COMPILE_OPTIONS /utf-8 /EHsc)
+ENDIF()
 
 SET_TARGET_PROPERTIES(PhysXCudaContextManager PROPERTIES
 	OUTPUT_NAME PhysXCudaContextManager

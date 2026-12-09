@@ -1,11 +1,19 @@
 # PhysX build trees
 physx/bin/
+physx/lib/
 physx/compiler/vc*/
 physx/compiler/linux-*/
+physx/compiler/emscripten-*/
 physx/include/PxConfig.h
+
+# Pinned Slang & WebGPU & Emscripten toolchains
+physx/buildtools/slang/
+physx/buildtools/webgpu/
+physx/buildtools/emsdk/
 
 # Local compile probes and traces
 /*.obj
+/*.pdb
 /*.txt
 /*.csv
 tools/*.csv

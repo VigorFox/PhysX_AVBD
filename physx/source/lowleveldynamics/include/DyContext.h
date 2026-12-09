@@ -121,6 +121,12 @@ public:
 	//Forces any cached body state to be updated!
 	PX_FORCE_INLINE	void					setStateDirty(bool dirty)					{ mBodyStateDirty = dirty;	}
 	PX_FORCE_INLINE bool					isStateDirty()						const	{ return mBodyStateDirty;	}
+	PX_FORCE_INLINE PxU32 takeStepHardwareError()
+	{
+		const PxU32 error = mStepHardwareError;
+		mStepHardwareError = 0;
+		return error;
+	}
 
 	// Returns the maximum solver constraint size in this island in bytes.
 	PX_FORCE_INLINE PxU32					getMaxSolverConstraintSize()		const	{ return mMaxSolverConstraintSize; }
@@ -327,6 +333,7 @@ protected:
 	PxsExternalAccelerationProvider mRigidExternalAccelerations;
 
 	bool mBodyStateDirty;
+	PxU32 mStepHardwareError = 0;
 };
 
 Context* createDynamicsContext(	PxcNpMemBlockPool* memBlockPool, Cm::FlushPool& taskPool, PxvSimStats& simStats,
@@ -342,7 +349,7 @@ Context* createTGSDynamicsContext(	PxcNpMemBlockPool* memBlockPool, Cm::FlushPoo
 Context* createAVBDDynamicsContext(	PxcNpMemBlockPool* memBlockPool, Cm::FlushPool& taskPool, PxvSimStats& simStats,
 									Cm::VirtualAllocatorCallback& allocator, PxsMaterialManager* materialManager,
 									IG::SimpleIslandManager& islandManager, PxU64 contextID,
-									PxReal maxBiasCoefficient, PxReal lengthScale, PxSceneFlags sceneFlags);
+									PxReal maxBiasCoefficient, PxReal lengthScale, PxSceneFlags sceneFlags, PxCudaContextManager* cudaManager);
 }
 
 }

@@ -64,6 +64,17 @@ SET(CUDACONTEXTMANAGER_PLAFORM_HEADERS
 	${SECURELOADLIBRARYPATH}/inc
 )
 
+# The CUDA manager sources contain UTF-8 comments; non-UTF-8 system code pages
+# otherwise raise C4819, which this project promotes to an error.
+# PX_USE_PORTABLE_CUDA_DRIVER opts this TU into the runtime-resolved driver
+# shims instead of linking cuda.lib.
+IF(MSVC)
+SET_PROPERTY(SOURCE ${PHYSX_SOURCE_DIR}/cudamanager/src/CudaContextManager.cpp
+	APPEND PROPERTY COMPILE_OPTIONS /utf-8)
+SET_PROPERTY(SOURCE ${PHYSX_SOURCE_DIR}/cudamanager/src/CudaContextManager.cpp
+	APPEND PROPERTY COMPILE_DEFINITIONS PX_USE_PORTABLE_CUDA_DRIVER)
+ENDIF()
+
 
 IF(CUDACONTEXTMANAGER_LIBTYPE STREQUAL "STATIC")
 	SET(CUDACONTEXTMANAGER_COMPILE_PDB_NAME_DEBUG "PhysXCudaContextManager_static${CMAKE_DEBUG_POSTFIX}")

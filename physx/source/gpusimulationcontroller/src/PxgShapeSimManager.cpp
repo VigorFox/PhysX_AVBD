@@ -198,15 +198,15 @@ void PxgShapeSimManager::gpuMemDmaUpShapeSim(PxCudaContext* cudaContext, CUstrea
 		const PxgNewShapeSim* newShapeSimsBufferDeviceData = mNewShapeSimBuffer.getTypedPtr();
 		PxgShapeSim* shapeSimsBufferDeviceData = mShapeSimBuffer.getTypedPtr();
 
-		void* kernelParams[] =
+		PxCudaKernelParam kernelParams[] =
 		{
-			PX_CUDA_KERNEL_PARAM2(newShapeSimsBufferDeviceData),
-			PX_CUDA_KERNEL_PARAM2(shapeSimsBufferDeviceData),
-			PX_CUDA_KERNEL_PARAM2(nbNewShapes)
+			PX_CUDA_KERNEL_PARAM(newShapeSimsBufferDeviceData),
+			PX_CUDA_KERNEL_PARAM(shapeSimsBufferDeviceData),
+			PX_CUDA_KERNEL_PARAM(nbNewShapes)
 		};
 
 		const CUfunction kernelFunction = kernelWrangler->getCuFunction(PxgKernelIds::UPDATE_SHAPES);
-		CUresult result = cudaContext->launchKernel(kernelFunction, PxgSimulationCoreKernelGridDim::UPDATE_BODIES_AND_SHAPES, 1, 1, PxgSimulationCoreKernelBlockDim::UPDATE_BODIES_AND_SHAPES, 1, 1, 0, stream, kernelParams, 0, PX_FL);
+		CUresult result = cudaContext->launchKernel(kernelFunction, PxgSimulationCoreKernelGridDim::UPDATE_BODIES_AND_SHAPES, 1, 1, PxgSimulationCoreKernelBlockDim::UPDATE_BODIES_AND_SHAPES, 1, 1, 0, stream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 		PX_UNUSED(result);
 
 #if SSM_GPU_DEBUG

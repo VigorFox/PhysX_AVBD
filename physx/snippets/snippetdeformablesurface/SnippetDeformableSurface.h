@@ -56,7 +56,16 @@ public:
 		const physx::PxTriangleMeshGeometry& triangleMeshGeom = static_cast<const physx::PxTriangleMeshGeometry&>(shape->getGeometry());
 		mTriangleMesh = triangleMeshGeom.triangleMesh;
 
+#if PX_EMSCRIPTEN
+		{
+			physx::PxScopedCudaLock _lock(*cudaContextManager);
+			void* ptr = NULL;
+			cudaContextManager->getCudaContext()->memHostAlloc(&ptr, mTriangleMesh->getNbVertices() * sizeof(physx::PxVec4), 0);
+			mPositionsInvMass = reinterpret_cast<physx::PxVec4*>(ptr);
+		}
+#else
 		mPositionsInvMass = PX_EXT_PINNED_MEMORY_ALLOC(physx::PxVec4, *cudaContextManager, mTriangleMesh->getNbVertices());
+#endif
 	}
 
 	~TestSurface()
@@ -67,7 +76,16 @@ public:
 	{
 		if (mDeformableSurface)
 			mDeformableSurface->release();
+#if PX_EMSCRIPTEN
+		if (mPositionsInvMass && mCudaContextManager && mCudaContextManager->getCudaContext())
+		{
+			physx::PxScopedCudaLock _lock(*mCudaContextManager);
+			mCudaContextManager->getCudaContext()->memFreeHost(mPositionsInvMass);
+			mPositionsInvMass = NULL;
+		}
+#else
 		PX_EXT_PINNED_MEMORY_FREE(*mCudaContextManager, mPositionsInvMass);
+#endif
 	}
 
 	void copyDeformedVerticesFromGPUAsync(CUstream stream)

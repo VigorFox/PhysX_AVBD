@@ -11,6 +11,42 @@ namespace physx
 {
 namespace Dy
 {
+PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal avbdLiveAxisResponse(PxReal invMass,const PxVec3& invInertia,
+    const PxQuat& start,const PxQuat& live,const PxVec3& axis,const PxVec3& rLocal)
+{
+	PxReal w = invMass;
+	// The contact Jacobian belongs to the live nonlinear pose while the
+	// inverse-inertia metric is frozen at solve start.  Freezing the arm as
+	// well conditions Position-AL with a Hessian from a different pose and is
+	// especially visible on large-deformation joint graphs such as chainmail.
+	const PxVec3 jAng = live.rotate(rLocal).cross(axis);
+	const PxVec3 jAngLocal = start.rotateInv(jAng);
+	w += jAngLocal.x * jAngLocal.x * invInertia.x;
+	w += jAngLocal.y * jAngLocal.y * invInertia.y;
+	w += jAngLocal.z * jAngLocal.z * invInertia.z;
+	return w;
+}
+
+template<class Pose>
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdApplyDelta(Pose& b, const PxVec3& dp,
+	const PxVec3& dth)
+{
+	b.p += dp;
+	const PxQuat dq(dth.x * 0.5f, dth.y * 0.5f, dth.z * 0.5f, 0.0f);
+	b.q = b.q + dq * b.q;
+	b.q.normalize();
+}
+
+// Inverse of avbdApplyDelta's first-order left multiply q += (dth/2)*q.
+// 1D residual must use this chart, not the geodesic log.
+PX_CUDA_CALLABLE PX_FORCE_INLINE PxVec3 avbdQuatDeltaApply(const PxQuat& q0, const PxQuat& q1)
+{
+	PxQuat qerr = q1 * q0.getConjugate();
+	if(qerr.w < 0.0f)
+		qerr = -qerr;
+	return PxVec3(qerr.x * 2.0f, qerr.y * 2.0f, qerr.z * 2.0f);
+}
+
 PX_FORCE_INLINE PxQuat avbdStoredRotationIncrement(const PxQuat& from,const PxVec3d& delta)
 {
     if(delta.isZero())return from;
@@ -78,7 +114,7 @@ PX_FORCE_INLINE PxVec3 avbdRotationChartGradient(const PxQuat& reference,
 // The existing inertial residual is r = 2 im(q*qHat^-1).  For a world
 // left increment its derivative is J = w I - [im(q*qHat^-1)]_x, not I.
 // Use J^T I r and the PSD metric J^T I J; line search checks the true energy.
-template<class T> PX_FORCE_INLINE AvbdRotationPotentialT<T> avbdRotationInertialPotential(
+template<class T> PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdRotationPotentialT<T> avbdRotationInertialPotential(
 	const PxQuatT<T>& target, const PxQuatT<T>& candidate, const PxMat33T<T>& inertia)
 {
 	PxQuatT<T> error = candidate * target.getConjugate();
@@ -105,7 +141,7 @@ template<class T> PX_FORCE_INLINE AvbdRotationPotentialT<T> avbdRotationInertial
 	return result;
 }
 
-PX_FORCE_INLINE AvbdRotationPotential avbdRotationInertialPotential(
+PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdRotationPotential avbdRotationInertialPotential(
 	const PxQuat& target, const PxQuat& candidate, const PxMat33& inertia)
 {
 	return avbdRotationInertialPotential<PxReal>(target, candidate, inertia);

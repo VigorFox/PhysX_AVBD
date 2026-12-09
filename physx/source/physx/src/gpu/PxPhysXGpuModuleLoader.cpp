@@ -29,6 +29,7 @@
 #if PX_SUPPORT_GPU_PHYSX
 
 #include "gpu/PxGpu.h"
+#include "PxGpuCooperativeLaunch.h"
 #include "cudamanager/PxCudaContextManager.h"
 #include "PxPhysics.h"
 
@@ -80,8 +81,23 @@ static void reportError(const char* file, int line, const char* format, ...)
 
 void PxSetPhysXGpuLoadHook(const PxGpuLoadHook* hook)
 {
+#ifdef PX_PHYSX_GPU_STATIC
+	PX_UNUSED(hook);
+#else
 	gPhysXGpuLibraryName = hook->getPhysXGpuDllName();
+#endif
 }
+
+#ifdef PX_PHYSX_GPU_STATIC
+
+namespace physx
+{
+	void PxUnloadPhysxGPUModule()
+	{
+	}
+}
+
+#else
 
 namespace physx
 {
@@ -105,6 +121,7 @@ namespace physx
 	typedef void** PxGetCudaModuleTable_FUNC();
 	typedef PxPhysicsGpu* PxCreatePhysicsGpu_FUNC();
 
+	decltype(&::PxGpuLaunchCooperative1D) g_PxGpuLaunchCooperative = NULL;
 	PxCreatePhysXGpu_FUNC* g_PxCreatePhysXGpu_Func = NULL;
 	PxCreateCudaContextManager_FUNC* g_PxCreateCudaContextManager_Func = NULL;
 	PxGetSuggestedCudaDeviceOrdinal_FUNC* g_PxGetSuggestedCudaDeviceOrdinal_Func = NULL;
@@ -120,6 +137,7 @@ namespace physx
 
 	void PxUnloadPhysxGPUModule()
 	{
+		g_PxGpuLaunchCooperative = NULL;
 		g_PxCreatePhysXGpu_Func = NULL;
 		g_PxCreateCudaContextManager_Func = NULL;
 		g_PxGetSuggestedCudaDeviceOrdinal_Func = NULL;
@@ -154,6 +172,7 @@ namespace physx
 
 		if (s_library && (freshlyLoaded || g_PxCreatePhysXGpu_Func == NULL))
 		{
+			g_PxGpuLaunchCooperative = reinterpret_cast<decltype(g_PxGpuLaunchCooperative)>(GetProcAddress(s_library, "PxGpuLaunchCooperative1D"));
 			g_PxCreatePhysXGpu_Func = (PxCreatePhysXGpu_FUNC*)GetProcAddress(s_library, "PxCreatePhysXGpu");
 			g_PxCreateCudaContextManager_Func = (PxCreateCudaContextManager_FUNC*)GetProcAddress(s_library, "PxCreateCudaContextManager");
 			g_PxGetSuggestedCudaDeviceOrdinal_Func = (PxGetSuggestedCudaDeviceOrdinal_FUNC*)GetProcAddress(s_library, "PxGetSuggestedCudaDeviceOrdinal");
@@ -192,7 +211,8 @@ namespace physx
 		if (s_library == NULL)
 		{
 			// load libcuda.so.1 here since gcc configured with --as-needed won't link to it
-			// if there is no call from the binary to it.
+			// if there is no call from the binary to it. Slang backends (Vulkan/WebGPU) can
+			// still run PhysXGpu without NVIDIA's libcuda driver.
 			void* hLibCuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
 			if (hLibCuda)
 			{
@@ -201,14 +221,20 @@ namespace physx
 			else
 			{
 				char* error = dlerror();
+#if defined(PX_PHYSX_GPU_SLANG)
+				PX_UNUSED(error);
+				s_library = dlopen(gPhysXGpuLibraryName, RTLD_NOW);
+#else
 				reportError(PX_FL, "Could not load libcuda.so.1: %s\n", error);
 				return;
+#endif
 			}
 		}
 
 		// no UpdateLoader
 		if (s_library)
 		{
+			*reinterpret_cast<void**>(&g_PxGpuLaunchCooperative) = dlsym(s_library, "PxGpuLaunchCooperative1D");
 			*reinterpret_cast<void**>(&g_PxCreatePhysXGpu_Func) = dlsym(s_library, "PxCreatePhysXGpu");
 			*reinterpret_cast<void**>(&g_PxCreateCudaContextManager_Func) = dlsym(s_library, "PxCreateCudaContextManager");
 			*reinterpret_cast<void**>(&g_PxGetSuggestedCudaDeviceOrdinal_Func) = dlsym(s_library, "PxGetSuggestedCudaDeviceOrdinal");
@@ -245,4 +271,6 @@ namespace physx
 #pragma clang diagnostic pop
 #endif
 
-#endif // PX_SUPPORT_GPU_PHYSX
+#endif // !PX_PHYSX_GPU_STATIC
+
+#endif // PX_SUPPORT_GPU_PHYSX && !PX_PHYSX_GPU_STATIC

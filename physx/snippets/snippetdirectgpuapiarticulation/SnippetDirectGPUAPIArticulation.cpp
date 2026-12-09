@@ -49,7 +49,11 @@ static PxArticulationJointReducedCoordinate*	gDriveJoint			= NULL;
 static PxCudaContextManager*					gCudaContextManager	= NULL;
 
 static const PxVec3	gGravity(0.0f, -9.81f, 0.0f);
+#if PX_EMSCRIPTEN
+static const PxU32	gNbIterPos					= 12;
+#else
 static const PxU32	gNbIterPos					= 32;
+#endif
 static const PxReal	gContactOffset 				= 0.2f;
 static const PxReal	gLinearDamping				= 0.2f;
 static const PxReal	gAngularDamping				= 0.2f;
@@ -454,6 +458,21 @@ void initPhysics(bool /*interactive*/)
 	sceneDesc.solverType = PxSolverType::eTGS;
 	sceneDesc.filterShader = scissorFilter;
 
+#if PX_EMSCRIPTEN
+	sceneDesc.gpuMaxNumPartitions = 8;
+	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 4 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 65536;
+	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 16384;
+	sceneDesc.gpuDynamicsConfig.heapCapacity = 8 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 32768;
+	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 65536;
+	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 65536;
+	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 65536;
+	sceneDesc.gpuDynamicsConfig.collisionStackSize = 8 * 1024 * 1024;
+#endif
+
 	gScene = gPhysics->createScene(sceneDesc);
 	gMaterial = gPhysics->createMaterial(0.5f, 0.5f, 0.f);
 
@@ -524,6 +543,38 @@ void stepPhysics(bool /*interactive*/)
 
 		const PxReal dt = 1.0f / 60.f;
 
+#if PX_EMSCRIPTEN
+		if (gClosing && gDriveValue[0] < -1.2f)
+			gClosing = false;
+		else if (!gClosing && gDriveValue[0] > 0.f)
+			gClosing = true;
+
+		if (gClosing)
+			gDriveValue[0] -= dt*0.25f;
+		else
+			gDriveValue[0] += dt*0.25f;
+		cudaContext->memcpyHtoDAsync(gDriveD, &gDriveValue[0], sizeof(PxReal), 0);
+
+		gScene->getDirectGPUAPI().setArticulationData(
+			(void*)gDriveD, (const PxArticulationGPUIndex*)(gArtiIndicesD),
+			PxArticulationGPUAPIWriteType::eJOINT_TARGET_POSITION, 1);
+
+		gScene->simulate(dt);
+		gScene->fetchResults(true);
+
+		// read current poses of boxes and scissor lift links in one batched async readback
+		gScene->getDirectGPUAPI().getRigidDynamicData(reinterpret_cast<void*>(gRBPosesD),
+			reinterpret_cast<const PxRigidDynamicGPUIndex*>(gRBIndicesD),
+			PxRigidDynamicGPUAPIReadType::eGLOBAL_POSE,
+			getRBCount());
+		gScene->getDirectGPUAPI().getArticulationData(reinterpret_cast<void*>(gLinkPosesD),
+			reinterpret_cast<const PxArticulationGPUIndex*>(gArtiIndicesD),
+			PxArticulationGPUAPIReadType::eLINK_GLOBAL_POSE,
+			1);
+		cudaContext->memcpyDtoHAsync(&gRBPoses[0], gRBPosesD, getRBCount() * sizeof(PxTransform), 0);
+		cudaContext->memcpyDtoHAsync(&gLinkPoses[0], gLinkPosesD, getLinkCount() * sizeof(PxTransform), 0);
+		cudaContext->streamSynchronize(0);
+#else
 		// get drive value
 		gScene->getDirectGPUAPI().getArticulationData(
 			(void*)gDriveD, (const PxArticulationGPUIndex*)(gArtiIndicesD),
@@ -562,6 +613,7 @@ void stepPhysics(bool /*interactive*/)
 			PxArticulationGPUAPIReadType::eLINK_GLOBAL_POSE,
 			1);
 		cudaContext->memcpyDtoH(&gLinkPoses[0], gLinkPosesD, getLinkCount() * sizeof(PxTransform));
+#endif
 	}
 }
 

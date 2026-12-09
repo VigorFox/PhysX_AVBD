@@ -371,10 +371,10 @@ PxgSimulationCore::PxgSimulationCore(PxgCudaKernelWranglerManager* gpuKernelWran
 	mFEMClothBuffer(allocDesc.deviceAlloc, PxsHeapStats::eSIMULATION_FEMCLOTH),
 	mActiveFEMClothBuffer(allocDesc.deviceAlloc, PxsHeapStats::eSIMULATION_FEMCLOTH),
 	mFEMClothElementIndexBuffer(allocDesc.deviceAlloc, PxsHeapStats::eSIMULATION_FEMCLOTH),
-	mActiveFEMClothStateChangedMap(allocDesc.hostAlloc, PxsHeapStats::eSIMULATION_FEMCLOTH),
+	mActiveFEMClothStateChangedMap(allocDesc.hostMappedAlloc, PxsHeapStats::eSIMULATION_FEMCLOTH),
 	mFEMClothWakeCounts(allocDesc.hostAlloc, PxsHeapStats::eSIMULATION_FEMCLOTH),
 	mFEMClothWakeCountsGPU(allocDesc.deviceAlloc, PxsHeapStats::eSIMULATION_FEMCLOTH),
-	mActiveSBStateChangedMap(allocDesc.hostAlloc, PxsHeapStats::eSIMULATION_FEMCLOTH),
+	mActiveSBStateChangedMap(allocDesc.hostMappedAlloc, PxsHeapStats::eSIMULATION_FEMCLOTH),
 	mSBWakeCounts(allocDesc.hostAlloc, PxsHeapStats::eSIMULATION_FEMCLOTH),
 	mSBWakeCountsGPU(allocDesc.deviceAlloc, PxsHeapStats::eSIMULATION_FEMCLOTH),
 	mRigidJointBuffer(allocDesc.deviceAlloc, PxsHeapStats::eSIMULATION),
@@ -578,6 +578,10 @@ void PxgSimulationCore::createGpuStreamsAndEvents()
 	{
 		PxGetFoundation().error(PxErrorCode::eOUT_OF_MEMORY, PX_FL, "PxgSimulationCore: failed to allocate pinned event");
 		mCudaContextManager->getCudaContext()->setAbortMode(true);
+	}
+	else
+	{
+		mCudaContext->setMappedHostGpuToCpuOnly(mEventMapped, true);
 	}
 }
 
@@ -2269,7 +2273,7 @@ void PxgSimulationCore::syncDmaback(PxU32& nbFrozenShapesThisFrame, PxU32& nbUnf
 	{
 		volatile PxU32* pEvent = mEventMapped;
 			
-		if (!spinWait(*pEvent, 0.1f))
+		if (!mCudaContext->usesCoherentPinnedEvent() || !spinWait(*pEvent, 0.1f))
 			mCudaContext->streamSynchronize(mStream);
 	}
 

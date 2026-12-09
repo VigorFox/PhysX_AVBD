@@ -47,7 +47,16 @@ public:
 		mDeformableVolume(deformableVolume),
 		mCudaContextManager(cudaContextManager)
 	{
+#if PX_EMSCRIPTEN
+		{
+			physx::PxScopedCudaLock _lock(*cudaContextManager);
+			void* ptr = NULL;
+			cudaContextManager->getCudaContext()->memHostAlloc(&ptr, deformableVolume->getCollisionMesh()->getNbVertices() * sizeof(physx::PxVec4), 0);
+			mPositionsInvMass = reinterpret_cast<physx::PxVec4*>(ptr);
+		}
+#else
 		mPositionsInvMass = PX_EXT_PINNED_MEMORY_ALLOC(physx::PxVec4, *cudaContextManager, deformableVolume->getCollisionMesh()->getNbVertices());
+#endif
 	}
 
 	~DeformableVolume()
@@ -59,7 +68,16 @@ public:
 		if (mDeformableVolume)
 			mDeformableVolume->release();
 		
+#if PX_EMSCRIPTEN
+		if (mPositionsInvMass && mCudaContextManager && mCudaContextManager->getCudaContext())
+		{
+			physx::PxScopedCudaLock _lock(*mCudaContextManager);
+			mCudaContextManager->getCudaContext()->memFreeHost(mPositionsInvMass);
+			mPositionsInvMass = NULL;
+		}
+#else
 		PX_EXT_PINNED_MEMORY_FREE(*mCudaContextManager, mPositionsInvMass);
+#endif
 	}
 
 	void copyDeformedVerticesFromGPUAsync(CUstream stream)

@@ -112,7 +112,12 @@ namespace physx
 		PxCudaContext*			mCudaContext;
 
 	public:
+		// mStart is the CPU-mapped pointer (host suballocation, CPU tasks).
+		// mDeviceStart is the device address of the same block, used when the
+		// buffer is handed to a kernel. CUDA's unified addressing makes them
+		// equal, Vulkan's does not.
 		PxU8*					mStart;
+		PxU8*					mDeviceStart;
 		PxU64					mCurrentSize;
 		PxU64					mTotalSize;	
 	};

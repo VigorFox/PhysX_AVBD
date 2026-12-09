@@ -36,7 +36,7 @@ namespace physx
 
 	void createPxgBroadphase()
 	{
-#if !PX_PHYSX_GPU_EXPORTS
+#if !PX_PHYSX_GPU_EXPORTS && !defined(PX_PHYSX_NO_CUDA)
 		//this call is needed to force PhysXBroadphaseGpu linkage as Static Library!
 		initBroadphaseKernels0();
 		initBroadphaseKernels1();

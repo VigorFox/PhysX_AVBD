@@ -375,6 +375,12 @@ void NpPhysics::release()
 
 PxScene* NpPhysics::createScene(const PxSceneDesc& desc)
 {
+	if(desc.solverType == PxSolverType::eAVBD && (desc.flags & PxSceneFlag::eENABLE_GPU_DYNAMICS))
+	{
+		mFoundation.error(PxErrorCode::eINVALID_PARAMETER, PX_FL,
+			"AVBD does not support eENABLE_GPU_DYNAMICS. CUDA-enabled AVBD builds accept a CUDA context with CPU dynamics.");
+		return NULL;
+	}
 	PxSceneDesc mutableDesc = desc;
 
 	if((mutableDesc.flags & PxSceneFlag::eENABLE_DIRECT_GPU_API) && !(mutableDesc.flags & PxSceneFlag::eDISABLE_SLEEPING))

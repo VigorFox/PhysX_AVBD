@@ -95,6 +95,8 @@ namespace physx
 
 		virtual PxCUresult moduleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name) = 0;
 
+virtual PxCUresult moduleGetGlobal(CUdeviceptr *dptr, size_t *bytesize, CUmodule hmod, const char *name) = 0;
+
 		virtual PxCUresult moduleUnload(CUmodule hmod) = 0;
 
 		virtual PxCUresult streamCreate(CUstream *phStream, unsigned int Flags) = 0;
@@ -185,6 +187,41 @@ namespace physx
 		virtual void setAbortMode(bool abort) = 0;
 
 		virtual bool isInAbortMode() = 0;
+
+		virtual bool supportsHardwareTex3D() const { return true; }
+
+		virtual bool isCudaBackend() const { return true; }
+
+		// True when the backend consumes the 32-bit-widened WGSL struct mirrors
+		// (PxgWgslMirror.h) instead of the packed host layouts. Upload paths must
+		// convert before copying when this is set.
+		virtual bool usesWgslLayout() const { return false; }
+
+		virtual bool usesCoherentPinnedEvent() const { return true; }
+
+		virtual void setMappedHostActiveBytes(void* /*hostBase*/, size_t /*activeBytes*/) {}
+
+		virtual void setMappedHostGpuToCpuOnly(void* /*hostBase*/, bool /*gpuToCpuOnly*/) {}
+
+		virtual void setMappedHostCpuToGpuOnly(void* /*hostBase*/, bool /*cpuToGpuOnly*/) {}
+
+		virtual void markMappedHostDirty(void* /*hostBase*/) {}
+
+		virtual PxCUresult ctxGetStreamPriorityRange(int* leastPriority, int* greatestPriority)
+		{
+			if (leastPriority) *leastPriority = 0;
+			if (greatestPriority) *greatestPriority = 0;
+#ifdef CUDA_VERSION
+			return CUDA_SUCCESS;
+#else
+			return PxCUresult(0);
+#endif
+		}
+
+		virtual PxCUresult streamQuery(CUstream hStream)
+		{
+			return streamFlush(hStream);
+		}
 	};
 
 #if !PX_DOXYGEN

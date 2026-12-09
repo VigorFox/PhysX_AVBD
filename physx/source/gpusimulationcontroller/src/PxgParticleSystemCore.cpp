@@ -165,7 +165,7 @@ namespace physx
 
 	void createPxgParticleSystem()
 	{
-#if !PX_PHYSX_GPU_EXPORTS
+#if !PX_PHYSX_GPU_EXPORTS && !defined(PX_PHYSX_NO_CUDA)
 		//this call is needed to force PhysXSimulationControllerGpu linkage as Static Library!
 		initParticleSystemKernels0();
 		initDiffuseParticlesKernels0();
@@ -381,7 +381,7 @@ namespace physx
 		mCudaContextManager->acquireContext();
 
 		int leastPriority, mostPriority;
-		cuCtxGetStreamPriorityRange(&leastPriority, &mostPriority);
+		mCudaContext->ctxGetStreamPriorityRange(&leastPriority, &mostPriority);
 
 		mCudaContext->streamCreateWithPriority(&mStream, CU_STREAM_NON_BLOCKING, leastPriority);
 		mCudaContext->streamCreateWithPriority(&mFinalizeStream, CU_STREAM_NON_BLOCKING, leastPriority);

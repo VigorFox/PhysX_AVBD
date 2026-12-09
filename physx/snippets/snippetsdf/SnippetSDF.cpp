@@ -37,7 +37,11 @@
 using namespace physx;
 using namespace meshgenerator;
 
+#if PX_EMSCRIPTEN
+static bool gUseGPU = true;
+#else
 static bool gUseGPU = false;
+#endif
 static bool gRunning = true;
 static bool gSingleStep = false;
 static PxDefaultAllocator		gAllocator;
@@ -74,7 +78,11 @@ static PxTriangleMesh* createMesh(PxCookingParams& params, const PxArray<PxVec3>
 		sdfDesc.spacing = sdfSpacing;
 		sdfDesc.subgridSize = sdfSubgridSize;
 		sdfDesc.bitsPerSubgridPixel = bitsPerSdfSubgridPixel;
+#if PX_EMSCRIPTEN
+		sdfDesc.numThreadsForSdfConstruction = 1;
+#else
 		sdfDesc.numThreadsForSdfConstruction = 16;
+#endif
 
 		meshDesc.sdfDesc = &sdfDesc;
 	}
@@ -148,10 +156,17 @@ static void createBowls(PxCookingParams& params)
 	PxReal maxEdgeLength = 1;
 
 	createBowl(triVerts, triIndices, PxVec3(0, 4.5, 0), 6.0f, maxEdgeLength);
+#if PX_EMSCRIPTEN
+	PxTriangleMesh* mesh = createMesh(params, triVerts, triIndices, 0.05f);
+
+	PxQuat rotate(PxIdentity);
+	const PxU32 numInstances = 24;
+#else
 	PxTriangleMesh* mesh = createMesh(params, triVerts, triIndices, 0.05f);
 	
 	PxQuat rotate(PxIdentity);
 	const PxU32 numInstances = gUseGPU ? 100 : 8;
+#endif
 	float s = 1.0;
 	for (PxU32 i = 0; i < numInstances; ++i)
 	{
@@ -217,6 +232,20 @@ void initPhysics(bool /*interactive*/)
 	sceneDesc.gpuMaxNumPartitions = 8;
 
 	sceneDesc.solverType = PxSolverType::eTGS;
+
+#if PX_EMSCRIPTEN
+	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 4 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 65536;
+	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 16384;
+	sceneDesc.gpuDynamicsConfig.heapCapacity = 8 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 32768;
+	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 65536;
+	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 65536;
+	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 65536;
+	sceneDesc.gpuDynamicsConfig.collisionStackSize = 8 * 1024 * 1024;
+#endif
 
 	gScene = gPhysics->createScene(sceneDesc);
 	PxPvdSceneClient* pvdClient = gScene->getScenePvdClient();

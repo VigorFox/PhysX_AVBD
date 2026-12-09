@@ -116,6 +116,12 @@ SocketImpl::~SocketImpl()
 
 bool SocketImpl::connect(const char* host, uint16_t port, uint32_t timeout)
 {
+#if PX_EMSCRIPTEN
+	PX_UNUSED(host);
+	PX_UNUSED(port);
+	PX_UNUSED(timeout);
+	return false;
+#endif
 	sockaddr_in socketAddress;
 	intrinsics::memSet(&socketAddress, 0, sizeof(sockaddr_in));
 	socketAddress.sin_family = AF_INET;

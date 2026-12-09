@@ -28,6 +28,7 @@
 
 #ifdef RENDER_SNIPPET
 
+#include <cstring>
 #include "PxPhysicsAPI.h"
 #include "cudamanager/PxCudaContext.h"
 #include "cudamanager/PxCudaContextManager.h"
@@ -56,6 +57,37 @@ Snippets::Camera* sCamera;
 
 Snippets::SharedGLBuffer sPosBuffer;
 Snippets::SharedGLBuffer sDiffusePosLifeBuffer;
+#if PX_EMSCRIPTEN
+class RenderReadbackCallback : public PxParticleSystemCallback
+{
+public:
+	PxCudaContextManager* ctxMgr;
+	PxU32 preCopiedDiffuse;
+	bool preCopiedFrame;
+
+	RenderReadbackCallback() : ctxMgr(NULL), preCopiedDiffuse(0), preCopiedFrame(false) {}
+
+	virtual void onBegin(const PxGpuMirroredPointer<PxGpuParticleSystem>&, CUstream) PX_OVERRIDE {}
+	virtual void onAdvance(const PxGpuMirroredPointer<PxGpuParticleSystem>&, CUstream) PX_OVERRIDE {}
+	virtual void onPostSolve(const PxGpuMirroredPointer<PxGpuParticleSystem>&, CUstream stream) PX_OVERRIDE
+	{
+		PxParticleAndDiffuseBuffer* userBuffer = getParticleBuffer();
+		if (!userBuffer || !ctxMgr || !ctxMgr->getCudaContext())
+			return;
+		PxCudaContext* cudaContext = ctxMgr->getCudaContext();
+		const PxU32 numParticles = userBuffer->getNbActiveParticles();
+		const PxU32 maxDiffuse = userBuffer->getMaxDiffuseParticles();
+		const PxU32 estDiffuse = PxMin(maxDiffuse, userBuffer->getNbActiveDiffuseParticles() + 32768u);
+		if (numParticles > 0)
+			cudaContext->memcpyDtoHAsync(sPosBuffer.map(), CUdeviceptr(userBuffer->getPositionInvMasses()), sizeof(PxVec4) * numParticles, stream);
+		if (estDiffuse > 0)
+			cudaContext->memcpyDtoHAsync(sDiffusePosLifeBuffer.map(), CUdeviceptr(userBuffer->getDiffusePositionLifeTime()), sizeof(PxVec4) * estDiffuse, stream);
+		preCopiedDiffuse = estDiffuse;
+		preCopiedFrame = (numParticles > 0 || estDiffuse > 0);
+	}
+};
+RenderReadbackCallback sReadbackCb;
+#endif
 
 void onBeforeRenderParticles()
 {	
@@ -81,8 +113,32 @@ void renderParticles()
 		cudaContextManager->acquireContext();
 
 		PxCudaContext* cudaContext = cudaContextManager->getCudaContext();
+#if PX_EMSCRIPTEN
+		if (!sReadbackCb.preCopiedFrame)
+		{
+			if (numParticles > 0)
+				cudaContext->memcpyDtoHAsync(sPosBuffer.map(), CUdeviceptr(positions), sizeof(PxVec4) * numParticles, 0);
+			if (numDiffuseParticles > 0)
+				cudaContext->memcpyDtoHAsync(sDiffusePosLifeBuffer.map(), CUdeviceptr(diffusePositions), sizeof(PxVec4) * numDiffuseParticles, 0);
+			if (numParticles > 0 || numDiffuseParticles > 0)
+				cudaContext->streamSynchronize(0);
+		}
+		else if (numDiffuseParticles > sReadbackCb.preCopiedDiffuse)
+		{
+			const PxU32 rem = numDiffuseParticles - sReadbackCb.preCopiedDiffuse;
+			PxVec4* dstBase = reinterpret_cast<PxVec4*>(sDiffusePosLifeBuffer.map());
+			if (dstBase)
+			{
+				cudaContext->memcpyDtoHAsync(dstBase + sReadbackCb.preCopiedDiffuse,
+					CUdeviceptr(diffusePositions + sReadbackCb.preCopiedDiffuse), sizeof(PxVec4) * rem, 0);
+				cudaContext->streamSynchronize(0);
+			}
+		}
+		sReadbackCb.preCopiedFrame = false;
+#else
 		cudaContext->memcpyDtoH(sPosBuffer.map(), CUdeviceptr(positions), sizeof(PxVec4) * numParticles);
 		cudaContext->memcpyDtoH(sDiffusePosLifeBuffer.map(), CUdeviceptr(diffusePositions), sizeof(PxVec4) * numDiffuseParticles);
+#endif
 
 		cudaContextManager->releaseContext();
 
@@ -130,11 +186,26 @@ void allocParticleBuffers()
 	
 		sPosBuffer.initialize(cudaContextManager);
 		sPosBuffer.allocate(maxParticles * sizeof(PxVec4));
+#if PX_EMSCRIPTEN
+		sReadbackCb.ctxMgr = cudaContextManager;
+		if (PxPBDParticleSystem* ps = getParticleSystem())
+			ps->setParticleSystemCallback(&sReadbackCb);
+#endif
 	}
 }
 
 void clearupParticleBuffers()
 {
+#if PX_EMSCRIPTEN
+	if (PxPBDParticleSystem* ps = getParticleSystem())
+	{
+		if (ps->getParticleSystemCallback() == &sReadbackCb)
+			ps->setParticleSystemCallback(NULL);
+	}
+	sReadbackCb.ctxMgr = NULL;
+	sReadbackCb.preCopiedDiffuse = 0;
+	sReadbackCb.preCopiedFrame = false;
+#endif
 	sPosBuffer.release();
 	sDiffusePosLifeBuffer.release();
 }

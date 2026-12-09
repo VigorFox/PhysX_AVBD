@@ -49,7 +49,7 @@
 #pragma clang diagnostic ignored "-Wdocumentation"
 #pragma clang diagnostic ignored "-Wdisabled-macro-expansion"
 #endif
-#include <cuda.h>
+#include "cudamanager/PxCudaDriverApi.h"
 #if PX_LINUX && PX_CLANG
 #pragma clang diagnostic pop
 #endif
@@ -65,16 +65,13 @@
 class IDirect3DDevice9;
 class IDirect3DResource9;
 class IDirect3DVertexBuffer9;
-#include <cudad3d9.h>
 
 class IDXGIAdapter;
 class ID3D10Device;
 class ID3D10Resource;
-#include <cudad3d10.h>
 
 struct ID3D11Device;
 struct ID3D11Resource;
-#include <cudad3d11.h>
 
 #endif // PX_WINDOWS_FAMILY
 
@@ -87,13 +84,19 @@ static void* GetProcAddress(void* handle, const char* name) { return dlsym(handl
 typedef unsigned int GLenum;
 typedef unsigned int GLuint;
 
-//#include <GL/gl.h>
-#include <cudaGL.h>
+// The D3D9/D3D10/D3D11/GL interop headers are part of the CUDA Toolkit. This
+// file never calls an interop entry point, so they are no longer included and
+// the SDK builds without the toolkit. Re-introduce them only alongside a
+// portable interop layer.
 #include <assert.h>
+#include <ctype.h>
+#include <stdlib.h>
 
 #include "foundation/PxErrors.h"
 #include "foundation/PxErrorCallback.h"
 #include "common/PxPhysXCommonConfig.h"
+#include "VulkanCudaContext.h"
+#include "WebGpuCudaContext.h"
 
 namespace physx
 {
@@ -575,7 +578,8 @@ CudaCtxMgr::CudaCtxMgr(const PxCudaContextManagerDesc& desc, PxErrorCallback& er
 				return;
 			}
 			
-			status = cuCtxCreate(&mCtx, (unsigned int)flags, mDevHandle);
+			// The portable driver API always uses the CUDA 13 creation-params form.
+			status = cuCtxCreate(&mCtx, NULL, (unsigned int)flags, mDevHandle);
 			if (CUDA_SUCCESS != status)
 			{
 				const size_t bufferSize = 128;
@@ -716,10 +720,9 @@ bool CudaCtxMgr::safeDelayImport(PxErrorCallback& errorCallback)
 		return false;
 	}
 
-	// Check that the Cuda toolkit used meets the minimum version
+	// The driver is resolved at runtime, so the toolkit version is no longer a
+	// compile-time input. The runtime driver check below enforces the minimum.
 	// If the Cuda toolkit has changed, refer to https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html
-	// Make the necessary changes to Cuda toolkit definitions
-	PX_COMPILE_TIME_ASSERT(CUDA_VERSION >= MIN_CUDA_VERSION);
 
 	// Check whether Cuda driver version meets the min requirement
 	if (mDriverVersion < MIN_CUDA_VERSION)
@@ -751,7 +754,18 @@ bool CudaCtxMgr::safeDelayImport(PxErrorCallback& errorCallback)
 void addRef(PxCudaContextManager* cudaContextManager)
 {
 	if (cudaContextManager)
+	{
+		PxCudaContext* ctx = cudaContextManager->getCudaContext();
+		if (ctx && !ctx->isCudaBackend())
+		{
+			if (ctx->usesWgslLayout())
+				addWebGpuBackendRef(cudaContextManager);
+			else
+				addVulkanBackendRef(cudaContextManager);
+			return;
+		}
 		PxAtomicIncrement(&static_cast<CudaCtxMgr*>(cudaContextManager)->mRefCount);
+	}
 }
 
 void CudaCtxMgr::release()
@@ -866,6 +880,7 @@ public:
 	PxCUresult	memHostGetDevicePointer(CUdeviceptr* pdptr, void* p, unsigned int Flags)	PX_OVERRIDE PX_FINAL;
 	PxCUresult	moduleLoadDataEx(CUmodule* module, const void* image, unsigned int numOptions, PxCUjit_option* options, void** optionValues)	PX_OVERRIDE PX_FINAL;
 	PxCUresult	moduleGetFunction(CUfunction* hfunc, CUmodule hmod, const char* name)	PX_OVERRIDE PX_FINAL;
+	PxCUresult	moduleGetGlobal(CUdeviceptr* dptr, size_t* bytesize, CUmodule hmod, const char* name)	PX_OVERRIDE PX_FINAL;
 	PxCUresult	moduleUnload(CUmodule hmod)	PX_OVERRIDE PX_FINAL;
 	PxCUresult	streamCreate(CUstream* phStream, unsigned int Flags)	PX_OVERRIDE PX_FINAL;
 	PxCUresult	streamCreateWithPriority(CUstream* phStream, unsigned int flags, int priority)	PX_OVERRIDE PX_FINAL;
@@ -874,6 +889,10 @@ public:
 	PxCUresult	streamWaitEvent(CUstream hStream, CUevent hEvent)	PX_OVERRIDE PX_FINAL;
 	PxCUresult	streamDestroy(CUstream hStream)	PX_OVERRIDE PX_FINAL;
 	PxCUresult	streamSynchronize(CUstream hStream)	PX_OVERRIDE PX_FINAL;
+	PxCUresult	ctxGetStreamPriorityRange(int* leastPriority, int* greatestPriority) PX_OVERRIDE PX_FINAL
+	{
+		return cuCtxGetStreamPriorityRange(leastPriority, greatestPriority);
+	}
 	PxCUresult	eventCreate(CUevent* phEvent, unsigned int Flags)	PX_OVERRIDE PX_FINAL;
 	PxCUresult	eventRecord(CUevent hEvent, CUstream hStream)	PX_OVERRIDE PX_FINAL;
 	PxCUresult	eventQuery(CUevent hEvent)	PX_OVERRIDE PX_FINAL;
@@ -1014,6 +1033,11 @@ PxCUresult CudaCtx::moduleLoadDataEx(CUmodule* module, const void* image, unsign
 PxCUresult CudaCtx::moduleGetFunction(CUfunction* hfunc, CUmodule hmod, const char* name)
 {
 	return cuModuleGetFunction(hfunc, hmod, name);
+}
+
+PxCUresult CudaCtx::moduleGetGlobal(CUdeviceptr* dptr, size_t* bytesize, CUmodule hmod, const char* name)
+{
+	return cuModuleGetGlobal(dptr, bytesize, hmod, name);
 }
 
 PxCUresult CudaCtx::moduleUnload(CUmodule hmod)
@@ -1516,9 +1540,76 @@ PxCudaContext* createCudaContext(CUdevice device, PxDeviceAllocatorCallback* dev
 
 #if PX_SUPPORT_GPU_PHYSX
 
+static bool pxStrIeq(const char* a, const char* b)
+{
+	if (!a || !b)
+		return false;
+	while (*a && *b)
+	{
+		if (tolower(static_cast<unsigned char>(*a)) != tolower(static_cast<unsigned char>(*b)))
+			return false;
+		++a;
+		++b;
+	}
+	return *a == 0 && *b == 0;
+}
+
+#if !defined(PX_PHYSX_NO_CUDA)
+static bool probeCudaDriverPresent()
+{
+#if PX_WIN32 || PX_WIN64
+	HMODULE h = LoadLibraryA("nvcuda.dll");
+	if (!h)
+		return false;
+	FreeLibrary(h);
+	return true;
+#elif PX_LINUX
+	void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+	if (!h)
+		return false;
+	dlclose(h);
+	return true;
+#else
+	return false;
+#endif
+}
+#endif
+
 PxCudaContextManager* createCudaContextManager(const PxCudaContextManagerDesc& desc, PxErrorCallback& errorCallback, bool launchSynchronous)
 {
-	return PX_NEW(CudaCtxMgr)(desc, errorCallback, launchSynchronous);
+	const char* backendEnv = getenv("PHYSX_GPU_BACKEND");
+	const bool wantVulkan = backendEnv && (pxStrIeq(backendEnv, "vulkan") || pxStrIeq(backendEnv, "vk"));
+	const bool wantWebGpu = backendEnv && (pxStrIeq(backendEnv, "webgpu") || pxStrIeq(backendEnv, "wgpu"));
+	const bool wantCuda = backendEnv && pxStrIeq(backendEnv, "cuda");
+
+	if (wantWebGpu)
+		return createWebGpuCudaContextManager(desc, errorCallback, launchSynchronous);
+	if (wantVulkan)
+		return createVulkanCudaContextManager(desc, errorCallback, launchSynchronous);
+
+#if PX_EMSCRIPTEN
+	if (!wantVulkan && !wantCuda)
+		return createWebGpuCudaContextManager(desc, errorCallback, launchSynchronous);
+#endif
+
+#if defined(PX_PHYSX_NO_CUDA)
+	if (!wantCuda && isVulkanBackendAvailable())
+		return createVulkanCudaContextManager(desc, errorCallback, launchSynchronous);
+#else
+	if (!wantCuda)
+	{
+		if (desc.ctx == 0 && !probeCudaDriverPresent() && isVulkanBackendAvailable())
+			return createVulkanCudaContextManager(desc, errorCallback, launchSynchronous);
+	}
+#endif
+
+	CudaCtxMgr* cudaMgr = PX_NEW(CudaCtxMgr)(desc, errorCallback, launchSynchronous);
+	if (!wantCuda && !cudaMgr->contextIsValid() && desc.ctx == 0 && isVulkanBackendAvailable())
+	{
+		cudaMgr->release();
+		return createVulkanCudaContextManager(desc, errorCallback, launchSynchronous);
+	}
+	return cudaMgr;
 }
 
 #endif

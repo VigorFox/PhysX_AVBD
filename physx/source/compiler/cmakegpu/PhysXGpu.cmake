@@ -43,6 +43,7 @@ include(${PHYSX_ROOT_DIR}/${PROJECT_CMAKE_FILES_DIR}/${TARGET_BUILD_PLATFORM}/Ph
 # gpu
 SET(PHYXGPU_HEADERS
 	${PHYSX_SOURCE_DIR}/physxgpu/include/PxPhysXGpu.h
+	${PHYSX_SOURCE_DIR}/physxgpu/include/PxGpuCooperativeLaunch.h
 	${PHYSX_SOURCE_DIR}/physxgpu/src/PxgPhysXGpu.h
 )
 SOURCE_GROUP("include" FILES ${PHYXGPU_HEADERS})
@@ -51,6 +52,11 @@ SET(PHYXGPU_SOURCE
 	${PHYSX_SOURCE_DIR}/physxgpu/src/PxgPhysXGpu.cpp
 )
 SOURCE_GROUP("src" FILES ${PHYXGPU_SOURCE})
+
+SET(_PHYSXGPU_DEP_OBJS "")
+IF(NOT (PX_GENERATE_STATIC_LIBRARIES AND PX_GENERATE_GPU_STATIC_LIBRARIES))
+	SET(_PHYSXGPU_DEP_OBJS $<TARGET_OBJECTS:PhysXGpuDependencies>)
+ENDIF()
 
 ADD_LIBRARY(PhysXGpu ${PHYSXGPU_LIBTYPE}
 	${PHYSXGPU_PLATFORM_SOURCES}
@@ -63,7 +69,7 @@ ADD_LIBRARY(PhysXGpu ${PHYSXGPU_LIBTYPE}
 	$<TARGET_OBJECTS:PhysXNarrowphaseGpu>
 	$<TARGET_OBJECTS:PhysXSimulationControllerGpu>
 	$<TARGET_OBJECTS:PhysXSolverGpu>
-	$<TARGET_OBJECTS:PhysXGpuDependencies>
+	${_PHYSXGPU_DEP_OBJS}
 )
 
 # Match the output name expected by the runtime loader (PX_PHYSX_GPU_SHARED_LIB_NAME).
@@ -83,7 +89,7 @@ IF(NOT CMAKE_DEBUG_POSTFIX)
 ENDIF()
 
 TARGET_INCLUDE_DIRECTORIES(PhysXGpu
-	PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+	PRIVATE ${PXG_CUDA_OR_COMPAT_INCLUDES}
 	PRIVATE ${PHYSX_ROOT_DIR}/include
 	PRIVATE ${PHYSX_SOURCE_DIR}/common/include
 	PRIVATE ${PHYSX_SOURCE_DIR}/common/src
@@ -161,6 +167,50 @@ TARGET_LINK_LIBRARIES(PhysXGpu
 	PRIVATE ${PHYSXGPU_PRIVATE_PLATFORM_LINKED_LIBS}
 	PUBLIC ${PHYSXGPU_PLATFORM_LINKED_LIBS}
 )
+
+SET(pxg_spvpak_script "${PHYSX_ROOT_DIR}/../tools/build_pxg_spvpak.py")
+IF(NOT EMSCRIPTEN AND (PX_PHYSX_GPU_SLANG OR PXG_VULKAN_INCLUDE_DIR OR PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY) AND EXISTS "${pxg_spvpak_script}")
+	FIND_PROGRAM(PXG_PYTHON NAMES python3 python)
+	IF(PXG_PYTHON)
+		SET(pxg_spvpak_dir "${CMAKE_CURRENT_BINARY_DIR}/pxg_slang_spv")
+		SET(pxg_spvpak_out "${pxg_spvpak_dir}/pxg_kernels.spvpak")
+		SET(pxg_spvpak_cache "${pxg_spvpak_dir}/cache")
+		SET(pxg_spvpak_rc "${pxg_spvpak_dir}/pxg_kernels_spvpak.rc")
+		FILE(GLOB pxg_all_slang_sources CONFIGURE_DEPENDS
+			"${PHYSX_SOURCE_DIR}/gpucommon/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpubroadphase/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpunarrowphase/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpuarticulation/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpusolver/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpusimulationcontroller/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpudevice/slang/*.slang"
+		)
+		ADD_CUSTOM_COMMAND(
+			OUTPUT "${pxg_spvpak_out}" "${pxg_spvpak_rc}"
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${pxg_spvpak_dir}"
+			COMMAND "${PXG_PYTHON}" "${pxg_spvpak_script}"
+				--out "${pxg_spvpak_out}"
+				--rc "${pxg_spvpak_rc}"
+				--cache-dir "${pxg_spvpak_cache}"
+			DEPENDS ${pxg_all_slang_sources}
+				"${PHYSX_SOURCE_DIR}/gpucommon/include/PxgKernelNames.h"
+				"${pxg_spvpak_script}"
+			WORKING_DIRECTORY "${PHYSX_ROOT_DIR}/.."
+			COMMENT "Building PhysXGpu Slang SPIR-V bundle (pxg_kernels.spvpak)"
+			VERBATIM
+		)
+		ADD_CUSTOM_TARGET(pxg_spvpak DEPENDS "${pxg_spvpak_out}" "${pxg_spvpak_rc}")
+		ADD_DEPENDENCIES(PhysXGpu pxg_spvpak)
+		IF(WIN32 AND NOT PX_GENERATE_GPU_STATIC_LIBRARIES)
+			SET_SOURCE_FILES_PROPERTIES("${pxg_spvpak_rc}" PROPERTIES GENERATED TRUE OBJECT_DEPENDS "${pxg_spvpak_out}")
+			TARGET_SOURCES(PhysXGpu PRIVATE "${pxg_spvpak_rc}")
+		ENDIF()
+		ADD_CUSTOM_COMMAND(TARGET PhysXGpu POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E copy_if_different "${pxg_spvpak_out}" "$<TARGET_FILE_DIR:PhysXGpu>/pxg_kernels.spvpak"
+			COMMENT "Copying pxg_kernels.spvpak next to PhysXGpu"
+		)
+	ENDIF()
+ENDIF()
 
 IF(PX_GENERATE_SOURCE_DISTRO)
 	LIST(APPEND SOURCE_DISTRO_FILE_LIST ${PHYXGPU_HEADERS})

@@ -653,6 +653,7 @@ public:
                 }
                 else failed=1;
             }
+            facts.publishNormalSupports();
             PxReal staticFriction,dynamicFriction,restitution,damping;PxU32 materialFlags;
             PxsCombineMaterials(material[0],material[1],staticFriction,dynamicFriction,restitution,materialFlags,damping);
             facts.deformableOutput->friction=PxMax(staticFriction,dynamicFriction);

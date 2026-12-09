@@ -50,7 +50,7 @@
 #include "PxgAllocatorDesc.h"
 
 #define GPU_AABB_DEBUG 0
-#define USE_NEW_LAUNCH_FUNCTION 1
+#define USE_NEW_LAUNCH_FUNCTION 0
 
 #if GPU_AABB_DEBUG
 	#define GPU_DEBUG_STREAM(s, x)									\
@@ -183,6 +183,10 @@ PxgAABBManager::PxgAABBManager(PxgCudaKernelWranglerManager* gpuKernelWrangler,
 		mCudaContext->setAbortMode(true);
 		return;
 	}
+	mCudaContext->setMappedHostGpuToCpuOnly(mFoundPairsMapped.begin(), true);
+	mCudaContext->setMappedHostGpuToCpuOnly(mLostPairsMapped.begin(), true);
+	mCudaContext->setMappedHostActiveBytes(mFoundPairsMapped.begin(), 0u);
+	mCudaContext->setMappedHostActiveBytes(mLostPairsMapped.begin(), 0u);
 
 	mAggregates.resize(100);
 	mAggregatePairs.resize(100);
@@ -922,12 +926,21 @@ void PxgAABBManager::processFoundPairs()
 	{
 		PX_PROFILE_ZONE("PxgAABBManager::processFoundPairs - process created pairs", mContextID);
 
-		gpuBP.sortPairs(mFoundPairsMapped);
+		const PxU32 nbFound = mFoundPairsMapped.size();
+		mSortedFoundPairs.forceSize_Unsafe(0);
+		if (nbFound)
+		{
+			if (mSortedFoundPairs.capacity() < nbFound)
+				mSortedFoundPairs.reserve(nbFound);
+			mSortedFoundPairs.forceSize_Unsafe(nbFound);
+			PxMemCopy(mSortedFoundPairs.begin(), mFoundPairsMapped.begin(), nbFound * sizeof(PxgBroadPhasePair));
+		}
+		gpuBP.sortPairs(mSortedFoundPairs);
 
 		PxU32 id0 = 0xFFFFFFFF, id1 = 0xFFFFFFFF;
-		for(PxU32 i = 0; i < mFoundPairsMapped.size(); ++i)
+		for(PxU32 i = 0; i < mSortedFoundPairs.size(); ++i)
 		{
-			const PxgBroadPhasePair& pair = mFoundPairsMapped[i];
+			const PxgBroadPhasePair& pair = mSortedFoundPairs[i];
 
 			void* userDataA = mVolumeData[pair.mVolA].getUserData();
 			void* userDataB = mVolumeData[pair.mVolB].getUserData();
@@ -1018,12 +1031,21 @@ void PxgAABBManager::processLostPairs()
 	{
 		PX_PROFILE_ZONE("PxgAABBManager::processLostPairs - process lost pairs", mContextID);
 
-		gpuBP.sortPairs(mLostPairsMapped);
+		const PxU32 nbLost = mLostPairsMapped.size();
+		mSortedLostPairs.forceSize_Unsafe(0);
+		if (nbLost)
+		{
+			if (mSortedLostPairs.capacity() < nbLost)
+				mSortedLostPairs.reserve(nbLost);
+			mSortedLostPairs.forceSize_Unsafe(nbLost);
+			PxMemCopy(mSortedLostPairs.begin(), mLostPairsMapped.begin(), nbLost * sizeof(PxgBroadPhasePair));
+		}
+		gpuBP.sortPairs(mSortedLostPairs);
 
 		PxU32 id0 = 0xFFFFFFFF; PxU32 id1 = 0xFFFFFFFF;
-		for(PxU32 i = 0; i < mLostPairsMapped.size(); ++i)
+		for(PxU32 i = 0; i < mSortedLostPairs.size(); ++i)
 		{
-			PxgBroadPhasePair& pair = mLostPairsMapped[i];
+			PxgBroadPhasePair& pair = mSortedLostPairs[i];
 
 			// AD: a deleted pair should not generate a lost pair as per our specs.
 			// so we shouldn't have null here.
@@ -1088,6 +1110,9 @@ void PxgAABBManager::updateDescriptor(CUstream bpStream)
 	PxgAggregateDesc& desc = mAggregateDesc.get();
 	desc.aggregates = reinterpret_cast<PxgAggregate*>(mAggregateBuf.getDevicePtr());
 	desc.numAgregates = mNumAggregatesSlots;
+	const size_t aggReportBytes = (mNumAggregatesSlots > 0u) ? (size_t(mMaxFoundLostPairs) * sizeof(PxgBroadPhasePair)) : 0u;
+	mCudaContext->setMappedHostActiveBytes(mFoundPairsMapped.begin(), aggReportBytes);
+	mCudaContext->setMappedHostActiveBytes(mLostPairsMapped.begin(), aggReportBytes);
 	desc.foundPairReport = reinterpret_cast<PxgBroadPhasePair*>(mFoundPairsBuf.getDevicePtr());
 	desc.lostPairReport = reinterpret_cast<PxgBroadPhasePair*>(mLostPairsBuf.getDevicePtr());
 	desc.foundPairReportMap = reinterpret_cast<PxgBroadPhasePair*>(getMappedDevicePtr(mCudaContext, mFoundPairsMapped.begin()));
@@ -1128,7 +1153,7 @@ void PxgAABBManager::gpuDmaDataUp()
 		//calculate the size of aggregate
 		mAggregateBuf.allocateCopyOldDataAsync(mNumAggregatesSlots * sizeof(PxgAggregate), mCudaContext, bpStream, PX_FL);
 		mDirtyAggregateIndiceBuf.allocate(numDirtyAggregates * sizeof(AggregateHandle), PX_FL);
-		mDirtyAggregateBuf.allocate(numDirtyAggregates * sizeof(PxgAggregate), PX_FL);
+		mDirtyAggregateBuf.allocate(numDirtyAggregates * PxU32(sizeof(PxgAggregate)), PX_FL);
 
 		const PxU32 numRemovedAggregatedBounds = mRemovedAggregatedBounds.size();
 		const PxU32 numAddedAggregatedBounds = mAddedAggregatedBounds.size();
@@ -1189,7 +1214,8 @@ void PxgAABBManager::gpuDmaDataUp()
 		CUdeviceptr dirtyAggregated = mDirtyAggregateBuf.getDevicePtr();
 
 		mCudaContext->memcpyHtoDAsync(dirtyAggregateIndiced, mDirtyAggregateIndices.begin(), sizeof(AggregateHandle)* numDirtyAggregates, bpStream);
-		mCudaContext->memcpyHtoDAsync(dirtyAggregated, mDirtyAggregates.begin(), sizeof(PxgAggregate) * numDirtyAggregates, bpStream);
+		mCudaContext->memcpyHtoDAsync(dirtyAggregated, mDirtyAggregates.begin(),
+			sizeof(PxgAggregate) * numDirtyAggregates, bpStream);
 
 		mDirtyBoundStartIndices.reserve(numDirtyAggregates);
 		mDirtyBoundStartIndices.forceSize_Unsafe(numDirtyAggregates);
@@ -1286,8 +1312,9 @@ void PxgAABBManager::clearDirtyAggs()
 void PxgAABBManager::resizeFoundAndLostPairs()
 {
 	PxgAggregateDesc& desc = mAggregateDesc.get();
-	PxU32 sharedFoundPairIndex = desc.sharedFoundPairIndex;
-	PxU32 sharedLostPairIndex = desc.sharedLostPairIndex;
+	// The counts come from the GPU; never let them exceed the arrays they index.
+	PxU32 sharedFoundPairIndex = PxMin(desc.sharedFoundPairIndex, mMaxFoundLostPairs);
+	PxU32 sharedLostPairIndex = PxMin(desc.sharedLostPairIndex, mMaxFoundLostPairs);
 
 	// update Simstats.
 	PxU32 maxAggPairsNeeded = PxMax(sharedLostPairIndex, PxMax(sharedFoundPairIndex, desc.foundCandidatePairOverflowCount));

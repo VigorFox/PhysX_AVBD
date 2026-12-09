@@ -5,11 +5,92 @@
 #define DY_AVBD_CONTACT_POTENTIAL_H
 
 #include "foundation/PxMath.h"
+#include "foundation/PxVec3.h"
 
 namespace physx
 {
 namespace Dy
 {
+
+// PhysX_AVBD_2 keeps the contact AL penalty independent from the OGC query
+// stiffness.  The query decides whether a row exists; this value conditions
+// the position objective and is the warm-start lower bound.
+static constexpr PxReal AVBD_CONTACT_PENALTY_MIN = 1.0e2f;
+static constexpr PxReal AVBD_CONTACT_PENALTY_MAX = 1.0e9f;
+// AVBD_2 green contact conditioning: rho >= 2 / (J M^-1 J^T dt^2).
+// HelloWorld he=2 density-10 boxes have M/dt^2 ~ 2e6; packing rho at
+// 1e4-1e5 leaves the stack a soft spring whose BDF1 residual is the
+// 1cm overlap / 5.6cm top bounce in the pose log (PGS overlap=0).
+static constexpr PxReal AVBD_CONTACT_CONDITIONING = 2.0f;
+static constexpr PxReal AVBD_GAMMA = 0.999f;
+static constexpr PxReal AVBD_ALPHA = 0.99f;
+
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdApplyContactPenaltyFloor(PxReal& rho, PxReal floor)
+{
+	if(PxIsFinite(floor) && floor > 0 && (rho <= AVBD_CONTACT_PENALTY_MIN || rho < floor))
+		rho = PxMin(AVBD_CONTACT_PENALTY_MAX, floor);
+}
+
+// The projection scale also bounds the tangential Jacobian at fixed load:
+// identity in stick, rank-one times bound/length in slip, zero on release.
+PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal avbdProjectCoulomb(PxReal Fn, PxReal mu, PxReal& Ft0, PxReal& Ft1)
+{
+	if(mu <= 0.0f || Fn == 0.0f)
+	{
+		Ft0 = 0.0f;
+		Ft1 = 0.0f;
+		return 0.f;
+	}
+	const PxReal bound = PxAbs(Fn) * mu;
+	const PxReal len = PxSqrt(Ft0 * Ft0 + Ft1 * Ft1);
+	if(len > bound && len > 1.0e-20f)
+	{
+		const PxReal s = bound / len;
+		Ft0 *= s;
+		Ft1 *= s;
+		return s;
+	}
+	return 1.f;
+}
+
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdRestoreContactDual(PxVec3& force, PxVec3& penalty,
+	const PxVec3& oldForce, const PxVec3& oldPenalty, const PxVec3& oldT0, const PxVec3& oldT1,
+	const PxVec3& t0, const PxVec3& t1, PxReal mu)
+{
+	const PxReal warm = AVBD_ALPHA * AVBD_GAMMA;
+	for(PxU32 k = 0; k < 3; ++k)
+		penalty[k] = PxMax(penalty[k], PxClamp(oldPenalty[k] * AVBD_GAMMA, AVBD_CONTACT_PENALTY_MIN, AVBD_CONTACT_PENALTY_MAX));
+	const PxVec3 ft = oldT0 * oldForce.y + oldT1 * oldForce.z;
+	force = PxVec3(PxMin(0.f, oldForce.x * warm), t0.dot(ft) * warm, t1.dot(ft) * warm);
+	avbdProjectCoulomb(force.x, mu, force.y, force.z);
+}
+
+// Position AL uses the unprojected trial for stick and the projected force
+// for the reaction. Both backends grow penalties from the same coordinates.
+PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal avbdPositionTangents(PxReal fn, PxReal mu, PxReal c0, PxReal c1,
+	PxReal rho0, PxReal rho1, PxReal lambda0, PxReal lambda1, PxReal& f0, PxReal& f1, bool* stick = NULL)
+{
+	f0 = rho0 * c0 + lambda0;
+	f1 = rho1 * c1 + lambda1;
+	if(stick) *stick = PxSqrt(f0 * f0 + f1 * f1) <= PxAbs(fn) * mu;
+	return avbdProjectCoulomb(fn, mu, f0, f1);
+}
+
+PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal avbdGrowContactPenalty(PxReal rho, PxReal beta, PxReal residual)
+{
+	return PxMin(AVBD_CONTACT_PENALTY_MAX, rho + beta * PxAbs(residual));
+}
+
+template<class T> PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdInertialPenalty(T rho,T mobility,T dt)
+{return rho/(1+rho*dt*dt*mobility);}
+
+template<class Law,class T> PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdProjectedTangentDual(
+    const Law& law,PxReal fn,PxReal c0,PxReal c1,T mobility0,T mobility1,PxReal dt,PxReal& f0,PxReal& f1)
+{
+    f0=PxReal(law.lambdaT0+avbdInertialPenalty(T(law.rhoT0),mobility0,T(dt))*c0);
+    f1=PxReal(law.lambdaT1+avbdInertialPenalty(T(law.rhoT1),mobility1,T(dt))*c1);
+    avbdProjectCoulomb(fn,law.mu,f0,f1);
+}
 
 struct AvbdContactPotential
 {
@@ -58,7 +139,7 @@ PX_FORCE_INLINE PxReal avbdBoundedRowEnergy(PxReal C, PxReal penalty,
 // constant makes the energy zero at release; lambda is frozen during primal.
 // lambda=0 gives the quadratic offset well.  A compressive AL multiplier
 // keeps the potential active beyond C=0 until C=-lambda/penalty.
-PX_FORCE_INLINE AvbdContactPotential avbdUnilateralContactPotential(
+PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdContactPotential avbdUnilateralContactPotential(
 	PxReal C, PxReal penalty, PxReal lambda, PxReal minForce)
 {
 	AvbdContactPotential result = {0.0f, 0.0f, 0.0f};

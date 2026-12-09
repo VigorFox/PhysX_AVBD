@@ -256,39 +256,39 @@ namespace physx
 		template <class ...Args>
 		PxCUresult launchKernel(PxU16 kernelId, PxU32 numBlocks, PxU32 numThreadsPerBlock, PxU32 sharedMemorySize, CUstream stream, const Args&... args)
 		{
-			void* p[sizeof...(args)];
-			packArgumentsPointerOnly(p, 0, &args...);
+			PxCudaKernelParam p[sizeof...(args)];
+			packArguments(p, 0, &args...);
 			return PxgKernelLauncher::launchKernel(getCudaContextManager()->getCudaContext(), getKernelWrangler(),
-				kernelId, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, sharedMemorySize, stream, p);
+				kernelId, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, sharedMemorySize, stream, p, sizeof(p));
 		}
 
 		template <class ...Args>
 		PxCUresult launchKernelXYZ(PxU16 kernelId, PxU32 numBlocksX, PxU32 numBlocksY, PxU32 numBlocksZ,
 			PxU32 numThreadsPerBlockX, PxU32 numThreadsPerBlockY, PxU32 numThreadsPerBlockZ, PxU32 sharedMemorySize, CUstream stream, const Args&... args)
 		{
-			void* p[sizeof...(args)];
-			packArgumentsPointerOnly(p, 0, &args...);
+			PxCudaKernelParam p[sizeof...(args)];
+			packArguments(p, 0, &args...);
 			return PxgKernelLauncher::launchKernel(getCudaContextManager()->getCudaContext(), getKernelWrangler(),
-				kernelId, numBlocksX, numBlocksY, numBlocksZ, numThreadsPerBlockX, numThreadsPerBlockY, numThreadsPerBlockZ, sharedMemorySize, stream, p);
+				kernelId, numBlocksX, numBlocksY, numBlocksZ, numThreadsPerBlockX, numThreadsPerBlockY, numThreadsPerBlockZ, sharedMemorySize, stream, p, sizeof(p));
 		}
 
 		template <class ...Args>
 		PxCUresult launchKernelPtr(PxU16 kernelId, PxU32 numBlocks, PxU32 numThreadsPerBlock, PxU32 sharedMemorySize, CUstream stream, const Args*... args)
 		{
-			void* p[sizeof...(args)];
-			packArgumentsPointerOnly(p, 0, args...);
+			PxCudaKernelParam p[sizeof...(args)];
+			packArguments(p, 0, args...);
 			return PxgKernelLauncher::launchKernel(getCudaContextManager()->getCudaContext(), getKernelWrangler(),
-				kernelId, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, sharedMemorySize, stream, p);
+				kernelId, numBlocks, 1, 1, numThreadsPerBlock, 1, 1, sharedMemorySize, stream, p, sizeof(p));
 		}
 
 		template <class ...Args>
 		PxCUresult launchKernelXYZPtr(PxU16 kernelId, PxU32 numBlocksX, PxU32 numBlocksY, PxU32 numBlocksZ,
 			PxU32 numThreadsPerBlockX, PxU32 numThreadsPerBlockY, PxU32 numThreadsPerBlockZ, PxU32 sharedMemorySize, CUstream stream, const Args*... args)
 		{
-			void* p[sizeof...(args)];
-			packArgumentsPointerOnly(p, 0, args...);
+			PxCudaKernelParam p[sizeof...(args)];
+			packArguments(p, 0, args...);
 			return PxgKernelLauncher::launchKernel(getCudaContextManager()->getCudaContext(), getKernelWrangler(),
-				kernelId, numBlocksX, numBlocksY, numBlocksZ, numThreadsPerBlockX, numThreadsPerBlockY, numThreadsPerBlockZ, sharedMemorySize, stream, p);
+				kernelId, numBlocksX, numBlocksY, numBlocksZ, numThreadsPerBlockX, numThreadsPerBlockY, numThreadsPerBlockZ, sharedMemorySize, stream, p, sizeof(p));
 		}
 
 	private:

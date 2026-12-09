@@ -53,10 +53,14 @@ SET(PHYXGPU_BROADPHASE_HEADERS
 )
 SOURCE_GROUP("broadphase include" FILES ${PHYXGPU_BROADPHASE_HEADERS})
 
-SET(PHYXGPU_BROADPHASE_CUDA_KERNELS
-	${BROAD_PHASE_SOURCE_DIR}/CUDA/broadphase.cu
-	${BROAD_PHASE_SOURCE_DIR}/CUDA/aggregate.cu
-)
+IF(PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
+	SET(PHYXGPU_BROADPHASE_CUDA_KERNELS
+		${BROAD_PHASE_SOURCE_DIR}/CUDA/broadphase.cu
+		${BROAD_PHASE_SOURCE_DIR}/CUDA/aggregate.cu
+	)
+ELSE()
+	SET(PHYXGPU_BROADPHASE_CUDA_KERNELS "")
+ENDIF()
 SOURCE_GROUP("broadphase kernels/CUDA" FILES ${PHYXGPU_BROADPHASE_CUDA_KERNELS})
 
 SET(PHYXGPU_BROADPHASE_SOURCE
@@ -74,7 +78,7 @@ ADD_LIBRARY(PhysXBroadphaseGpu ${PHYSXBROADPHASEGPU_LIBTYPE}
 )
 
 TARGET_INCLUDE_DIRECTORIES(PhysXBroadphaseGpu
-	PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}
+	PRIVATE ${PXG_CUDA_OR_COMPAT_INCLUDES}
 	PRIVATE ${PHYSX_ROOT_DIR}/include
 	PRIVATE ${PHYSX_SOURCE_DIR}/common/include
 	PRIVATE ${PHYSX_SOURCE_DIR}/common/src
@@ -130,13 +134,101 @@ TARGET_COMPILE_DEFINITIONS(PhysXBroadphaseGpu
 	PRIVATE ${PHYSXBROADPHASEGPU_COMPILE_DEFS}
 )
 
-# Since we are setting the C++ standard explicitly for Linux
-# we need to do this for CUDA as well.
-IF(TARGET_BUILD_PLATFORM STREQUAL "linux")
-	TARGET_COMPILE_FEATURES(PhysXBroadphaseGpu PRIVATE cuda_std_11)
+# Slang device kernels for gpubroadphase.
+SET(pxg_bp_slang_dir "${PHYSX_SOURCE_DIR}/gpubroadphase/slang")
+FIND_PROGRAM(PXG_BP_SLANGC NAMES slangc
+	HINTS "$ENV{AVBD_SLANGC_DIR}" "${PHYSX_ROOT_DIR}/buildtools/slang/bin")
+IF((PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY) AND PXG_BP_SLANGC)
+	GET_FILENAME_COMPONENT(pxg_bp_slang_include "${PXG_BP_SLANGC}" DIRECTORY)
+	GET_FILENAME_COMPONENT(pxg_bp_slang_include "${pxg_bp_slang_include}" DIRECTORY)
+	SET(pxg_bp_slang_include "${pxg_bp_slang_include}/include")
+	SET(pxg_bp_slang_out "${CMAKE_CURRENT_BINARY_DIR}/pxg_broadphase_slang")
+	SET(pxg_bp_slang_cu "${pxg_bp_slang_out}/pxg_broadphase_common.cu")
+	SET(pxg_bp_slang_ptx "${pxg_bp_slang_out}/pxg_broadphase_common.ptx")
+	SET(pxg_bp_slang_image "${pxg_bp_slang_out}/PxgBroadphaseSlangPtx.h")
+	IF(CUDAToolkit_VERSION VERSION_LESS 13)
+		SET(pxg_bp_virtual_arch compute_70)
+	ELSE()
+		SET(pxg_bp_virtual_arch compute_75)
+	ENDIF()
+	SET(pxg_bp_slang_entries
+		translateAABBsLaunch markRemovedPairsLaunch markRemovedPairsProjectionsLaunch
+		markCreatedPairsLaunch initializeSapBox1DLaunch markUpdatedPairsLaunch markUpdatedPairsLaunch2
+		computeEndPtsHistogram outputEndPtsHistogram createRegionsKernel
+		computeStartRegionsHistogram outputStartRegionsHistogram
+		computeRegionsHistogram outputRegionsHistogram
+		writeOutStartAndActiveRegionHistogram computeStartAndActiveRegionHistogram
+		outputOrderedActiveRegionHistogram
+		writeOutOverlapChecksForInsertedBoundsRegionsHistogram
+		computeOverlapChecksForRegionsHistogram outputOverlapChecksForRegionHistogram
+		performIncrementalSAP generateFoundPairsForNewBoundsRegion clearNewFlagLaunch
+		computeIncrementalComparisonHistograms_Stage1 computeIncrementalComparisonHistograms_Stage2
+		initializeRadixRanks updateHandles
+		accumulateReportsStage_1 accumulateReportsStage_2 copyReports bpSignalComplete
+		updateDirtyAggregate clearDirtyAggregates markAggregateBoundsUpdatedBitmap
+		updateAggregateBounds sortAndUpdateAggregateProjections doSelfCollision
+		doAggPairCollisions aggCopyReports addAggPairsStage1 addAggPairsStage2
+		removeAggPairsStage1 removeAggPairsStage2 removeAggPairsStage3
+		markAddedAndDeletedAggregatedBounds)
+	SET(pxg_bp_slang_entry_args "")
+	FOREACH(pxg_bp_entry ${pxg_bp_slang_entries})
+		LIST(APPEND pxg_bp_slang_entry_args -entry ${pxg_bp_entry} -stage compute)
+	ENDFOREACH()
+	ADD_CUSTOM_COMMAND(OUTPUT "${pxg_bp_slang_image}"
+		BYPRODUCTS "${pxg_bp_slang_cu}" "${pxg_bp_slang_ptx}"
+		COMMAND ${CMAKE_COMMAND} -E make_directory "${pxg_bp_slang_out}"
+		COMMAND "${PXG_BP_SLANGC}" "${pxg_bp_slang_dir}/pxg_broadphase_common.slang"
+			-target cuda ${pxg_bp_slang_entry_args} -o "${pxg_bp_slang_cu}"
+		COMMAND ${CMAKE_COMMAND} "-DSLANG_CU=${pxg_bp_slang_cu}"
+			-P "${PHYSX_ROOT_DIR}/source/compiler/cmake/AvbdSlangPrelude.cmake"
+		COMMAND "${CMAKE_CUDA_COMPILER}" --ptx --std=c++17 --use_fast_math --gpu-architecture=${pxg_bp_virtual_arch}
+			-DNDEBUG "-I${PHYSX_ROOT_DIR}/include" "-I${pxg_bp_slang_include}"
+			"${pxg_bp_slang_cu}" -o "${pxg_bp_slang_ptx}"
+		COMMAND ${CMAKE_COMMAND} "-DINPUT=${pxg_bp_slang_ptx}" "-DOUTPUT=${pxg_bp_slang_image}"
+			"-DNAME=pxgBroadphaseSlangPtx"
+			-P "${PHYSX_ROOT_DIR}/source/compiler/cmake/AvbdEmbedPtx.cmake"
+		DEPENDS "${pxg_bp_slang_dir}/pxg_broadphase_common.slang"
+			"${pxg_bp_slang_dir}/pxg_broadphase_runtime.slang"
+			"${pxg_bp_slang_dir}/pxg_broadphase.slang"
+			"${pxg_bp_slang_dir}/pxg_aggregate.slang"
+			"${PHYSX_SOURCE_DIR}/gpudevice/slang/pxg_runtime.slang"
+			"${PHYSX_SOURCE_DIR}/gpudevice/slang/pxg_shared_math.slang"
+			"${PHYSX_ROOT_DIR}/source/compiler/cmake/AvbdSlangPrelude.cmake"
+			"${PHYSX_ROOT_DIR}/source/compiler/cmake/AvbdEmbedPtx.cmake"
+		VERBATIM)
+	TARGET_SOURCES(PhysXBroadphaseGpu PRIVATE
+		"${pxg_bp_slang_image}"
+		"${BROAD_PHASE_SOURCE_DIR}/PxgBroadphaseSlangPtx.cpp")
+	TARGET_INCLUDE_DIRECTORIES(PhysXBroadphaseGpu PRIVATE "${pxg_bp_slang_out}")
+
+	ADD_EXECUTABLE(pxg_broadphase_slang_abi "${pxg_bp_slang_dir}/abi_probe.cpp")
+	TARGET_INCLUDE_DIRECTORIES(pxg_broadphase_slang_abi PRIVATE
+		"${PHYSX_ROOT_DIR}/include"
+		"${PHYSX_SOURCE_DIR}/gpubroadphase/include"
+		"${PHYSX_SOURCE_DIR}/lowlevelaabb/include"
+		"${PHYSX_SOURCE_DIR}/common/include")
+	SET_TARGET_PROPERTIES(pxg_broadphase_slang_abi PROPERTIES FOLDER "PhysX/Source/GPUBroadPhase")
+	FIND_PROGRAM(PXG_BP_PYTHON NAMES python3 python)
+	IF(PXG_BP_PYTHON)
+		ADD_CUSTOM_TARGET(pxg_broadphase_slang_abi_check
+			COMMAND "${PXG_BP_PYTHON}" "${PHYSX_ROOT_DIR}/../tools/pxg_broadphase_slang_abi_check.py"
+				--slangc "${PXG_BP_SLANGC}" --probe "$<TARGET_FILE:pxg_broadphase_slang_abi>"
+			DEPENDS pxg_broadphase_slang_abi
+			WORKING_DIRECTORY "${PHYSX_ROOT_DIR}/.."
+			COMMENT "Checking Slang gpubroadphase ABI against the PhysX host structs"
+			VERBATIM)
+	ENDIF()
 ENDIF()
 
-TARGET_COMPILE_OPTIONS(PhysXBroadphaseGpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${ARCH_CODE_LIST}>)
+# Since we are setting the C++ standard explicitly for Linux
+# we need to do this for CUDA as well.
+IF(PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
+	IF(TARGET_BUILD_PLATFORM STREQUAL "linux")
+		TARGET_COMPILE_FEATURES(PhysXBroadphaseGpu PRIVATE cuda_std_11)
+	ENDIF()
+
+	TARGET_COMPILE_OPTIONS(PhysXBroadphaseGpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${ARCH_CODE_LIST}>)
+ENDIF()
 
 IF(PX_GENERATE_SOURCE_DISTRO)
 	LIST(APPEND SOURCE_DISTRO_FILE_LIST ${PHYXGPU_BROADPHASE_HEADERS})

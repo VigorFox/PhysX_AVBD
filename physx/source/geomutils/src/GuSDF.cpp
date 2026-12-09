@@ -828,7 +828,11 @@ namespace Gu
 		PxReal* sdf, GridQueryPointSampler& sampler, PxVec3* sampleLocations, PxU32 numThreads, bool isWatertight, bool allVerticesInsideSamplingBox)
 	{
 		bool optimizeInsideOutsideCalculation = allVerticesInsideSamplingBox && isWatertight;
+#if PX_EMSCRIPTEN && !defined(__EMSCRIPTEN_PTHREADS__)
+		numThreads = 1u;
+#else
 		numThreads = PxMax(numThreads, 1u);
+#endif
 
 		PxI32 progress = 0;
 
@@ -1993,7 +1997,11 @@ namespace Gu
 			return;
 		}
 
+#if PX_EMSCRIPTEN && !defined(__EMSCRIPTEN_PTHREADS__)
+		numThreads = 1u;
+#else
 		numThreads = PxMax(1u, numThreads);
+#endif
 
 		PxArray<PxThread*> threads;
 		PxArray<IsosurfaceThreadData> perThreadData;

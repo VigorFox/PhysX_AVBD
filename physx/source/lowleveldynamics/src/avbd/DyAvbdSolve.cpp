@@ -213,12 +213,12 @@ void AvbdDynamicsContext::prepareWarmChecks()
 {
     mWarmFailureMasks.clear();
     // Attachments can edit both sides of the predictor. Use their fully
-    // assembled candidate in admitWarmstartCandidate. Small programs can be
-    // checked inline for less than a 256-row batch per available worker.
+    // assembled candidate in admitWarmstartCandidate. Two full row batches
+    // amortize dispatch. Additional workers need not each own a batch.
     const PxU32 materials=mNodalShellMaterials.size()+mNodalVolumeMaterials.size();
     if(!mStep.localBudget || !mStep.rowProgramValid || !mStep.continuation || mStep.workers<2 ||
         !mAttachmentRows.empty() || !materials || materials+mNodalContacts.size()!=mRows.size() ||
-        mRows.size() < AvbdLocalWork::RowLimit*PxMin(mStep.workers,32u))return;
+        mRows.size() < 2u*AvbdLocalWork::RowLimit)return;
 
     mWarmPoses.resize(mBodies.size());
     for(PxU32 b=0;b<mBodies.size();++b)
@@ -2136,9 +2136,9 @@ template<class Assembly> void AvbdDynamicsContext::accumulateRigidConstraintRow(
 				tangentPenalty0 = PxMax(tangentPenalty0, floor);
 				tangentPenalty1 = PxMax(tangentPenalty1, floor);
 			}
-			PxReal f0 = row.scalar().rhoT0 * c0 + row.scalar().lambdaT0;
-			PxReal f1 = row.scalar().rhoT1 * c1 + row.scalar().lambdaT1;
-			const PxReal projection = avbdProjectCoulomb(coeff, row.scalar().mu, f0, f1);
+			PxReal f0, f1;
+			const PxReal projection = avbdPositionTangents(coeff, row.scalar().mu, c0, c1, row.scalar().rhoT0,
+				row.scalar().rhoT1, row.scalar().lambdaT0, row.scalar().lambdaT1, f0, f1);
 			const PxReal tangentScale = row.header().kernelId==eAVBD_ROW_KERNEL_NODAL_CONTACT ? projection : 1.f;
 			// demo3d stamps the tangential Hessian for both endpoints in stick
 			// and slip.  A maximal-coordinate link is not a different material:
@@ -3324,9 +3324,9 @@ void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end)
                 const PxReal c1=(1-AVBD_ALPHA)*row.scalar().tangentC1+row.scalar().t1.dot(rel);
                 const PxReal trial0=row.scalar().lambdaT0+row.scalar().rhoT0*c0,trial1=row.scalar().lambdaT1+row.scalar().rhoT1*c1;
                 const bool stick=trial0*trial0+trial1*trial1<=row.scalar().mu*row.scalar().mu*target*target;
-                PxReal f0=PxReal(row.scalar().lambdaT0+avbdInertialDualStep(row.scalar().rhoT0,mobility(row.scalar().t0,true),mDt)*c0);
-                PxReal f1=PxReal(row.scalar().lambdaT1+avbdInertialDualStep(row.scalar().rhoT1,mobility(row.scalar().t1,true),mDt)*c1);
-                avbdProjectCoulomb(Fn,row.scalar().mu,f0,f1);
+                PxReal f0,f1;
+                avbdProjectedTangentDual(row.scalar(),Fn,c0,c1,mobility(row.scalar().t0,true),
+                    mobility(row.scalar().t1,true),mDt,f0,f1);
                 row.scalar().lambda=Fn;row.scalar().lambdaT0=f0;row.scalar().lambdaT1=f1;
                 if(row.header().kernelId==eAVBD_ROW_KERNEL_NODAL_CONTACT)
                 {
@@ -3373,8 +3373,7 @@ void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end)
 				const PxReal residual=!row.header().supportCount && row.scalar().contactRadius>0 ?
 					(Fn-oldFn)/row.scalar().rho:C;
 				if(Fn < 0.0f)
-					row.scalar().rho = PxMin(AVBD_CONTACT_PENALTY_MAX,
-						row.scalar().rho + beta * PxAbs(residual));
+					row.scalar().rho = avbdGrowContactPenalty(row.scalar().rho, beta, residual);
 			}
 			PxReal f0 = 0.0f;
 			PxReal f1 = 0.0f;
@@ -3387,22 +3386,12 @@ void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end)
                 avbdNodalContactSlip(row,mRowSupports,mBlocks,mBodies,contactGeometry()):avbdContactRelDisp(row, mBodies);
 				cT0 = (1.0f - AVBD_ALPHA) * row.scalar().tangentC0 + row.scalar().t0.dot(rel);
 				cT1 = (1.0f - AVBD_ALPHA) * row.scalar().tangentC1 + row.scalar().t1.dot(rel);
-				f0 = row.scalar().rhoT0 * cT0 + row.scalar().lambdaT0;
-				f1 = row.scalar().rhoT1 * cT1 + row.scalar().lambdaT1;
-				// Stick/slip is classified from the trial dual force.  The
-				// projected force is always inside the Coulomb disk and therefore
-				// cannot be used as the classifier: doing so grows tangent rho on
-				// every sliding sweep and turns an impact manifold into a weld.
-				const PxReal preLen = PxSqrt(f0 * f0 + f1 * f1);
-				const PxReal boundT = PxAbs(Fn) * row.scalar().mu;
-				avbdProjectCoulomb(Fn, row.scalar().mu, f0, f1);
-				frictionStick = preLen <= boundT;
+				avbdPositionTangents(Fn, row.scalar().mu, cT0, cT1, row.scalar().rhoT0,
+					row.scalar().rhoT1, row.scalar().lambdaT0, row.scalar().lambdaT1, f0, f1, &frictionStick);
 				if(frictionStick)
 				{
-					row.scalar().rhoT0 = PxMin(AVBD_CONTACT_PENALTY_MAX,
-						row.scalar().rhoT0 + beta * PxAbs(cT0));
-					row.scalar().rhoT1 = PxMin(AVBD_CONTACT_PENALTY_MAX,
-						row.scalar().rhoT1 + beta * PxAbs(cT1));
+					row.scalar().rhoT0 = avbdGrowContactPenalty(row.scalar().rhoT0, beta, cT0);
+					row.scalar().rhoT1 = avbdGrowContactPenalty(row.scalar().rhoT1, beta, cT1);
 				}
 			}
 			row.scalar().lambda = Fn;
@@ -3770,26 +3759,7 @@ void AvbdDynamicsContext::prepareImpactMaterial(PxReal dt,const PxArray<PxU8>& m
 		// the material residual, matching the AVBD_2 joint path.
 		material.tangentStep = 0.0f;
         material.tangentInverse=PxVec3(0.f);
-        if(useTangents)
-        {
-            const PxReal w0=mobility[1], w1=mobility[2];
-			if(w0 > 0.0f && w1 > 0.0f)
-			{
-                const PxReal w01=tangentCross;
-				const PxReal trace = w0 + w1;
-				const PxReal disc = PxSqrt(PxMax(0.0f,
-					(w0 - w1) * (w0 - w1) + 4.0f * w01 * w01));
-				const PxReal lipschitz = 0.5f * (trace + disc);
-				if(lipschitz > 1.0e-12f)
-				{
-                    const double det=double(w0)*w1-double(w01)*w01;
-                    if(det>0)
-                        material.tangentInverse=PxVec3(PxReal(w1/det),PxReal(-w01/det),PxReal(w0/det));
-					material.tangentStep = AVBD_BOUNCE_SOR / lipschitz;
-					material.solveTangent = 1;
-				}
-			}
-		}
+        if(useTangents) avbdSetTangentMetric(material,mobility[1],mobility[2],tangentCross);
 		mMaterialRowsScratch.pushBack(material);
 		// Contact-only components restart at solve-start velocity and replay the
 		// AL certificate.  A hard-joint component already contains that response
@@ -3885,7 +3855,12 @@ void AvbdDynamicsContext::publishNpContactImpulses()
     // one original NP point, so initialize the entire host span before scatter.
     for(const auto& output : mNpImpulseOutputs)
         PxMemZero(output.impulses,sizeof(PxReal)*output.count);
-    if(mStep.commonProgram)
+    if(mStep.deviceMaterialImpulses)
+    {
+        for(PxU32 i=0; i<mNpContactRowCount; ++i)
+            if(PxReal* slot=mRows[i].scalar().reactionOutput) *slot=mStep.deviceMaterialImpulses[i];
+    }
+    else if(mStep.commonProgram)
     {
         for(PxU32 i=0;i<mNpContactRowCount;++i)
         {

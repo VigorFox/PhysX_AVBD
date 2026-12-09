@@ -53,7 +53,7 @@
 
 #define ARTI_GPU_DEBUG 0
 
-#define USE_NEW_LAUNCH_FUNCTION 1
+#define USE_NEW_LAUNCH_FUNCTION 0
 
 #if USE_NEW_LAUNCH_FUNCTION
 	#define KERNEL_PARAM_TYPE	void*
@@ -89,7 +89,7 @@ namespace physx
 
 	void createPxgArticulation()
 	{
-#if !PX_PHYSX_GPU_EXPORTS
+#if !PX_PHYSX_GPU_EXPORTS && !defined(PX_PHYSX_NO_CUDA)
 		//this call is needed to force PhysXArticulationGpu linkage as Static Library!
 		initArticulationKernels1();
 		initArticulationKernels2();
@@ -1012,8 +1012,12 @@ namespace physx
 		if (numBlocks)
 		{
 			PxgArticulationOutputDesc& outDesc = mArticulationOutputDesc.get();
-			outDesc.linkAndJointAndRootStateData = linkAndJointAndRootStateData.begin();
-			outDesc.sleepData = sleepPool.begin();
+			outDesc.linkAndJointAndRootStateData = linkAndJointAndRootStateData.begin()
+				? reinterpret_cast<PxU8*>(getMappedDevicePtr(mCudaContext, linkAndJointAndRootStateData.begin()))
+				: NULL;
+			outDesc.sleepData = sleepPool.begin()
+				? reinterpret_cast<PxgSolverBodySleepData*>(getMappedDevicePtr(mCudaContext, sleepPool.begin()))
+				: NULL;
 
 			//dma output desc to gpu
 			mCudaContext->memcpyHtoDAsync(mArticulationOutputDescd.getDevicePtr(), &outDesc, sizeof(PxgArticulationOutputDesc),

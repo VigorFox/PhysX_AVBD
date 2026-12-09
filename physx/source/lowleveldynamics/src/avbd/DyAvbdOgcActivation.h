@@ -68,7 +68,7 @@ PX_FORCE_INLINE AvbdOGCActivation avbdOGCActivationQuadratic(PxReal d, PxReal r,
 // Exact normal dual resolvent: f = trial + rho * inverseForce(f).
 // Used by the independent colored primal/dual experiment. r=0 is the
 // original Signorini map. Finite iterates still need full candidate checks.
-template<typename T> PX_FORCE_INLINE T avbdOGCNormalResolvent(T trial, T rho, T r, T kc)
+template<typename T> PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdOGCNormalResolvent(T trial, T rho, T r, T kc)
 {
 	if(!(r > T(0))) return PxMax(T(0), trial);
 	const T soft = (trial + rho*r) / (T(1) + rho/kc);
@@ -100,7 +100,7 @@ template<typename T> PX_FORCE_INLINE T avbdOGCLoadedNormalMetric(T compliance,T 
 // The additive lambda^2/(2*rho) is constant during primal. Its derivative
 // is -force and its curvature is rho*phi''/(rho+phi''). The same force is
 // the next (negative) row multiplier. d=0 is finite: z, not d, enters log.
-template<typename T> PX_FORCE_INLINE AvbdOGCActivationT<T>
+template<typename T> PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdOGCActivationT<T>
 avbdOGCNormalEnvelope(T d,T lambda,T rho,T r,T kc)
 {
 	AvbdOGCActivationT<T> result={T(0),T(0),T(0)};

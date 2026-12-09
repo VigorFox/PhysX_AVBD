@@ -29,7 +29,7 @@
 #ifndef PXG_CUDA_UTILS_H
 #define PXG_CUDA_UTILS_H
 
-#include "cuda.h"
+#include "cudamanager/PxCudaDriverApi.h"
 
 #include "foundation/PxErrors.h"
 #include "foundation/PxAssert.h"

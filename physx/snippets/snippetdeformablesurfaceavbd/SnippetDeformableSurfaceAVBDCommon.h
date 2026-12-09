@@ -104,7 +104,8 @@ static constexpr DrapeGrid kReferenceDrapeGrid = {25, 25, 0.2f};
 inline physx::PxDeformableSurface* createDrapedSurface(physx::PxPhysics& physics,
 	physx::PxScene& scene, physx::PxTriangleMesh*& retainedMesh,
 	physx::PxDeformableSurfaceMaterial*& retainedMaterial, physx::PxReal bending = 0.2f,
-	const DrapeGrid& grid = kDrapeGrid, const physx::PxVec3& origin = physx::PxVec3(0.0f))
+	const DrapeGrid& grid = kDrapeGrid, const physx::PxVec3& origin = physx::PxVec3(0.0f),
+	physx::PxReal friction = 0.08f)
 {
 	using namespace physx;
 	const PxU32 width = grid.width;
@@ -159,7 +160,7 @@ inline physx::PxDeformableSurface* createDrapedSurface(physx::PxPhysics& physics
 	const PxReal arealYoungs = 2.0e4f;
 	const PxReal thickness = 0.02f;
 	retainedMaterial = physics.createDeformableSurfaceMaterial(
-		arealYoungs / thickness, 0.3f, 0.08f, thickness, bending);
+		arealYoungs / thickness, 0.3f, friction, thickness, bending);
 	PxDeformableSurface* surface = physics.createDeformableSurface(
 		PxDeformableSurfaceBackend::eCPU_AVBD);
 	if(!retainedMaterial || !surface)

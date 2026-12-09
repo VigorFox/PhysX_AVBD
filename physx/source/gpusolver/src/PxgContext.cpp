@@ -442,8 +442,10 @@ namespace physx
 	{
 		//Flip the current contact stream
 		mCurrentContactStream = 1 - mCurrentContactStream;
-		mContactStreamPool.mDataStream = mContactStreamAllocators[mCurrentContactStream]->mStart;
-		mPatchStreamPool.mDataStream = mPatchStreamAllocators[mCurrentContactStream]->mStart;
+		mContactStreamPool.mDataStream = mContactStreamAllocators[mCurrentContactStream]->mDeviceStart;
+		mContactStreamPool.mHostDataStream = mContactStreamAllocators[mCurrentContactStream]->mStart;
+		mPatchStreamPool.mDataStream = mPatchStreamAllocators[mCurrentContactStream]->mDeviceStart;
+		mPatchStreamPool.mHostDataStream = mPatchStreamAllocators[mCurrentContactStream]->mStart;
 
 		mContactStreamPool.mSharedDataIndex = 0;
 		mPatchStreamPool.mSharedDataIndex = 0;
@@ -590,7 +592,7 @@ namespace physx
 		const PxU32 offset = 1 + mKinematicCount;
 
 		//KS - todo - use separate streams. In addition, read number of threshold streams before DMAing back data
-		mGpuSolverCore->gpuMemDMAbackSolverData(mForceStreamPool.mDataStream,
+		mGpuSolverCore->gpuMemDMAbackSolverData(mForceStreamPool.mHostDataStream,
 			mForceStreamPool.mDataStreamSize - mForceStreamPool.mSharedDataIndex,
 			(PxU32)mForceStreamPool.mSharedDataIndex, (PxU32)mForceStreamPool.mSharedDataIndexGPU,
 			mForceChangedThresholdStream.begin(), mIncrementalPartition.hasForceThresholds(),
@@ -915,7 +917,7 @@ namespace physx
 		{
 			PxgParticleSystemCore* core = mGpuParticleSystemCores[i];
 			
-			cuStreamQuery(core->getFinalizeStream()); //Flush particle work
+			getNarrowphaseCore()->mCudaContext->streamQuery(core->getFinalizeStream()); //Flush particle work
 		}
 
 		mGpuSolverCore->releaseContext();
@@ -1636,8 +1638,8 @@ namespace physx
 			PXG_MAX_NUM_POINTS_PER_CONTACT_PATCH * (mNumArtiContactBatches + mNumStaticArtiContactBatches + mNumSelfArtiContactBatches), 4u * (mNumArtiContactBatches + mNumStaticArtiContactBatches + mNumSelfArtiContactBatches),
 			mTotalEdges, mTotalPreviousEdges,
 			nbSlabs,
-			maxCombinedSlabPartitions, mEnableStabilization, mPatchStreamAllocators[mCurrentContactStream]->mStart, mContactStreamAllocators[mCurrentContactStream]->mStart,
-			mForceStreamAllocator->mStart, mOutputIterator, mSolverBodyPool.size() - (mKinematicCount + 1), mKinematicCount + 1, mArticulationCount,
+			maxCombinedSlabPartitions, mEnableStabilization, mPatchStreamAllocators[mCurrentContactStream]->mDeviceStart, mContactStreamAllocators[mCurrentContactStream]->mDeviceStart,
+			mForceStreamAllocator->mDeviceStart, mOutputIterator, mSolverBodyPool.size() - (mKinematicCount + 1), mKinematicCount + 1, mArticulationCount,
 			reinterpret_cast<Cm::UnAlignedSpatialVector*>(mGpuArticulationCore->getDeferredZ()),
 			reinterpret_cast<PxU32*>(mGpuArticulationCore->getArticulationDirty()),
 			reinterpret_cast<uint4*>(mGpuArticulationCore->getArticulationSlabMask()),
@@ -2511,3 +2513,5 @@ void PxgGpuContext::updatePostPartitioning(PxBaseTask* lostTouchTask, PxvNphaseI
 }
 
 }
+
+

@@ -129,6 +129,10 @@ void PxgCopyManager::dispatchCopy(CUstream stream, PxCudaContextManager* cudaCon
 	CUfunction kernelFunction = kernelWrangler->getCuFunction(PxgKernelIds::MEM_COPY_BALANCED_KERNEL);
 
 	{
+		cudaContext->setMappedHostCpuToGpuOnly(mDescriptorsQueueMapped.begin(), true);
+		cudaContext->setMappedHostActiveBytes(mDescriptorsQueueMapped.begin(), numDescs * sizeof(PxgCopyDesc));
+		cudaContext->markMappedHostDirty(mDescriptorsQueueMapped.begin());
+
 		PxgCopyDesc* descsGPU = reinterpret_cast<PxgCopyDesc*>(getMappedDevicePtr(cudaContext, mDescriptorsQueueMapped.begin()));
 				
 		PxCudaKernelParam kernelParams[] =

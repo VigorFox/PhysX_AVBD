@@ -65,7 +65,7 @@ namespace physx
 
 	void createPxgFEMCloth()
 	{
-	#if !PX_PHYSX_GPU_EXPORTS
+	#if !PX_PHYSX_GPU_EXPORTS && !defined(PX_PHYSX_NO_CUDA)
 		// this call is needed to force PhysXSimulationControllerGpu linkage as Static Library!
 		initFEMClothKernels0();
 		initFEMClothKernels1();
@@ -89,7 +89,7 @@ namespace physx
 		mGpuContext->mGpuFEMClothCore = this;
 
 		int leastPriority, mostPriority;
-		cuCtxGetStreamPriorityRange(&leastPriority, &mostPriority);
+		mCudaContext->ctxGetStreamPriorityRange(&leastPriority, &mostPriority);
 
 		mCudaContext->streamCreateWithPriority(&mStream, CU_STREAM_NON_BLOCKING, leastPriority);
 
@@ -334,8 +334,9 @@ namespace physx
 												 PX_CUDA_KERNEL_PARAM(invDt),		  PX_CUDA_KERNEL_PARAM(sharedDescd),
 												 PX_CUDA_KERNEL_PARAM(mIsTGS) };
 
+			const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 128u;
 			CUresult result = mCudaContext->launchKernel(
-				rigidContactPrepKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1,
+				rigidContactPrepKernelFunction, contactGridDim, 1, 1,
 				PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, solverStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
@@ -510,8 +511,9 @@ namespace physx
 												 PX_CUDA_KERNEL_PARAM(materials),
 												 PX_CUDA_KERNEL_PARAM(updateClothContactPairsd) };
 
+			const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 128u;
 			CUresult result = mCudaContext->launchKernel(
-				clothContactPrepKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1,
+				clothContactPrepKernelFunction, contactGridDim, 1, 1,
 				PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
@@ -869,22 +871,27 @@ namespace physx
 		PxgDevicePointer<PxU32> outputKeyd = mTempContactBuf.getTypedDevicePtr();
 		PxgDevicePointer<PxU32> outputRankd = mTempContactRemapBuf.getTypedDevicePtr();
 
+		const bool hasParticles = mSimController->getBodySimManager().mActivePBDParticleSystems.size() > 0;
+
 		updateGPURadixSortBlockDesc(mStream, inputKeyd, inputRankd, outputKeyd, outputRankd,
 									mRadixCountTotalBuf.getDevicePtr(), totalRFContactCountsd,
 									&mRSDesc[2 * nbActiveFemCloths], mRadixSortDescBuf[0].getDevicePtr(),
 									mRadixSortDescBuf[1].getDevicePtr());
 
-		// sorted contacts based on particle id
-		PxgDevicePointer<PxU32> inputKeyd2 = mTempContactByParticleBitBuf.getTypedDevicePtr();
-		PxgDevicePointer<PxU32> inputRankd2 = mContactRemapSortedByParticleBuf.getTypedDevicePtr();
-		PxgDevicePointer<PxU32> outputKeyd2 = mTempContactBuf2.getTypedDevicePtr();
-		PxgDevicePointer<PxU32> outputRankd2 = mTempContactRemapBuf2.getTypedDevicePtr();
+		if(hasParticles)
+		{
+			// sorted contacts based on particle id
+			PxgDevicePointer<PxU32> inputKeyd2 = mTempContactByParticleBitBuf.getTypedDevicePtr();
+			PxgDevicePointer<PxU32> inputRankd2 = mContactRemapSortedByParticleBuf.getTypedDevicePtr();
+			PxgDevicePointer<PxU32> outputKeyd2 = mTempContactBuf2.getTypedDevicePtr();
+			PxgDevicePointer<PxU32> outputRankd2 = mTempContactRemapBuf2.getTypedDevicePtr();
 
-		updateGPURadixSortBlockDesc(mStream, inputKeyd2, inputRankd2, outputKeyd2, outputRankd2,
-									mRadixCountTotalBuf.getDevicePtr() + mRadixCountSize, totalPFContactCountsd,
-									&mRSDesc[2 * nbActiveFemCloths + 2],
-									mRadixSortDescBuf[0].getDevicePtr() + sizeof(PxgRadixSortBlockDesc),
-									mRadixSortDescBuf[1].getDevicePtr() + sizeof(PxgRadixSortBlockDesc));
+			updateGPURadixSortBlockDesc(mStream, inputKeyd2, inputRankd2, outputKeyd2, outputRankd2,
+										mRadixCountTotalBuf.getDevicePtr() + mRadixCountSize, totalPFContactCountsd,
+										&mRSDesc[2 * nbActiveFemCloths + 2],
+										mRadixSortDescBuf[0].getDevicePtr() + sizeof(PxgRadixSortBlockDesc),
+										mRadixSortDescBuf[1].getDevicePtr() + sizeof(PxgRadixSortBlockDesc));
+		}
 
 		PxgCudaBuffer* radixSortDescBuf = mRadixSortDescBuf.begin();
 
@@ -895,6 +902,7 @@ namespace physx
 		{
 			PxU32 startBit = 0;
 			const PxU32 numPass = 8;
+			const PxU32 sortGridDimY = hasParticles ? 2u : 1u;
 
 			for(PxU32 i = 0; i < numPass; ++i)
 			{
@@ -904,14 +912,14 @@ namespace physx
 
 				PxCudaKernelParam radixSortKernelParams[] = { PX_CUDA_KERNEL_PARAM(rsDesc), PX_CUDA_KERNEL_PARAM(startBit) };
 
-				CUresult resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 2, 1,
+				CUresult resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, sortGridDimY, 1,
 															  PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream,
 															  radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
 				if(resultR != CUDA_SUCCESS)
 					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL,
 											"GPU fem cloth sortContacts fail to launch kernel!!\n");
 
-				resultR = mCudaContext->launchKernel(calculateRanksFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 2, 1,
+				resultR = mCudaContext->launchKernel(calculateRanksFunction, PxgRadixSortKernelGridDim::RADIX_SORT, sortGridDimY, 1,
 													 PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream,
 													 radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
 				if(resultR != CUDA_SUCCESS)
@@ -928,7 +936,9 @@ namespace physx
 		}
 
 		PxgDevicePointer<PxNodeIndex> contactByRigidd = mContactByRigidBuf.getTypedDevicePtr();
+		const bool hasArticulations = mSimController->getBodySimManager().mTotalNumArticulations > 0;
 
+		if(hasArticulations)
 		{
 			// copy the higher 32 bit to the temp contact rigid index buffer
 			PxgDevicePointer<PxU32> tempContactByRigidd = mTempContactByRigidBitBuf.getTypedDevicePtr();
@@ -952,9 +962,7 @@ namespace physx
 			if(resultR != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU radixSortCopyBits fail!!\n");
 	#endif
-		}
 
-		{
 			// sort tempContactByRidid again
 			PxU32 startBit = 0;
 			const PxU32 numPass = 8;
@@ -967,7 +975,7 @@ namespace physx
 
 				PxCudaKernelParam radixSortKernelParams[] = { PX_CUDA_KERNEL_PARAM(rsDesc), PX_CUDA_KERNEL_PARAM(startBit) };
 
-				CUresult resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1,
+				resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1,
 															  PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream,
 															  radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
 				if(resultR != CUDA_SUCCESS)
@@ -1011,7 +1019,9 @@ namespace physx
 
 		reorderRigidContacts();
 
-		CUdeviceptr contactByParticled = mContactSortedByParticleBuf.getDevicePtr();
+		if(hasParticles)
+		{
+			CUdeviceptr contactByParticled = mContactSortedByParticleBuf.getDevicePtr();
 
 		{
 			// copy the higher 32 bit to the team contact particle buffer
@@ -1134,6 +1144,7 @@ namespace physx
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU fc_reorderParticleContactsLaunch fail!!\n");
 	#endif
 		}
+		}
 	}
 
 	void PxgFEMClothCore::preIteration()
@@ -1216,7 +1227,8 @@ namespace physx
 		PxgCudaBuffer& femClothBuffer = core->getFEMClothBuffer();
 		PxgFEMCloth* femClothsd = reinterpret_cast<PxgFEMCloth*>(femClothBuffer.getDevicePtr());
 
-		PxU32* stateChanged = core->getActiveClothStateChangedMap().getWords();
+		PxU32* stateChangedHost = core->getActiveClothStateChangedMap().getWords();
+		void* stateChanged = stateChangedHost ? getMappedDevicePtr(mCudaContext, stateChangedHost) : NULL;
 		PxgDevicePointer<PxReal> wakeCountersGPU = core->getActiveClothWakeCountsGPU();
 		PxReal* wakeCountersCPU = core->getActiveClothWakeCountsCPU();
 
@@ -1794,7 +1806,8 @@ namespace physx
 											 PX_CUDA_KERNEL_PARAM(lambdaNs),
 											 PX_CUDA_KERNEL_PARAM(femRigidContactCount) };
 
-		CUresult result = mCudaContext->launchKernel(kernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION, 1, 1,
+		const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 128u;
+		CUresult result = mCudaContext->launchKernel(kernelFunction, contactGridDim, 1, 1,
 													 PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, solverStream, kernelParams,
 													 sizeof(kernelParams), 0, PX_FL);
 		PX_ASSERT(result == CUDA_SUCCESS);
@@ -1893,7 +1906,8 @@ namespace physx
 												 PX_CUDA_KERNEL_PARAM(materials),
 												 PX_CUDA_KERNEL_PARAM(rigidBodyMaterials) };
 
-			CUresult result = mCudaContext->launchKernel(solveOutputRigidDeltaKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION,
+			const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 128u;
+			CUresult result = mCudaContext->launchKernel(solveOutputRigidDeltaKernelFunction, contactGridDim,
 														 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, solverStream,
 														 kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
@@ -2068,6 +2082,8 @@ namespace physx
 		PxgDevicePointer<PxgFemFemContactInfo> contactInfosd =
 			isVT ? mVolumeContactOrVTContactInfoBuffer.getTypedDevicePtr() : mEEContactInfoBuffer.getTypedDevicePtr();
 
+		const PxU32 contactGridDim = mCudaContext->isCudaBackend() ? PxU32(PxgSoftBodyKernelGridDim::SB_UPDATEROTATION) : 128u;
+
 		// Query cloth vs cloth contacts
 		{
 			const CUfunction solveOutputClothDeltaKernelFunction =
@@ -2076,7 +2092,7 @@ namespace physx
 			PxCudaKernelParam kernelParams[] = { PX_CUDA_KERNEL_PARAM(clothesd), PX_CUDA_KERNEL_PARAM(contactInfosd),
 												 PX_CUDA_KERNEL_PARAM(contactCountsd) };
 
-			CUresult result = mCudaContext->launchKernel(solveOutputClothDeltaKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION,
+			CUresult result = mCudaContext->launchKernel(solveOutputClothDeltaKernelFunction, contactGridDim,
 														 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams,
 														 sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
@@ -2098,7 +2114,7 @@ namespace physx
 			PxCudaKernelParam kernelParams[] = { PX_CUDA_KERNEL_PARAM(clothesd), PX_CUDA_KERNEL_PARAM(contactInfosd),
 												 PX_CUDA_KERNEL_PARAM(contactCountsd), PX_CUDA_KERNEL_PARAM(dt) };
 
-			CUresult result = mCudaContext->launchKernel(solveOutputClothDeltaKernelFunction, PxgSoftBodyKernelGridDim::SB_UPDATEROTATION,
+			CUresult result = mCudaContext->launchKernel(solveOutputClothDeltaKernelFunction, contactGridDim,
 														 1, 1, PxgSoftBodyKernelBlockDim::SB_UPDATEROTATION, 1, 1, 0, mStream, kernelParams,
 														 sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);

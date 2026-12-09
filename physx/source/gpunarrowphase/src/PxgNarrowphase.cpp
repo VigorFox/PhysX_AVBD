@@ -59,7 +59,7 @@ namespace physx
 
 	void createPxgNarrowphase()
 	{
-#if !PX_PHYSX_GPU_EXPORTS
+#if !PX_PHYSX_GPU_EXPORTS && !defined(PX_PHYSX_NO_CUDA)
 		//this call is needed to force PhysXNarrowphaseGpu linkage as Static Library!
 		initNarrowphaseKernels0();
 		initNarrowphaseKernels1();

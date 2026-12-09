@@ -14,6 +14,20 @@ int main()
     // corner is (.5,-.01,0); the shared-point proxy is half a metre below COM.
     failures+=(local-PxVec3(.5f,-.01f,0)).magnitude()>1.e-6f;
     failures+=(local.cross(normal)-legacy.cross(normal)).magnitude()>1.e-6f;
+    // The same manager can acquire a new center or a different sphere side.
+    geometry.shapes[0].kind=PxsContactShapeGeometry::eSPHERE;
+    geometry.shapes[0].shapeToBody.p=PxVec3(.2f,-.1f,.3f);
+    geometry.publishNormalSupports();
+    failures+=geometry.sphereMask!=1 || geometry.sphereCenter[0]!=geometry.shapes[0].shapeToBody.p;
+    geometry.shapes[0].shapeToBody.p=PxVec3(.1f,0,0);
+    geometry.shapes[1].kind=PxsContactShapeGeometry::eSPHERE;
+    geometry.shapes[1].shapeToBody.p=PxVec3(0,.3f,0);
+    geometry.publishNormalSupports();
+    failures+=geometry.sphereMask!=3 || geometry.sphereCenter[0]!=geometry.shapes[0].shapeToBody.p ||
+        geometry.sphereCenter[1]!=geometry.shapes[1].shapeToBody.p;
+    geometry.shapes[0].kind=PxsContactShapeGeometry::eBOX;
+    geometry.publishNormalSupports();
+    failures+=geometry.sphereMask!=2;
     double worst=0,legacyError=0,derivativeError=0;
     for(unsigned i=0;i<=200;++i)
     {

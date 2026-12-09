@@ -80,22 +80,26 @@ namespace physx
 	
 		mFrictionPatchStreamAllocator = PX_NEW(PxgPinnedHostLinearMemoryAllocator)(cudaContextManager, config.maxRigidPatchCount * sizeof(PxFrictionPatch));
 
-		mContactStreamPool.mDataStream = mContactStreamAllocators[mCurrentContactStream]->mStart;
+		mContactStreamPool.mDataStream = mContactStreamAllocators[mCurrentContactStream]->mDeviceStart;
+		mContactStreamPool.mHostDataStream = mContactStreamAllocators[mCurrentContactStream]->mStart;
 		mContactStreamPool.mDataStreamSize = (PxU32)mContactStreamAllocators[mCurrentContactStream]->mTotalSize;
 		mContactStreamPool.mSharedDataIndex = 0;
 		mContactStreamPool.mSharedDataIndexGPU = 0;
 
-		mPatchStreamPool.mDataStream = mPatchStreamAllocators[mCurrentContactStream]->mStart;
+		mPatchStreamPool.mDataStream = mPatchStreamAllocators[mCurrentContactStream]->mDeviceStart;
+		mPatchStreamPool.mHostDataStream = mPatchStreamAllocators[mCurrentContactStream]->mStart;
 		mPatchStreamPool.mDataStreamSize = (PxU32)mPatchStreamAllocators[mCurrentContactStream]->mTotalSize;
 		mPatchStreamPool.mSharedDataIndex = 0;
 		mPatchStreamPool.mSharedDataIndexGPU = 0;
 
-		mForceStreamPool.mDataStream = mForceStreamAllocator->mStart;
+		mForceStreamPool.mDataStream = mForceStreamAllocator->mDeviceStart;
+		mForceStreamPool.mHostDataStream = mForceStreamAllocator->mStart;
 		mForceStreamPool.mDataStreamSize = (PxU32)mForceStreamAllocator->mTotalSize;
 		mForceStreamPool.mSharedDataIndex = 0;
 		mForceStreamPool.mSharedDataIndexGPU = 0;
 
-		mFrictionPatchStreamPool.mDataStream = mFrictionPatchStreamAllocator->mStart;
+		mFrictionPatchStreamPool.mDataStream = mFrictionPatchStreamAllocator->mDeviceStart;
+		mFrictionPatchStreamPool.mHostDataStream = mFrictionPatchStreamAllocator->mStart;
 		mFrictionPatchStreamPool.mDataStreamSize = PxTo32(mFrictionPatchStreamAllocator->mTotalSize);
 		mFrictionPatchStreamPool.mSharedDataIndex = 0;
 		mFrictionPatchStreamPool.mSharedDataIndexGPU = 0;

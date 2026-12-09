@@ -111,6 +111,20 @@ void initPhysics(bool /*interactive*/)
 	sceneDesc.gpuMaxNumPartitions = 8;						//Defines the maximum number of partitions used by the solver. Only power-of-2 values are valid. 
 															//A value of 8 generally gives best balance between performance and stability.
 
+#if PX_EMSCRIPTEN
+	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 16 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 1024 * 512;
+	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 1024 * 80;
+	sceneDesc.gpuDynamicsConfig.heapCapacity = 32 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 64 * 1024;
+	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 1024;
+	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 1024;
+	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 1024;
+	sceneDesc.gpuDynamicsConfig.collisionStackSize = 32 * 1024 * 1024;
+#endif
+
 	gScene = gPhysics->createScene(sceneDesc);
 
 
