@@ -3,12 +3,19 @@
 #ifndef DY_AVBD_NODAL_CONTACT_H
 #define DY_AVBD_NODAL_CONTACT_H
 #include "PxsDeformableContact.h"
+#include "GuDistancePointTriangle.h"
 #include "avbd/DyAvbdFiniteFeaturePath.h"
 #include "avbd/DyAvbdTetSeparation.h"
 #include "foundation/PxUnionCast.h"
 #include <algorithm>
 #include <limits>
 namespace physx { namespace Dy {
+struct AvbdLocalTetScratch
+{
+    AvbdNodalReal oppositeMinimum=0;
+    PxReal weight=0,initialGap=0,geometryRadius=0;
+};
+
 // Borrowed, immutable NP facts. State and multipliers remain in the common
 // block/row arrays. No collision detection or second integration loop here.
 struct AvbdNodalContact
@@ -20,18 +27,21 @@ struct AvbdNodalContact
     PxU32 loadNodes[2]; // Dominant opposite signed entries of an inter-actor nodal Jacobian.
     PxReal loadWeights[2];
     PxU32 frictionSlot;
-    bool separatedTets;
+    bool hasOppositeMinimum=false;
     // Immutable for this feature in this DCD epoch. Trial vertices are always read live.
-    enum Projection { General, TrianglePair, StaticSide0, StaticSide1 };
+    enum Projection { General, TrianglePair, SeparatedTets, StaticSide0, StaticSide1 };
     Projection projection=General;
     AvbdNodalVec3 axis=AvbdNodalVec3(0);
-    AvbdNodalReal projectedRadius=0,staticMinimum=0,staticScale=0,startFloor=0;
+    struct ProjectionRange {AvbdNodalReal projectedRadius,staticMinimum,staticScale,startFloor;};
+    union
+    {
+        ProjectionRange range={};
+        AvbdTetMotionBudget motion;
+    };
+    static_assert(sizeof(AvbdTetMotionBudget)<=sizeof(ProjectionRange),"tet budget uses projection storage");
     // Mixed solid/box force coordinates use the rigid DCD frame. A fixed
     // boundary or two deformable endpoints retain the world coordinate.
     PxU32 rigidFrame=PX_MAX_U32;
-    // From assembly to the last trial of one colored single-node update.
-    // That update is the sole writer of this row. Pair updates do not use it.
-    struct LocalTet { AvbdNodalReal oppositeMinimum; PxReal weight,initialGap; } localTet={};
 };
 
 // Work-conjugate mixed-contact coordinate. Pull relative witness travel
@@ -254,35 +264,72 @@ template<class T> PX_FORCE_INLINE PxMat33T<T> avbdNodalSlidingMetric(const PxVec
     return avbdNodalOuter(transverse,transverse)*(scale*rho);
 }
 
-template<class Node> PX_INLINE PxVec3 avbdNodalCollisionPoint(const AvbdNodalContact& c,PxU32 side,PxU32 vertex,const Node& node)
+template<class Node,class Visit> PX_INLINE PxVec3 avbdNodalCollisionPoint(const AvbdNodalContact& c,PxU32 side,PxU32 vertex,const Node& node,const Visit& visit)
 {
     const auto& mesh=c.geometry->deformable[side]->state->mesh;
-    if(mesh.leafBase && !mesh.embeddingElements)return node(c.first[side]+vertex);
+    if(mesh.leafBase && !mesh.embeddingElements)
+    {
+        const PxU32 b=c.first[side]+vertex;
+        const PxVec3 x=node(b);
+        visit(b,PxReal(1),x);
+        return x;
+    }
     const auto& support=mesh.supports[vertex];PxVec3 p(0);
-    for(PxU32 k=0;k<support.count;++k)p+=node(c.first[side]+support.nodes[k])*PxReal(support.weights[k]);
+    for(PxU32 k=0;k<support.count;++k)
+    {
+        const PxU32 b=c.first[side]+support.nodes[k];
+        const PxReal w=PxReal(support.weights[k]);
+        const auto x=node(b);
+        p+=x*w;
+        visit(b,w,x);
+    }
     return p;
 }
 
+template<class Node> PX_INLINE PxVec3 avbdNodalCollisionPoint(const AvbdNodalContact& c,PxU32 side,PxU32 vertex,const Node& node)
+{ return avbdNodalCollisionPoint(c,side,vertex,node,[](PxU32,PxReal,const PxVec3&){}); }
+
 // Adjacent NP features can share collision vertices. Scratch is private to one
-// CSR range and one candidate pose. Every feature still projects all corners
-// on its own normal, including corners without a force weight on this node.
+// CSR range and one pose. Assembly measures all corners on each feature's
+// own axis, including corners without a force weight on the active node.
 class AvbdNodalTrialVertices
 {
-    struct Entry { const void* view; PxU32 vertex, base; PxVec3 position; };
+    struct Entry { const void* view; PxU32 vertex, base; PxVec3 position; PxReal magnitude,weight; };
     Entry entries[32];
     PxU32 occupied=0;
 public:
-    template<class Node> PX_FORCE_INLINE PxVec3 read(const AvbdNodalContact& contact,
+    PxReal extent=0,magnitude=0,moving[2]={0,0};
+    PxU32 active=PX_MAX_U32;
+    template<bool measure=false,class Node> PX_FORCE_INLINE PxVec3 read(const AvbdNodalContact& contact,
         PxU32 side,PxU32 vertex,const Node& node)
     {
         const auto* view=contact.geometry->deformable[side];
         const PxU32 base=contact.first[side],slot=(vertex+16*side)&31,bit=1u<<slot;
         Entry& e=entries[slot];
-        if((occupied&bit) && e.vertex==vertex && e.view==view && e.base==base)return e.position;
-        const PxVec3 p=avbdNodalCollisionPoint(contact,side,vertex,node);
-        e.view=view;e.vertex=vertex;e.base=base;e.position=p;
-        occupied|=bit;
-        return p;
+        if(!(occupied&bit) || e.vertex!=vertex || e.view!=view || e.base!=base)
+        {
+            e.view=view;
+            e.vertex=vertex;
+            e.base=base;
+            if(measure)
+            {
+                e.magnitude=0;
+                e.weight=0;
+                e.position=avbdNodalCollisionPoint(contact,side,vertex,node,[&](PxU32 b,PxReal w,const PxVec3& x)
+                {
+                    e.magnitude+=PxAbs(w)*x.abs().maxElement();
+                    if(b==active)e.weight+=PxAbs(w);
+                });
+            }
+            else e.position=avbdNodalCollisionPoint(contact,side,vertex,node);
+            occupied|=bit;
+        }
+        if(measure)
+        {
+            magnitude=PxMax(magnitude,e.magnitude);
+            moving[side]=PxMax(moving[side],e.weight);
+        }
+        return e.position;
     }
 };
 
@@ -290,7 +337,7 @@ public:
 // A nonnegative DCD gap is reusable for every trial in this epoch. A start
 // within the roundoff interval still goes through the general certificate.
 template<class Position> PX_INLINE bool avbdTetsSeparated(const AvbdNodalContact& c,const Position& position,
-    PxU32 frozenSide=2,AvbdNodalReal* frozenMinimum=NULL,bool trial=false)
+    PxU32 frozenSide=2,AvbdNodalReal* frozenMinimum=NULL,bool trial=false,PxReal* surplus=NULL)
 {
     const auto& f=*c.feature;
     const AvbdNodalVec3 origin(f.point[0].x,f.point[0].y,f.point[0].z),n(f.normal.x,f.normal.y,f.normal.z);
@@ -303,7 +350,61 @@ template<class Position> PX_INLINE bool avbdTetsSeparated(const AvbdNodalContact
         if(!avbdTetSideMinimum(n,origin,s,[&](PxU32 i){return position(s,ids[i]);},minima[s]))return false;
         if(s==frozenSide)*frozenMinimum=minima[s];
     }
-    return minima[0]+minima[1]>=c.restDistance+c.geometry->shapes[0].radius+c.geometry->shapes[1].radius;
+    const auto clearance=c.restDistance+c.geometry->shapes[0].radius+c.geometry->shapes[1].radius;
+    if(surplus)*surplus=PxReal((minima[0]+minima[1])-clearance);
+    return minima[0]+minima[1]>=clearance;
+}
+
+// Maximum change of both embedded features per unit particle displacement.
+// A colored owner computes this once, on the first full measurement of the row.
+PX_INLINE PxReal avbdTetEmbeddingRate(const AvbdNodalContact& c)
+{
+    PxReal rate=0;
+    for(PxU32 side=0;side<2;++side)
+    {
+        const auto& mesh=c.geometry->deformable[side]->state->mesh;
+        if(mesh.leafBase && !mesh.embeddingElements)
+        {
+            rate+=1;
+            continue;
+        }
+        PxReal maximum=0;
+        const PxU32 first=4*c.feature->feature[side];
+        for(PxU32 i=0;i<4;++i)
+        {
+            const auto& support=mesh.supports[mesh.vertices[first+i]];
+            PxReal weight=0;
+            for(PxU32 k=0;k<support.count;++k)weight+=PxAbs(PxReal(support.weights[k]));
+            maximum=PxMax(maximum,weight);
+        }
+        rate+=maximum;
+    }
+    return rate;
+}
+
+// A full assembly measures both features and records the opposite extremum
+// for this local solve. The shared radius additionally covers any next owner.
+template<class Node> PX_INLINE bool avbdMeasureTetPair(const AvbdNodalContact& c,PxU32 frozen,
+    const Node& node,AvbdNodalTrialVertices& vertices,AvbdLocalTetScratch& tetScratch,AvbdTetMotionBudget* shared)
+{
+    vertices.magnitude=vertices.moving[0]=vertices.moving[1]=0;
+    PxReal gap=0;
+    const bool valid=avbdTetsSeparated(c,[&](PxU32 s,PxU32 v){return vertices.read<true>(c,s,v,node);},
+        frozen,&tetScratch.oppositeMinimum,false,&gap);
+    const auto& f=*c.feature;
+    const auto n=f.normal.abs();
+    const PxReal l1=n.x+n.y+n.z;
+    const PxReal clearance=c.restDistance+c.geometry->shapes[0].radius+c.geometry->shapes[1].radius;
+    const PxReal error=avbdTetProjectionError(l1*(vertices.magnitude+f.point[0].abs().maxElement())+PxAbs(clearance));
+    const PxReal activeRate=vertices.moving[0]+vertices.moving[1];
+    tetScratch.geometryRadius=avbdTetDisplacementRadius(gap,error,l1*activeRate,activeRate==0);
+    if(shared)
+    {
+        if(shared->embeddingRate==0)shared->embeddingRate=avbdTetEmbeddingRate(c);
+        const PxReal rate=l1*shared->embeddingRate*(1+32*std::numeric_limits<PxReal>::epsilon());
+        shared->radius=valid?avbdTetDisplacementRadius(gap,error,rate,false):0;
+    }
+    return valid;
 }
 
 // A rest-filtered self-contact witness can lie on two non-nearest features.
@@ -406,11 +507,11 @@ template<class Position> PX_INLINE bool avbdFixedSupportGap(const AvbdNodalConta
         minimum=PxMin(minimum,h);scale=PxMax(scale,PxAbs(h));
     }
     if(visits)*visits+=count;
-    gap=(minimum+c.staticMinimum)-c.projectedRadius;
-    return PxIsFinite(gap) && gap>=-R(64)*std::numeric_limits<R>::epsilon()*(scale+c.staticScale+PxAbs(c.projectedRadius));
+    gap=(minimum+c.range.staticMinimum)-c.range.projectedRadius;
+    return PxIsFinite(gap) && gap>=-R(64)*std::numeric_limits<R>::epsilon()*(scale+c.range.staticScale+PxAbs(c.range.projectedRadius));
 }
 
-PX_INLINE void avbdPrepareNodalProjection(AvbdNodalContact& c)
+PX_INLINE void avbdPrepareNodalProjection(AvbdNodalContact& c, bool fixedRigidCenter=false)
 {
     using V=AvbdNodalVec3;using R=AvbdNodalReal;
     const auto& facts=*c.geometry;
@@ -428,7 +529,7 @@ PX_INLINE void avbdPrepareNodalProjection(AvbdNodalContact& c)
             const R clearance=radius*axis.magnitude();
             const int order=avbdTriangleOrder(start,axis,clearance);
             if(!order)return false;
-            c.axis=order>0?axis:-axis;c.projectedRadius=clearance;c.projection=AvbdNodalContact::TrianglePair;
+            c.axis=order>0?axis:-axis;c.range.projectedRadius=clearance;c.projection=AvbdNodalContact::TrianglePair;
             return true;
         };
         if(!save(V(n.x,n.y,n.z)))avbdTriangleAxes(start,save);
@@ -436,10 +537,12 @@ PX_INLINE void avbdPrepareNodalProjection(AvbdNodalContact& c)
     }
     const PxU32 soft=facts.deformable[0]?0u:1u;
     const auto& shape=facts.shapes[1-soft];
-    if(!facts.deformable[soft] || c.first[1-soft]!=PX_MAX_U32 ||
-        (shape.kind!=PxsContactShapeGeometry::ePLANE && shape.kind!=PxsContactShapeGeometry::eBOX))return;
+    const bool staticRigid=c.first[1-soft]==PX_MAX_U32;
+    const bool fixedSphere=shape.kind==PxsContactShapeGeometry::eSPHERE && (staticRigid || fixedRigidCenter);
+    if(!facts.deformable[soft] || (!fixedSphere && (!staticRigid ||
+        (shape.kind!=PxsContactShapeGeometry::ePLANE && shape.kind!=PxsContactShapeGeometry::eBOX))))return;
     c.axis=soft?-V(n.x,n.y,n.z):V(n.x,n.y,n.z);
-    c.projectedRadius=radius;c.staticMinimum=0;c.staticScale=0;
+    c.range.projectedRadius=radius;c.range.staticMinimum=0;c.range.staticScale=0;
     if(shape.kind==PxsContactShapeGeometry::eBOX)
     {
         const auto& q=shape.shapeToWorld.q;
@@ -447,12 +550,18 @@ PX_INLINE void avbdPrepareNodalProjection(AvbdNodalContact& c)
         const auto h=local.multiply(V(shape.halfExtents.x,shape.halfExtents.y,shape.halfExtents.z)).abs();
         const auto& p=shape.shapeToWorld.p;const auto& o=c.feature->point[0];
         const R center=c.axis.dot(V(p.x,p.y,p.z)-V(o.x,o.y,o.z)),extent=h.x+h.y+h.z;
-        c.staticMinimum=-center-extent;c.staticScale=PxAbs(center)+extent;
+        c.range.staticMinimum=-center-extent;c.range.staticScale=PxAbs(center)+extent;
+    }
+    else if(shape.kind==PxsContactShapeGeometry::eSPHERE)
+    {
+        const auto& p=shape.shapeToWorld.p;const auto& o=c.feature->point[0];
+        const R center=c.axis.dot(V(p.x,p.y,p.z)-V(o.x,o.y,o.z));
+        c.range.staticMinimum=-center;c.range.staticScale=PxAbs(center);
     }
     R gap;
     if(avbdFixedSupportGap(c,soft,old,gap,NULL))
     {
-        c.startFloor=PxMin(R(0),gap);
+        c.range.startFloor=PxMin(R(0),gap);
         c.projection=soft?AvbdNodalContact::StaticSide1:AvbdNodalContact::StaticSide0;
     }
 }
@@ -466,12 +575,14 @@ template<class Node> PX_INLINE PxReal avbdSheetBoxPredictorFraction(const AvbdNo
     const PxU32 side=c.projection==AvbdNodalContact::StaticSide1?1:0;
     const auto& shape=c.geometry->shapes[1-side];
     const auto& mesh=c.geometry->deformable[side]->state->mesh;
-    if(shape.kind!=PxsContactShapeGeometry::eBOX || mesh.arity!=3)return 0;
+    if((shape.kind!=PxsContactShapeGeometry::eBOX && shape.kind!=PxsContactShapeGeometry::eSPHERE &&
+        shape.kind!=PxsContactShapeGeometry::ePLANE) || mesh.arity!=3)return 0;
     R start=0,end=0;
     if(!avbdFixedSupportGap(c,side,[&](PxU32,PxU32 id){return mesh.points[id];},start,NULL))return 0;
     avbdFixedSupportGap(c,side,[&](PxU32 s,PxU32 id){return avbdNodalCollisionPoint(c,s,id,node);},end,NULL);
     if(!(start>0 && end<0))return 0;
-    const R guard=R(32)*std::numeric_limits<PxReal>::epsilon()*(start+PxAbs(end)+shape.halfExtents.maxElement());
+    const R shapeScale=shape.kind==PxsContactShapeGeometry::eBOX?shape.halfExtents.maxElement():shape.radius;
+    const R guard=R(32)*std::numeric_limits<PxReal>::epsilon()*(start+PxAbs(end)+shapeScale);
     return PxReal(PxMax(R(0),start-guard)/(start-end));
 }
 
@@ -554,6 +665,128 @@ template<class Trial> PX_INLINE bool avbdTriangleFixedBoxPath(const AvbdNodalCon
     return true;
 }
 
+PX_FORCE_INLINE PxVec3T<double> avbdClosestPtOriginTriangleDouble(
+    const PxVec3T<double>& triA,const PxVec3T<double>& triB,const PxVec3T<double>& triC)
+{
+    using Vd=PxVec3T<double>;
+    const Vd mn=Vd(0.0).minimum(triA.minimum(triB.minimum(triC)));
+    const Vd mx=Vd(0.0).maximum(triA.maximum(triB.maximum(triC)));
+    const Vd sz=mx-mn;
+    const double invScaling=PxMax(PxMax(sz.x,sz.y),PxMax(1.0e-15,sz.z));
+    const double scaling=1.0/invScaling;
+    const Vd p=(Vd(0.0)-mn)*scaling;
+    const Vd a=(triA-mn)*scaling,b=(triB-mn)*scaling,c=(triC-mn)*scaling;
+    const Vd ab=b-a,ac=c-a,ap=p-a;
+    const double d1=ab.dot(ap),d2=ac.dot(ap);
+    if(d1<=0.0 && d2<=0.0)return a*invScaling+mn;
+    const Vd bp=p-b;
+    const double d3=ab.dot(bp),d4=ac.dot(bp);
+    if(d3>=0.0 && d4<=d3)return b*invScaling+mn;
+    const double vc=d1*d4-d3*d2;
+    if(vc<=0.0 && d1>=0.0 && d3<=0.0)return (a+ab*(d1/(d1-d3)))*invScaling+mn;
+    const Vd cp=p-c;
+    const double d5=ab.dot(cp),d6=ac.dot(cp);
+    if(d6>=0.0 && d5<=d6)return c*invScaling+mn;
+    const double vb=d5*d2-d1*d6;
+    if(vb<=0.0 && d2>=0.0 && d6<=0.0)return (a+ac*(d2/(d2-d6)))*invScaling+mn;
+    const double va=d3*d6-d5*d4;
+    if(va<=0.0 && (d4-d3)>=0.0 && (d5-d6)>=0.0)return (b+(c-b)*((d4-d3)/((d4-d3)+(d5-d6))))*invScaling+mn;
+    const double denom=va+vb+vc;
+    if(!(denom>0.0) || !PxIsFinite(denom))return a*invScaling+mn;
+    return (a+ab*(vb/denom)+ac*(vc/denom))*invScaling+mn;
+}
+
+template<class Trial> PX_INLINE bool avbdTriangleSpherePath(const AvbdNodalContact& c,PxU32 side,
+    const Trial& trial,const PxVec3& endCenter,AvbdNodalReal radius,PxU32* visits)
+{
+    using Vd=PxVec3T<double>;
+    const auto world=[](const PxVec3& p){return Vd(double(p.x),double(p.y),double(p.z));};
+    const auto& mesh=c.geometry->deformable[side]->state->mesh;
+    const auto& shape=c.geometry->shapes[1-side];
+    const Vd c0=world(shape.shapeToWorld.p),c1=world(endCenter);
+    if((c.feature->vertexMask&(1u<<side))!=0)
+    {
+        const PxU32 id=c.feature->feature[side];
+        const auto& p=mesh.points[id];
+        const Vd a=Vd(double(p.x),double(p.y),double(p.z))-c0;
+        const Vd b=world(trial(side,id))-c1;
+        if(!a.isFinite() || !b.isFinite())return false;
+        if(visits)*visits+=2;
+        const double maxCoord=PxMax(a.abs().maxElement(),b.abs().maxElement());
+        const double r=double(radius);
+        if(!PxIsFinite(maxCoord) || !PxIsFinite(r) || r<0.0)return false;
+        const double d0=a.magnitude(),d1=b.magnitude();
+        const double startTol=64.0*double(std::numeric_limits<PxReal>::epsilon())*(maxCoord+r);
+        if(!PxIsFinite(d0) || !PxIsFinite(d1) || !(d0>0.0) || !(d1>0.0) || d0<r-startTol)return false;
+        const double floorRadius=PxMin(r,d0);
+        const double eps64=64.0*std::numeric_limits<double>::epsilon()*(maxCoord+r);
+        if(d1<floorRadius-eps64)return false;
+        const Vd ab=b-a;
+        const double ab2=ab.magnitudeSquared();
+        const double tStar=ab2>0.0?PxClamp(-a.dot(ab)/ab2,0.0,1.0):0.0;
+        const double dMin=(a+ab*tStar).magnitude();
+        return PxIsFinite(dMin) && dMin>=floorRadius-eps64;
+    }
+    Vd x[2][3];
+    for(PxU32 v=0;v<3;++v)
+    {
+        const auto id=mesh.vertices[3*c.feature->feature[side]+v];
+        const auto& p=mesh.points[id];
+        x[0][v]=Vd(double(p.x),double(p.y),double(p.z))-c0;
+        x[1][v]=world(trial(side,id))-c1;
+        if(!x[0][v].isFinite() || !x[1][v].isFinite())return false;
+    }
+    if(visits)*visits+=6;
+    double maxCoord=0.0;
+    for(const auto& pose:x)for(const auto& point:pose)
+        maxCoord=PxMax(maxCoord,point.abs().maxElement());
+    const double r=double(radius);
+    if(!PxIsFinite(maxCoord) || !PxIsFinite(r) || r<0.0)return false;
+    const Vd p0=avbdClosestPtOriginTriangleDouble(x[0][0],x[0][1],x[0][2]);
+    const Vd p1=avbdClosestPtOriginTriangleDouble(x[1][0],x[1][1],x[1][2]);
+    const double d0=p0.magnitude(),d1=p1.magnitude();
+    const double startTol=64.0*double(std::numeric_limits<PxReal>::epsilon())*(maxCoord+r);
+    if(!PxIsFinite(d0) || !PxIsFinite(d1) || !(d0>0.0) || !(d1>0.0) || d0<r-startTol)
+        return false;
+    const double floorRadius=PxMin(r,d0);
+    const double eps64=64.0*std::numeric_limits<double>::epsilon()*(maxCoord+r);
+    if(d1<floorRadius-eps64)
+        return false;
+    const auto clear=[&](const Vd& direction)
+    {
+        const double mag=direction.magnitude();
+        if(!PxIsFinite(mag) || !(mag>0.0))return false;
+        const double bound=(floorRadius-eps64)*mag;
+        for(const auto& pose:x)for(const auto& point:pose)
+            if(!(direction.dot(point)>=bound))return false;
+        return true;
+    };
+    const Vd mid[3]={(x[0][0]+x[1][0])*0.5,(x[0][1]+x[1][1])*0.5,(x[0][2]+x[1][2])*0.5};
+    const Vd pMid=avbdClosestPtOriginTriangleDouble(mid[0],mid[1],mid[2]);
+    const double dMid=pMid.magnitude();
+    if(!PxIsFinite(dMid) || !(dMid>0.0) || dMid<floorRadius-eps64)
+        return false;
+    if(clear(pMid) || clear(p1) || clear(p0))
+        return true;
+    const auto certifySegment=[&](const Vd (&a)[3],const Vd& ua,const Vd (&b)[3],const Vd& ub)
+    {
+        const Vd uHalf=(ua+ub)*0.5;
+        const double b0=floorRadius-eps64;
+        const double b1=floorRadius*uHalf.magnitude()-eps64;
+        const double b2=floorRadius-eps64;
+        for(PxU32 v=0;v<3;++v)
+        {
+            const double c0v=ua.dot(a[v]);
+            const double c1v=(ua.dot(b[v])+ub.dot(a[v]))*0.5;
+            const double c2v=ub.dot(b[v]);
+            if(!(c0v>=b0 && c1v>=b1 && c2v>=b2))return false;
+        }
+        return true;
+    };
+    const Vd u0=p0/d0,uMid=pMid/dMid,u1=p1/d1;
+    return certifySegment(x[0],u0,mid,uMid) && certifySegment(mid,uMid,x[1],u1);
+}
+
 // Borrow the native NP arrays in place. Device inputs can supply the same
 // corner and pose accessors from indexed buffers.
 template<class Trial,class Bodies> struct AvbdHostFeaturePath
@@ -604,24 +837,44 @@ template<class Node,class Bodies> PX_INLINE bool avbdNodalContactPath(const Avbd
         AvbdTrianglePoints end;
         if(visits)*visits+=6;
         if(!avbdReadTriangles(c,trial,end))return false;
-        if(avbdTriangleOrder(end,c.axis,c.projectedRadius)==1)return true;
+        if(avbdTriangleOrder(end,c.axis,c.range.projectedRadius)==1)return true;
     }
     else if(c.projection>=AvbdNodalContact::StaticSide0)
     {
         AvbdNodalReal gap;
         const PxU32 side=c.projection==AvbdNodalContact::StaticSide1?1u:0u;
-        if(avbdFixedSupportGap(c,side,trial,gap,visits) && gap>=c.startFloor)return true;
+        if(avbdFixedSupportGap(c,side,trial,gap,visits) && gap>=c.range.startFloor)return true;
     }
-    if(c.separatedTets)
+    if(c.projection==AvbdNodalContact::SeparatedTets)
     {
         if(visits)*visits+=8;
         return avbdTetsSeparated(c,[&](PxU32 s,PxU32 v){return avbdNodalCollisionPoint(c,s,v,node);});
     }
     const AvbdHostFeaturePath<decltype(trial),Bodies> feature={c,trial,bodies};
+    if(!(feature.soft(0) && feature.soft(1)))
+    {
+        const PxU32 soft=feature.soft(0)?0u:1u,rigid=1u-soft;
+        if(feature.shape(rigid).kind==PxsContactShapeGeometry::eSPHERE)
+        {
+            const PxVec3 endCenter=c.first[rigid]==PX_MAX_U32?feature.shape(rigid).shapeToWorld.p:
+                (feature.endPose(rigid).p+feature.endPose(rigid).q.rotate(feature.shape(rigid).shapeToBody.p));
+            if((feature.vertexMask()&(1u<<soft))!=0)
+                return avbdTriangleSpherePath(c,soft,trial,endCenter,feature.radius(),visits);
+            if(feature.meshArity(soft)==3 && !feature.vertexMask() &&
+                avbdTriangleSpherePath(c,soft,trial,endCenter,feature.radius(),visits))
+                return true;
+        }
+    }
     const auto alternative=[&]()
     {
         if(feature.soft(0) && feature.soft(1))return avbdTrianglePairPath(c,node,visits);
-        const PxU32 soft=feature.soft(0)?0u:1u;
+        const PxU32 soft=feature.soft(0)?0u:1u,rigid=1u-soft;
+        if(feature.shape(rigid).kind==PxsContactShapeGeometry::eSPHERE)
+        {
+            const PxVec3 endCenter=c.first[rigid]==PX_MAX_U32?feature.shape(rigid).shapeToWorld.p:
+                (feature.endPose(rigid).p+feature.endPose(rigid).q.rotate(feature.shape(rigid).shapeToBody.p));
+            return avbdTriangleSpherePath(c,soft,trial,endCenter,feature.radius(),visits);
+        }
         return avbdTriangleFixedBoxPath(c,soft,trial,feature.radius(),visits);
     };
     return avbdFiniteFeaturePath(feature,alternative,visits);

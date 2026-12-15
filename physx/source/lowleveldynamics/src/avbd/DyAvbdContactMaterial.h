@@ -10,6 +10,8 @@
 #include "foundation/PxBitUtils.h"
 #if PX_X64
 #include <emmintrin.h>
+#elif PX_A64 && PX_NEON
+#include <arm_neon.h>
 #endif
 
 namespace physx { namespace Dy {
@@ -55,6 +57,9 @@ struct AvbdMaterialJob
 struct AvbdContactMaterial
 {
     enum { PointsPerPatch=4, PatchesPerTask=32, IslandPatchLimit=192, MaxSweepsPerCheck=4, MaxColorsPerWave=4 };
+    struct BodyColors {PxU32 mask=0, spill=32;};
+    struct PackOwner {PxU32 epoch=0, patch=0;};
+    struct CachedPatchKey {PxU32 body0, body1, component; PxU8 dynMask;};
     PxArray<AvbdMaterialVelocityDelta> delta;
     PxArray<AvbdMaterialPoint> points;
     PxArray<AvbdMaterialPatch> patches;
@@ -64,6 +69,12 @@ struct AvbdContactMaterial
     // Colored jobs index order; independent jobs index contiguous components.
     PxArray<AvbdMaterialJob> jobs;
     PxArray<AvbdMaterialComponent> islands;
+    PxArray<BodyColors> scratchUsed;
+    PxArray<PxU32> scratchColors, scratchCounts, scratchStarts, scratchColorStarts, scratchColored;
+    PxArray<PxU32> scratchIslandOffsets, scratchParent, scratchSize, scratchNext;
+    PxArray<PackOwner> scratchOwner;
+    PxArray<CachedPatchKey> cachedKeys;
+    PxU32 cachedWorkers=0, cachedBodies=0;
     PxU32 color=0, cursor=0, iteration=0, islandCursor=0;
     PxU8 sweepsPerCheck=1, coloredSweeps=0;
     // Separate convergence checks from the bounded per-job update window.
@@ -71,11 +82,16 @@ struct AvbdContactMaterial
     bool checksResidual() const {return iteration+sweepsPerCheck==nextCheck;}
     bool friction=false;
 
+    void clearSchedule()
+    {
+        offsets.clear(); order.clear(); jobs.clear();
+        colorOffsets.clear(); islandPatches.clear(); islands.clear();
+    }
     void begin(PxU32 bodies)
     {
-        delta.clear(); delta.resize(bodies);
-        points.clear(); patches.clear(); offsets.clear(); order.clear(); jobs.clear();
-        colorOffsets.clear(); islandPatches.clear(); islands.clear();
+        delta.resize(bodies);
+        if(bodies) PxMemZero(delta.begin(), size_t(bodies)*sizeof(AvbdMaterialVelocityDelta));
+        points.clear(); patches.clear();
         color=cursor=iteration=islandCursor=coloredSweeps=0;
         sweepsPerCheck=1; nextCheck=1; friction=false;
     }
@@ -98,9 +114,15 @@ inline void AvbdContactMaterial::packColorWaves(const PxArray<PxU32>& colored)
         jobs.pushBack({firstInJob,end,{}});
         firstInJob=end;
     };
-    struct Owner { PxU32 epoch=0, patch=0; };
-    PxArray<Owner> owner(delta.size());
-    PxArray<PxU32> parent(colored.size()), size(colored.size()), next(colored.size());
+    scratchOwner.resize(delta.size());
+    scratchParent.resize(colored.size());
+    scratchSize.resize(colored.size());
+    scratchNext.resize(colored.size());
+    auto& owner=scratchOwner;
+    auto& parent=scratchParent;
+    auto& size=scratchSize;
+    auto& next=scratchNext;
+    if(!owner.empty()) PxMemZero(owner.begin(), size_t(owner.size())*sizeof(PackOwner));
     PxU32 epoch=0;
     const auto root=[&](PxU32 i)
     {
@@ -122,7 +144,7 @@ inline void AvbdContactMaterial::packColorWaves(const PxArray<PxU32>& colored)
             const auto& patch=patches[colored[i]];
             for(PxU32 s=0;s<2;++s) if(patch.invMass[s]>0)
             {
-                Owner& entry=owner[patch.body[s]];
+                PackOwner& entry=owner[patch.body[s]];
                 if(entry.epoch==epoch)
                 {
                     PxU32 other=root(entry.patch);
@@ -175,17 +197,51 @@ inline void AvbdContactMaterial::packColorWaves(const PxArray<PxU32>& colored)
 // first-fit search and higher colors advance monotonically per endpoint.
 inline void AvbdContactMaterial::schedule(const PxArray<PxU32>& components,PxU32 workers)
 {
-    if(patches.empty()) return;
-    struct BodyColors {PxU32 mask=0, spill=32;};
-    PxArray<BodyColors> used(delta.size());
-    PxArray<PxU32> colors(patches.size(),PX_MAX_U32), counts(components.size(),0), starts(components.size());
+    if(patches.empty()){clearSchedule(); cachedKeys.clear(); return;}
     const auto root=[&](const AvbdMaterialPatch& patch)
     {return components[patch.body[patch.invMass[0]>0 ? 0 : 1]];};
-    for(const auto& patch:patches) ++counts[root(patch)];
+    bool canReuse=(workers==cachedWorkers && delta.size()==cachedBodies && patches.size()==cachedKeys.size());
+    for(PxU32 i=0;canReuse && i<patches.size();++i)
+    {
+        const auto& patch=patches[i];
+        const auto& key=cachedKeys[i];
+        const PxU8 dynMask=PxU8((patch.invMass[0]>0 ? 1u : 0u)|(patch.invMass[1]>0 ? 2u : 0u));
+        canReuse=(patch.body[0]==key.body0 && patch.body[1]==key.body1 &&
+            dynMask==key.dynMask && root(patch)==key.component);
+    }
+    if(canReuse)
+    {
+        for(auto& job:jobs) job.residual=AvbdMaterialResidual();
+        for(auto& isl:islands){isl.residual=AvbdMaterialResidual(); isl.certified=false; isl.friction=false;}
+        return;
+    }
+    clearSchedule();
+    cachedWorkers=workers; cachedBodies=delta.size();
+    cachedKeys.resizeUninitialized(patches.size());
+    scratchUsed.resize(delta.size());
+    for(auto& b:scratchUsed){b.mask=0; b.spill=32;}
+    scratchColors.resizeUninitialized(patches.size());
+    if(!patches.empty()) PxMemSet(scratchColors.begin(), 0xff, size_t(patches.size())*sizeof(PxU32));
+    scratchCounts.resize(components.size());
+    if(!scratchCounts.empty()) PxMemZero(scratchCounts.begin(), size_t(components.size())*sizeof(PxU32));
+    scratchStarts.resize(components.size());
+    auto& used=scratchUsed;
+    auto& colors=scratchColors;
+    auto& counts=scratchCounts;
+    auto& starts=scratchStarts;
+    for(PxU32 i=0;i<patches.size();++i)
+    {
+        const auto& patch=patches[i];
+        const PxU32 comp=root(patch);
+        ++counts[comp];
+        cachedKeys[i]={patch.body[0],patch.body[1],comp,
+            PxU8((patch.invMass[0]>0 ? 1u : 0u)|(patch.invMass[1]>0 ? 2u : 0u))};
+    }
     PxU32 total=0;
     for(PxU32 n:counts) if(n<=IslandPatchLimit) total+=n;
     const PxU32 target=PxClamp(total/(2*PxClamp(workers,1u,32u)),8u,PxU32(IslandPatchLimit));
-    PxArray<PxU32> islandOffsets;
+    scratchIslandOffsets.clear();
+    auto& islandOffsets=scratchIslandOffsets;
     islandPatches.resize(total);
     PxU32 offset=0,firstPatch=0;
     for(PxU32 i=0;i<counts.size();++i)
@@ -205,7 +261,7 @@ inline void AvbdContactMaterial::schedule(const PxArray<PxU32>& components,PxU32
     for(PxU32 i=0;i<patches.size();++i)
     {
         const auto& patch=patches[i];
-        const PxU32 component=root(patch);
+        const PxU32 component=cachedKeys[i].component;
         if(counts[component]<=IslandPatchLimit)
         {
             islandPatches[starts[component]++]=i;
@@ -229,7 +285,11 @@ inline void AvbdContactMaterial::schedule(const PxArray<PxU32>& components,PxU32
         ++colorOffsets[c+1];
     }
     for(PxU32 i=1;i<colorOffsets.size();++i) colorOffsets[i]+=colorOffsets[i-1];
-    PxArray<PxU32> colorStarts(colorOffsets), colored(patches.size()-total);
+    scratchColorStarts.resizeUninitialized(colorOffsets.size());
+    for(PxU32 i=0;i<colorOffsets.size();++i) scratchColorStarts[i]=colorOffsets[i];
+    scratchColored.resizeUninitialized(patches.size()-total);
+    auto& colorStarts=scratchColorStarts;
+    auto& colored=scratchColored;
     for(PxU32 i=0;i<patches.size();++i)
         if(colors[i]!=PX_MAX_U32) colored[colorStarts[colors[i]]++]=i;
     packColorWaves(colored);
@@ -280,6 +340,23 @@ struct Sse2Spatial
     Sse2Spatial operator*(const Sse2Spatial& r) const {return {_mm_mul_pd(a,r.a),_mm_mul_pd(b,r.b)};}
 };
 typedef Sse2Spatial NativeSpatial;
+#elif PX_A64 && PX_NEON
+struct NeonSpatial
+{
+    float64x2_t a,b;
+    static NeonSpatial load(const PxReal* f)
+    {
+        const float32x4_t x=vld1q_f32(f);
+        return {vcvt_f64_f32(vget_low_f32(x)),vcvt_f64_f32(vget_high_f32(x))};
+    }
+    static NeonSpatial join(const double* lo,const double* hi) {return {vld1q_f64(lo),vld1q_f64(hi)};}
+    static NeonSpatial splat(double v) {return {vdupq_n_f64(v),vdupq_n_f64(v)};}
+    void split(double* lo,double* hi) const {vst1q_f64(lo,a);vst1q_f64(hi,b);}
+    double sum() const {return vaddvq_f64(vaddq_f64(a,b));}
+    NeonSpatial operator+(const NeonSpatial& r) const {return {vaddq_f64(a,r.a),vaddq_f64(b,r.b)};}
+    NeonSpatial operator*(const NeonSpatial& r) const {return {vmulq_f64(a,r.a),vmulq_f64(b,r.b)};}
+};
+typedef NeonSpatial NativeSpatial;
 #else
 typedef ScalarSpatial NativeSpatial;
 #endif

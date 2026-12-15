@@ -116,6 +116,8 @@ namespace physx
 		
 		void unregisterMaterial(const PxU32 materialId);
 		void releaseIDs() { mIdPool.processDeferredIds(); }
+		const PxU8* getCPUMaterialDataRaw() const { return mHostMaterialMapped.begin(); }
+		PxU32 getCPUMaterialByteSize() const { return mHostMaterialMapped.size(); }
 
 		bool mAllocFailed;
 

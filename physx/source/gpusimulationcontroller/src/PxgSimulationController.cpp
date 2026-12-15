@@ -1789,6 +1789,8 @@ namespace physx
 
 			const PxU16* materialHandles = core.materialHandles.begin();
 			const PxU32 nbMaterials = core.materialHandles.size();
+			gpuFEMClothData.mMaterialForDampingCheck =
+				nbMaterials == 1 && materials[materialHandles[0]].bendingDamping == 0.0f ? materialHandles[0] : PX_INVALID_U32;
 
 			PxU8* tMem = reinterpret_cast<PxU8*>(
 				hostAlloc.allocate(sizeof(PxU8) * byteSize, PxsHeapStats::eSIMULATION_FEMCLOTH, PX_FL));

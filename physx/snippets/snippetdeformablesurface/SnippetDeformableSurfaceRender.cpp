@@ -88,11 +88,19 @@ void exitCallback()
 }
 }
 
+void keyPress(unsigned char key, const PxTransform& /*camera*/)
+{
+	if (key == 'o' || key == 'O')
+		snippetDeformableSurfaceSetOgcSelfCollision(!snippetDeformableSurfaceGetOgcSelfCollision());
+	else if (key == 'r' || key == 'R')
+		snippetDeformableSurfaceResetCloth();
+}
+
 void renderLoop()
 {
 	sCamera = new Snippets::Camera(PxVec3(15.0f, 10.0f, 15.0f), PxVec3(-0.6f, -0.2f, -0.6f));
 
-	Snippets::setupDefault("PhysX Snippet Deformable Surface", sCamera, NULL, renderCallback, exitCallback);
+	Snippets::setupDefault("PhysX Snippet Deformable Surface", sCamera, keyPress, renderCallback, exitCallback);
 
 	initPhysics(true);
 	Snippets::initFPS();

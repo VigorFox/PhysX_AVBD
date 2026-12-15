@@ -55,6 +55,9 @@ struct PxgFemRigidConstraintBlock;
 struct PxgFEMClothData
 {
   public:
+	// Uniform triangle material for meshes with zero baked hinge damping.
+	// Other meshes require the per-element damping kernels.
+	PxU32 mMaterialForDampingCheck;
 	PxU32 mMaxNbNonSharedTrisPerPartition;
 
 	PxU32 mSharedTriPairRemapOutputSize;
@@ -190,6 +193,8 @@ class PxgFEMCloth
 #if PX_VC
 #pragma warning(pop)
 #endif
+
+static_assert(sizeof(PxgFEMCloth) == 400u, "PxgFEMCloth size must stay 400 bytes for GPU arena layout");
 
 struct EdgeEncoding
 {

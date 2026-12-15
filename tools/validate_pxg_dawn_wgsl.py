@@ -371,10 +371,10 @@ HTML_TEMPLATE = """<!doctype html>
 const res = { ok: false, adapter: null, total: 0, passed: 0, failures: [], compileMs: 0 };
 try {
   if (!navigator.gpu) throw new Error("navigator.gpu unavailable");
-  const adapter = await navigator.gpu.requestAdapter();
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
   if (!adapter) throw new Error("requestAdapter returned null");
   const info = adapter.info || {};
-  const hasSubgroups = adapter.features.has("subgroups") &&
+  const hasSubgroups = __ALLOW_SUBGROUPS__ && adapter.features.has("subgroups") &&
     info.subgroupMinSize === 32 && info.subgroupMaxSize === 32;
   res.adapter = {
     vendor: info.vendor || "",
@@ -459,6 +459,12 @@ def main() -> int:
     if args.entry:
         ents = set(args.entry)
         entries = [e for e in entries if e["entry"] in ents]
+    if args.no_subgroups:
+        entries = [e for e in entries if e["entry"] not in
+                   ("cloth_ogcMidphaseVTLaunchSubgroups", "cloth_ogcMidphaseEELaunchSubgroups")]
+    if not entries:
+        print("No runnable shaders match the selected entries and device features.", file=sys.stderr)
+        return 2
 
     shaders = []
     non_atomic_count = 0
@@ -467,7 +473,8 @@ def main() -> int:
         raw = (args.wgsl_dir / e["wgsl"]).read_text(encoding="utf-8")
         wg = e["workgroup"]
         is_1d_full_waves = wg[0] >= 32 and (wg[0] % 32) == 0 and wg[1] == 1 and wg[2] == 1
-        code = upgrade_wgsl_for_subgroups(raw) if is_1d_full_waves else strip_subgroup_builtin(raw, wg)
+        code = (upgrade_wgsl_for_subgroups(raw) if is_1d_full_waves and not args.no_subgroups
+                else strip_subgroup_builtin(raw, wg))
         code, mode = optimize_wgsl_arena_access(code, supports_subgroups=not args.no_subgroups)
         if mode == "non_atomic":
             non_atomic_count += 1
@@ -490,7 +497,7 @@ def main() -> int:
 
         def do_GET(self):
             if self.path == "/index.html":
-                body = HTML_TEMPLATE.encode("utf-8")
+                body = HTML_TEMPLATE.replace("__ALLOW_SUBGROUPS__", json.dumps(not args.no_subgroups)).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
                 self.send_header("Content-Length", str(len(body)))
@@ -526,6 +533,7 @@ def main() -> int:
                 "--headless=new",
                 "--no-first-run",
                 "--disable-gpu-sandbox",
+                "--force_high_performance_gpu",
                 f"--user-data-dir={td}\\prof",
                 f"http://127.0.0.1:{port}/index.html",
             ],

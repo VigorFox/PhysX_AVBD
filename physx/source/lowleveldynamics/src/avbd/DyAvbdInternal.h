@@ -645,15 +645,6 @@ PX_FORCE_INLINE PxReal avbdContactAxisVel(const AvbdRowConstRef& row,
 	return axis.dot(vA - vB);
 }
 
-PX_FORCE_INLINE void avbdOrthonormalBasis(const PxVec3& n, PxVec3& t0, PxVec3& t1)
-{
-	const PxVec3 tmp = PxAbs(n.z) > 0.7071f ? PxVec3(1.0f, 0.0f, 0.0f)
-											: PxVec3(0.0f, 0.0f, 1.0f);
-	t0 = n.cross(tmp);
-	t0.normalize();
-	t1 = n.cross(t0);
-}
-
 PX_FORCE_INLINE void avbdProjectLockedDelta(const AvbdSolverBody& b,
 	PxVec3& dp, PxVec3& dth)
 {

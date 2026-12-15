@@ -180,7 +180,7 @@ uint pxgFcpVertPlaneCollide(PxgVec3 a, PxgTransform planeTransform, float contac
 }
 
 uint pxgFcpTriSphereCollide(PxgVec3 a, PxgVec3 b, PxgVec3 c, PxgVec3 sphereCenter, float radius,
-    float contactDist, out float4 contacts[5], out float4 normalPens[5], out float4 barycentrics[5])
+    float contactDist, bool sweptFaces, out float4 contacts[5], out float4 normalPens[5], out float4 barycentrics[5])
 {
     for (uint k = 0u; k < 5u; ++k)
     {
@@ -201,32 +201,41 @@ uint pxgFcpTriSphereCollide(PxgVec3 a, PxgVec3 b, PxgVec3 c, PxgVec3 sphereCente
 
     const PxgVec3 v = closestPt - sphereCenter;
     const float sqDist = pxgDot(v, v);
+    const PxgVec3 da = a - sphereCenter;
+    const PxgVec3 db = b - sphereCenter;
+    const PxgVec3 dc = c - sphereCenter;
+    const float minVertDist = sqrt(min(pxgDot(da, da), min(pxgDot(db, db), pxgDot(dc, dc))));
+    const float chordSlack = max(1.5e-3f, 8.0e-4f * radius);
 
     if (sqInflatedRadius > sqDist)
     {
-        PxgVec3 n;
         const float dist = sqrt(sqDist);
-
-        if (dist > 1e-8f)
+        // The swept surface domain needs a face witness even when a
+        // nearby vertex approximates the sphere at the start of the step.
+        if (sweptFaces || dist + chordSlack < minVertDist)
         {
-            const float recipMag = 1.f / dist;
-            n = v * recipMag;
+            PxgVec3 n;
+            if (dist > 1e-8f)
+            {
+                const float recipMag = 1.f / dist;
+                n = v * recipMag;
+            }
+            else
+            {
+                const PxgVec3 ab = b - a;
+                const PxgVec3 ac = c - a;
+
+                // Triangle surface normal.
+                n = pxgNormalized(pxgCross(ab, ac));
+            }
+
+            const PxgVec3 contact = sphereCenter + n * radius;
+
+            contacts[count] = float4(contact.x, contact.y, contact.z, 0.f);
+            normalPens[count] = float4(n.x, n.y, n.z, dist - radius);
+            barycentrics[count] = float4(1.f - s - t, s, t, 0.f);
+            count++;
         }
-        else
-        {
-            const PxgVec3 ab = b - a;
-            const PxgVec3 ac = c - a;
-
-            // Triangle surface normal.
-            n = pxgNormalized(pxgCross(ab, ac));
-        }
-
-        const PxgVec3 contact = sphereCenter + n * radius;
-
-        contacts[count] = float4(contact.x, contact.y, contact.z, 0.f);
-        normalPens[count] = float4(n.x, n.y, n.z, dist - radius);
-        barycentrics[count] = float4(1.f - s - t, s, t, 0.f);
-        count++;
     }
 
     return count;
@@ -236,7 +245,7 @@ uint pxgFcpTriSphereCollide(PxgVec3 a, PxgVec3 b, PxgVec3 c, PxgVec3 sphereCente
 // works as a local-space mesh.
 uint pxgFcpSphereCollision(PxsCachedTransform sphereTransformCache,
     PxsCachedTransform clothTransformCache, float radius, float cDistance, PxgFEMCloth femCloth,
-    uint triangleIdx, out float4 outPoint[5], out float4 outNormalPen[5], out float4 outBarycentric[5])
+    uint triangleIdx, bool sweptFaces, out float4 outPoint[5], out float4 outNormalPen[5], out float4 outBarycentric[5])
 {
     float4* positionInvMass = femCloth.mPosition_InvMass;
     uint4* vertIndices = femCloth.mTriangleVertexIndices;
@@ -252,7 +261,7 @@ uint pxgFcpSphereCollision(PxsCachedTransform sphereTransformCache,
 
     const PxgVec3 sphereCenter = sphereTransformCache.transform.p;
 
-    return pxgFcpTriSphereCollide(a, b, c, sphereCenter, radius, cDistance, outPoint, outNormalPen,
+    return pxgFcpTriSphereCollide(a, b, c, sphereCenter, radius, cDistance, sweptFaces, outPoint, outNormalPen,
         outBarycentric);
 }
 
@@ -1822,6 +1831,7 @@ void cloth_SphereContactGenLaunch(
     uint stackSizeBytes,
     uint* stackSizeNeededOnDevice,
     PxgFEMContactWriter writer,
+    uint sweptFaces,
     uint3 groupThreadId : SV_GroupThreadID,
     uint3 groupId : SV_GroupID,
     uint3 groupDim,
@@ -1903,7 +1913,7 @@ void cloth_SphereContactGenLaunch(
                     const PxgMeshScale rigidScale = rigidShape.scale;
 
                     numContacts = pxgFcpSphereCollision(rigidTransformCache, clothTransformCache,
-                        rigidScale.scale.y, cDistance, femCloth, triangleId, contacts,
+                        rigidScale.scale.y, cDistance, femCloth, triangleId, sweptFaces!=0u, contacts,
                         normalPens, tBarycentric);
                 }
                 else
@@ -1955,7 +1965,7 @@ void cloth_SphereContactGenLaunch(
 
 #if !PXG_WGSL
 [shader("compute")]
-[numthreads(32, 2, 1)]
+[numthreads(32, 16, 1)]
 void cloth_SphereVertexContactGenLaunch(
     uint numWorkItems,
     PxgContactManagerInput* cmInputs,
@@ -1973,8 +1983,9 @@ void cloth_SphereVertexContactGenLaunch(
     uint3 groupDim,
     uint gridBlocks)
 {
-    // One block deals with one test.
-    const uint cmIdx = groupId.x;
+    // 32 sharded blocks deal with one test in parallel.
+    const uint cmIdx = groupId.x >> 5u;
+    const uint shardIdx = groupId.x & 31u;
 
     uint rigidMaterialIndex = 0xffffffffu;
     if (cmIdx < numWorkItems)
@@ -2016,7 +2027,8 @@ void cloth_SphereVertexContactGenLaunch(
 
         // Each thread does collision detection between a triangle and
         // sphere / plane.
-        for (uint i = threadIndexInBlock; i < numRequiredThreads; i += groupDim.x * groupDim.y)
+        const uint blockSpan = groupDim.x * groupDim.y;
+        for (uint i = threadIndexInBlock + shardIdx * blockSpan; i < numRequiredThreads; i += blockSpan * 32u)
         {
             // numContacts is either 0 or 1.
             uint numContacts = 0u;
@@ -2089,7 +2101,7 @@ void cloth_SphereVertexContactGenLaunch(
 
 #if !PXG_WGSL
 [shader("compute")]
-[numthreads(32, 2, 1)]
+[numthreads(32, 16, 1)]
 void cloth_planeVertContactGenLaunch(
     uint numWorkItems,
     PxgContactManagerInput* cmInputs,
@@ -2107,8 +2119,9 @@ void cloth_planeVertContactGenLaunch(
     uint3 groupDim,
     uint gridBlocks)
 {
-    // One block deals with one test.
-    const uint cmIdx = groupId.x;
+    // 32 sharded blocks deal with one test in parallel.
+    const uint cmIdx = groupId.x >> 5u;
+    const uint shardIdx = groupId.x & 31u;
 
     uint rigidMaterialIndex = 0xffffffffu;
     if (cmIdx < numWorkItems)
@@ -2148,7 +2161,8 @@ void cloth_planeVertContactGenLaunch(
 
         // Each thread does collision detection between a triangle and
         // sphere / plane.
-        for (uint i = threadIndexInBlock; i < numRequiredThreads; i += groupDim.x * groupDim.y)
+        const uint blockSpan = groupDim.x * groupDim.y;
+        for (uint i = threadIndexInBlock + shardIdx * blockSpan; i < numRequiredThreads; i += blockSpan * 32u)
         {
             // numContacts is either 0 or 1.
             uint numContacts = 0u;
@@ -3189,7 +3203,7 @@ PxgVec3 pxgDefClosestPtPointTriangleWgsl(PxgVec3 p, PxgVec3 a, PxgVec3 b, PxgVec
 }
 
 uint pxgFcpTriSphereCollideWgsl(PxgVec3 a, PxgVec3 b, PxgVec3 c, PxgVec3 sphereCenter, float radius,
-    float contactDist, out float4 contacts[5], out float4 normalPens[5], out float4 barycentrics[5])
+    float contactDist, bool sweptFaces, out float4 contacts[5], out float4 normalPens[5], out float4 barycentrics[5])
 {
     for (uint k = 0u; k < 5u; ++k)
     {
@@ -3208,30 +3222,39 @@ uint pxgFcpTriSphereCollideWgsl(PxgVec3 a, PxgVec3 b, PxgVec3 c, PxgVec3 sphereC
 
     const PxgVec3 v = closestPt - sphereCenter;
     const float sqDist = pxgDot(v, v);
+    const PxgVec3 da = a - sphereCenter;
+    const PxgVec3 db = b - sphereCenter;
+    const PxgVec3 dc = c - sphereCenter;
+    const float minVertDist = sqrt(min(pxgDot(da, da), min(pxgDot(db, db), pxgDot(dc, dc))));
+    const float chordSlack = max(1.5e-3f, 8.0e-4f * radius);
 
     if (sqInflatedRadius > sqDist)
     {
-        PxgVec3 n;
         const float dist = sqrt(sqDist);
-
-        if (dist > 1e-8f)
+        // The swept surface domain needs a face witness even when a
+        // nearby vertex approximates the sphere at the start of the step.
+        if (sweptFaces || dist + chordSlack < minVertDist)
         {
-            const float recipMag = 1.f / dist;
-            n = v * recipMag;
-        }
-        else
-        {
-            const PxgVec3 ab = b - a;
-            const PxgVec3 ac = c - a;
-            n = pxgNormalized(pxgCross(ab, ac));
-        }
+            PxgVec3 n;
+            if (dist > 1e-8f)
+            {
+                const float recipMag = 1.f / dist;
+                n = v * recipMag;
+            }
+            else
+            {
+                const PxgVec3 ab = b - a;
+                const PxgVec3 ac = c - a;
+                n = pxgNormalized(pxgCross(ab, ac));
+            }
 
-        const PxgVec3 contact = sphereCenter + n * radius;
+            const PxgVec3 contact = sphereCenter + n * radius;
 
-        contacts[count] = float4(contact.x, contact.y, contact.z, 0.f);
-        normalPens[count] = float4(n.x, n.y, n.z, dist - radius);
-        barycentrics[count] = float4(1.f - s - t, s, t, 0.f);
-        count++;
+            contacts[count] = float4(contact.x, contact.y, contact.z, 0.f);
+            normalPens[count] = float4(n.x, n.y, n.z, dist - radius);
+            barycentrics[count] = float4(1.f - s - t, s, t, 0.f);
+            count++;
+        }
     }
 
     return count;
@@ -3239,7 +3262,7 @@ uint pxgFcpTriSphereCollideWgsl(PxgVec3 a, PxgVec3 b, PxgVec3 c, PxgVec3 sphereC
 
 uint pxgFcpSphereCollisionWgsl(PxsCachedTransformWgsl sphereTransformCache,
     PxsCachedTransformWgsl clothTransformCache, float radius, float cDistance, PxgFEMClothWgsl femCloth,
-    uint triangleIdx, out float4 outPoint[5], out float4 outNormalPen[5], out float4 outBarycentric[5])
+    uint triangleIdx, bool sweptFaces, out float4 outPoint[5], out float4 outNormalPen[5], out float4 outBarycentric[5])
 {
     const uint positionInvMass = femCloth.mPosition_InvMass;
     const uint vertIndices = femCloth.mTriangleVertexIndices;
@@ -3255,7 +3278,7 @@ uint pxgFcpSphereCollisionWgsl(PxsCachedTransformWgsl sphereTransformCache,
 
     const PxgVec3 sphereCenter = sphereTransformCache.transform.p;
 
-    return pxgFcpTriSphereCollideWgsl(a, b, c, sphereCenter, radius, cDistance, outPoint, outNormalPen,
+    return pxgFcpTriSphereCollideWgsl(a, b, c, sphereCenter, radius, cDistance, sweptFaces, outPoint, outNormalPen,
         outBarycentric);
 }
 
@@ -3316,6 +3339,7 @@ void cloth_SphereContactGenLaunch(
     uint stackSizeBytes,
     uint stackSizeNeededOnDevice,
     PxgFEMContactWriterWgsl writer,
+    uint sweptFaces,
     uint3 groupThreadId : SV_GroupThreadID,
     uint3 groupId : SV_GroupID,
     uint blockDimX,
@@ -3398,7 +3422,7 @@ void cloth_SphereContactGenLaunch(
                     const PxgMeshScale rigidScale = rigidShape.scale;
 
                     numContacts = pxgFcpSphereCollisionWgsl(rigidTransformCache, clothTransformCache,
-                        rigidScale.scale.y, cDistance, femCloth, triangleId, contacts, normalPens, tBarycentric);
+                        rigidScale.scale.y, cDistance, femCloth, triangleId, sweptFaces!=0u, contacts, normalPens, tBarycentric);
                 }
             }
         }
@@ -3503,7 +3527,8 @@ uint pxgFcpVertCapsuleCollideWgsl(PxgVec3 a, PxsCachedTransformWgsl capsuleTrans
 
 void cloth_SphereVertexContactGenLaunch_WarpBodyWgsl(uint numWorkItems, uint cmInputs, uint transformCache, uint contactDistance, uint restDistance, uint gpuShapes, uint femClothes, uint shapeToRigidRemapTable, uint filterPairs, uint nbFilterPairs, PxgFEMContactWriterWgsl writer, uint3 groupThreadId, uint3 groupId, uint blockDimX, uint blockDimY, uint gridDimX)
 {
-    const uint cmIdx = groupId.x;
+    const uint cmIdx = groupId.x >> 5u;
+    const uint shardIdx = groupId.x & 31u;
 
     uint rigidMaterialIndex = 0xffffffffu;
     if (cmIdx < numWorkItems)
@@ -3547,7 +3572,8 @@ void cloth_SphereVertexContactGenLaunch_WarpBodyWgsl(uint numWorkItems, uint cmI
 
         const uint threadIndexInWarp = groupThreadId.x;
 
-        for (uint i = threadIndexInBlock; i < numRequiredThreads; i += blockDimX * blockDimY)
+        const uint blockSpan = blockDimX * blockDimY;
+        for (uint i = threadIndexInBlock + shardIdx * blockSpan; i < numRequiredThreads; i += blockSpan * 32u)
         {
             uint numContacts = 0u;
 
@@ -3599,7 +3625,7 @@ void cloth_SphereVertexContactGenLaunch_WarpBodyWgsl(uint numWorkItems, uint cmI
 
             uint startIndex = 0xffffffffu;
             if (threadIndexInWarp == 0u && totalCount > 0u)
-                startIndex = pxgAtomicAddU32Wgsl(writer.totalContactCount, totalCount);
+                startIndex = pxgScratchAtomicAddU(0u, totalCount);
 
             startIndex = pxgShfl(startIndex, 0u);
 
@@ -3662,7 +3688,8 @@ uint pxgFcpVertPlaneCollideWgsl(PxgVec3 a, PxgTransform planeTransform, float co
 
 void cloth_planeVertContactGenLaunch_WarpBodyWgsl(uint numWorkItems, uint cmInputs, uint transformCache, uint contactDistance, uint restDistance, uint gpuShapes, uint femClothes, uint shapeToRigidRemapTable, uint filterPairs, uint nbFilterPairs, PxgFEMContactWriterWgsl writer, uint3 groupThreadId, uint3 groupId, uint blockDimX, uint blockDimY, uint gridDimX)
 {
-    const uint cmIdx = groupId.x;
+    const uint cmIdx = groupId.x >> 5u;
+    const uint shardIdx = groupId.x & 31u;
 
     uint rigidMaterialIndex = 0xffffffffu;
     if (cmIdx < numWorkItems)
@@ -3704,7 +3731,8 @@ void cloth_planeVertContactGenLaunch_WarpBodyWgsl(uint numWorkItems, uint cmInpu
 
         const uint threadIndexInWarp = groupThreadId.x;
 
-        for (uint i = threadIndexInBlock; i < numRequiredThreads; i += blockDimX * blockDimY)
+        const uint blockSpan = blockDimX * blockDimY;
+        for (uint i = threadIndexInBlock + shardIdx * blockSpan; i < numRequiredThreads; i += blockSpan * 32u)
         {
             uint numContacts = 0u;
 

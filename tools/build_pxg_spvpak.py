@@ -496,7 +496,7 @@ def find_spirv_val() -> Path | None:
 def load_runtime_kernel_names() -> set[str]:
     h = ROOT / "physx" / "source" / "gpucommon" / "include" / "PxgKernelNames.h"
     txt = h.read_text(encoding="utf-8", errors="replace")
-    return set(re.findall(r'KERNEL_DEF\(\s*\w+\s*,\s*"([^"]+)"\s*\)', txt))
+    return set(re.findall(r'(?:KERNEL_DEF|KERNEL_SLANG_ONLY)\(\s*\w+\s*,\s*"([^"]+)"\s*\)', txt))
 
 
 def collect_constants() -> dict[str, int]:

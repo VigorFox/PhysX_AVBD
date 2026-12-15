@@ -18,7 +18,7 @@ namespace Dy
 
 // Restrict the quadratic to the public world-axis motion subspace BEFORE
 // solving. Projecting an unconstrained solution changes the free equations.
-PX_FORCE_INLINE void avbdKernelRestrict6(PxReal H[6][6],PxReal g[6],PxU32 locked)
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdKernelRestrict6(PxReal H[6][6],PxReal g[6],PxU32 locked)
 {
     for(PxU32 d=0;d<6;++d) if(locked&(1u<<d))
     {

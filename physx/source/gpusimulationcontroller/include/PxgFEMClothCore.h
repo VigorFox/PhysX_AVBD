@@ -43,6 +43,10 @@ namespace physx
 	{
 		class DeformableSurface;
 	}
+	namespace Gu
+	{
+		class TriangleMesh;
+	}
 
 	class PxRenderOutput;
 	class PxPostSolveCallback;
@@ -85,6 +89,15 @@ namespace physx
 
 		void sortContacts(PxU32 nbActiveFemCloths);
 
+		bool needsSweptSurfaceWitnesses() const { return mAvbdCacheValid && mAvbdBasisCount[0] != 0; }
+		CUdeviceptr surfaceQueryDistances(CUdeviceptr distances, size_t bytes, CUstream stream);
+
+		void solveAVBD(PxgDevicePointer<PxgPrePrepDesc> prePrepDescd, PxgDevicePointer<PxgSolverCoreDesc> solverCoreDescd,
+					   PxgDevicePointer<PxgSolverSharedDescBase> sharedDescd, PxgDevicePointer<PxgArticulationCoreDesc> artiCoreDescd,
+					   PxReal dt, CUstream solverStream, const PxVec3& gravity);
+
+		void finalizeVelocitiesAVBD(PxReal dt);
+
 		void solve(PxgDevicePointer<PxgPrePrepDesc> prePrepDescd, PxgDevicePointer<PxgSolverCoreDesc> solverCoreDescd,
 				   PxgDevicePointer<PxgSolverSharedDescBase> sharedDescd, PxgDevicePointer<PxgArticulationCoreDesc> artiCoreDescd,
 				   PxReal dt, CUstream solverStream, PxU32 iter, PxU32 maxIter, bool isVelocityIteration, const PxVec3& gravity,
@@ -97,7 +110,7 @@ namespace physx
 
 		void solve_velocity(PxU32 iter, PxU32 maxIter, PxReal dt);
 
-		void step(PxReal dt, CUstream stream, PxU32 nbFEMCloths, const PxVec3& gravity, bool adaptiveCollisionPairUpdate, bool forceUpdateClothContactPairs);
+		void step(PxReal dt, CUstream stream, PxU32 nbFEMCloths, const PxVec3& gravity, bool adaptiveCollisionPairUpdate, bool forceUpdateClothContactPairs, bool ogc = false);
 
 		void finalizeVelocities(PxReal dt);
 
@@ -134,6 +147,8 @@ namespace physx
 
 		void onClothRemoved();
 
+		void prepareOgcClothRigidDistances(CUstream stream);
+
 	  private:
 		void preIntegrateSystem(PxgFEMCloth* femClothsd, PxU32* activeFemCloths, PxU32 nbActiveFemCloths, PxU32 maxVertices,
 								const PxVec3& gravity, PxReal dt, CUstream bpStream);
@@ -153,10 +168,10 @@ namespace physx
 		// These method are running at the cloth stream
 		void prepClothContactConstraint(bool isVT);
 
-		void solveShellEnergy(PxgFEMCloth* femClothsd, PxgDevicePointer<PxU32> activeFEMClothsd, PxU32 nbActiveFEMCloths, PxReal dt);
+		void solveShellEnergy(PxgFEMCloth* femClothsd, PxgDevicePointer<PxU32> activeFEMClothsd, PxU32 nbActiveFEMCloths, PxReal dt, bool ogc, PxU32 iteration);
 		void solveNonSharedTriangles(PxgFEMCloth* femClothsd, PxgDevicePointer<PxU32> activeFEMClothsd, PxU32 nbActiveFEMCloths, PxReal dt);
 		void solveTrianglePairs(PxgFEMCloth* femClothsd, PxgDevicePointer<PxU32> activeFEMClothsd, PxU32 nbActiveFEMCloths, PxReal dt,
-								bool isSharedTrianglePair);
+								bool isSharedTrianglePair, bool ogc, PxU32 iteration);
 
 		void queryRigidContactReferenceCount(PxgDevicePointer<PxgPrePrepDesc> prePrepDescd,
 											 PxgDevicePointer<PxgSolverCoreDesc> solverCoreDescd,
@@ -190,6 +205,20 @@ namespace physx
 		// Solve cloth vs cloth contact and output to cloth delta buffer
 		void solveClothContactsOutputClothDelta(PxReal dt, bool isVT);
 
+		bool ensureAvbdClothCache(const PxVec3& gravity, PxReal dt, bool uploadStaticData);
+		void releaseAvbdClothCache();
+		void uploadAvbdAnalyticObstacles(CUstream stream, PxReal dt);
+		void prepareAvbdCollisionDistances(CUstream stream);
+		void selfCollisionAVBD(bool isVT);
+		void differentClothCollisionAVBD(bool isVT);
+
+		bool hasOgcSelfCollisionEnabled() const;
+		bool ensureOgcClothCache(CUstream stream);
+		void releaseOgcClothCache();
+		void prepareOgcClothCollision(PxU32 nbActiveFEMCloths, PxReal subDt, PxU32 iter, PxU32 maxIter, bool forceRefresh);
+		void solveOgcClothCollision(PxU32 nbActiveFEMCloths, PxReal dt, PxU32 numPasses = 1u, PxU32 warmStartMode = 0u, bool clearWarmAtEnd = true);
+		void clampOgcClothBounds(PxU32 nbActiveFEMCloths, PxReal invDt, CUstream stream);
+
 		// Solve cloth vs particle contact and output to cloth delta buffer
 		void solveParticleContactsOutputClothDelta(CUstream particleStream, PxReal biasCoefficient);
 
@@ -206,6 +235,137 @@ namespace physx
 											  // solve cloth vs particle system contacts (particle stream)
 		CUevent mSolveParticleEvent;		  // This event is used to synchronize particle system contacts (particle stream)
 											  // before we call applyExternalTetraDelta
+
+		bool mIsAVBD;
+
+		struct AvbdClothHostMeta
+		{
+			Dy::DeformableSurface* surface;
+			Gu::TriangleMesh* mesh;
+			PxU32 nbVerts;
+			PxU32 nbTris;
+			PxU32 elementIndex;
+			PxU32 gpuRemapIndex;
+			PxU32 vertBase;
+			PxU32 triBase;
+			PxU32 hingeBase;
+			PxU32 nbHinges;
+			PxReal charEdgeLen;
+			PxReal arealStiff;
+		};
+
+		bool mAvbdCacheValid;
+		bool mAvbdHasPrevStep;
+		PxU32 mAvbdTotalVerts;
+		PxU32 mAvbdTotalTris;
+		PxU32 mAvbdTotalHinges;
+		PxU32 mAvbdMaxColors;
+		PxArray<AvbdClothHostMeta> mAvbdClothsMetaHost;
+		PxArray<PxU32> mAvbdColorOffsets;
+		PxArray<PxNodeIndex> mAvbdHandledObsNodesHost;
+
+		PxgCudaBuffer mAvbdGlobalDescBuf;
+		PxgCudaBuffer mAvbdClothMetasBuf;
+		PxgCudaBuffer mAvbdClothIdToSlotBuf;
+		PxgCudaBuffer mAvbdXStartBuf;
+		PxgCudaBuffer mAvbdXHatBuf;
+		PxgCudaBuffer mAvbdXDcdBuf;
+		PxgCudaBuffer mAvbdXColorSnapBuf;
+		PxgCudaBuffer mAvbdMinBoundBitsBuf;
+		PxgCudaBuffer mAvbdVertColorsBuf;
+		PxgCudaBuffer mAvbdColorVertOrderBuf;
+		PxgCudaBuffer mAvbdTriVertsBuf;
+		PxgCudaBuffer mAvbdTriDmInvBuf;
+		PxgCudaBuffer mAvbdTriMatBuf;
+		PxgCudaBuffer mAvbdVertTriOffsetsBuf;
+		PxgCudaBuffer mAvbdVertTriRefsBuf;
+		PxgCudaBuffer mAvbdHingeVertsBuf;
+		PxgCudaBuffer mAvbdHingeRestBuf;
+		PxgCudaBuffer mAvbdVertHingeOffsetsBuf;
+		PxgCudaBuffer mAvbdVertHingeRefsBuf;
+		PxgCudaBuffer mAvbdVertTetherOffsetsBuf;
+		PxgCudaBuffer mAvbdTetherDataBuf;
+		PxgCudaBuffer mAvbdBasisDataBuf;
+		PxgCudaBuffer mAvbdBasisScratchBuf;
+		PxgCudaBuffer mAvbdSweepBuf;
+		PxU32 mAvbdLeaves = 0;
+		PxU32 mAvbdBasisCount[3] = {};
+		// Constitutive coefficients and eligibility of the single-sheet chart.
+		struct SheetMaterialKey
+		{
+			PxReal youngs, poissons, thickness, bending, friction;
+			bool flatten, undamped;
+			bool operator==(const SheetMaterialKey& rhs) const
+			{
+				return youngs == rhs.youngs && poissons == rhs.poissons && thickness == rhs.thickness &&
+					bending == rhs.bending && friction == rhs.friction && flatten == rhs.flatten && undamped == rhs.undamped;
+			}
+		};
+		SheetMaterialKey mAvbdCookMaterial = {};
+
+		PxgCudaBuffer mAvbdVertContactCountsBuf;
+		PxgCudaBuffer mAvbdVertContactRefsBuf;
+		PxgCudaBuffer mAvbdOgcCountsBuf;
+		PxgCudaBuffer mAvbdOgcVertsBuf;
+		PxgCudaBuffer mAvbdOgcWeightsBuf;
+		PxgCudaBuffer mAvbdOgcNormalC0Buf;
+		PxgCudaBuffer mAvbdOgcTan0MuBuf;
+		PxgCudaBuffer mAvbdOgcTan1RadiusBuf;
+		PxgCudaBuffer mAvbdOgcRigidSlipStiffBuf;
+		PxgCudaBuffer mAvbdOgcDualStateBuf;
+		PxgCudaBuffer mAvbdOgcRigidMetaBuf;
+		PxgCudaBuffer mAvbdObstaclesBuf;
+		PxgCudaBuffer mAvbdObstacleDualStateBuf;
+		PxgCudaBuffer mAvbdHandledObsNodesBuf;
+		PxgCudaBuffer mAvbdBpContactDistBuf;
+		PxgCudaBuffer mAvbdNpContactDistBuf;
+		PxU32 mAvbdOgcCapacity;
+		PxU32 mAvbdMaxContactsPerVert;
+		PxU32 mAvbdMaxObsPerVert;
+		PxU32 mAvbdObstacleCapacity;
+		PxU32 mAvbdNbObstacles;
+
+		bool mOgcCacheValid;
+		bool mOgcHasValidEpoch;
+		PxU32 mOgcTotalVerts;
+		PxU32 mOgcMaxTris;
+		PxU32 mOgcCachedTotalCloths;
+		PxU32 mOgcPairCapacity;
+		PxU32 mOgcActiveSlot;
+		PxU32 mOgcDirtyStamp;
+		PxU32 mOgcNbLeaves;
+		PxU32 mOgcMaxDirtyVerts;
+		PxU32 mOgcMaxDirtyTris;
+		PxArray<Dy::DeformableSurface*> mOgcHostSurfaces;
+		PxArray<PxU32> mOgcHostVertCounts;
+		PxArray<PxU32> mOgcHostTriCounts;
+		PxArray<PxU32> mOgcHostActiveIds;
+		PxgCudaBuffer mOgcVertBaseBuf;
+		PxgCudaBuffer mOgcClothInfoBuf;
+		PxgCudaBuffer mOgcLeafListBuf;
+		PxgCudaBuffer mOgcVertBoundBitsBuf;
+		PxgCudaBuffer mOgcPairVertsBuf;
+		PxgCudaBuffer mOgcPairWeightsBuf;
+		PxgCudaBuffer mOgcActiveVertsBuf;
+		PxgCudaBuffer mOgcActiveRhsActWBuf;
+		PxgCudaBuffer mOgcActiveInvMassBuf;
+		PxgCudaBuffer mOgcPairNormalRadiusBuf;
+		PxgCudaBuffer mOgcPairCountBuf;
+		PxgCudaBuffer mOgcRefitPosBuf;
+		PxgCudaBuffer mOgcCheckedPosBuf;
+		// Only the single-sheet tensile stencil uses a moving frame. All
+		// other shells retain one squared displacement radius per vertex.
+		PxU32 shellMotionStride() const { return mOgcStencilVerts ? 6u : 1u; }
+		PxgCudaBuffer mOgcShellMotionBuf;
+		PxgCudaBuffer mOgcMembraneStencilBuf;
+		PxgCudaBuffer mOgcMembranePredictBuf;
+		PxU32 mOgcStencilVerts = 0;
+		const Gu::TriangleMesh* mOgcStencilMesh = NULL;
+		PxgCudaBuffer mOgcHingeBoundsBuf;
+		PxgCudaBuffer mOgcDirtyMetaBuf;
+		PxgCudaBuffer mOgcDirtyVertsBuf;
+		PxgCudaBuffer mOgcEscapedLeavesBuf;
+		PxgCudaBuffer mOgcWarmIndicesBuf;
 
 	  public:
 		PxArray<Dy::DeformableSurface*> mActivatingDeformableSurfaces;

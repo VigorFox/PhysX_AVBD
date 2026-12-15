@@ -53,7 +53,7 @@ namespace physx
 		const PxU32 numThreadsPerBlock = 256;
 		const PxU32 numBlocks = (numGpuThreads + numThreadsPerBlock - 1) / numThreadsPerBlock;
 
-		const PxU32 numThreadsPerBlockSmallKernels = 1024;
+		const PxU32 numThreadsPerBlockSmallKernels = 256;
 		const PxU32 numBlocksSmallKernels = (numGpuThreads + numThreadsPerBlockSmallKernels - 1) / numThreadsPerBlockSmallKernels;
 
 		mKernelLauncher.launchKernelXYZ(PxgKernelIds::util_ZeroNormals, numBlocksSmallKernels, arrayLength, 1, numThreadsPerBlockSmallKernels, 1, 1, 0, stream,

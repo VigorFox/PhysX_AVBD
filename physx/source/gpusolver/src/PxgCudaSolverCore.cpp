@@ -71,6 +71,14 @@
 
 using namespace physx;
 
+CUdeviceptr PxgCudaSolverCore::surfaceContactDistances(CUdeviceptr distances, size_t bytes, CUstream stream)
+{
+	PxgFEMClothCore* cloth = mGpuContext->mGpuFEMClothCore;
+	if (!cloth || mGpuContext->getSolverType() != PxSolverType::eAVBD)
+		return distances;
+	return cloth->surfaceQueryDistances(distances, bytes, stream);
+}
+
 PxgCudaSolverCore::PxgCudaSolverCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, PxCudaContextManager* cudaContextManager, 
 	PxgGpuContext* dynamicContext, PxgAllocatorDesc& allocDesc, const PxGpuDynamicsMemoryConfig& init, const bool frictionEveryIteration) :
 	PxgSolverCore(gpuKernelWrangler, cudaContextManager, dynamicContext, allocDesc),
@@ -1277,6 +1285,7 @@ void PxgCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandC
 
 	PxgSoftBodyCore* softbodyCore = mGpuContext->getGpuSoftBodyCore(); 
 	PxgFEMClothCore* femClothCore = mGpuContext->getGpuFEMClothCore();
+	const bool isAVBD = (mGpuContext->getSolverType() == PxSolverType::eAVBD);
 		
 	const CUfunction concludeBlockFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CONCLUDE_BLOCKS);
 	const CUfunction writebackBodiesFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::WRITE_BACK_BODIES);		
@@ -1364,7 +1373,7 @@ void PxgCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandC
 				//solver
 			}
 
-			if (femClothCore)
+			if (femClothCore && !isAVBD)
 			{
 				femClothCore->solve(mPrePrepDescd, mSolverCoreDescd, mSharedDescd, artiDescd, dt, mStream, b,
 									context.mNumPositionIterations, false, gravity,
@@ -1427,6 +1436,11 @@ void PxgCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandC
 			}
 
 		}//end of mNumPositionIterations
+
+		if (isAVBD && femClothCore && a == 0)
+		{
+			femClothCore->solveAVBD(mPrePrepDescd, mSolverCoreDescd, mSharedDescd, artiDescd, dt, mStream, gravity);
+		}
 
 		{
 			PxCudaKernelParam kernelParams[] =
@@ -1602,7 +1616,10 @@ void PxgCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandC
 		if (femClothCore)
 		{
 			femClothCore->copyContactCountsToHost();
-			femClothCore->finalizeVelocities(mSharedDesc->dt);
+			if (isAVBD)
+				femClothCore->finalizeVelocitiesAVBD(mSharedDesc->dt);
+			else
+				femClothCore->finalizeVelocities(mSharedDesc->dt);
 		}
 	}
 

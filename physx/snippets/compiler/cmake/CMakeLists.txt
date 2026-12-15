@@ -127,6 +127,10 @@ ENDFOREACH()
 
 # For internal builds, make sure the GPU lib is built (but not linked!) before GPU snippets
 IF (PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
+	IF(TARGET SnippetDeformableSurfaceAVBD AND TARGET PhysXGpu)
+		ADD_DEPENDENCIES(SnippetDeformableSurfaceAVBD PhysXGpu)
+		TARGET_COMPILE_DEFINITIONS(SnippetDeformableSurfaceAVBD PRIVATE SNIPPET_AVBD_NATIVE_CUDA=1)
+	ENDIF()
 	FOREACH(SNIPPET_NAME ${GPU_SNIPPET_LIST})
 		ADD_DEPENDENCIES(Snippet${SNIPPET_NAME} PhysXGpu)
 	ENDFOREACH()

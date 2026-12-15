@@ -541,9 +541,7 @@ int main(int argc, char** argv)
 			unsigned(split), deviceError, unsigned(held), unsigned(resumed));
 		pass &= held && resumed && errors.count == beforeAbort + 1;
 	}
-	desc.flags |= PxSceneFlag::eENABLE_GPU_DYNAMICS;
 	unsigned errorsBefore = errors.count;
-	pass &= !desc.isValid() && !physics->createScene(desc) && errors.count == errorsBefore + 1;
 	for(auto& s : scenes)
 	{
 		for(auto* b : s.bodies) b->release();
@@ -633,7 +631,7 @@ int main(int argc, char** argv)
 	desc.flags |= PxSceneFlag::eENABLE_GPU_DYNAMICS;
 	// Exercise both accepted controller modes through the same public factory.
 	desc.broadPhaseType = PxBroadPhaseType::eGPU;
-	for(auto solver : { PxSolverType::ePGS, PxSolverType::eTGS })
+	for(auto solver : { PxSolverType::ePGS, PxSolverType::eTGS, PxSolverType::eAVBD })
 	{
 		desc.solverType = solver;
 		Island native = {};
@@ -645,12 +643,13 @@ int main(int argc, char** argv)
 		for(unsigned f = 0; f < 120; ++f) pass &= native.step(dt);
 		const PxReal y = native.bodies[0]->getGlobalPose().p.y;
 		pass &= native.scene->getFlags().isSet(PxSceneFlag::eENABLE_GPU_DYNAMICS) && y > .37f && y < .43f;
-		std::printf("[NATIVE_GPU_SCENE] solver=%s finalHeight=%g\n", solver == PxSolverType::ePGS ? "pgs" : "tgs", double(y));
+		const char* solverName = solver == PxSolverType::ePGS ? "pgs" : (solver == PxSolverType::eTGS ? "tgs" : "avbd");
+		std::printf("[NATIVE_GPU_SCENE] solver=%s finalHeight=%g\n", solverName, double(y));
 		native.bodies[0]->release();
 		native.floor->release();
 		native.scene->release();
 	}
-	pass &= errors.count == errorsBefore + 2;
+	pass &= errors.count == errorsBefore + 1;
 	material->release();
 	dispatcher->release();
 	physics->release();

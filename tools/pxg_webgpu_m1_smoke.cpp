@@ -218,6 +218,18 @@ int main()
 			"coherent pinned sub-pointer GPU copy visible on CPU after streamSynchronize");
 		CHECK_COND(std::memcmp(pinBytes, pinCopyDesc, sizeof(pinCopyDesc)) == 0,
 			"coherent pinned CPU-written descriptor preserved alongside GPU write");
+
+		// A dense GPU write exceeds the sparse diff prefix. An explicit DtoH
+		// read shares the staging buffer ahead of the changed-word records.
+		descWords[0] = static_cast<unsigned long long>(dPinBase);
+		CHECK_CU(ctx->memcpyHtoD(descPtr, descWords, sizeof(descWords)));
+		CHECK_CU(ctx->launchKernel(copyFn, 1, 1, 1, 32, 4, 1, 0, stream,
+			copyParams, sizeof(copyParams), nullptr, __FILE__, __LINE__));
+		unsigned int firstWord = 0;
+		CHECK_CU(ctx->memcpyDtoHAsync(&firstWord, src, sizeof(firstWord), stream));
+		CHECK_CU(ctx->streamSynchronize(stream));
+		CHECK_COND(firstWord == pattern.front() && std::memcmp(pinBytes, pattern.data(), kCopyBytes) == 0,
+			"dense pinned diff and queued DtoH both visible after synchronization");
 		CHECK_CU(ctx->streamDestroy(stream));
 		CHECK_CU(ctx->memFreeHost(hPin));
 	}

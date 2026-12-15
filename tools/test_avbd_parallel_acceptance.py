@@ -133,10 +133,11 @@ class ParallelAcceptanceTests(unittest.TestCase):
                         stdout.write(output.encode())
                         return mock.Mock(wait=mock.Mock(return_value=0))
                     with mock.patch.object(native.subprocess, "Popen", side_effect=launch), \
-                            mock.patch.object(native, "process_cpu_seconds", return_value=0.5):
+                            mock.patch.object(native, "wait_child", return_value=(0, 5_000_000)):
                         result = native.run(Path(folder) / "fake.exe", args, 4, 1)
                     self.assertEqual(result["physicalPass"], expected)
                     self.assertEqual(result["schedule"]["tasks"], 3)
+                    self.assertEqual(result["processCpuSeconds"], 0.5)
 
     def run_legacy(self, status):
         with tempfile.TemporaryDirectory() as folder:

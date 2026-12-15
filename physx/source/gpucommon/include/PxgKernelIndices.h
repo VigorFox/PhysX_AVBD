@@ -37,7 +37,11 @@ namespace physx
 		{
 
 #define KERNEL_DEF(id, name) id,
+#define KERNEL_CUDA_ONLY KERNEL_DEF
+#define KERNEL_SLANG_ONLY KERNEL_DEF
 #include "PxgKernelNames.h"
+#undef KERNEL_SLANG_ONLY
+#undef KERNEL_CUDA_ONLY
 #undef KERNEL_DEF
 
 			KERNEL_COUNT

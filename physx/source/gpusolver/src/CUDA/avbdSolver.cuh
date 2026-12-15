@@ -1,0 +1,388 @@
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+// PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
+#ifndef PXG_AVBD_SOLVER_CUH
+#define PXG_AVBD_SOLVER_CUH
+
+#include "foundation/PxTransform.h"
+#include "avbd/DyAvbdRigidPrediction.h"
+#include "avbd/DyAvbdRigidContactStep.h"
+#include "avbd/DyAvbdVelocityContact.h"
+
+namespace physx
+{
+	struct PxgBlockConstraintBatch;
+	struct PxgContactManagerInput;
+	struct PxgShape;
+	struct PxsCachedTransform;
+	class PxNodeIndex;
+
+	namespace Sc
+	{
+		class ShapeInteraction;
+	}
+
+	static constexpr PxU32 AVBD_GPU_ITERATIONS = 4u;
+	static constexpr PxU32 AVBD_GPU_MAX_WARM_PER_EDGE = 8u;
+	static constexpr PxU32 AVBD_GPU_MAX_COLORS = 32u;
+	static constexpr PxU32 AVBD_GPU_MAX_COLOR_ROUNDS = 64u;
+	static constexpr PxU32 AVBD_GPU_MAX_COOP_BLOCKS = 256u;
+	static constexpr PxReal AVBD_GPU_BETA = 1000.0f;
+	static constexpr PxReal AVBD_GPU_PEN_SCALE_STATIC = 2.0f;
+	static constexpr PxU32 AVBD_GPU_BLOCK_DIM = 256u;
+	static constexpr PxU32 AVBD_GPU_VEL_BLOCK_DIM = 256u;
+	static constexpr PxU32 AVBD_GPU_VEL_SINGLE_BLOCK_DIM = 512u;
+	static constexpr PxU32 AVBD_GPU_PRIMAL_BLOCK_DIM = 128u;
+	static constexpr PxU32 AVBD_GPU_PRIMAL_TAIL_MAX = 24u;
+	static constexpr PxU32 AVBD_GPU_VEL_TAIL_MAX = 192u;
+	static constexpr PxU32 AVBD_GPU_SHARED_VEL_MAX_BODIES = 512u;
+	static constexpr PxU32 AVBD_GPU_SHARED_VEL_OPTIN_MAX_BODIES = 2560u;
+
+	enum AvbdGpuRowFlags
+	{
+		eAVBD_GPU_ROW_SAME_ARMS = 1u << 0,
+		eAVBD_GPU_ROW_DYNAMIC_PAIR = 1u << 1,
+		eAVBD_GPU_ROW_ZERO_NORMAL_ARMS = 1u << 2
+	};
+
+	enum AvbdGpuVelFlags
+	{
+		eAVBD_VEL_SOLVE_NORMAL = 1u << 0,
+		eAVBD_VEL_SOLVE_TANGENT = 1u << 1,
+		eAVBD_VEL_DYN_A = 1u << 2,
+		eAVBD_VEL_DYN_B = 1u << 3,
+		eAVBD_VEL_LOCK_LIN_A_SHIFT = 4u,
+		eAVBD_VEL_LOCK_LIN_B_SHIFT = 7u,
+		eAVBD_VEL_ZERO_SPIN = 1u << 10,
+		eAVBD_VEL_ISO_SPHERE = 1u << 11
+	};
+
+	// Hot live pose array read by both Primal and Dual loops (32 bytes, 16-byte aligned).
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuLivePose
+	{
+		PxVec3 p;
+		PxU32 isDynamic;
+		PxQuat q;
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	// Hot body inertial target & metric read only by Primal body solve (64 bytes, 16-byte aligned).
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuBodyPrimal
+	{
+		PxVec3 target;
+		PxReal massInvH2;
+		PxQuat rotationTarget;
+		PxReal i00;
+		PxReal i11;
+		PxReal i22;
+		PxU32 lockFlags;
+		PxReal i01;
+		PxReal i02;
+		PxReal i12;
+		PxReal pad;
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	// Cold body data read only by Velocity Start / Prepare / Final Integrate.
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuBodyCold
+	{
+		PxTransform startPose;
+		PxVec3 velocity;
+		PxReal invMass;
+		PxVec3 angularVelocity;
+		PxReal maxContactImpulse;
+		PxVec3 invInertia;
+		PxU32 lockFlags;
+		Dy::AvbdVelocityLimits limits;
+		PxU32 nodeIndex;
+		PxU32 isDynamic;
+		PxU32 hasContact;
+		PxU32 pad[2];
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	// Hot row data for Primal/Dual loops (128 bytes, 16-byte aligned).
+	// axes[2] is omitted and recovered in registers as n.cross(t0).
+	// When eAVBD_GPU_ROW_SAME_ARMS is set, tangentArms equal normalArms so tArmA/tArmB are never touched.
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuRowPrimal
+	{
+		PxVec3 n;
+		PxReal normalBias;      // rawInitialC0 - AVBD_ALPHA * PxMin(normalC0, 0.0f)
+		PxVec3 t0;
+		PxReal tangentBias0;    // (1.0f - AVBD_ALPHA) * tangentC0 - t0.dot(startDelta)
+		PxVec3 normalArmA;
+		PxReal tangentBias1;    // (1.0f - AVBD_ALPHA) * tangentC1 - t1.dot(startDelta)
+		PxVec3 normalArmB;
+		PxReal friction;
+		PxU32 bodyA;
+		PxU32 bodyB;
+		PxU32 flags;            // AvbdGpuRowFlags bitmask
+		PxReal minForce;
+		PxVec3 tangentArmA;
+		PxReal pad0;
+		PxVec3 tangentArmB;
+		PxReal pad1;
+		PxU32 pad2[4];
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	// Cold row data used only in VelocityPrepare / Writeback (80 bytes, 16-byte aligned).
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuRowCold
+	{
+		PxVec3 detectionArms[2];
+		PxReal offset;
+		PxReal normalC0;
+		PxReal restitution;
+		PxU32 edgeIndex;
+		PxU32 writebackIndex;
+		PxU32 fresh;
+		PxU32 nodeIndexA;
+		PxU32 nodeIndexB;
+		PxU32 partitionId;
+		PxU32 sphereMask;
+		PxReal sphereRadius[2];
+		PxU32 pad[2];
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	// Aligned 32-byte Dual state updated every Dual iteration.
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuDual
+	{
+		PxVec3 force;
+		PxU32 stick;
+		PxVec3 penalty;
+		PxReal pad;
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	// Cache-line-aligned split velocity read-only / read-write payloads (48B + 48B / 96B / 16B).
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuVelNormalCoreRO
+	{
+		PxVec3 n;
+		PxReal normalEffectiveMass;
+		PxReal normalTarget;
+		PxReal maxNormalImpulse;
+		PxReal invMassA;
+		PxReal invMassB;
+		PxU32 bodyA;
+		PxU32 bodyB;
+		PxU32 flags;
+		PxU32 origRowIdx;
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuVelNormalAngRO
+	{
+		PxVec3 armA;
+		PxVec3 armB;
+		PxVec3 spin0A;
+		PxVec3 spin0B;
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuVelTangentRO
+	{
+		PxVec3 t0;
+		PxReal friction;
+		PxVec3 normalResponse;
+		PxReal tangentStep;
+		PxVec3 tangentInverse;
+		PxReal invTangentStepSq;
+		PxVec3 spin1A;
+		PxVec3 spin2A;
+		PxVec3 spin1B;
+		PxVec3 spin2B;
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuVelIsoTangentRO
+	{
+		PxVec3 t0;
+		PxReal friction;
+		PxReal tangentStep;
+		PxReal invTangentStep;
+		PxReal armA;
+		PxReal armB;
+		PxReal armInvIA;
+		PxReal armInvIB;
+		PxReal normalRespT0;
+		PxReal normalRespT1;
+	}
+	PX_ALIGN_SUFFIX(16);
+	PX_COMPILE_TIME_ASSERT(sizeof(AvbdGpuVelIsoTangentRO) == sizeof(AvbdGpuVelNormalAngRO));
+
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuVelStateRW
+	{
+		PxReal normalImpulse;
+		PxReal tangentImpulse0;
+		PxReal tangentImpulse1;
+		PxU32 flags;
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	PX_ALIGN_PREFIX(8)
+	struct AvbdGpuSpan
+	{
+		PxU32 x;
+		PxU32 y;
+	}
+	PX_ALIGN_SUFFIX(8);
+
+	struct AvbdGpuPatchMeta
+	{
+		PxU32 rowStart;
+		PxU32 rowCount;
+		PxU32 isDynamicPair;
+		PxU32 hasForceThreshold;
+		PxU32 bodyA;
+		PxU32 bodyB;
+		PxU32 partitionId;
+		Sc::ShapeInteraction* shapeInteraction;
+	};
+
+	struct AvbdGpuWarmEntry
+	{
+		PxVec3 n;
+		PxVec3 t0;
+		PxVec3 t1;
+		PxVec3 detectionRA;
+		PxVec3 detectionRB;
+		PxVec3 rA;
+		PxVec3 rB;
+		PxVec3 dualForce;
+		PxVec3 dualPenalty;
+		PxU32 nodeA;
+		PxU32 nodeB;
+		PxU32 stick;
+		PxU32 pad;
+	};
+
+	struct AvbdGpuCounters
+	{
+		PxU32 numRows;
+		PxU32 totalContactBodies;
+		PxU32 coloredBodies;
+		PxU32 numVertexColors;
+		PxU32 overflowCount;
+		PxU32 hasDynamicPairs;
+		PxU32 velPending;
+		PxU32 velStaticBodyCount;
+		PxU32 velActiveDynPatches;
+		PxU32 velActiveDynRows;
+		PxU32 velActiveStaticRows;
+		PxU32 velActiveParts;
+		PxU32 velHeadParts;
+		PxU32 primalHeadColors;
+		PxU32 overflow;
+		PxU32 invalid;
+	};
+
+	struct IterativeSolveDataAvbd
+	{
+		PxgBlockConstraintBatch* blockConstraintBatch;
+		AvbdGpuLivePose* livePoses;
+		AvbdGpuBodyPrimal* bodiesPrimal;
+		AvbdGpuBodyCold* bodiesCold;
+		AvbdGpuRowPrimal* rowsPrimal;
+		AvbdGpuRowCold* rowsCold;
+		AvbdGpuDual* duals;
+		AvbdGpuVelNormalCoreRO* velNormalCoreRO;
+		AvbdGpuVelNormalAngRO* velNormalAngRO;
+		AvbdGpuVelTangentRO* velTangentRO;
+		AvbdGpuVelStateRW* velStateRW;
+		AvbdGpuVelNormalCoreRO* velPackedNormalCoreRO;
+		AvbdGpuVelNormalAngRO* velPackedNormalAngRO;
+		AvbdGpuVelTangentRO* velPackedTangentRO;
+		AvbdGpuVelStateRW* velPackedStateRW;
+		Dy::AvbdVelocityPair* velocities;
+		AvbdGpuPatchMeta* patchMeta;
+
+		PxU32* bodyRowCounts;
+		PxU32* bodyOffsets;
+		PxU32* bodyWriteCursors;
+		PxU32* bodyRowIndices;
+		PxU32* bodyColors;
+
+		PxU32* blockSums;
+		PxU32* blockContactCounts;
+		PxU32* contactBodies;
+		PxU32* colorCounts;
+		PxU32* colorRoundCounts;
+		PxU32* colorOffsets;
+		PxU32* colorCursors;
+		PxU32* colorBodies;
+		PxU32* overflowBodies;
+
+		PxU32* velBodyHasStatic;
+		PxU32* velStaticBodies;
+		AvbdGpuSpan* velStaticBodySpans;
+		PxU32* velBodyEpoch;
+		PxU32* velPartPatchCounts;
+		PxU32* velPartRowCounts;
+		PxU32* velPartPatchOffsets;
+		PxU32* velPartSingleRowBases;
+		AvbdGpuSpan* velPartBases;
+		PxU32* velPartPatchCursors;
+		PxU32* velPartRowCursors;
+		AvbdGpuSpan* velPackedPatchSpans;
+
+		PxU32* partitionBatchOffsets;
+		const PxgContactManagerInput* cmInputs;
+		const PxgShape* gpuShapes;
+		const PxNodeIndex* gpuShapeNodes;
+		const PxsCachedTransform* gpuTransformCache;
+		PxU32* edgeWarmCountPrev;
+		PxU32* edgeWarmCountCurr;
+		PxU32* edgeWarmClaimed;
+		AvbdGpuWarmEntry* edgeWarmPrev;
+		AvbdGpuWarmEntry* edgeWarmCurr;
+		AvbdGpuCounters* counters;
+
+		PxU32 maxRows;
+		PxU32 numGpuCmInputs;
+		PxU32 maxEdgeWarm;
+		PxU32 maxForceBufferElems;
+		PxU32 maxPatchMeta;
+		PxU32 bodyOffset;
+		PxU32 nbTruePartitions;
+		PxU32 totalContactBatches;
+		PxReal beta;
+		PxReal bounceThreshold;
+		PxReal lengthScale;
+	};
+}
+
+#endif

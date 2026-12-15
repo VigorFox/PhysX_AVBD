@@ -4,7 +4,10 @@
 #include "avbd/DyAvbdRowProgram.h"
 #include "avbd/DyAvbdColoring.h"
 #include "avbd/DyAvbdContactMaterial.h"
+#include "avbd/DyAvbdMembraneBatch.h"
+#include "avbd/DyAvbdHingeBatch.h"
 #include "avbd/DyKernelTable.h"
+#include <cmath>
 #include <vector>
 #include <algorithm>
 #include <random>
@@ -266,6 +269,157 @@ static bool rigidRankOne(const KernelTable& table)
     return matrix.before==7.f && matrix.after==-9.f;
 }
 
+static bool approxEq(float a,float b)
+{
+    const float scale=PxMax(1.0f,PxAbs(a)+PxAbs(b));
+    return PxAbs(a-b)<=1.0e-4f*scale;
+}
+
+static bool approxVec3(const AvbdNodalVec3& a,const AvbdNodalVec3& b)
+{
+    return approxEq(a.x,b.x) && approxEq(a.y,b.y) && approxEq(a.z,b.z);
+}
+
+static bool approxMat33(const AvbdNodalMat33& a,const AvbdNodalMat33& b)
+{
+    return approxVec3(a.column0,b.column0) && approxVec3(a.column1,b.column1) && approxVec3(a.column2,b.column2);
+}
+
+// Host batches load all eight positions before masking the reduction. Match
+// gatherNodalMembranes8/gatherNodalHinges8 by extending valid geometry into
+// the inactive lanes. The reference sum still includes only count elements.
+template<class Batch>
+static void padBatchVertices(Batch& args)
+{
+    for(PxU32 v=0;v<sizeof(args.px)/sizeof(args.px[0]);++v)
+        for(PxU32 lane=args.count;lane<Batch::Width;++lane)
+        {
+            args.px[v][lane]=args.px[v][0];
+            args.py[v][lane]=args.py[v][0];
+            args.pz[v][lane]=args.pz[v][0];
+        }
+}
+
+static bool membraneBatch8Parity(const KernelTable& table)
+{
+    AvbdNodalShellRest rest[8];
+    AvbdNodalVec3 pos[8][3];
+    PxReal mu[8],lambda[8];
+    PxU32 corner[8];
+    for(PxU32 i=0;i<8;++i)
+    {
+        rest[i].kind=AvbdNodalShellRest::Membrane;
+        rest[i].area=0.04f+0.01f*PxReal(i);
+        rest[i].shape[1]=AvbdNodalVec3(1.1f+0.1f*PxReal(i),0.15f*PxReal(i%3),0.f);
+        rest[i].shape[2]=AvbdNodalVec3(-0.2f*PxReal(i%2),1.2f+0.08f*PxReal(i),0.f);
+        rest[i].shape[0]=-(rest[i].shape[1]+rest[i].shape[2]);
+        const PxReal s=PxReal(i)*0.07f;
+        pos[i][0]=AvbdNodalVec3(0.1f*s,-0.2f*s,0.05f*PxReal(i));
+        pos[i][1]=pos[i][0]+AvbdNodalVec3(1.05f+0.03f*PxReal(i),0.12f,0.04f*PxReal(i%3));
+        pos[i][2]=pos[i][0]+AvbdNodalVec3(0.18f,0.92f+0.04f*PxReal(i),-0.06f*PxReal(i%2));
+        mu[i]=400.f+50.f*PxReal(i);
+        lambda[i]=200.f+30.f*PxReal(i);
+        corner[i]=i%3;
+    }
+    for(PxU32 count=1;count<=8;++count)
+    {
+        AvbdMembraneBatch8Args args={};
+        args.count=count;
+        AvbdMembraneContribution ref;
+        ref.clear();
+        for(PxU32 i=0;i<count;++i)
+        {
+            args.rest[i]=&rest[i];
+            for(PxU32 v=0;v<3;++v)
+            {
+                args.px[v][i]=pos[i][v].x;
+                args.py[v][i]=pos[i][v].y;
+                args.pz[v][i]=pos[i][v].z;
+            }
+            args.mu[i]=mu[i];
+            args.lambda[i]=lambda[i];
+            args.corner[i]=corner[i];
+            AvbdNodalWorkT<AvbdNodalReal> work;
+            const auto row=avbdSampleNodalShell(rest[i],pos[i],mu[i],lambda[i],0.f,corner[i],static_cast<const AvbdNodalReal*>(NULL),&work);
+            ref.valid=ref.valid && row.valid;
+            ref.energy+=row.energy;
+            ref.gradient+=row.gradient;
+            ref.metric+=row.metric+AvbdNodalMat33(PxIdentity)*PxMax(0.f,work.geometric);
+            ref.polynomialMetric+=row.metric+AvbdNodalMat33(PxIdentity)*work.geometric;
+            ref.cubic+=work.cubic;
+            ref.quartic+=work.quartic;
+        }
+        padBatchVertices(args);
+        table.launch(AVBD_MEMBRANE_BATCH8,&args);
+        if(args.output.valid!=ref.valid || !approxEq(args.output.energy,ref.energy) ||
+           !approxVec3(args.output.gradient,ref.gradient) || !approxMat33(args.output.metric,ref.metric) ||
+           !approxMat33(args.output.polynomialMetric,ref.polynomialMetric) ||
+           !approxVec3(args.output.cubic,ref.cubic) || !approxEq(args.output.quartic,ref.quartic))
+            return false;
+    }
+    return true;
+}
+
+static bool hingeBatch8Parity(const KernelTable& table)
+{
+    AvbdNodalShellRest rest[8];
+    AvbdNodalVec3 pos[8][4];
+    PxReal bending[8];
+    PxU32 corner[8];
+    for(PxU32 i=0;i<8;++i)
+    {
+        rest[i].kind=AvbdNodalShellRest::Hinge;
+        rest[i].length=0.2f+0.03f*PxReal(i);
+        rest[i].restCos=0.8f-0.05f*PxReal(i);
+        rest[i].restSin=std::sqrt(PxMax(0.f,1.0f-rest[i].restCos*rest[i].restCos));
+        const PxReal d=0.02f*PxReal(i);
+        pos[i][2]=AvbdNodalVec3(d,-0.5f*d,0.1f*d);
+        pos[i][3]=pos[i][2]+AvbdNodalVec3(0.3f+d,0.05f*PxReal(i%3),0.02f);
+        pos[i][0]=pos[i][2]+AvbdNodalVec3(-0.1f,0.25f+d,0.12f);
+        pos[i][1]=pos[i][2]+AvbdNodalVec3(0.15f,-0.22f,0.18f+d);
+        bending[i]=5.0f+1.5f*PxReal(i);
+        corner[i]=i%4;
+    }
+    for(PxU32 mode=0;mode<2;++mode)
+    {
+        const bool energyOnly=(mode!=0);
+        for(PxU32 count=1;count<=8;++count)
+        {
+            AvbdHingeBatch8Args args={};
+            args.count=count;
+            args.energyOnly=energyOnly;
+            AvbdNodalShellSampleT<AvbdNodalReal> ref;
+            ref.valid=true;
+            ref.areaRatio=std::numeric_limits<AvbdNodalReal>::max();
+            for(PxU32 i=0;i<count;++i)
+            {
+                args.rest[i]=&rest[i];
+                for(PxU32 v=0;v<4;++v)
+                {
+                    args.px[v][i]=pos[i][v].x;
+                    args.py[v][i]=pos[i][v].y;
+                    args.pz[v][i]=pos[i][v].z;
+                }
+                args.bending[i]=bending[i];
+                args.corner[i]=corner[i];
+                const auto row=avbdSampleNodalShell(rest[i],pos[i],0.f,0.f,bending[i],energyOnly?PX_MAX_U32:corner[i]);
+                ref.valid=ref.valid && row.valid;
+                ref.energy+=row.energy;
+                ref.gradient+=row.gradient;
+                ref.metric+=row.metric;
+                ref.areaRatio=PxMin(ref.areaRatio,row.areaRatio);
+            }
+            padBatchVertices(args);
+            table.launch(AVBD_NODAL_HINGE_BATCH8,&args);
+            if(args.output.valid!=ref.valid || !approxEq(args.output.energy,ref.energy) ||
+               !approxEq(args.output.areaRatio,ref.areaRatio) || !approxVec3(args.output.gradient,ref.gradient) ||
+               !approxMat33(args.output.metric,ref.metric))
+                return false;
+        }
+    }
+    return true;
+}
+
 int main()
 {
     AvbdProbeFoundation foundation;
@@ -275,6 +429,9 @@ int main()
     bool pass = rigidRankOne(table) && spatialNormalReaction(table) && materialPatchSchedule() && materialColorWaves(70) && materialColorWaves(7) &&
         materialContactLaw(table) && materialIslandCheckpoint(table) && singleMaterialPoint(table);
     std::printf("[MATERIAL_PATCH] spill_islands_cone_release=%s\n",pass ? "PASS" : "FAIL");
+    const bool batch8Pass = membraneBatch8Parity(table) && hingeBatch8Parity(table);
+    std::printf("[SIMD_BATCH8] membrane8_hinge8_parity=%s\n",batch8Pass ? "PASS" : "FAIL");
+    pass &= batch8Pass;
     for(PxU32 trial = 0; trial < 600; ++trial)
     {
         const PxU32 n = 1 + random() % 40, nr = random() % 60;

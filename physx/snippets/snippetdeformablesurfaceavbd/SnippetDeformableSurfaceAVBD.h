@@ -7,6 +7,7 @@ extern physx::PxScene* gSurfaceAvbdScene;
 extern physx::PxDeformableSurface* gSurfaceAvbdRenderSurface;
 extern physx::PxTriangleMesh* gSurfaceAvbdRenderMesh;
 
+const physx::PxVec4* surfaceRenderPositions();
 bool initPhysics(bool interactive);
 void stepPhysics(bool interactive);
 void cleanupPhysics(bool interactive);

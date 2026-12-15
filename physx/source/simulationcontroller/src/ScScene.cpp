@@ -3890,8 +3890,11 @@ void Sc::Scene::updateDeformableSurfaceBounds()
         PxBounds3 bounds=sim->getWorldBounds(&maximumSpeed);
         // BP and NP consume one Host-owned DCD query distance. This expands
         // candidates only; contact force thickness remains the authored value.
-        const PxReal distance=shapeSim.getContactOffset()+mDt*(maximumSpeed+mDt*mGravity.magnitude());
-        updateContactDistance(shapeSim.getElementID(),distance);
+        const PxReal gravityReach = mDt * mDt * mGravity.magnitude();
+        const PxReal distance = shapeSim.getContactOffset() + mDt * maximumSpeed + gravityReach;
+        if(Dy::DeformableSurface* ll = sim->getLowLevelDeformableSurface())
+            ll->getCore().cpuGeometry.inertialGravityReach = gravityReach;
+        updateContactDistance(shapeSim.getElementID(), distance);
 		mBoundsArray->setBounds(bounds, shapeSim.getElementID());
 		changedMap.growAndSet(shapeSim.getElementID());
 	}
@@ -3996,9 +3999,13 @@ void Sc::Scene::updateDeformableVolumeBounds()
         // Bounds and speed are reduced in the same Host buffer traversal.
         PxReal maximumSpeed=0;
         PxBounds3 worldBounds=volumeSim->getWorldBounds(&maximumSpeed);
-		const PxReal inertialQueryDistance = mDt *
-			(maximumSpeed + mDt * mGravity.magnitude());
-        updateContactDistance(shapeSim.getElementID(),shapeSim.getContactOffset()+inertialQueryDistance);
+        const PxReal gravityReach = mDt * mDt * mGravity.magnitude();
+        const PxReal inertialQueryDistance = mDt * maximumSpeed + gravityReach;
+#if !PX_SUPPORT_GPU_PHYSX
+        if(Dy::DeformableVolume* ll = volumeSim->getLowLevelDeformableVolume())
+            ll->getCore().cpuGeometry.inertialGravityReach = gravityReach;
+#endif
+        updateContactDistance(shapeSim.getElementID(), shapeSim.getContactOffset() + inertialQueryDistance);
 		mBoundsArray->setBounds(worldBounds, shapeSim.getElementID());
 		changedMap.growAndSet(shapeSim.getElementID());
 	}

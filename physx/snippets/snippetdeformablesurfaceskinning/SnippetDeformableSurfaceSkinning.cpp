@@ -36,6 +36,7 @@
 #include "../snippetcommon/SnippetPVD.h"
 #include "../snippetutils/SnippetUtils.h"
 #include "../snippetdeformablesurfaceskinning/SnippetDeformableSurfaceSkinning.h"
+#include "../snippetdeformablesurfaceskinning/SnippetDeformableSurfaceSkinningHeadless.h"
 #include "PxDeformableSkinning.h"
 #include "gpu/PxPhysicsGpu.h"
 #include "extensions/PxCudaHelpersExt.h"
@@ -60,6 +61,20 @@ PxArray<SkinnedMesh>			gSkinnedMeshes;
 BasePostSolveCallback*			gSkinning;
 
 PxRigidDynamic* sphere;
+static bool						gUseSolverOverride	= false;
+static PxSolverType::Enum		gSolverOverride		= PxSolverType::eAVBD;
+static bool						gRotatingSphere		= true;
+
+void snippetDeformableSurfaceSkinningSetSolverOverride(bool useOverride, PxSolverType::Enum solverType)
+{
+	gUseSolverOverride = useOverride;
+	gSolverOverride = solverType;
+}
+
+void snippetDeformableSurfaceSkinningSetRotatingSphere(bool enabled)
+{
+	gRotatingSphere = enabled;
+}
 
 template<typename T>
 struct HostAndDeviceBuffer
@@ -122,8 +137,14 @@ struct HostAndDeviceBuffer
 
 	void release()
 	{
-		PxCudaHelpersExt::freeDeviceBuffer(*mContextManager, mDeviceData);
-		PxCudaHelpersExt::freePinnedHostBuffer(*mContextManager, mHostData);
+		if (mContextManager)
+		{
+			PxCudaHelpersExt::freeDeviceBuffer(*mContextManager, mDeviceData);
+			PxCudaHelpersExt::freePinnedHostBuffer(*mContextManager, mHostData);
+		}
+		mDeviceData = NULL;
+		mHostData = NULL;
+		mNumElements = 0;
 	}
 };
 
@@ -192,7 +213,7 @@ struct SurfaceSkinningHelper
 		target.guideNormalsD = mNormalVectors.mDeviceData;
 		target.guideTrianglesD = mSurfaceTriangles.mDeviceData;
 		target.skinningInfoPerVertexD = mSkinningInfo.mDeviceData;
-		target.skinnedVerticesD.data = mSkinnedVertices.mHostData; //Works because host data is pinned memory
+		target.skinnedVerticesD.data = mSkinnedVertices.mDeviceData;
 		target.skinnedVerticesD.stride = sizeof(PxVec3);
 		target.skinnedVerticesD.count = mNumSkinnedVertices;
 		
@@ -217,11 +238,13 @@ struct PostSolveCallback : BasePostSolveCallback, PxUserAllocated
 	PxDeformableSkinning* skinning;
 	PxArray<SurfaceSkinningHelper> skinningHelpers;
 	HostAndDeviceBuffer<PxTrimeshSkinningGpuData> packagedSkinningData;
+	bool mPackagedUploaded;
 
 
 	PostSolveCallback(PxCudaContextManager* contextManager, PxU32 maxNumCloths) :
-		mContextManager(contextManager)
+		mContextManager(contextManager), mPackagedUploaded(false)
 	{
+		PxScopedCudaLock _lock(*mContextManager);
 		const PxU32 CU_STREAM_NON_BLOCKING = 0x1;
 		mContextManager->getCudaContext()->streamCreate(&mSkinningStream, CU_STREAM_NON_BLOCKING);
 
@@ -234,26 +257,37 @@ struct PostSolveCallback : BasePostSolveCallback, PxUserAllocated
 	void setCloth(PxU32 index, PxDeformableSurface* deformableSurface, PxVec3* skinnedPointsRestPosition, PxU32 nbSkinnedPoints)
 	{
 		skinningHelpers[index] = SurfaceSkinningHelper(mContextManager, deformableSurface, skinnedPointsRestPosition, nbSkinnedPoints);
+		mPackagedUploaded = false;
 	}
 
 	virtual void onPostSolve(CUevent startEvent)
 	{
+		PxScopedCudaLock _lock(*mContextManager);
 		mContextManager->getCudaContext()->streamWaitEvent(mSkinningStream, startEvent);
 
-		for (PxU32 i = 0; i < skinningHelpers.size(); ++i)
+		if (!mPackagedUploaded)
 		{
-			skinningHelpers[i].packageGpuData(packagedSkinningData.mHostData[i]);
+			for (PxU32 i = 0; i < skinningHelpers.size(); ++i)
+			{
+				skinningHelpers[i].packageGpuData(packagedSkinningData.mHostData[i]);
+			}
+			packagedSkinningData.copyHostToDeviceAsync(mSkinningStream, skinningHelpers.size());
+			mPackagedUploaded = true;
 		}
-		packagedSkinningData.copyHostToDeviceAsync(mSkinningStream, skinningHelpers.size());
 
 		skinning->computeNormalVectors(packagedSkinningData.mDeviceData, skinningHelpers.size(), mSkinningStream);
 		skinning->evaluateVerticesEmbeddedIntoSurface(packagedSkinningData.mDeviceData, skinningHelpers.size(), mSkinningStream);
+		for (PxU32 i = 0; i < skinningHelpers.size(); ++i)
+		{
+			skinningHelpers[i].mSkinnedVertices.copyDeviceToHostAsync(mSkinningStream);
+		}
 
 		mContextManager->getCudaContext()->eventRecord(startEvent, mSkinningStream);
 	}
 
 	virtual void synchronize()
 	{
+		PxScopedCudaLock _lock(*mContextManager);
 		mContextManager->getCudaContext()->streamSynchronize(mSkinningStream);
 	}
 
@@ -264,9 +298,15 @@ struct PostSolveCallback : BasePostSolveCallback, PxUserAllocated
 
 	~PostSolveCallback()
 	{
-		mContextManager->getCudaContext()->streamDestroy(mSkinningStream);
+		if (mContextManager && mSkinningStream)
+		{
+			PxScopedCudaLock _lock(*mContextManager);
+			mContextManager->getCudaContext()->streamDestroy(mSkinningStream);
+			mSkinningStream = NULL;
+		}
 		for (PxU32 i = 0; i < skinningHelpers.size(); ++i)
 			skinningHelpers[i].release();
+		packagedSkinningData.release();
 		PX_DELETE(skinning);
 	}
 };
@@ -485,12 +525,15 @@ static void createScene(PxCookingParams& cookingParams)
 	initObstacles();
 }
 
-void initPhysics(bool /*interactive*/)
+void initDeformableSurfaceSkinningPhysics(bool connectPvd)
 {
 	gFoundation = PxCreateFoundation(PX_PHYSICS_VERSION, gAllocator, gErrorCallback);
-	gPvd = PxCreatePvd(*gFoundation);
-	PxPvdTransport* transport = PxDefaultPvdSocketTransportCreate(PVD_HOST, 5425, 10);
-	gPvd->connect(*transport,PxPvdInstrumentationFlag::eALL);
+	if (connectPvd)
+	{
+		gPvd = PxCreatePvd(*gFoundation);
+		PxPvdTransport* transport = PxDefaultPvdSocketTransportCreate(PVD_HOST, 5425, 10);
+		gPvd->connect(*transport,PxPvdInstrumentationFlag::eALL);
+	}
 	
 	// initialize cuda
 	PxCudaContextManagerDesc cudaContextManagerDesc;
@@ -532,7 +575,21 @@ void initPhysics(bool /*interactive*/)
 	sceneDesc.broadPhaseType = PxBroadPhaseType::eGPU;
 	sceneDesc.gpuMaxNumPartitions = 8;
 
-	sceneDesc.solverType = PxSolverType::eTGS;
+	sceneDesc.solverType = gUseSolverOverride ? gSolverOverride : PxSolverType::eAVBD;
+
+#if PX_EMSCRIPTEN
+	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 16 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 65536;
+	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 16384;
+	sceneDesc.gpuDynamicsConfig.heapCapacity = 16 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 32768;
+	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
+	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 262144;
+	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 32768;
+	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 32768;
+	sceneDesc.gpuDynamicsConfig.collisionStackSize = 16 * 1024 * 1024;
+#endif
 
 	gScene = gPhysics->createScene(sceneDesc);
 	PxPvdSceneClient* pvdClient = gScene->getScenePvdClient();
@@ -551,6 +608,11 @@ void initPhysics(bool /*interactive*/)
 	createScene(params);
 }
 
+void initPhysics(bool /*interactive*/)
+{
+	initDeformableSurfaceSkinningPhysics(true);
+}
+
 PxReal simTime = 0;
 void stepPhysics(bool /*interactive*/)
 {
@@ -558,8 +620,7 @@ void stepPhysics(bool /*interactive*/)
 	{
 		const PxReal dt = 1.0f / 60.0f;
 
-		bool rotatingSphere = true;
-		if (rotatingSphere)
+		if (gRotatingSphere)
 		{
 			const PxReal speed = 2.0f;
 			PxTransform pose = sphere->getGlobalPose();
@@ -581,13 +642,19 @@ void stepPhysics(bool /*interactive*/)
 	
 void cleanupPhysics(bool /*interactive*/)
 {
+	if (gScene)
+		gScene->setDeformableSurfaceGpuPostSolveCallback(NULL);
 	PX_DELETE(postSolveCallback);
+	gSkinning = NULL;
 
 	for (PxU32 i = 0; i < gDeformableSurfaces.size(); i++)
 		gDeformableSurfaces[i].release();
 	gDeformableSurfaces.reset();
 
 	gSkinnedMeshes.reset();
+
+	sphere = NULL;
+	simTime = 0.0f;
 
 	PX_RELEASE(gScene);
 	PX_RELEASE(gDispatcher);
@@ -605,8 +672,11 @@ void cleanupPhysics(bool /*interactive*/)
 	printf("SnippetDeformableSurfaceSkinning done.\n");
 }
 
-int snippetMain(int, const char*const*)
+int snippetMain(int argc, const char*const* argv)
 {
+	if (snippetDeformableSurfaceSkinningHeadlessShouldRun(argc, argv))
+		return snippetDeformableSurfaceSkinningHeadlessMain(argc, argv);
+
 #ifdef RENDER_SNIPPET
 	extern void renderLoop();
 	renderLoop();

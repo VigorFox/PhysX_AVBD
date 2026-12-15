@@ -25,6 +25,15 @@ static constexpr PxReal AVBD_CONTACT_CONDITIONING = 2.0f;
 static constexpr PxReal AVBD_GAMMA = 0.999f;
 static constexpr PxReal AVBD_ALPHA = 0.99f;
 
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdOrthonormalBasis(const PxVec3& n, PxVec3& t0, PxVec3& t1)
+{
+	const PxVec3 tmp = PxAbs(n.z) > 0.7071f ? PxVec3(1.0f, 0.0f, 0.0f)
+											: PxVec3(0.0f, 0.0f, 1.0f);
+	t0 = n.cross(tmp);
+	t0.normalize();
+	t1 = n.cross(t0);
+}
+
 PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdApplyContactPenaltyFloor(PxReal& rho, PxReal floor)
 {
 	if(PxIsFinite(floor) && floor > 0 && (rho <= AVBD_CONTACT_PENALTY_MIN || rho < floor))

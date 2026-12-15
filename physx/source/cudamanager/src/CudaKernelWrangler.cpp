@@ -364,6 +364,8 @@ KernelWrangler::KernelWrangler(PxCudaContextManager& cudaContextManager, PxError
 						uint32_t loadedCount = 0;
 						for (uint32_t i = 0; i < numFuncs; ++i)
 						{
+							if (!funcNames[i])
+								continue;
 							PxCUresult fnRes = mCudaContext->moduleGetFunction(&mCuFunctions[i], wgslMod, funcNames[i]);
 							if (fnRes == CUDA_SUCCESS && mCuFunctions[i])
 								++loadedCount;
@@ -403,6 +405,8 @@ KernelWrangler::KernelWrangler(PxCudaContextManager& cudaContextManager, PxError
 					mSlangModules.pushBack(spvMod);
 					for (uint32_t i = 0; i < numFuncs; ++i)
 					{
+						if (!funcNames[i])
+							continue;
 						PxCUresult fnRes = mCudaContext->moduleGetFunction(&mCuFunctions[i], spvMod, funcNames[i]);
 						if (fnRes != CUDA_SUCCESS || !mCuFunctions[i])
 						{
@@ -421,6 +425,8 @@ KernelWrangler::KernelWrangler(PxCudaContextManager& cudaContextManager, PxError
 
 		for (uint32_t i = 0; i < numFuncs; ++i)
 		{
+			if (!funcNames[i])
+				continue;
 			// search through all known functions
 			for (uint32_t j = 0; ; ++j)
 			{
@@ -488,6 +494,8 @@ KernelWrangler::KernelWrangler(PxCudaContextManager& cudaContextManager, PxError
 					}
 					for (uint32_t i = 0; i < numFuncs; ++i)
 					{
+						if (!funcNames[i])
+							continue;
 						if (!Pxstrcmp(funcNames[i], entryName))
 						{
 							mCuFunctions[i] = slangFn;

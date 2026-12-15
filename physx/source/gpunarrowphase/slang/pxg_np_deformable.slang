@@ -421,6 +421,73 @@ float pxgDefDistSqInRestPose(float4* restVerts0, float4* restVerts1, uint edge0_
     return min(min(d0, d1), min(d2, d3));
 }
 
+float pxgDefMatRestDistSqTri(float4* restVerts, float4* restVertexBuffer, uint restVertexIndex,
+    uint4 triIndex, float s, float t)
+{
+    if (restVerts == (float4*)0)
+        return PXG_MAX_REAL;
+
+    const PxgVec3 r0 = pxgFloat4ToVec3(restVertexBuffer[restVertexIndex]);
+    const PxgVec3 r1 = pxgFloat4ToVec3(restVerts[triIndex.x]);
+    const PxgVec3 r2 = pxgFloat4ToVec3(restVerts[triIndex.y]);
+    const PxgVec3 r3 = pxgFloat4ToVec3(restVerts[triIndex.z]);
+    const PxgVec3 rClosest = r1 + (r2 - r1) * s + (r3 - r1) * t;
+    return pxgMagnitudeSquared(r0 - rClosest);
+}
+
+float pxgDefMatRestDistSqEdge(float4* restVerts0, float4* restVerts1, uint edge0_vertexIndex0,
+    uint edge0_vertexIndex1, uint edge1_vertexIndex0, uint edge1_vertexIndex1, float s, float t)
+{
+    if (restVerts0 == (float4*)0)
+        return PXG_MAX_REAL;
+
+    const PxgVec3 r00 = pxgFloat4ToVec3(restVerts0[edge0_vertexIndex0]);
+    const PxgVec3 r01 = pxgFloat4ToVec3(restVerts0[edge0_vertexIndex1]);
+    const PxgVec3 r10 = pxgFloat4ToVec3(restVerts1[edge1_vertexIndex0]);
+    const PxgVec3 r11 = pxgFloat4ToVec3(restVerts1[edge1_vertexIndex1]);
+    const PxgVec3 p0 = r00 + (r01 - r00) * s;
+    const PxgVec3 p1 = r10 + (r11 - r10) * t;
+    return pxgMagnitudeSquared(p0 - p1);
+}
+
+bool pxgDefSpecSelfPassTri(float4* restVerts, float4* restVertexBuffer, uint restVertexIndex,
+    uint4 triIndex, float s, float t, float distSq, float filterDistSq)
+{
+    if (restVerts == (float4*)0 || filterDistSq < 0.0f || distSq <= 2.25f * filterDistSq)
+        return true;
+
+    const PxgVec3 r0 = pxgFloat4ToVec3(restVertexBuffer[restVertexIndex]);
+    const PxgVec3 r1 = pxgFloat4ToVec3(restVerts[triIndex.x]);
+    const PxgVec3 r2 = pxgFloat4ToVec3(restVerts[triIndex.y]);
+    const PxgVec3 r3 = pxgFloat4ToVec3(restVerts[triIndex.z]);
+    const PxgVec3 e12 = r2 - r1;
+    const PxgVec3 e13 = r3 - r1;
+    const PxgVec3 rClosest = r1 + e12 * s + e13 * t;
+    const float matRestSq = pxgMagnitudeSquared(r0 - rClosest);
+    const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.84f : 0.65f;
+    return distSq < ratioCap * matRestSq;
+}
+
+bool pxgDefSpecSelfPassEdge(float4* restVerts0, float4* restVerts1, uint edge0_vertexIndex0,
+    uint edge0_vertexIndex1, uint edge1_vertexIndex0, uint edge1_vertexIndex1, float s, float t,
+    float distSq, float filterDistSq)
+{
+    if (restVerts0 == (float4*)0 || filterDistSq < 0.0f || distSq <= 2.25f * filterDistSq)
+        return true;
+
+    const PxgVec3 r00 = pxgFloat4ToVec3(restVerts0[edge0_vertexIndex0]);
+    const PxgVec3 r01 = pxgFloat4ToVec3(restVerts0[edge0_vertexIndex1]);
+    const PxgVec3 r10 = pxgFloat4ToVec3(restVerts1[edge1_vertexIndex0]);
+    const PxgVec3 r11 = pxgFloat4ToVec3(restVerts1[edge1_vertexIndex1]);
+    const PxgVec3 d0 = r01 - r00;
+    const PxgVec3 d1 = r11 - r10;
+    const PxgVec3 p0 = r00 + d0 * s;
+    const PxgVec3 p1 = r10 + d1 * t;
+    const float matRestSq = pxgMagnitudeSquared(p0 - p1);
+    const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.84f : 0.65f;
+    return distSq < ratioCap * matRestSq;
+}
+
 // ---------------------------------------------------------------------------
 // PxgFEMCloth.h: EdgeEncoding bit positions.
 
@@ -860,62 +927,98 @@ bool pxgDefClosestPtLineLine(PxgVec3 e0v0, PxgVec3 e0v1, PxgVec3 e1v0, PxgVec3 e
 {
     const PxgVec3 r0 = e0v1 - e0v0;
     const PxgVec3 r1 = e1v1 - e1v0;
-    const PxgVec3 d = e1v0 - e0v0;
+    const PxgVec3 r = e0v0 - e1v0;
 
-    const float r0Len2 = pxgMagnitudeSquared(r0);
-    const float r1Len2 = pxgMagnitudeSquared(r1);
+    const float a = pxgMagnitudeSquared(r0);
+    const float e = pxgMagnitudeSquared(r1);
 
-    if (r0Len2 < 1.0e-18f || r1Len2 < 1.0e-18f)
+    if (a < 1.0e-18f || e < 1.0e-18f)
     {
         s = 0.0f;
         t = 0.0f;
-        distSq = pxgMagnitudeSquared(d);
+        distSq = pxgMagnitudeSquared(r);
         return false;
     }
 
-    const float r0Len = sqrt(r0Len2);
-    const float r1Len = sqrt(r1Len2);
+    const float b = pxgDot(r0, r1);
+    const float c = pxgDot(r0, r);
+    const float f = pxgDot(r1, r);
+    const float denom = a * e - b * b;
 
-    const PxgVec3 u0 = r0 / r0Len;
-    const PxgVec3 u1 = r1 / r1Len;
-
-    const float cosTheta = abs(pxgDot(u0, u1));
-
-    if (cosTheta > 0.9999f)
+    if (denom > 2.0e-4f * a * e)
     {
-        const float tProj = pxgDot(e0v0 - e1v0, r1) / r1Len2;
-        t = tProj;
-        s = 0.0f;
-
-        const PxgVec3 pt0 = e0v0;
-        const PxgVec3 pt1 = e1v0 + r1 * tProj;
+        const float invDenom = 1.0f / denom;
+        s = (b * f - c * e) * invDenom;
+        t = (a * f - b * c) * invDenom;
+        const PxgVec3 pt0 = e0v0 + r0 * s;
+        const PxgVec3 pt1 = e1v0 + r1 * t;
         distSq = pxgMagnitudeSquared(pt1 - pt0);
-        return false;
+        return true;
     }
 
-    const float a01 = -pxgDot(u0, u1);
-    const float b0 = pxgDot(u0, d) / r0Len;
-    const float b1 = -pxgDot(u1, d) / r1Len;
+    bool foundInterior = false;
+    float bestS = 0.0f;
+    float bestT = 0.0f;
+    float bestD2 = PXG_MAX_REAL;
 
-    const float det = 1.0f - a01 * a01;
-
-    if (det < 1.0e-9f)
+    if (denom > 1.0e-6f * a * e)
     {
-        s = 0.0f;
-        t = 0.0f;
-        distSq = pxgMagnitudeSquared(d);
-        return false;
+        const float invDenom = 1.0f / denom;
+        const float sC = (b * f - c * e) * invDenom;
+        const float tC = (a * f - b * c) * invDenom;
+        if (sC > 1.0e-6f && sC < 1.0f - 1.0e-6f && tC > 1.0e-6f && tC < 1.0f - 1.0e-6f)
+        {
+            const PxgVec3 pt0 = e0v0 + r0 * sC;
+            const PxgVec3 pt1 = e1v0 + r1 * tC;
+            bestS = sC;
+            bestT = tC;
+            bestD2 = pxgMagnitudeSquared(pt1 - pt0);
+            foundInterior = true;
+        }
     }
 
-    const float invDet = 1.0f / det;
-    s = (b0 - b1 * a01) * invDet;
-    t = (b1 - a01 * b0) * invDet;
+    const float t0 = f / e;
+    const float t1 = pxgDot(e0v1 - e1v0, r1) / e;
+    const float tLo = max(0.0f, min(t0, t1));
+    const float tHi = min(1.0f, max(t0, t1));
+    if (tHi > tLo + 1.0e-4f)
+    {
+        const float span = tHi - tLo;
+        const float samples[5] = { tLo + 0.02f * span, tLo + 0.25f * span, 0.5f * (tLo + tHi), tLo + 0.75f * span, tHi - 0.02f * span };
+        for (uint k = 0u; k < 5u; ++k)
+        {
+            const float tS = samples[k];
+            const PxgVec3 pt1 = e1v0 + r1 * tS;
+            const float sS = clamp(pxgDot(pt1 - e0v0, r0) / a, 0.0f, 1.0f);
+            if (sS > 1.0e-6f && sS < 1.0f - 1.0e-6f && tS > 1.0e-6f && tS < 1.0f - 1.0e-6f)
+            {
+                const PxgVec3 pt0 = e0v0 + r0 * sS;
+                const float d2S = pxgMagnitudeSquared(pt1 - pt0);
+                if (d2S < bestD2)
+                {
+                    bestD2 = d2S;
+                    bestS = sS;
+                    bestT = tS;
+                    foundInterior = true;
+                }
+            }
+        }
+    }
 
-    const PxgVec3 pt0 = e0v0 + r0 * s;
+    if (foundInterior)
+    {
+        s = bestS;
+        t = bestT;
+        distSq = bestD2;
+        return true;
+    }
+
+    t = clamp(t0, 0.0f, 1.0f);
+    s = 0.0f;
+    const PxgVec3 pt0 = e0v0;
     const PxgVec3 pt1 = e1v0 + r1 * t;
     distSq = pxgMagnitudeSquared(pt1 - pt0);
-
-    return true;
+    return false;
 }
 
 bool pxgDefClosestPtEdgeEdge(PxgVec3 e0v0, PxgVec3 e0v1, PxgVec3 e1v0, PxgVec3 e1v1, out float s,
@@ -2706,6 +2809,8 @@ struct PxgDefClothTreeVertexTraverser : PxgDefBv32Traverser
                 const PxgVec3 x2 = pxgFloat4ToVec3(vertices1[triIdx1.y]);
                 const PxgVec3 x3 = pxgFloat4ToVec3(vertices1[triIdx1.z]);
 
+                const float contactDistSq = contactDist * contactDist;
+
                 PxgBounds3 bounds;
                 bounds.minimum = x1;
                 bounds.maximum = x1;
@@ -2719,14 +2824,19 @@ struct PxgDefClothTreeVertexTraverser : PxgDefBv32Traverser
                     const PxgVec3 dir = vertex - closestPt;
                     const float distSq = pxgMagnitudeSquared(dir);
 
-                    if (distSq < contactDist * contactDist && distSq > 1.0e-14f)
+                    if (distSq < contactDistSq)
                     {
                         // Compute the approximated rest distance for filtering.
                         const float tempRestDistSq = pxgDefDistSqInRestPose(restVerts0, restVerts1,
                             vertexIdx, triIdx1);
+                        const bool speculativeSelf = (clothId0 == clothId1) &&
+                            (contactDistSq > max(1.96f * filterDistSq, 1.0e-8f));
 
                         if (tempRestDistSq > filterDistSq)
-                            intersect = true;
+                        {
+                            if (!speculativeSelf || pxgDefSpecSelfPassTri(restVerts1, restVerts0, vertexIdx, triIdx1, s, t, distSq, filterDistSq))
+                                intersect = true;
+                        }
                     }
                 }
             }
@@ -2792,18 +2902,18 @@ struct PxgDefClothTreeEdgeTraverser : PxgDefBv32Traverser
         t0_points[1] = pxgFloat4ToVec3(vertices[triVertIndices.y]);
         t0_points[2] = pxgFloat4ToVec3(vertices[triVertIndices.z]);
 
-        t0_bounds.minimum = t0_points[0];
-        t0_bounds.maximum = t0_points[0];
-        t0_bounds = pxgDefBoundsInclude(t0_bounds, t0_points[1]);
-        t0_bounds = pxgDefBoundsInclude(t0_bounds, t0_points[2]);
+        const uint auth0 = triVertIndices.w;
+        t0_bounds = pxgDefBoundsSetEmpty();
+        if ((auth0 & 5u) != 0u) t0_bounds = pxgDefBoundsInclude(t0_bounds, t0_points[0]);
+        if ((auth0 & 3u) != 0u) t0_bounds = pxgDefBoundsInclude(t0_bounds, t0_points[1]);
+        if ((auth0 & 6u) != 0u) t0_bounds = pxgDefBoundsInclude(t0_bounds, t0_points[2]);
         t0_bounds = pxgDefBoundsFattenFast(t0_bounds, contactDist);
     }
 
     [mutating]
     void intersectPrimitiveFullWarp(uint primitiveIndex, uint idxInWarp)
     {
-        uint2 localEdgeIndices[9]; // up to three edges per triangle
-        uint intersectCount = 0u;
+        uint edgeHitMask = 0u;
 
         // See PxgDefClothTreeVertexTraverser for the bound rationale.
         if (primitiveIndex < numTriangles && (clothId0 != clothId1 || t0_index > primitiveIndex))
@@ -2811,90 +2921,104 @@ struct PxgDefClothTreeEdgeTraverser : PxgDefBv32Traverser
             const uint4 triVertexIdx1 = triVertIndices1[primitiveIndex];
             const uint edgeAuthorship1 = triVertexIdx1.w;
 
-            const uint nextE_lookup[3] = { 1u, 2u, 0u };
-            const uint vIndices1[3] = { triVertexIdx1.x, triVertexIdx1.y, triVertexIdx1.z };
-
-            PxgBounds3 t1_bounds;
-
-            const PxgVec3 t1_points[3] = { pxgFloat4ToVec3(vertices1[vIndices1[0]]),
-                pxgFloat4ToVec3(vertices1[vIndices1[1]]),
-                pxgFloat4ToVec3(vertices1[vIndices1[2]]) };
-
-            t1_bounds.minimum = t1_points[0];
-            t1_bounds.maximum = t1_points[0];
-            t1_bounds = pxgDefBoundsInclude(t1_bounds, t1_points[1]);
-            t1_bounds = pxgDefBoundsInclude(t1_bounds, t1_points[2]);
-
-            if (pxgDefBoundsIntersect(t0_bounds, t1_bounds))
+            if ((edgeAuthorship1 & 7u) != 0u)
             {
+                const uint nextE_lookup[3] = { 1u, 2u, 0u };
+                const uint vIndices1[3] = { triVertexIdx1.x, triVertexIdx1.y, triVertexIdx1.z };
+
+                PxgBounds3 t1_bounds;
+
+                const PxgVec3 t1_points[3] = { pxgFloat4ToVec3(vertices1[vIndices1[0]]),
+                    pxgFloat4ToVec3(vertices1[vIndices1[1]]),
+                    pxgFloat4ToVec3(vertices1[vIndices1[2]]) };
+
+                t1_bounds.minimum = t1_points[0];
+                t1_bounds.maximum = t1_points[0];
+                t1_bounds = pxgDefBoundsInclude(t1_bounds, t1_points[1]);
+                t1_bounds = pxgDefBoundsInclude(t1_bounds, t1_points[2]);
+
                 const float contactDistSq = contactDist * contactDist;
 
-                const uint t0_edgeAuthorship = t0_triVertIndices0.w;
-                const uint vIndices0[3] = { t0_triVertIndices0.x, t0_triVertIndices0.y,
-                    t0_triVertIndices0.z };
-
-                // Iterate through edges of triangle 1.
-                for (uint e1 = 0u; e1 < 3u; ++e1)
+                if (pxgDefBoundsIntersect(t0_bounds, t1_bounds))
                 {
-                    const bool edgeActive = pxgDefIsType0EdgeActive(edgeAuthorship1, e1);
-                    if (!edgeActive)
-                        continue;
+                    const uint t0_edgeAuthorship = t0_triVertIndices0.w;
+                    const uint vIndices0[3] = { t0_triVertIndices0.x, t0_triVertIndices0.y,
+                        t0_triVertIndices0.z };
 
-                    const uint nextE1 = nextE_lookup[e1];
-                    const uint e1_v0 = vIndices1[e1];
-                    const uint e1_v1 = vIndices1[nextE1];
-
-                    const PxgVec3 e1_x0 = t1_points[e1];
-                    const PxgVec3 e1_x1 = t1_points[nextE1];
-
-                    // Iterate through edges of triangle 0.
-                    for (uint e0 = 0u; e0 < 3u; ++e0)
+                    // Iterate through edges of triangle 1.
+                    for (uint e1 = 0u; e1 < 3u; ++e1)
                     {
-                        const bool edge0Active = pxgDefIsType0EdgeActive(t0_edgeAuthorship, e0);
-                        if (!edge0Active)
+                        const bool edgeActive = pxgDefIsType0EdgeActive(edgeAuthorship1, e1);
+                        if (!edgeActive)
                             continue;
 
-                        const uint nextE0 = nextE_lookup[e0];
+                        const uint nextE1 = nextE_lookup[e1];
+                        const uint e1_v0 = vIndices1[e1];
+                        const uint e1_v1 = vIndices1[nextE1];
 
-                        const uint e0_v0 = vIndices0[e0];
-                        const uint e0_v1 = vIndices0[nextE0];
+                        const PxgVec3 e1_x0 = t1_points[e1];
+                        const PxgVec3 e1_x1 = t1_points[nextE1];
+                        const PxgVec3 e1Min = pxgVec3(min(e1_x0.x, e1_x1.x), min(e1_x0.y, e1_x1.y), min(e1_x0.z, e1_x1.z));
+                        const PxgVec3 e1Max = pxgVec3(max(e1_x0.x, e1_x1.x), max(e1_x0.y, e1_x1.y), max(e1_x0.z, e1_x1.z));
 
-                        // Skip connected edges within the same cloth.
-                        if ((clothId0 == clothId1) && ((e0_v0 == e1_v0) || (e0_v0 == e1_v1) ||
-                                (e0_v1 == e1_v0) || (e0_v1 == e1_v1)))
+                        // Iterate through edges of triangle 0.
+                        for (uint e0 = 0u; e0 < 3u; ++e0)
                         {
-                            continue;
-                        }
+                            const bool edge0Active = pxgDefIsType0EdgeActive(t0_edgeAuthorship, e0);
+                            if (!edge0Active)
+                                continue;
 
-                        const PxgVec3 e0_x0 = t0_points[e0];
-                        const PxgVec3 e0_x1 = t0_points[nextE0];
+                            const uint nextE0 = nextE_lookup[e0];
 
-                        float s;
-                        float t;
-                        float distSq;
+                            const uint e0_v0 = vIndices0[e0];
+                            const uint e0_v1 = vIndices0[nextE0];
 
-                        pxgDefClosestPtLineLine(e0_x0, e0_x1, e1_x0, e1_x1, s, t, distSq);
-                        const bool isOutside =
-                            ((s < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
-                                (s > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD) ||
-                                (t < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
-                                (t > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD));
-
-                        // Vertex-edge collisions are handled in the
-                        // vertex-triangle query.
-                        if (isOutside)
-                            continue;
-
-                        if (distSq < contactDistSq && distSq > 1.0e-14f)
-                        {
-                            // Compute the approximated rest distance for filtering.
-                            const float tempRestDistSq = pxgDefDistSqInRestPose(restVerts0,
-                                restVerts1, e0_v0, e0_v1, e1_v0, e1_v1);
-
-                            if (tempRestDistSq > filterDistSq)
+                            // Skip connected edges within the same cloth.
+                            if ((clothId0 == clothId1) && ((e0_v0 == e1_v0) || (e0_v0 == e1_v1) ||
+                                    (e0_v1 == e1_v0) || (e0_v1 == e1_v1)))
                             {
-                                localEdgeIndices[intersectCount] = uint2(e0, e1);
-                                ++intersectCount;
+                                continue;
+                            }
+
+                            const PxgVec3 e0_x0 = t0_points[e0];
+                            const PxgVec3 e0_x1 = t0_points[nextE0];
+                            const PxgVec3 e0Min = pxgVec3(min(e0_x0.x, e0_x1.x), min(e0_x0.y, e0_x1.y), min(e0_x0.z, e0_x1.z));
+                            const PxgVec3 e0Max = pxgVec3(max(e0_x0.x, e0_x1.x), max(e0_x0.y, e0_x1.y), max(e0_x0.z, e0_x1.z));
+
+                            if (!(e0Max.x + contactDist >= e1Min.x && e1Max.x + contactDist >= e0Min.x &&
+                                  e0Max.y + contactDist >= e1Min.y && e1Max.y + contactDist >= e0Min.y &&
+                                  e0Max.z + contactDist >= e1Min.z && e1Max.z + contactDist >= e0Min.z))
+                                continue;
+
+                            float s;
+                            float t;
+                            float distSq;
+
+                            pxgDefClosestPtLineLine(e0_x0, e0_x1, e1_x0, e1_x1, s, t, distSq);
+                            const bool isOutside =
+                                ((s < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
+                                    (s > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD) ||
+                                    (t < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
+                                    (t > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD));
+
+                            // Vertex-edge collisions are handled in the
+                            // vertex-triangle query.
+                            if (isOutside)
+                                continue;
+
+                            if (distSq < contactDistSq)
+                            {
+                                // Compute the approximated rest distance for filtering.
+                                const float tempRestDistSq = pxgDefDistSqInRestPose(restVerts0,
+                                    restVerts1, e0_v0, e0_v1, e1_v0, e1_v1);
+                                const bool speculativeSelf = (clothId0 == clothId1) &&
+                                    (contactDistSq > max(1.96f * filterDistSq, 1.0e-8f));
+
+                                if (tempRestDistSq > filterDistSq &&
+                                    (!speculativeSelf || pxgDefSpecSelfPassEdge(restVerts0, restVerts1, e0_v0, e0_v1, e1_v0, e1_v1, s, t, distSq, filterDistSq)))
+                                {
+                                    edgeHitMask |= (1u << (e0 * 3u + e1));
+                                }
                             }
                         }
                     }
@@ -2902,6 +3026,7 @@ struct PxgDefClothTreeEdgeTraverser : PxgDefBv32Traverser
             }
         }
 
+        const uint intersectCount = countbits(edgeHitMask);
         // Exit early if there is no intersection.
         const uint resultWarp = pxgBallot(intersectCount > 0u);
         const uint validCount = countbits(resultWarp);
@@ -2919,14 +3044,19 @@ struct PxgDefClothTreeEdgeTraverser : PxgDefBv32Traverser
                 contactInfo.auxInd |= PXG_DEF_PAIR_TYPE_FLAG_MASK; // markEdgeEdgePair
                 pxgDefMarkValidity(contactInfo, clothId0 != clothId1);
 
-                for (uint localIndex = 0u; localIndex < intersectCount; ++localIndex)
+                uint mask = edgeHitMask;
+                uint outIndex = index;
+                while (mask != 0u)
                 {
-                    const uint2 auxIndices = localEdgeIndices[localIndex];
-                    pxgDefSetAuxInd0(contactInfo, auxIndices.x);
-                    pxgDefSetAuxInd1(contactInfo, auxIndices.y);
+                    const uint bit = firstbitlow(mask);
+                    mask &= (mask - 1u);
+                    const uint e0Idx = bit / 3u;
+                    const uint e1Idx = bit - e0Idx * 3u;
+                    pxgDefSetAuxInd0(contactInfo, e0Idx);
+                    pxgDefSetAuxInd1(contactInfo, e1Idx);
 
-                    const uint outIndex = index + localIndex;
                     outContactInfo[outIndex] = contactInfo;
+                    ++outIndex;
                 }
             }
         }
@@ -2963,7 +3093,7 @@ void cloth_selfCollisionMidphaseVTLaunch(
     uint3 groupDim,
     uint gridBlocks)
 {
-    if (updateContactPairs[0] == 0u)
+    if (updateContactPairs[0] != 1u)
         return;
 
     const uint cmIdx = groupId.y;
@@ -3033,7 +3163,7 @@ void cloth_selfCollisionMidphaseEELaunch(
     uint3 groupDim,
     uint gridBlocks)
 {
-    if (updateContactPairs[0] == 0u)
+    if (updateContactPairs[0] != 1u)
         return;
 
     const uint cmIdx = groupId.y;
@@ -3115,7 +3245,7 @@ void cloth_differentClothCollisionVTLaunch(
     uint3 groupDim,
     uint gridBlocks)
 {
-    if (updateContactPairs[0] == 0u)
+    if (updateContactPairs[0] != 1u)
         return;
 
     const uint cmIdx = groupId.y;
@@ -3208,7 +3338,7 @@ void cloth_differentClothCollisionEELaunch(
     uint3 groupDim,
     uint gridBlocks)
 {
-    if (updateContactPairs[0] == 0u)
+    if (updateContactPairs[0] != 1u)
         return;
 
     const uint cmIdx = groupId.y;
@@ -5250,6 +5380,90 @@ float pxgDefDistSqInRestPoseEdgeWgsl(uint restVerts0, uint restVerts1, uint edge
     return min(min(d0, d1), min(d2, d3));
 }
 
+float pxgDefMatRestDistSqTriWgsl(uint restVerts, uint restVertexBuffer, uint restVertexIndex,
+    uint4 triIndex, float s, float t)
+{
+    if (restVerts == 0u)
+        return PXG_MAX_REAL;
+
+    const PxgVec3 r0 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVertexBuffer + restVertexIndex * 16u));
+    const PxgVec3 r1 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts + triIndex.x * 16u));
+    const PxgVec3 r2 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts + triIndex.y * 16u));
+    const PxgVec3 r3 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts + triIndex.z * 16u));
+    const PxgVec3 rClosest = r1 + (r2 - r1) * s + (r3 - r1) * t;
+    return pxgMagnitudeSquared(r0 - rClosest);
+}
+
+float pxgDefMatRestDistSqEdgeWgsl(uint restVerts0, uint restVerts1, uint edge0_vertexIndex0,
+    uint edge0_vertexIndex1, uint edge1_vertexIndex0, uint edge1_vertexIndex1, float s, float t)
+{
+    if (restVerts0 == 0u)
+        return PXG_MAX_REAL;
+
+    const PxgVec3 r00 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts0 + edge0_vertexIndex0 * 16u));
+    const PxgVec3 r01 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts0 + edge0_vertexIndex1 * 16u));
+    const PxgVec3 r10 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts1 + edge1_vertexIndex0 * 16u));
+    const PxgVec3 r11 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts1 + edge1_vertexIndex1 * 16u));
+    const PxgVec3 p0 = r00 + (r01 - r00) * s;
+    const PxgVec3 p1 = r10 + (r11 - r10) * t;
+    return pxgMagnitudeSquared(p0 - p1);
+}
+
+bool pxgDefRestSelfPassTriWgsl(uint restVerts, uint restVertexBuffer, uint restVertexIndex,
+    uint4 triIndex, float s, float t, float distSq, float filterDistSq, bool speculativeSelf)
+{
+    if (restVerts == 0u)
+        return true;
+
+    const PxgVec3 r0 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVertexBuffer + restVertexIndex * 16u));
+    const PxgVec3 r1 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts + triIndex.x * 16u));
+    const PxgVec3 r2 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts + triIndex.y * 16u));
+    const PxgVec3 r3 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts + triIndex.z * 16u));
+
+    const float tempRestDistSq = min(min(pxgMagnitudeSquared(r1 - r0), pxgMagnitudeSquared(r2 - r0)),
+        pxgMagnitudeSquared(r3 - r0));
+    if (tempRestDistSq <= filterDistSq)
+        return false;
+
+    if (!speculativeSelf || filterDistSq < 0.0f || distSq <= 2.25f * filterDistSq)
+        return true;
+
+    const PxgVec3 rClosest = r1 + (r2 - r1) * s + (r3 - r1) * t;
+    const float matRestSq = pxgMagnitudeSquared(r0 - rClosest);
+    const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.84f : 0.65f;
+    return distSq < ratioCap * matRestSq;
+}
+
+bool pxgDefRestSelfPassEdgeWgsl(uint restVerts0, uint restVerts1, uint edge0_vertexIndex0,
+    uint edge0_vertexIndex1, uint edge1_vertexIndex0, uint edge1_vertexIndex1, float s, float t,
+    float distSq, float filterDistSq, bool speculativeSelf)
+{
+    if (restVerts0 == 0u)
+        return true;
+
+    const PxgVec3 r00 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts0 + edge0_vertexIndex0 * 16u));
+    const PxgVec3 r01 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts0 + edge0_vertexIndex1 * 16u));
+    const PxgVec3 r10 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts1 + edge1_vertexIndex0 * 16u));
+    const PxgVec3 r11 = pxgFloat4ToVec3(pxgArenaLdFloat4(restVerts1 + edge1_vertexIndex1 * 16u));
+
+    const float d0 = pxgMagnitudeSquared(r00 - r10);
+    const float d1 = pxgMagnitudeSquared(r00 - r11);
+    const float d2 = pxgMagnitudeSquared(r01 - r10);
+    const float d3 = pxgMagnitudeSquared(r01 - r11);
+    const float tempRestDistSq = min(min(d0, d1), min(d2, d3));
+    if (tempRestDistSq <= filterDistSq)
+        return false;
+
+    if (!speculativeSelf || filterDistSq < 0.0f || distSq <= 2.25f * filterDistSq)
+        return true;
+
+    const PxgVec3 p0 = r00 + (r01 - r00) * s;
+    const PxgVec3 p1 = r10 + (r11 - r10) * t;
+    const float matRestSq = pxgMagnitudeSquared(p0 - p1);
+    const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.84f : 0.65f;
+    return distSq < ratioCap * matRestSq;
+}
+
 void pxgDefStFemFemContactWgsl(uint outContactInfo, uint index, uint pairInd0Lo, uint pairInd1,
     uint auxInd)
 {
@@ -5270,6 +5484,9 @@ void pxgDefClothTreeVertexTraversalWgsl(uint bv32PackedNodes, uint stackBase, ui
         return;
 
     const uint idxInWarp = pxgLaneIndex();
+    const float contactDistSq = contactDist * contactDist;
+    const bool speculativeSelf = (clothId0 == clothId1) &&
+        (contactDistSq > max(1.96f * filterDistSq, 1.0e-8f));
 
     uint currentNodeIndex = 0u;
     uint2 dfsStack[16];
@@ -5328,12 +5545,10 @@ void pxgDefClothTreeVertexTraversalWgsl(uint bv32PackedNodes, uint stackBase, ui
                         const PxgVec3 dir = vertex - closestPt;
                         const float distSq = pxgMagnitudeSquared(dir);
 
-                        if (distSq < contactDist * contactDist && distSq > 1.0e-14f)
+                        if (distSq < contactDistSq)
                         {
-                            const float tempRestDistSq = pxgDefDistSqInRestPoseWgsl(restVerts0,
-                                restVerts1, vertexIdx, triIdx1);
-
-                            if (tempRestDistSq > filterDistSq)
+                            if (pxgDefRestSelfPassTriWgsl(restVerts1, restVerts0, vertexIdx, triIdx1,
+                                    s, t, distSq, filterDistSq, speculativeSelf))
                                 intersect = true;
                         }
                     }
@@ -5368,7 +5583,7 @@ void pxgDefClothTreeVertexTraversalWgsl(uint bv32PackedNodes, uint stackBase, ui
             if (hasBox)
             {
                 const PxgVec3 closest = pxgMaximum(mn, pxgMinimum(vertex, mx));
-                intersect = pxgMagnitudeSquared(closest - vertex) <= contactDist * contactDist;
+                intersect = pxgMagnitudeSquared(closest - vertex) <= contactDistSq;
             }
 
             uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
@@ -5439,12 +5654,17 @@ void pxgDefClothTreeEdgeTraversalWgsl(uint bv32PackedNodes, uint stackBase, uint
     uint numWarps, bool active, uint contactSize, float contactDist, float filterDistSq,
     uint clothId0, uint clothId1, uint restVerts0, PxgVec3 t0p0, PxgVec3 t0p1, PxgVec3 t0p2,
     PxgBounds3 t0_bounds, uint t0_index, uint4 t0_triVertIndices0, uint outContactInfo,
-    uint totalContactCount, uint vertices1, uint restVerts1, uint triVertIndices1, uint numTriangles)
+    uint totalContactCount, uint vertices1, uint restVerts1, uint triVertIndices1,
+    uint numTriangles)
 {
     if (!active)
         return;
 
     const uint idxInWarp = pxgLaneIndex();
+    const uint t0_edgeAuthorship = t0_triVertIndices0.w;
+    const float contactDistSq = contactDist * contactDist;
+    const bool speculativeSelf = (clothId0 == clothId1) &&
+        (contactDistSq > max(1.96f * filterDistSq, 1.0e-8f));
 
     uint currentNodeIndex = 0u;
     uint2 dfsStack[16];
@@ -5472,91 +5692,86 @@ void pxgDefClothTreeEdgeTraversalWgsl(uint bv32PackedNodes, uint stackBase, uint
             if (idxInWarp < nbPrimitives)
                 primitiveIdx = idxInWarp + primStartIndex;
 
-            uint2 localEdgeIndices[9];
-            uint intersectCount = 0u;
+            uint edgeHitMask = 0u;
 
             if (primitiveIdx < numTriangles && (clothId0 != clothId1 || t0_index > primitiveIdx))
             {
                 const uint4 triVertexIdx1 = pxgArenaLdUint4(triVertIndices1 + primitiveIdx * 16u);
                 const uint edgeAuthorship1 = triVertexIdx1.w;
 
-                const uint nextE_lookup[3] = { 1u, 2u, 0u };
-                const uint vIndices1[3] = { triVertexIdx1.x, triVertexIdx1.y, triVertexIdx1.z };
-
-                const PxgVec3 t1_points[3] = {
-                    pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + vIndices1[0] * 16u)),
-                    pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + vIndices1[1] * 16u)),
-                    pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + vIndices1[2] * 16u)) };
-
-                PxgBounds3 t1_bounds;
-                t1_bounds.minimum = t1_points[0];
-                t1_bounds.maximum = t1_points[0];
-                t1_bounds = pxgDefBoundsInclude(t1_bounds, t1_points[1]);
-                t1_bounds = pxgDefBoundsInclude(t1_bounds, t1_points[2]);
-
-                if (pxgDefBoundsIntersect(t0_bounds, t1_bounds))
+                if ((edgeAuthorship1 & 7u) != 0u)
                 {
-                    const float contactDistSq = contactDist * contactDist;
+                    const PxgVec3 t1p0 = pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + triVertexIdx1.x * 16u));
+                    const PxgVec3 t1p1 = pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + triVertexIdx1.y * 16u));
+                    const PxgVec3 t1p2 = pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + triVertexIdx1.z * 16u));
 
-                    const uint t0_edgeAuthorship = t0_triVertIndices0.w;
-                    const uint vIndices0[3] = { t0_triVertIndices0.x, t0_triVertIndices0.y,
-                        t0_triVertIndices0.z };
+                    PxgBounds3 t1_bounds;
+                    t1_bounds.minimum = pxgMinimum(t1p0, pxgMinimum(t1p1, t1p2));
+                    t1_bounds.maximum = pxgMaximum(t1p0, pxgMaximum(t1p1, t1p2));
 
-                    for (uint e1 = 0u; e1 < 3u; ++e1)
+                    if (pxgDefBoundsIntersect(t0_bounds, t1_bounds))
                     {
-                        const bool edgeActive = pxgDefIsType0EdgeActive(edgeAuthorship1, e1);
-                        if (edgeActive)
+                        [unroll]
+                        for (uint e0 = 0u; e0 < 3u; ++e0)
                         {
-                            const uint nextE1 = nextE_lookup[e1];
-                            const uint e1_v0 = vIndices1[e1];
-                            const uint e1_v1 = vIndices1[nextE1];
+                            if (!pxgDefIsType0EdgeActive(t0_edgeAuthorship, e0))
+                                continue;
 
-                            const PxgVec3 e1_x0 = t1_points[e1];
-                            const PxgVec3 e1_x1 = t1_points[nextE1];
+                            const uint e0_v0 = (e0 == 0u) ? t0_triVertIndices0.x : ((e0 == 1u) ? t0_triVertIndices0.y : t0_triVertIndices0.z);
+                            const uint e0_v1 = (e0 == 0u) ? t0_triVertIndices0.y : ((e0 == 1u) ? t0_triVertIndices0.z : t0_triVertIndices0.x);
+                            const PxgVec3 e0_x0 = (e0 == 0u) ? t0p0 : ((e0 == 1u) ? t0p1 : t0p2);
+                            const PxgVec3 e0_x1 = (e0 == 0u) ? t0p1 : ((e0 == 1u) ? t0p2 : t0p0);
+                            const PxgVec3 padVec = pxgVec3(contactDist, contactDist, contactDist);
+                            const PxgVec3 e0Min = pxgMinimum(e0_x0, e0_x1) - padVec;
+                            const PxgVec3 e0Max = pxgMaximum(e0_x0, e0_x1) + padVec;
 
-                            for (uint e0 = 0u; e0 < 3u; ++e0)
+                            if (e0Max.x < t1_bounds.minimum.x || t1_bounds.maximum.x < e0Min.x ||
+                                e0Max.y < t1_bounds.minimum.y || t1_bounds.maximum.y < e0Min.y ||
+                                e0Max.z < t1_bounds.minimum.z || t1_bounds.maximum.z < e0Min.z)
+                                continue;
+
+                            [unroll]
+                            for (uint e1 = 0u; e1 < 3u; ++e1)
                             {
-                                const bool edge0Active =
-                                    pxgDefIsType0EdgeActive(t0_edgeAuthorship, e0);
-                                if (edge0Active)
+                                if (!pxgDefIsType0EdgeActive(edgeAuthorship1, e1))
+                                    continue;
+
+                                const uint e1_v0 = (e1 == 0u) ? triVertexIdx1.x : ((e1 == 1u) ? triVertexIdx1.y : triVertexIdx1.z);
+                                const uint e1_v1 = (e1 == 0u) ? triVertexIdx1.y : ((e1 == 1u) ? triVertexIdx1.z : triVertexIdx1.x);
+
+                                const bool sharesVertex = (clothId0 == clothId1) &&
+                                    ((e0_v0 == e1_v0) || (e0_v0 == e1_v1) ||
+                                        (e0_v1 == e1_v0) || (e0_v1 == e1_v1));
+                                if (sharesVertex)
+                                    continue;
+
+                                const PxgVec3 e1_x0 = (e1 == 0u) ? t1p0 : ((e1 == 1u) ? t1p1 : t1p2);
+                                const PxgVec3 e1_x1 = (e1 == 0u) ? t1p1 : ((e1 == 1u) ? t1p2 : t1p0);
+                                const PxgVec3 e1Min = pxgMinimum(e1_x0, e1_x1);
+                                const PxgVec3 e1Max = pxgMaximum(e1_x0, e1_x1);
+
+                                if (!(e0Max.x >= e1Min.x && e1Max.x >= e0Min.x &&
+                                      e0Max.y >= e1Min.y && e1Max.y >= e0Min.y &&
+                                      e0Max.z >= e1Min.z && e1Max.z >= e0Min.z))
+                                    continue;
+
+                                float s;
+                                float t;
+                                float distSq;
+                                pxgDefClosestPtLineLine(e0_x0, e0_x1, e1_x0, e1_x1, s, t, distSq);
+                                const bool isOutside =
+                                    ((s < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
+                                        (s > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD) ||
+                                        (t < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
+                                        (t > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD));
+
+                                if (!isOutside && distSq < contactDistSq)
                                 {
-                                    const uint nextE0 = nextE_lookup[e0];
-
-                                    const uint e0_v0 = vIndices0[e0];
-                                    const uint e0_v1 = vIndices0[nextE0];
-
-                                    const bool sharesVertex = (clothId0 == clothId1) &&
-                                        ((e0_v0 == e1_v0) || (e0_v0 == e1_v1) ||
-                                            (e0_v1 == e1_v0) || (e0_v1 == e1_v1));
-
-                                    if (!sharesVertex)
+                                    if (pxgDefRestSelfPassEdgeWgsl(restVerts0, restVerts1,
+                                            e0_v0, e0_v1, e1_v0, e1_v1, s, t, distSq,
+                                            filterDistSq, speculativeSelf))
                                     {
-                                        const PxgVec3 ea0 = e0 == 0u ? t0p0 : (e0 == 1u ? t0p1 : t0p2);
-                                        const PxgVec3 ea1 = nextE0 == 0u ? t0p0
-                                            : (nextE0 == 1u ? t0p1 : t0p2);
-
-                                        float s;
-                                        float t;
-                                        float distSq;
-
-                                        pxgDefClosestPtLineLine(ea0, ea1, e1_x0, e1_x1, s, t, distSq);
-                                        const bool isOutside =
-                                            ((s < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
-                                                (s > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD) ||
-                                                (t < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
-                                                (t > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD));
-
-                                        if (!isOutside && distSq < contactDistSq && distSq > 1.0e-14f)
-                                        {
-                                            const float tempRestDistSq = pxgDefDistSqInRestPoseEdgeWgsl(
-                                                restVerts0, restVerts1, e0_v0, e0_v1, e1_v0, e1_v1);
-
-                                            if (tempRestDistSq > filterDistSq && intersectCount < 9u)
-                                            {
-                                                localEdgeIndices[intersectCount] = uint2(e0, e1);
-                                                ++intersectCount;
-                                            }
-                                        }
+                                        edgeHitMask |= (1u << (e0 * 3u + e1));
                                     }
                                 }
                             }
@@ -5565,6 +5780,7 @@ void pxgDefClothTreeEdgeTraversalWgsl(uint bv32PackedNodes, uint stackBase, uint
                 }
             }
 
+            const uint intersectCount = countbits(edgeHitMask);
             const uint index = pxgDefGlobalScanExclusiveSingleWarpCountScratchWgsl(intersectCount,
                 0u);
 
@@ -5575,18 +5791,21 @@ void pxgDefClothTreeEdgeTraversalWgsl(uint bv32PackedNodes, uint stackBase, uint
                 const uint pairInd0 = pxgDefEncodeClothIndex(clothId0, t0_index);
                 const uint pairInd1 = pxgDefEncodeClothIndex(clothId1, primitiveIdx);
 
-                for (uint localIndex = 0u; localIndex < intersectCount; ++localIndex)
+                uint mask = edgeHitMask;
+                uint outIndex = index;
+                while (mask != 0u)
                 {
-                    const uint outIndex = index + localIndex;
-                    if (outIndex < contactSize)
-                    {
-                        const uint2 auxIndices = localEdgeIndices[localIndex];
-                        uint auxInd = (auxBase & ~0x00003fffu) | (auxIndices.x & 0x00003fffu);
-                        auxInd = (auxInd & ~0x1fffc000u) | ((auxIndices.y & 0x7fffu) << 14u);
+                    if (outIndex >= contactSize)
+                        break;
+                    const uint bit = firstbitlow(mask);
+                    mask &= (mask - 1u);
+                    const uint e0Idx = bit / 3u;
+                    const uint e1Idx = bit - e0Idx * 3u;
+                    uint auxInd = (auxBase & ~0x00003fffu) | (e0Idx & 0x00003fffu);
+                    auxInd = (auxInd & ~0x1fffc000u) | ((e1Idx & 0x7fffu) << 14u);
 
-                        pxgDefStFemFemContactWgsl(outContactInfo, outIndex, pairInd0, pairInd1,
-                            auxInd);
-                    }
+                    pxgDefStFemFemContactWgsl(outContactInfo, outIndex, pairInd0, pairInd1, auxInd);
+                    ++outIndex;
                 }
             }
         }
@@ -5624,6 +5843,8 @@ void pxgDefClothTreeEdgeTraversalWgsl(uint bv32PackedNodes, uint stackBase, uint
                     const uint childData = pxgBv32LdDataWgsl(nodeOff, idxInWarp);
                     if (pxgBv32DataIsLeaf(childData) == 0u)
                         currentIndex = pxgBv32DataGetChildOffset(childData) << 6;
+                    else if (clothId0 == clothId1 && pxgBv32DataGetPrimitiveStartIndex(childData) >= t0_index)
+                        isValidNode = false;
                 }
             }
 
@@ -5680,7 +5901,7 @@ void pxgDefClothTreeEdgeTraversalWgsl(uint bv32PackedNodes, uint stackBase, uint
 
 void cloth_selfCollisionMidphaseVTLaunch_WarpBodyWgsl(uint maxContacts, uint activeClothes, uint contactDistance, uint clothes, uint clothClothPairs, uint numClothClothPairs, uint updateContactPairs, uint outContactInfo, uint totalContactCount, uint3 groupThreadId, uint3 groupId, uint3 groupDim, uint gridBlocks)
 {
-    if (pxgArenaLdU8(updateContactPairs) == 0u)
+    if (pxgArenaLdU8(updateContactPairs) != 1u)
         return;
 
     const uint cmIdx = groupId.y;
@@ -5733,6 +5954,8 @@ void cloth_selfCollisionMidphaseVTLaunch(
     uint3 groupDim,
     uint gridBlocks)
 {
+    if (pxgArenaLdU8(updateContactPairs) != 1u)
+        return;
     const uint effBlockDimY = (groupDim.y != 0u && groupDim.y <= 2u) ? groupDim.y : 2u;
     const uint3 effGroupDim = uint3(32u, effBlockDimY, 1u);
     for (uint warpY = 0u; warpY < effBlockDimY; ++warpY)
@@ -5746,7 +5969,7 @@ void cloth_selfCollisionMidphaseVTLaunch(
 
 void cloth_selfCollisionMidphaseEELaunch_WarpBodyWgsl(uint maxContacts, uint activeClothes, uint contactDistance, uint clothes, uint clothClothPairs, uint numClothClothPairs, uint updateContactPairs, uint outContactInfo, uint totalContactCount, uint3 groupThreadId, uint3 groupId, uint3 groupDim, uint gridBlocks)
 {
-    if (pxgArenaLdU8(updateContactPairs) == 0u)
+    if (pxgArenaLdU8(updateContactPairs) != 1u)
         return;
 
     const uint cmIdx = groupId.y;
@@ -5789,10 +6012,10 @@ void cloth_selfCollisionMidphaseEELaunch_WarpBodyWgsl(uint maxContacts, uint act
         t0p1 = pxgFloat4ToVec3(pxgArenaLdFloat4(meshVerts + t0_triVertIndices0.y * 16u));
         t0p2 = pxgFloat4ToVec3(pxgArenaLdFloat4(meshVerts + t0_triVertIndices0.z * 16u));
 
-        t0_bounds.minimum = t0p0;
-        t0_bounds.maximum = t0p0;
-        t0_bounds = pxgDefBoundsInclude(t0_bounds, t0p1);
-        t0_bounds = pxgDefBoundsInclude(t0_bounds, t0p2);
+        const uint auth0 = t0_triVertIndices0.w;
+        if ((auth0 & 5u) != 0u) t0_bounds = pxgDefBoundsInclude(t0_bounds, t0p0);
+        if ((auth0 & 3u) != 0u) t0_bounds = pxgDefBoundsInclude(t0_bounds, t0p1);
+        if ((auth0 & 6u) != 0u) t0_bounds = pxgDefBoundsInclude(t0_bounds, t0p2);
         t0_bounds = pxgDefBoundsFattenFast(t0_bounds, contactDist);
     }
 
@@ -5820,6 +6043,8 @@ void cloth_selfCollisionMidphaseEELaunch(
     uint3 groupDim,
     uint gridBlocks)
 {
+    if (pxgArenaLdU8(updateContactPairs) != 1u)
+        return;
     const uint effBlockDimY = (groupDim.y != 0u && groupDim.y <= 2u) ? groupDim.y : 2u;
     const uint3 effGroupDim = uint3(32u, effBlockDimY, 1u);
     for (uint warpY = 0u; warpY < effBlockDimY; ++warpY)
@@ -5833,7 +6058,7 @@ void cloth_selfCollisionMidphaseEELaunch(
 
 void cloth_differentClothCollisionVTLaunch_WarpBodyWgsl(uint maxContacts, float tolerenceLength, uint cmInputs, uint transformCache, uint contactDistance, uint gpuShapes, uint femClothes, uint clothClothPairs, uint numClothClothPairs, uint updateContactPairs, uint outContactInfo, uint totalContactCount, uint3 groupThreadId, uint3 groupId, uint3 groupDim, uint gridBlocks)
 {
-    if (pxgArenaLdU8(updateContactPairs) == 0u)
+    if (pxgArenaLdU8(updateContactPairs) != 1u)
         return;
 
     const uint cmIdx = groupId.y;
@@ -5908,6 +6133,8 @@ void cloth_differentClothCollisionVTLaunch(
     uint3 groupDim,
     uint gridBlocks)
 {
+    if (pxgArenaLdU8(updateContactPairs) != 1u)
+        return;
     const uint effBlockDimY = (groupDim.y != 0u && groupDim.y <= 2u) ? groupDim.y : 2u;
     const uint3 effGroupDim = uint3(32u, effBlockDimY, 1u);
     for (uint warpY = 0u; warpY < effBlockDimY; ++warpY)
@@ -5921,7 +6148,7 @@ void cloth_differentClothCollisionVTLaunch(
 
 void cloth_differentClothCollisionEELaunch_WarpBodyWgsl(uint maxContacts, float tolerenceLength, uint cmInputs, uint transformCache, uint contactDistance, uint gpuShapes, uint femClothes, uint clothClothPairs, uint numClothClothPairs, uint updateContactPairs, uint outContactInfo, uint totalContactCount, uint3 groupThreadId, uint3 groupId, uint3 groupDim, uint gridBlocks)
 {
-    if (pxgArenaLdU8(updateContactPairs) == 0u)
+    if (pxgArenaLdU8(updateContactPairs) != 1u)
         return;
 
     const uint cmIdx = groupId.y;
@@ -5981,10 +6208,10 @@ void cloth_differentClothCollisionEELaunch_WarpBodyWgsl(uint maxContacts, float 
         t0p1 = pxgFloat4ToVec3(pxgArenaLdFloat4(verts0 + t0_triVertIndices0.y * 16u));
         t0p2 = pxgFloat4ToVec3(pxgArenaLdFloat4(verts0 + t0_triVertIndices0.z * 16u));
 
-        t0_bounds.minimum = t0p0;
-        t0_bounds.maximum = t0p0;
-        t0_bounds = pxgDefBoundsInclude(t0_bounds, t0p1);
-        t0_bounds = pxgDefBoundsInclude(t0_bounds, t0p2);
+        const uint auth0 = t0_triVertIndices0.w;
+        if ((auth0 & 5u) != 0u) t0_bounds = pxgDefBoundsInclude(t0_bounds, t0p0);
+        if ((auth0 & 3u) != 0u) t0_bounds = pxgDefBoundsInclude(t0_bounds, t0p1);
+        if ((auth0 & 6u) != 0u) t0_bounds = pxgDefBoundsInclude(t0_bounds, t0p2);
         t0_bounds = pxgDefBoundsFattenFast(t0_bounds, contactDist);
     }
 
@@ -6014,12 +6241,2376 @@ void cloth_differentClothCollisionEELaunch(
     uint3 groupDim,
     uint gridBlocks)
 {
+    if (pxgArenaLdU8(updateContactPairs) != 1u)
+        return;
     const uint effBlockDimY = (groupDim.y != 0u && groupDim.y <= 2u) ? groupDim.y : 2u;
     const uint3 effGroupDim = uint3(32u, effBlockDimY, 1u);
     for (uint warpY = 0u; warpY < effBlockDimY; ++warpY)
     {
         cloth_differentClothCollisionEELaunch_WarpBodyWgsl(maxContacts, tolerenceLength, cmInputs, transformCache, contactDistance, gpuShapes, femClothes, clothClothPairs, numClothClothPairs, updateContactPairs, outContactInfo, totalContactCount, uint3(groupThreadId.x, warpY, 0u), groupId, effGroupDim, gridBlocks);
     }
+}
+
+// ---------------------------------------------------------------------------
+// OGC Persistent Per-Vertex Dirty-Region Incremental BV32 Midphase (WGSL + SPIR-V)
+
+void pxgDefOgcDirtyVertexTraversalWgsl(uint bv32PackedNodes, uint contactSize, uint vertexIdx,
+    float contactDist, float bv32Dist, float filterDistSq, uint clothId0, uint clothId1,
+    uint restVerts0, uint triIndices, PxgVec3 vertex, uint outContactInfo, uint totalContactCount,
+    uint vertices1, uint restVerts1, uint numTriangles)
+{
+    const uint idxInWarp = pxgLaneIndex();
+    uint currentNodeIndex = 0u;
+    uint2 dfsStack[16];
+    uint stackDepth = 0u;
+    bool haveNode = true;
+
+    while (haveNode)
+    {
+        const uint nodeOff = bv32PackedNodes + (currentNodeIndex >> 6) * 1168u;
+        const uint parentBase = currentNodeIndex & 0xFFFFFFC0u;
+
+        bool pushed = false;
+        uint pushLane = 0u;
+        uint pushedValue = 0u;
+        uint remMask = 0u;
+
+        if ((currentNodeIndex & 1u) != 0u)
+        {
+            const uint leafOffset = (currentNodeIndex >> 1) & 31u;
+            const uint leafData = pxgBv32LdDataWgsl(nodeOff, leafOffset);
+            const uint nbPrimitives = pxgBv32DataGetNbReferencedPrimitives(leafData);
+            const uint primStartIndex = pxgBv32DataGetPrimitiveStartIndex(leafData);
+
+            uint primitiveIdx = 0xffffffffu;
+            if (idxInWarp < nbPrimitives)
+                primitiveIdx = idxInWarp + primStartIndex;
+
+            bool intersect = false;
+            if (primitiveIdx < numTriangles)
+            {
+                const uint4 triIdx1 = pxgArenaLdUint4(triIndices + primitiveIdx * 16u);
+                if (clothId0 != clothId1 || !(vertexIdx == triIdx1.x || vertexIdx == triIdx1.y || vertexIdx == triIdx1.z))
+                {
+                    const PxgVec3 x1 = pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + triIdx1.x * 16u));
+                    const PxgVec3 x2 = pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + triIdx1.y * 16u));
+                    const PxgVec3 x3 = pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + triIdx1.z * 16u));
+
+                    PxgBounds3 bounds;
+                    bounds.minimum = x1;
+                    bounds.maximum = x1;
+                    bounds = pxgDefBoundsInclude(bounds, x2);
+                    bounds = pxgDefBoundsInclude(bounds, x3);
+                    bounds = pxgDefBoundsFattenFast(bounds, contactDist);
+                    if (pxgDefBoundsContains(bounds, vertex))
+                    {
+                        float s;
+                        float t;
+                        const PxgVec3 closestPt = pxgDefClosestPtPointTriangle(vertex, x1, x2, x3, s, t);
+                        const PxgVec3 dir = vertex - closestPt;
+                        const float distSq = pxgMagnitudeSquared(dir);
+
+                        if (distSq < contactDist * contactDist)
+                        {
+                            if (clothId0 != clothId1)
+                            {
+                                intersect = true;
+                            }
+                            else
+                            {
+                                const bool speculativeSelf = (contactDist * contactDist) > max(1.96f * filterDistSq, 1.0e-8f);
+                                if (pxgDefRestSelfPassTriWgsl(restVerts1, restVerts0, vertexIdx, triIdx1, s, t, distSq, filterDistSq, speculativeSelf))
+                                    intersect = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            const uint index = pxgDefGlobalScanExclusiveSingleWarpScratchWgsl(intersect ? 1u : 0u, 0u);
+            if (intersect && index < contactSize)
+            {
+                const uint auxInd = (clothId0 != clothId1) ? 0x80000000u : 0u;
+                pxgDefStFemFemContactWgsl(outContactInfo, index,
+                    pxgDefEncodeClothIndex(clothId0, vertexIdx),
+                    pxgDefEncodeClothIndex(clothId1, primitiveIdx), auxInd);
+            }
+        }
+        else
+        {
+            const uint nbChildren = pxgBv32LdNbNodesWgsl(nodeOff);
+            PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
+            PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
+            const bool hasBox = idxInWarp < nbChildren;
+            if (hasBox)
+            {
+                mn = pxgBv32LdMinWgsl(nodeOff, idxInWarp);
+                mx = pxgBv32LdMaxWgsl(nodeOff, idxInWarp);
+            }
+
+            bool intersect = false;
+            if (hasBox)
+            {
+                const PxgVec3 closest = pxgMaximum(mn, pxgMinimum(vertex, mx));
+                intersect = pxgMagnitudeSquared(closest - vertex) <= bv32Dist * bv32Dist;
+            }
+
+            uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
+            bool isValidNode = false;
+            if (idxInWarp < nbChildren)
+            {
+                isValidNode = intersect;
+                if (isValidNode)
+                {
+                    const uint childData = pxgBv32LdDataWgsl(nodeOff, idxInWarp);
+                    if (pxgBv32DataIsLeaf(childData) == 0u)
+                        currentIndex = pxgBv32DataGetChildOffset(childData) << 6;
+                }
+            }
+
+            const uint resultWarp = pxgBallot(isValidNode);
+            if (resultWarp != 0u)
+            {
+                pushed = true;
+                pushLane = uint(firstbithigh(resultWarp));
+                pushedValue = currentIndex;
+                remMask = resultWarp & ~(1u << (pushLane & 31u));
+            }
+        }
+
+        const uint shuffled = pxgShfl(pushedValue, pushLane);
+        if (pushed)
+        {
+            if (remMask != 0u && stackDepth < 16u)
+            {
+                dfsStack[stackDepth] = uint2(parentBase, remMask);
+                stackDepth += 1u;
+            }
+            currentNodeIndex = shuffled;
+        }
+        else if (stackDepth > 0u)
+        {
+            stackDepth -= 1u;
+            const uint2 top = dfsStack[stackDepth];
+            const uint popParentBase = top.x;
+            const uint popMask = top.y;
+            const uint popChild = uint(firstbithigh(popMask));
+            const uint nextRem = popMask & ~(1u << (popChild & 31u));
+            if (nextRem != 0u)
+            {
+                dfsStack[stackDepth] = uint2(popParentBase, nextRem);
+                stackDepth += 1u;
+            }
+            const uint popParentOff = bv32PackedNodes + (popParentBase >> 6) * 1168u;
+            const uint popChildData = pxgBv32LdDataWgsl(popParentOff, popChild);
+            if (pxgBv32DataIsLeaf(popChildData) == 0u)
+                currentNodeIndex = pxgBv32DataGetChildOffset(popChildData) << 6;
+            else
+                currentNodeIndex = popParentBase | (popChild << 1) | 1u;
+        }
+        else
+        {
+            haveNode = false;
+        }
+    }
+}
+
+void pxgDefOgcDirtyTriTraversalWgsl(uint bv32PackedNodes, uint contactSize, float contactDist,
+    float filterDistSq, uint clothId0, uint clothId1, uint vb1, uint restVerts0, PxgVec3 t0p0,
+    PxgVec3 t0p1, PxgVec3 t0p2, PxgBounds3 t0_bounds, PxgBounds3 t0_bv32_bounds, uint t0_index,
+    uint4 t0_triVertIndices0, uint ogcVertDirtyStamp, uint dirtyStamp, uint outVtContactInfo,
+    uint outEeContactInfo, uint vertices1, uint restVerts1, uint triVertIndices1, uint numTriangles)
+{
+    const uint idxInWarp = pxgLaneIndex();
+    uint currentNodeIndex = 0u;
+    uint2 dfsStack[16];
+    uint stackDepth = 0u;
+    bool haveNode = true;
+
+    while (haveNode)
+    {
+        const uint nodeOff = bv32PackedNodes + (currentNodeIndex >> 6) * 1168u;
+        const uint parentBase = currentNodeIndex & 0xFFFFFFC0u;
+
+        bool pushed = false;
+        uint pushLane = 0u;
+        uint pushedValue = 0u;
+        uint remMask = 0u;
+
+        if ((currentNodeIndex & 1u) != 0u)
+        {
+            const uint leafOffset = (currentNodeIndex >> 1) & 31u;
+            const uint leafData = pxgBv32LdDataWgsl(nodeOff, leafOffset);
+            const uint nbPrimitives = pxgBv32DataGetNbReferencedPrimitives(leafData);
+            const uint primStartIndex = pxgBv32DataGetPrimitiveStartIndex(leafData);
+
+            uint primitiveIdx = 0xffffffffu;
+            if (idxInWarp < nbPrimitives)
+                primitiveIdx = idxInWarp + primStartIndex;
+
+            uint revVerts[3];
+            uint revCount = 0u;
+            uint2 localEdgeIndices[9];
+            uint eeCount = 0u;
+
+            if (primitiveIdx < numTriangles && (clothId0 != clothId1 || t0_index != primitiveIdx))
+            {
+                const uint4 triVertexIdx1 = pxgArenaLdUint4(triVertIndices1 + primitiveIdx * 16u);
+                const uint edgeAuthorship1 = triVertexIdx1.w;
+                const uint t0_edgeAuthorship = t0_triVertIndices0.w;
+
+                const bool needRevVert = (edgeAuthorship1 & (0x7u << PXG_EDGE_TYPE0_VERTEX0_ACTIVE_POS)) != 0u;
+                const bool needEE = ((edgeAuthorship1 & 7u) != 0u) && ((t0_edgeAuthorship & 7u) != 0u);
+
+                if (needRevVert || needEE)
+                {
+                    const PxgVec3 t1p0 = pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + triVertexIdx1.x * 16u));
+                    const PxgVec3 t1p1 = pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + triVertexIdx1.y * 16u));
+                    const PxgVec3 t1p2 = pxgFloat4ToVec3(pxgArenaLdFloat4(vertices1 + triVertexIdx1.z * 16u));
+
+                    PxgBounds3 t1_bounds;
+                    t1_bounds.minimum = t1p0;
+                    t1_bounds.maximum = t1p0;
+                    t1_bounds = pxgDefBoundsInclude(t1_bounds, t1p1);
+                    t1_bounds = pxgDefBoundsInclude(t1_bounds, t1p2);
+
+                    if (pxgDefBoundsIntersect(t0_bounds, t1_bounds))
+                    {
+                        const float contactDistSq = contactDist * contactDist;
+                        const bool speculativeSelf = (clothId0 == clothId1) &&
+                            (contactDistSq > max(1.96f * filterDistSq, 1.0e-8f));
+
+                        if (needRevVert)
+                        {
+                            for (uint k = 0u; k < 3u; ++k)
+                            {
+                                if ((edgeAuthorship1 & (1u << (PXG_EDGE_TYPE0_VERTEX0_ACTIVE_POS + k))) != 0u)
+                                {
+                                    const uint vCand = (k == 0u) ? triVertexIdx1.x : ((k == 1u) ? triVertexIdx1.y : triVertexIdx1.z);
+                                    if (pxgArenaU(ogcVertDirtyStamp + (vb1 + vCand) * 4u) != dirtyStamp &&
+                                        (clothId0 != clothId1 || (vCand != t0_triVertIndices0.x && vCand != t0_triVertIndices0.y && vCand != t0_triVertIndices0.z)))
+                                    {
+                                        const PxgVec3 pCand = (k == 0u) ? t1p0 : ((k == 1u) ? t1p1 : t1p2);
+                                        if (pxgDefBoundsContains(t0_bounds, pCand))
+                                        {
+                                            float s;
+                                            float t;
+                                            const PxgVec3 closestPt = pxgDefClosestPtPointTriangle(pCand, t0p0, t0p1, t0p2, s, t);
+                                            const float distSq = pxgMagnitudeSquared(pCand - closestPt);
+                                            if (distSq < contactDistSq)
+                                            {
+                                                bool pass = true;
+                                                if (clothId0 == clothId1)
+                                                {
+                                                    pass = pxgDefRestSelfPassTriWgsl(restVerts0, restVerts1, vCand, t0_triVertIndices0, s, t, distSq, filterDistSq, speculativeSelf);
+                                                }
+                                                if (pass && revCount < 3u)
+                                                {
+                                                    revVerts[revCount] = vCand;
+                                                    ++revCount;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (needEE)
+                        {
+                            const bool t1Dirty =
+                                (pxgArenaU(ogcVertDirtyStamp + (vb1 + triVertexIdx1.x) * 4u) == dirtyStamp) ||
+                                (pxgArenaU(ogcVertDirtyStamp + (vb1 + triVertexIdx1.y) * 4u) == dirtyStamp) ||
+                                (pxgArenaU(ogcVertDirtyStamp + (vb1 + triVertexIdx1.z) * 4u) == dirtyStamp);
+
+                            const bool eeProceed = (clothId0 == clothId1)
+                                ? (!t1Dirty || (t0_index > primitiveIdx))
+                                : (!t1Dirty || (clothId0 < clothId1));
+
+                            if (eeProceed)
+                            {
+                                for (uint e1 = 0u; e1 < 3u; ++e1)
+                                {
+                                    if (pxgDefIsType0EdgeActive(edgeAuthorship1, e1))
+                                    {
+                                        const uint e1_v0 = (e1 == 0u) ? triVertexIdx1.x : ((e1 == 1u) ? triVertexIdx1.y : triVertexIdx1.z);
+                                        const uint e1_v1 = (e1 == 0u) ? triVertexIdx1.y : ((e1 == 1u) ? triVertexIdx1.z : triVertexIdx1.x);
+                                        const PxgVec3 e1_x0 = (e1 == 0u) ? t1p0 : ((e1 == 1u) ? t1p1 : t1p2);
+                                        const PxgVec3 e1_x1 = (e1 == 0u) ? t1p1 : ((e1 == 1u) ? t1p2 : t1p0);
+                                        const PxgVec3 e1Min = pxgVec3(min(e1_x0.x, e1_x1.x), min(e1_x0.y, e1_x1.y), min(e1_x0.z, e1_x1.z));
+                                        const PxgVec3 e1Max = pxgVec3(max(e1_x0.x, e1_x1.x), max(e1_x0.y, e1_x1.y), max(e1_x0.z, e1_x1.z));
+
+                                        for (uint e0 = 0u; e0 < 3u; ++e0)
+                                        {
+                                            if (pxgDefIsType0EdgeActive(t0_edgeAuthorship, e0))
+                                            {
+                                                const uint e0_v0 = (e0 == 0u) ? t0_triVertIndices0.x : ((e0 == 1u) ? t0_triVertIndices0.y : t0_triVertIndices0.z);
+                                                const uint e0_v1 = (e0 == 0u) ? t0_triVertIndices0.y : ((e0 == 1u) ? t0_triVertIndices0.z : t0_triVertIndices0.x);
+
+                                                const bool sharesVertex = (clothId0 == clothId1) &&
+                                                    ((e0_v0 == e1_v0) || (e0_v0 == e1_v1) ||
+                                                        (e0_v1 == e1_v0) || (e0_v1 == e1_v1));
+
+                                                if (!sharesVertex)
+                                                {
+                                                    const PxgVec3 ea0 = (e0 == 0u) ? t0p0 : ((e0 == 1u) ? t0p1 : t0p2);
+                                                    const PxgVec3 ea1 = (e0 == 0u) ? t0p1 : ((e0 == 1u) ? t0p2 : t0p0);
+                                                    const PxgVec3 e0Min = pxgVec3(min(ea0.x, ea1.x), min(ea0.y, ea1.y), min(ea0.z, ea1.z));
+                                                    const PxgVec3 e0Max = pxgVec3(max(ea0.x, ea1.x), max(ea0.y, ea1.y), max(ea0.z, ea1.z));
+
+                                                    if (e0Max.x + contactDist >= e1Min.x && e1Max.x + contactDist >= e0Min.x &&
+                                                        e0Max.y + contactDist >= e1Min.y && e1Max.y + contactDist >= e0Min.y &&
+                                                        e0Max.z + contactDist >= e1Min.z && e1Max.z + contactDist >= e0Min.z)
+                                                    {
+                                                        float s;
+                                                        float t;
+                                                        float distSq;
+                                                        pxgDefClosestPtLineLine(ea0, ea1, e1_x0, e1_x1, s, t, distSq);
+                                                        const bool isOutside =
+                                                            ((s < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
+                                                                (s > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD) ||
+                                                                (t < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
+                                                                (t > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD));
+
+                                                        if (!isOutside && distSq < contactDistSq)
+                                                        {
+                                                            bool passEE = true;
+                                                            if (clothId0 == clothId1)
+                                                            {
+                                                                passEE = pxgDefRestSelfPassEdgeWgsl(restVerts0, restVerts1, e0_v0, e0_v1, e1_v0, e1_v1, s, t, distSq, filterDistSq, speculativeSelf);
+                                                            }
+                                                            if (passEE && eeCount < 9u)
+                                                            {
+                                                                localEdgeIndices[eeCount] = uint2(e0, e1);
+                                                                ++eeCount;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            const uint vtIndex = pxgDefGlobalScanExclusiveSingleWarpCountScratchWgsl(revCount, 0u);
+            if (revCount != 0u && vtIndex < contactSize)
+            {
+                const uint auxInd = (clothId0 != clothId1) ? 0x80000000u : 0u;
+                const uint pairInd1 = pxgDefEncodeClothIndex(clothId0, t0_index);
+                for (uint k = 0u; k < revCount; ++k)
+                {
+                    const uint outIndex = vtIndex + k;
+                    if (outIndex < contactSize)
+                    {
+                        pxgDefStFemFemContactWgsl(outVtContactInfo, outIndex,
+                            pxgDefEncodeClothIndex(clothId1, revVerts[k]), pairInd1, auxInd);
+                    }
+                }
+            }
+
+            const uint eeIndex = pxgDefGlobalScanExclusiveSingleWarpCountScratchWgsl(eeCount, 1u);
+            if (eeCount != 0u && eeIndex < contactSize)
+            {
+                const uint auxBase = PXG_DEF_PAIR_TYPE_FLAG_MASK | ((clothId0 != clothId1) ? 0x80000000u : 0u);
+                const uint pairInd0 = pxgDefEncodeClothIndex(clothId0, t0_index);
+                const uint pairInd1 = pxgDefEncodeClothIndex(clothId1, primitiveIdx);
+                for (uint localIndex = 0u; localIndex < eeCount; ++localIndex)
+                {
+                    const uint outIndex = eeIndex + localIndex;
+                    if (outIndex < contactSize)
+                    {
+                        const uint2 auxIndices = localEdgeIndices[localIndex];
+                        uint auxInd = (auxBase & ~0x00003fffu) | (auxIndices.x & 0x00003fffu);
+                        auxInd = (auxInd & ~0x1fffc000u) | ((auxIndices.y & 0x7fffu) << 14u);
+                        pxgDefStFemFemContactWgsl(outEeContactInfo, outIndex, pairInd0, pairInd1, auxInd);
+                    }
+                }
+            }
+        }
+        else
+        {
+            const uint nbChildren = pxgBv32LdNbNodesWgsl(nodeOff);
+            PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
+            PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
+            const bool hasBox = idxInWarp < nbChildren;
+            if (hasBox)
+            {
+                mn = pxgBv32LdMinWgsl(nodeOff, idxInWarp);
+                mx = pxgBv32LdMaxWgsl(nodeOff, idxInWarp);
+            }
+
+            bool intersect = false;
+            if (hasBox)
+            {
+                PxgBounds3 t1_bounds;
+                t1_bounds.minimum = mn;
+                t1_bounds.maximum = mx;
+                intersect = pxgDefBoundsIntersect(t0_bv32_bounds, t1_bounds);
+            }
+
+            uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
+            bool isValidNode = false;
+            if (idxInWarp < nbChildren)
+            {
+                isValidNode = intersect;
+                if (isValidNode)
+                {
+                    const uint childData = pxgBv32LdDataWgsl(nodeOff, idxInWarp);
+                    if (pxgBv32DataIsLeaf(childData) == 0u)
+                        currentIndex = pxgBv32DataGetChildOffset(childData) << 6;
+                }
+            }
+
+            const uint resultWarp = pxgBallot(isValidNode);
+            if (resultWarp != 0u)
+            {
+                pushed = true;
+                pushLane = uint(firstbithigh(resultWarp));
+                pushedValue = currentIndex;
+                remMask = resultWarp & ~(1u << (pushLane & 31u));
+            }
+        }
+
+        const uint shuffled = pxgShfl(pushedValue, pushLane);
+        if (pushed)
+        {
+            if (remMask != 0u && stackDepth < 16u)
+            {
+                dfsStack[stackDepth] = uint2(parentBase, remMask);
+                stackDepth += 1u;
+            }
+            currentNodeIndex = shuffled;
+        }
+        else if (stackDepth > 0u)
+        {
+            stackDepth -= 1u;
+            const uint2 top = dfsStack[stackDepth];
+            const uint popParentBase = top.x;
+            const uint popMask = top.y;
+            const uint popChild = uint(firstbithigh(popMask));
+            const uint nextRem = popMask & ~(1u << (popChild & 31u));
+            if (nextRem != 0u)
+            {
+                dfsStack[stackDepth] = uint2(popParentBase, nextRem);
+                stackDepth += 1u;
+            }
+            const uint popParentOff = bv32PackedNodes + (popParentBase >> 6) * 1168u;
+            const uint popChildData = pxgBv32LdDataWgsl(popParentOff, popChild);
+            if (pxgBv32DataIsLeaf(popChildData) == 0u)
+                currentNodeIndex = pxgBv32DataGetChildOffset(popChildData) << 6;
+            else
+                currentNodeIndex = popParentBase | (popChild << 1) | 1u;
+        }
+        else
+        {
+            haveNode = false;
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void cloth_ogcDirtyMidphaseVTLaunch(
+    uint maxContacts,
+    uint nbActiveCloths,
+    uint activeClothes,
+    uint clothes,
+    uint ogcClothInfo,
+    uint ogcDirtyMeta,
+    uint ogcDirtyVerts,
+    uint updateContactPairs,
+    uint outVtContactInfo,
+    uint vtTotalContactCount,
+    uint3 groupId : SV_GroupID,
+    uint gridDimX)
+{
+    if (pxgArenaLdU8(updateContactPairs) != 2u)
+        return;
+
+    const uint nDirty = pxgArenaU(ogcDirtyMeta + 0u);
+    const float dRefit = asfloat(pxgArenaU(ogcDirtyMeta + 4u));
+    const float epochDt = asfloat(pxgArenaU(ogcDirtyMeta + 12u));
+    for (uint w = groupId.x; w < nDirty; w += gridDimX)
+    {
+        const uint packed = pxgArenaU(ogcDirtyVerts + w * 4u);
+        const uint clothId0 = packed >> 20u;
+        const uint vertexIdx = packed & 0xfffffu;
+        const PxgFEMClothWgsl cloth0 = pxgArenaLdFEMClothWgsl(clothes + clothId0 * 400u);
+        const bool disableSelf0 = (cloth0.mBodyFlags & PXG_DEF_DISABLE_SELF_COLLISION) != 0u;
+        const float4 info0 = pxgArenaLdFloat4(ogcClothInfo + clothId0 * 16u);
+        const float filterDist = cloth0.mSelfCollisionFilterDistance;
+        const PxgVec3 vertex = pxgFloat4ToVec3(pxgArenaLdFloat4(cloth0.mPosition_InvMass + vertexIdx * 16u));
+        const uint velBuf0 = pxgArenaU(clothes + clothId0 * 400u + 8u);
+        const float3 v0 = pxgArenaLdFloat4(velBuf0 + vertexIdx * 16u).xyz;
+        const float vPad = min(max(0.0f, 1.25f * length(v0) * epochDt - 0.015f), 0.055f);
+
+        for (uint cIdx = 0u; cIdx < nbActiveCloths; ++cIdx)
+        {
+            const uint clothId1 = pxgArenaU(activeClothes + cIdx * 4u);
+            if (clothId0 == clothId1 && disableSelf0)
+                continue;
+            const PxgFEMClothWgsl cloth1 = (clothId1 == clothId0) ? cloth0 : pxgArenaLdFEMClothWgsl(clothes + clothId1 * 400u);
+            const float4 info1 = (clothId1 == clothId0) ? info0 : pxgArenaLdFloat4(ogcClothInfo + clothId1 * 16u);
+            const float contactDist = (clothId0 == clothId1) ? info0.z : (0.5f * (info0.z + info1.z));
+            const float localContactDist = contactDist + vPad;
+            const uint bv32PackedNodes = cloth1.mTriMeshDataLo + 16u;
+
+            pxgDefOgcDirtyVertexTraversalWgsl(bv32PackedNodes, maxContacts, vertexIdx,
+                localContactDist, localContactDist + dRefit, filterDist * filterDist,
+                clothId0, clothId1, cloth0.mRestPosition, cloth1.mTriangleVertexIndices,
+                vertex, outVtContactInfo, vtTotalContactCount, cloth1.mPosition_InvMass,
+                cloth1.mRestPosition, cloth1.mNbTriangles);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void cloth_ogcDirtyMidphaseTriLaunch(
+    uint maxContacts,
+    uint nbActiveCloths,
+    uint activeClothes,
+    uint clothes,
+    uint ogcVertBase,
+    uint ogcClothInfo,
+    uint ogcVertDirtyStamp,
+    uint ogcDirtyMeta,
+    uint ogcDirtyTris,
+    uint outVtContactInfo,
+    uint vtTotalContactCount,
+    uint outEeContactInfo,
+    uint eeTotalContactCount,
+    uint dirtyStamp,
+    uint updateContactPairs,
+    uint3 groupId : SV_GroupID,
+    uint gridDimX)
+{
+    if (pxgArenaLdU8(updateContactPairs) != 2u)
+        return;
+
+    const uint nDirtyTris = pxgArenaU(ogcDirtyMeta + 16u);
+    const float dRefit = asfloat(pxgArenaU(ogcDirtyMeta + 4u));
+    const float epochDt = asfloat(pxgArenaU(ogcDirtyMeta + 12u));
+    for (uint w = groupId.x; w < nDirtyTris; w += gridDimX)
+    {
+        const uint packed = pxgArenaU(ogcDirtyTris + w * 4u);
+        const uint clothId0 = packed >> 20u;
+        const uint t0 = packed & 0xfffffu;
+        const PxgFEMClothWgsl cloth0 = pxgArenaLdFEMClothWgsl(clothes + clothId0 * 400u);
+        const bool disableSelf0 = (cloth0.mBodyFlags & PXG_DEF_DISABLE_SELF_COLLISION) != 0u;
+        const float4 info0 = pxgArenaLdFloat4(ogcClothInfo + clothId0 * 16u);
+        const float filterDist = cloth0.mSelfCollisionFilterDistance;
+        const uint4 tri0 = pxgArenaLdUint4(cloth0.mTriangleVertexIndices + t0 * 16u);
+        const PxgVec3 t0p0 = pxgFloat4ToVec3(pxgArenaLdFloat4(cloth0.mPosition_InvMass + tri0.x * 16u));
+        const PxgVec3 t0p1 = pxgFloat4ToVec3(pxgArenaLdFloat4(cloth0.mPosition_InvMass + tri0.y * 16u));
+        const PxgVec3 t0p2 = pxgFloat4ToVec3(pxgArenaLdFloat4(cloth0.mPosition_InvMass + tri0.z * 16u));
+        const uint velBuf0 = pxgArenaU(clothes + clothId0 * 400u + 8u);
+        const float3 v0 = pxgArenaLdFloat4(velBuf0 + tri0.x * 16u).xyz;
+        const float3 v1 = pxgArenaLdFloat4(velBuf0 + tri0.y * 16u).xyz;
+        const float3 v2 = pxgArenaLdFloat4(velBuf0 + tri0.z * 16u).xyz;
+        const float vTriMax = max(length(v0), max(length(v1), length(v2)));
+        const float vPad = min(max(0.0f, 1.25f * vTriMax * epochDt - 0.015f), 0.055f);
+        PxgBounds3 baseTriBox;
+        baseTriBox.minimum = t0p0;
+        baseTriBox.maximum = t0p0;
+        baseTriBox = pxgDefBoundsInclude(baseTriBox, t0p1);
+        baseTriBox = pxgDefBoundsInclude(baseTriBox, t0p2);
+
+        for (uint cIdx = 0u; cIdx < nbActiveCloths; ++cIdx)
+        {
+            const uint clothId1 = pxgArenaU(activeClothes + cIdx * 4u);
+            if (clothId0 == clothId1 && disableSelf0)
+                continue;
+            const PxgFEMClothWgsl cloth1 = (clothId1 == clothId0) ? cloth0 : pxgArenaLdFEMClothWgsl(clothes + clothId1 * 400u);
+            const float4 info1 = (clothId1 == clothId0) ? info0 : pxgArenaLdFloat4(ogcClothInfo + clothId1 * 16u);
+            const uint vb1 = pxgArenaU(ogcVertBase + clothId1 * 4u);
+            const float contactDist = (clothId0 == clothId1) ? info0.z : (0.5f * (info0.z + info1.z));
+            const float localContactDist = contactDist + vPad;
+            const PxgBounds3 t0_bounds = pxgDefBoundsFattenFast(baseTriBox, localContactDist);
+            const PxgBounds3 t0_bv32_bounds = pxgDefBoundsFattenFast(t0_bounds, dRefit);
+            const uint bv32PackedNodes = cloth1.mTriMeshDataLo + 16u;
+
+            pxgDefOgcDirtyTriTraversalWgsl(bv32PackedNodes, maxContacts, localContactDist,
+                filterDist * filterDist, clothId0, clothId1, vb1, cloth0.mRestPosition,
+                t0p0, t0p1, t0p2, t0_bounds, t0_bv32_bounds, t0, tri0, ogcVertDirtyStamp, dirtyStamp,
+                outVtContactInfo, outEeContactInfo, cloth1.mPosition_InvMass,
+                cloth1.mRestPosition, cloth1.mTriangleVertexIndices, cloth1.mNbTriangles);
+        }
+    }
+}
+#else
+uint pxgDefBv32DataIsLeaf(PxgBV32DataPacked node, uint index) { return node.mData[index] & 1u; }
+uint pxgDefBv32DataNbPrimitives(PxgBV32DataPacked node, uint index) { return (node.mData[index] >> 1u) & 63u; }
+uint pxgDefBv32DataPrimStart(PxgBV32DataPacked node, uint index) { return node.mData[index] >> 7u; }
+uint pxgDefBv32DataChildOffset(PxgBV32DataPacked node, uint index) { return node.mData[index] >> 11u; }
+
+void pxgDefOgcDirtyVertexTraversal(PxgBV32DataPacked* bv32PackedNodes, uint contactSize, uint vertexIdx,
+    float contactDist, float bv32Dist, float filterDistSq, uint clothId0, uint clothId1,
+    float4* restVerts0, uint4* triIndices, PxgVec3 vertex, PxgDefFemFemContactInfo* outContactInfo,
+    uint* totalContactCount, float4* vertices1, float4* restVerts1, uint numTriangles)
+{
+    const uint idxInWarp = WaveGetLaneIndex();
+    uint currentNodeIndex = 0u;
+    uint2 dfsStack[16];
+    uint stackDepth = 0u;
+    bool haveNode = true;
+
+    while (haveNode)
+    {
+        const PxgBV32DataPacked node = bv32PackedNodes[currentNodeIndex >> 6];
+        const uint parentBase = currentNodeIndex & 0xFFFFFFC0u;
+
+        bool pushed = false;
+        uint pushLane = 0u;
+        uint pushedValue = 0u;
+        uint remMask = 0u;
+
+        if ((currentNodeIndex & 1u) != 0u)
+        {
+            const uint leafOffset = (currentNodeIndex >> 1) & 31u;
+            const uint nbPrimitives = pxgDefBv32DataNbPrimitives(node, leafOffset);
+            const uint primStartIndex = pxgDefBv32DataPrimStart(node, leafOffset);
+
+            uint primitiveIdx = 0xffffffffu;
+            if (idxInWarp < nbPrimitives)
+                primitiveIdx = idxInWarp + primStartIndex;
+
+            bool intersect = false;
+            if (primitiveIdx < numTriangles)
+            {
+                const uint4 triIdx1 = triIndices[primitiveIdx];
+                if (clothId0 != clothId1 || !(vertexIdx == triIdx1.x || vertexIdx == triIdx1.y || vertexIdx == triIdx1.z))
+                {
+                    const PxgVec3 x1 = pxgFloat4ToVec3(vertices1[triIdx1.x]);
+                    const PxgVec3 x2 = pxgFloat4ToVec3(vertices1[triIdx1.y]);
+                    const PxgVec3 x3 = pxgFloat4ToVec3(vertices1[triIdx1.z]);
+
+                    PxgBounds3 bounds;
+                    bounds.minimum = x1;
+                    bounds.maximum = x1;
+                    bounds = pxgDefBoundsInclude(bounds, x2);
+                    bounds = pxgDefBoundsInclude(bounds, x3);
+                    bounds = pxgDefBoundsFattenFast(bounds, contactDist);
+                    if (pxgDefBoundsContains(bounds, vertex))
+                    {
+                        float s;
+                        float t;
+                        const PxgVec3 closestPt = pxgDefClosestPtPointTriangle(vertex, x1, x2, x3, s, t);
+                        const float distSq = pxgMagnitudeSquared(vertex - closestPt);
+                        if (distSq < contactDist * contactDist)
+                        {
+                            if (clothId0 != clothId1)
+                            {
+                                intersect = true;
+                            }
+                            else
+                            {
+                                const float tempRestDistSq = pxgDefDistSqInRestPose(restVerts0, restVerts1, vertexIdx, triIdx1);
+                                const bool speculativeSelf = (contactDist * contactDist) > max(1.96f * filterDistSq, 1.0e-8f);
+                                if (tempRestDistSq > filterDistSq &&
+                                    (!speculativeSelf || pxgDefSpecSelfPassTri(restVerts1, restVerts0, vertexIdx, triIdx1, s, t, distSq, filterDistSq)))
+                                    intersect = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            const uint index = pxgDefGlobalScanExclusiveSingleWarp(intersect, totalContactCount);
+            if (intersect && index < contactSize)
+            {
+                PxgDefFemFemContactInfo contactInfo;
+                contactInfo.pairInd0 = uint64_t(pxgDefEncodeClothIndex(clothId0, vertexIdx));
+                contactInfo.pairInd1 = pxgDefEncodeClothIndex(clothId1, primitiveIdx);
+                contactInfo.auxInd = (clothId0 != clothId1) ? 0x80000000u : 0u;
+                outContactInfo[index] = contactInfo;
+            }
+        }
+        else
+        {
+            const uint nbChildren = node.mNbNodes;
+            PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
+            PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
+            const bool hasBox = idxInWarp < nbChildren;
+            if (hasBox)
+            {
+                mn = pxgVec3(node.mMin[idxInWarp].x, node.mMin[idxInWarp].y, node.mMin[idxInWarp].z);
+                mx = pxgVec3(node.mMax[idxInWarp].x, node.mMax[idxInWarp].y, node.mMax[idxInWarp].z);
+            }
+
+            bool intersect = false;
+            if (hasBox)
+            {
+                const PxgVec3 closest = pxgMaximum(mn, pxgMinimum(vertex, mx));
+                intersect = pxgMagnitudeSquared(closest - vertex) <= bv32Dist * bv32Dist;
+            }
+
+            uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
+            bool isValidNode = false;
+            if (idxInWarp < nbChildren)
+            {
+                isValidNode = intersect;
+                if (isValidNode && pxgDefBv32DataIsLeaf(node, idxInWarp) == 0u)
+                    currentIndex = pxgDefBv32DataChildOffset(node, idxInWarp) << 6;
+            }
+
+            const uint resultWarp = pxgBallot(isValidNode);
+            if (resultWarp != 0u)
+            {
+                pushed = true;
+                pushLane = uint(firstbithigh(resultWarp));
+                pushedValue = currentIndex;
+                remMask = resultWarp & ~(1u << (pushLane & 31u));
+            }
+        }
+
+        const uint shuffled = pxgShfl(pushedValue, pushLane);
+        if (pushed)
+        {
+            if (remMask != 0u && stackDepth < 16u)
+            {
+                dfsStack[stackDepth] = uint2(parentBase, remMask);
+                stackDepth += 1u;
+            }
+            currentNodeIndex = shuffled;
+        }
+        else if (stackDepth > 0u)
+        {
+            stackDepth -= 1u;
+            const uint2 top = dfsStack[stackDepth];
+            const uint popParentBase = top.x;
+            const uint popMask = top.y;
+            const uint popChild = uint(firstbithigh(popMask));
+            const uint nextRem = popMask & ~(1u << (popChild & 31u));
+            if (nextRem != 0u)
+            {
+                dfsStack[stackDepth] = uint2(popParentBase, nextRem);
+                stackDepth += 1u;
+            }
+            const PxgBV32DataPacked popNode = bv32PackedNodes[popParentBase >> 6];
+            if (pxgDefBv32DataIsLeaf(popNode, popChild) == 0u)
+                currentNodeIndex = pxgDefBv32DataChildOffset(popNode, popChild) << 6;
+            else
+                currentNodeIndex = popParentBase | (popChild << 1) | 1u;
+        }
+        else
+        {
+            haveNode = false;
+        }
+    }
+}
+
+void pxgDefOgcDirtyTriTraversal(PxgBV32DataPacked* bv32PackedNodes, uint contactSize, float contactDist,
+    float filterDistSq, uint clothId0, uint clothId1, uint vb1, float4* restVerts0, PxgVec3 t0p0,
+    PxgVec3 t0p1, PxgVec3 t0p2, PxgBounds3 t0_bounds, PxgBounds3 t0_bv32_bounds, uint t0_index,
+    uint4 t0_triVertIndices0, uint* ogcVertDirtyStamp, uint dirtyStamp,
+    PxgDefFemFemContactInfo* outVtContactInfo, uint* vtTotalContactCount,
+    PxgDefFemFemContactInfo* outEeContactInfo, uint* eeTotalContactCount,
+    float4* vertices1, float4* restVerts1, uint4* triVertIndices1, uint numTriangles)
+{
+    const uint idxInWarp = WaveGetLaneIndex();
+    uint currentNodeIndex = 0u;
+    uint2 dfsStack[16];
+    uint stackDepth = 0u;
+    bool haveNode = true;
+
+    while (haveNode)
+    {
+        const PxgBV32DataPacked node = bv32PackedNodes[currentNodeIndex >> 6];
+        const uint parentBase = currentNodeIndex & 0xFFFFFFC0u;
+
+        bool pushed = false;
+        uint pushLane = 0u;
+        uint pushedValue = 0u;
+        uint remMask = 0u;
+
+        if ((currentNodeIndex & 1u) != 0u)
+        {
+            const uint leafOffset = (currentNodeIndex >> 1) & 31u;
+            const uint nbPrimitives = pxgDefBv32DataNbPrimitives(node, leafOffset);
+            const uint primStartIndex = pxgDefBv32DataPrimStart(node, leafOffset);
+
+            uint primitiveIdx = 0xffffffffu;
+            if (idxInWarp < nbPrimitives)
+                primitiveIdx = idxInWarp + primStartIndex;
+
+            uint revVerts[3];
+            uint revCount = 0u;
+            uint2 localEdgeIndices[9];
+            uint eeCount = 0u;
+
+            if (primitiveIdx < numTriangles && (clothId0 != clothId1 || t0_index != primitiveIdx))
+            {
+                const uint4 triVertexIdx1 = triVertIndices1[primitiveIdx];
+                const uint edgeAuthorship1 = triVertexIdx1.w;
+                const uint t0_edgeAuthorship = t0_triVertIndices0.w;
+
+                const bool needRevVert = (edgeAuthorship1 & (0x7u << PXG_EDGE_TYPE0_VERTEX0_ACTIVE_POS)) != 0u;
+                const bool needEE = ((edgeAuthorship1 & 7u) != 0u) && ((t0_edgeAuthorship & 7u) != 0u);
+
+                if (needRevVert || needEE)
+                {
+                    const PxgVec3 t1p0 = pxgFloat4ToVec3(vertices1[triVertexIdx1.x]);
+                    const PxgVec3 t1p1 = pxgFloat4ToVec3(vertices1[triVertexIdx1.y]);
+                    const PxgVec3 t1p2 = pxgFloat4ToVec3(vertices1[triVertexIdx1.z]);
+
+                    PxgBounds3 t1_bounds;
+                    t1_bounds.minimum = t1p0;
+                    t1_bounds.maximum = t1p0;
+                    t1_bounds = pxgDefBoundsInclude(t1_bounds, t1p1);
+                    t1_bounds = pxgDefBoundsInclude(t1_bounds, t1p2);
+
+                    if (pxgDefBoundsIntersect(t0_bounds, t1_bounds))
+                    {
+                        const float contactDistSq = contactDist * contactDist;
+                        const bool speculativeSelf = (clothId0 == clothId1) &&
+                            (contactDistSq > max(1.96f * filterDistSq, 1.0e-8f));
+
+                        if (needRevVert)
+                        {
+                            for (uint k = 0u; k < 3u; ++k)
+                            {
+                                if ((edgeAuthorship1 & (1u << (PXG_EDGE_TYPE0_VERTEX0_ACTIVE_POS + k))) != 0u)
+                                {
+                                    const uint vCand = (k == 0u) ? triVertexIdx1.x : ((k == 1u) ? triVertexIdx1.y : triVertexIdx1.z);
+                                    if (ogcVertDirtyStamp[vb1 + vCand] != dirtyStamp &&
+                                        (clothId0 != clothId1 || (vCand != t0_triVertIndices0.x && vCand != t0_triVertIndices0.y && vCand != t0_triVertIndices0.z)))
+                                    {
+                                        const PxgVec3 pCand = (k == 0u) ? t1p0 : ((k == 1u) ? t1p1 : t1p2);
+                                        if (pxgDefBoundsContains(t0_bounds, pCand))
+                                        {
+                                            float s;
+                                            float t;
+                                            const PxgVec3 closestPt = pxgDefClosestPtPointTriangle(pCand, t0p0, t0p1, t0p2, s, t);
+                                            const float distSq = pxgMagnitudeSquared(pCand - closestPt);
+                                            if (distSq < contactDistSq)
+                                            {
+                                                bool pass = true;
+                                                if (clothId0 == clothId1)
+                                                {
+                                                    const float tempRestDistSq = pxgDefDistSqInRestPose(restVerts0, restVerts1, vCand, t0_triVertIndices0);
+                                                    pass = (tempRestDistSq > filterDistSq) &&
+                                                        (!speculativeSelf || pxgDefSpecSelfPassTri(restVerts0, restVerts1, vCand, t0_triVertIndices0, s, t, distSq, filterDistSq));
+                                                }
+                                                if (pass && revCount < 3u)
+                                                {
+                                                    revVerts[revCount] = vCand;
+                                                    ++revCount;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (needEE)
+                        {
+                            const bool t1Dirty =
+                                (ogcVertDirtyStamp[vb1 + triVertexIdx1.x] == dirtyStamp) ||
+                                (ogcVertDirtyStamp[vb1 + triVertexIdx1.y] == dirtyStamp) ||
+                                (ogcVertDirtyStamp[vb1 + triVertexIdx1.z] == dirtyStamp);
+
+                            const bool eeProceed = (clothId0 == clothId1)
+                                ? (!t1Dirty || (t0_index > primitiveIdx))
+                                : (!t1Dirty || (clothId0 < clothId1));
+
+                            if (eeProceed)
+                            {
+                                for (uint e1 = 0u; e1 < 3u; ++e1)
+                                {
+                                    if (pxgDefIsType0EdgeActive(edgeAuthorship1, e1))
+                                    {
+                                        const uint e1_v0 = (e1 == 0u) ? triVertexIdx1.x : ((e1 == 1u) ? triVertexIdx1.y : triVertexIdx1.z);
+                                        const uint e1_v1 = (e1 == 0u) ? triVertexIdx1.y : ((e1 == 1u) ? triVertexIdx1.z : triVertexIdx1.x);
+                                        const PxgVec3 e1_x0 = (e1 == 0u) ? t1p0 : ((e1 == 1u) ? t1p1 : t1p2);
+                                        const PxgVec3 e1_x1 = (e1 == 0u) ? t1p1 : ((e1 == 1u) ? t1p2 : t1p0);
+                                        const PxgVec3 e1Min = pxgVec3(min(e1_x0.x, e1_x1.x), min(e1_x0.y, e1_x1.y), min(e1_x0.z, e1_x1.z));
+                                        const PxgVec3 e1Max = pxgVec3(max(e1_x0.x, e1_x1.x), max(e1_x0.y, e1_x1.y), max(e1_x0.z, e1_x1.z));
+
+                                        for (uint e0 = 0u; e0 < 3u; ++e0)
+                                        {
+                                            if (pxgDefIsType0EdgeActive(t0_edgeAuthorship, e0))
+                                            {
+                                                const uint e0_v0 = (e0 == 0u) ? t0_triVertIndices0.x : ((e0 == 1u) ? t0_triVertIndices0.y : t0_triVertIndices0.z);
+                                                const uint e0_v1 = (e0 == 0u) ? t0_triVertIndices0.y : ((e0 == 1u) ? t0_triVertIndices0.z : t0_triVertIndices0.x);
+
+                                                const bool sharesVertex = (clothId0 == clothId1) &&
+                                                    ((e0_v0 == e1_v0) || (e0_v0 == e1_v1) ||
+                                                        (e0_v1 == e1_v0) || (e0_v1 == e1_v1));
+
+                                                if (!sharesVertex)
+                                                {
+                                                    const PxgVec3 ea0 = (e0 == 0u) ? t0p0 : ((e0 == 1u) ? t0p1 : t0p2);
+                                                    const PxgVec3 ea1 = (e0 == 0u) ? t0p1 : ((e0 == 1u) ? t0p2 : t0p0);
+                                                    const PxgVec3 e0Min = pxgVec3(min(ea0.x, ea1.x), min(ea0.y, ea1.y), min(ea0.z, ea1.z));
+                                                    const PxgVec3 e0Max = pxgVec3(max(ea0.x, ea1.x), max(ea0.y, ea1.y), max(ea0.z, ea1.z));
+
+                                                    if (e0Max.x + contactDist >= e1Min.x && e1Max.x + contactDist >= e0Min.x &&
+                                                        e0Max.y + contactDist >= e1Min.y && e1Max.y + contactDist >= e0Min.y &&
+                                                        e0Max.z + contactDist >= e1Min.z && e1Max.z + contactDist >= e0Min.z)
+                                                    {
+                                                        float s;
+                                                        float t;
+                                                        float distSq;
+                                                        pxgDefClosestPtLineLine(ea0, ea1, e1_x0, e1_x1, s, t, distSq);
+                                                        const bool isOutside =
+                                                            ((s < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
+                                                                (s > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD) ||
+                                                                (t < PXG_DEFORMABLE_BARYCENTRIC_THRESHOLD) ||
+                                                                (t > PXG_DEFORMABLE_ONE_MINUS_BARYCENTRIC_THRESHOLD));
+
+                                                        if (!isOutside && distSq < contactDistSq)
+                                                        {
+                                                            bool passEE = true;
+                                                            if (clothId0 == clothId1)
+                                                            {
+                                                                const float tempRestDistSq = pxgDefDistSqInRestPose(
+                                                                    restVerts0, restVerts1, e0_v0, e0_v1, e1_v0, e1_v1);
+                                                                passEE = (tempRestDistSq > filterDistSq) &&
+                                                                    (!speculativeSelf || pxgDefSpecSelfPassEdge(restVerts0, restVerts1, e0_v0, e0_v1, e1_v0, e1_v1, s, t, distSq, filterDistSq));
+                                                            }
+                                                            if (passEE && eeCount < 9u)
+                                                            {
+                                                                localEdgeIndices[eeCount] = uint2(e0, e1);
+                                                                ++eeCount;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            const uint vtIndex = pxgDefGlobalScanExclusiveSingleWarp(revCount, vtTotalContactCount);
+            if (revCount != 0u && vtIndex < contactSize)
+            {
+                const uint auxInd = (clothId0 != clothId1) ? 0x80000000u : 0u;
+                const uint pairInd1 = pxgDefEncodeClothIndex(clothId0, t0_index);
+                for (uint k = 0u; k < revCount; ++k)
+                {
+                    const uint outIndex = vtIndex + k;
+                    if (outIndex < contactSize)
+                    {
+                        PxgDefFemFemContactInfo contactInfo;
+                        contactInfo.pairInd0 = uint64_t(pxgDefEncodeClothIndex(clothId1, revVerts[k]));
+                        contactInfo.pairInd1 = pairInd1;
+                        contactInfo.auxInd = auxInd;
+                        outVtContactInfo[outIndex] = contactInfo;
+                    }
+                }
+            }
+
+            const uint eeIndex = pxgDefGlobalScanExclusiveSingleWarp(eeCount, eeTotalContactCount);
+            if (eeCount != 0u && eeIndex < contactSize)
+            {
+                const uint pairInd0 = pxgDefEncodeClothIndex(clothId0, t0_index);
+                const uint pairInd1 = pxgDefEncodeClothIndex(clothId1, primitiveIdx);
+                for (uint localIndex = 0u; localIndex < eeCount; ++localIndex)
+                {
+                    const uint outIndex = eeIndex + localIndex;
+                    if (outIndex < contactSize)
+                    {
+                        const uint2 auxIndices = localEdgeIndices[localIndex];
+                        PxgDefFemFemContactInfo contactInfo;
+                        contactInfo.pairInd0 = uint64_t(pairInd0);
+                        contactInfo.pairInd1 = pairInd1;
+                        contactInfo.auxInd = PXG_DEF_PAIR_TYPE_FLAG_MASK;
+                        pxgDefMarkValidity(contactInfo, clothId0 != clothId1);
+                        pxgDefSetAuxInd0(contactInfo, auxIndices.x);
+                        pxgDefSetAuxInd1(contactInfo, auxIndices.y);
+                        outEeContactInfo[outIndex] = contactInfo;
+                    }
+                }
+            }
+        }
+        else
+        {
+            const uint nbChildren = node.mNbNodes;
+            PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
+            PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
+            const bool hasBox = idxInWarp < nbChildren;
+            if (hasBox)
+            {
+                mn = pxgVec3(node.mMin[idxInWarp].x, node.mMin[idxInWarp].y, node.mMin[idxInWarp].z);
+                mx = pxgVec3(node.mMax[idxInWarp].x, node.mMax[idxInWarp].y, node.mMax[idxInWarp].z);
+            }
+
+            bool intersect = false;
+            if (hasBox)
+            {
+                PxgBounds3 t1_bounds;
+                t1_bounds.minimum = mn;
+                t1_bounds.maximum = mx;
+                intersect = pxgDefBoundsIntersect(t0_bv32_bounds, t1_bounds);
+            }
+
+            uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
+            bool isValidNode = false;
+            if (idxInWarp < nbChildren)
+            {
+                isValidNode = intersect;
+                if (isValidNode && pxgDefBv32DataIsLeaf(node, idxInWarp) == 0u)
+                    currentIndex = pxgDefBv32DataChildOffset(node, idxInWarp) << 6;
+            }
+
+            const uint resultWarp = pxgBallot(isValidNode);
+            if (resultWarp != 0u)
+            {
+                pushed = true;
+                pushLane = uint(firstbithigh(resultWarp));
+                pushedValue = currentIndex;
+                remMask = resultWarp & ~(1u << (pushLane & 31u));
+            }
+        }
+
+        const uint shuffled = pxgShfl(pushedValue, pushLane);
+        if (pushed)
+        {
+            if (remMask != 0u && stackDepth < 16u)
+            {
+                dfsStack[stackDepth] = uint2(parentBase, remMask);
+                stackDepth += 1u;
+            }
+            currentNodeIndex = shuffled;
+        }
+        else if (stackDepth > 0u)
+        {
+            stackDepth -= 1u;
+            const uint2 top = dfsStack[stackDepth];
+            const uint popParentBase = top.x;
+            const uint popMask = top.y;
+            const uint popChild = uint(firstbithigh(popMask));
+            const uint nextRem = popMask & ~(1u << (popChild & 31u));
+            if (nextRem != 0u)
+            {
+                dfsStack[stackDepth] = uint2(popParentBase, nextRem);
+                stackDepth += 1u;
+            }
+            const PxgBV32DataPacked popNode = bv32PackedNodes[popParentBase >> 6];
+            if (pxgDefBv32DataIsLeaf(popNode, popChild) == 0u)
+                currentNodeIndex = pxgDefBv32DataChildOffset(popNode, popChild) << 6;
+            else
+                currentNodeIndex = popParentBase | (popChild << 1) | 1u;
+        }
+        else
+        {
+            haveNode = false;
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void cloth_ogcDirtyMidphaseVTLaunch(
+    uint maxContacts,
+    uint nbActiveCloths,
+    uint* activeClothes,
+    PxgFEMCloth* clothes,
+    float4* ogcClothInfo,
+    uint* ogcDirtyMeta,
+    uint* ogcDirtyVerts,
+    uint8_t* updateContactPairs,
+    PxgDefFemFemContactInfo* outVtContactInfo,
+    uint* vtTotalContactCount,
+    uint3 groupId : SV_GroupID,
+    uint gridDimX)
+{
+    if (updateContactPairs[0] != 2u)
+        return;
+
+    const uint nDirty = ogcDirtyMeta[0];
+    const float dRefit = asfloat(ogcDirtyMeta[1]);
+    const float epochDt = asfloat(ogcDirtyMeta[3]);
+    for (uint w = groupId.x; w < nDirty; w += gridDimX)
+    {
+        const uint packed = ogcDirtyVerts[w];
+        const uint clothId0 = packed >> 20u;
+        const uint vertexIdx = packed & 0xfffffu;
+        const PxgFEMCloth cloth0 = clothes[clothId0];
+        const bool disableSelf0 = (uint(cloth0.mBodyFlags) & PXG_DEF_DISABLE_SELF_COLLISION) != 0u;
+        const float4 info0 = ogcClothInfo[clothId0];
+        const float filterDist = cloth0.mSelfCollisionFilterDistance;
+        const PxgVec3 vertex = pxgFloat4ToVec3(cloth0.mPosition_InvMass[vertexIdx]);
+        const float3 v0 = cloth0.mVelocity_InvMass[vertexIdx].xyz;
+        const float vPad = min(max(0.0f, 1.25f * length(v0) * epochDt - 0.015f), 0.055f);
+
+        for (uint cIdx = 0u; cIdx < nbActiveCloths; ++cIdx)
+        {
+            const uint clothId1 = activeClothes[cIdx];
+            if (clothId0 == clothId1 && disableSelf0)
+                continue;
+            const PxgFEMCloth cloth1 = (clothId1 == clothId0) ? cloth0 : clothes[clothId1];
+            const float4 info1 = (clothId1 == clothId0) ? info0 : ogcClothInfo[clothId1];
+            const float contactDist = (clothId0 == clothId1) ? info0.z : (0.5f * (info0.z + info1.z));
+            const float localContactDist = contactDist + vPad;
+            uint8_t* triMeshPtr = (uint8_t*)cloth1.mTriMeshData;
+            PxgBV32DataPacked* bv32PackedNodes = (PxgBV32DataPacked*)(triMeshPtr + 16u);
+
+            pxgDefOgcDirtyVertexTraversal(bv32PackedNodes, maxContacts, vertexIdx,
+                localContactDist, localContactDist + dRefit, filterDist * filterDist,
+                clothId0, clothId1, cloth0.mRestPosition, cloth1.mTriangleVertexIndices,
+                vertex, outVtContactInfo, vtTotalContactCount, cloth1.mPosition_InvMass,
+                cloth1.mRestPosition, cloth1.mNbTriangles);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void cloth_ogcDirtyMidphaseTriLaunch(
+    uint maxContacts,
+    uint nbActiveCloths,
+    uint* activeClothes,
+    PxgFEMCloth* clothes,
+    uint* ogcVertBase,
+    float4* ogcClothInfo,
+    uint* ogcVertDirtyStamp,
+    uint* ogcDirtyMeta,
+    uint* ogcDirtyTris,
+    PxgDefFemFemContactInfo* outVtContactInfo,
+    uint* vtTotalContactCount,
+    PxgDefFemFemContactInfo* outEeContactInfo,
+    uint* eeTotalContactCount,
+    uint dirtyStamp,
+    uint8_t* updateContactPairs,
+    uint3 groupId : SV_GroupID,
+    uint gridDimX)
+{
+    if (updateContactPairs[0] != 2u)
+        return;
+
+    const uint nDirtyTris = ogcDirtyMeta[4];
+    const float dRefit = asfloat(ogcDirtyMeta[1]);
+    const float epochDt = asfloat(ogcDirtyMeta[3]);
+    for (uint w = groupId.x; w < nDirtyTris; w += gridDimX)
+    {
+        const uint packed = ogcDirtyTris[w];
+        const uint clothId0 = packed >> 20u;
+        const uint t0 = packed & 0xfffffu;
+        const PxgFEMCloth cloth0 = clothes[clothId0];
+        const bool disableSelf0 = (uint(cloth0.mBodyFlags) & PXG_DEF_DISABLE_SELF_COLLISION) != 0u;
+        const float4 info0 = ogcClothInfo[clothId0];
+        const float filterDist = cloth0.mSelfCollisionFilterDistance;
+        const uint4 tri0 = cloth0.mTriangleVertexIndices[t0];
+        const PxgVec3 t0p0 = pxgFloat4ToVec3(cloth0.mPosition_InvMass[tri0.x]);
+        const PxgVec3 t0p1 = pxgFloat4ToVec3(cloth0.mPosition_InvMass[tri0.y]);
+        const PxgVec3 t0p2 = pxgFloat4ToVec3(cloth0.mPosition_InvMass[tri0.z]);
+        const float3 v0 = cloth0.mVelocity_InvMass[tri0.x].xyz;
+        const float3 v1 = cloth0.mVelocity_InvMass[tri0.y].xyz;
+        const float3 v2 = cloth0.mVelocity_InvMass[tri0.z].xyz;
+        const float vTriMax = max(length(v0), max(length(v1), length(v2)));
+        const float vPad = min(max(0.0f, 1.25f * vTriMax * epochDt - 0.015f), 0.055f);
+        PxgBounds3 baseTriBox;
+        baseTriBox.minimum = t0p0;
+        baseTriBox.maximum = t0p0;
+        baseTriBox = pxgDefBoundsInclude(baseTriBox, t0p1);
+        baseTriBox = pxgDefBoundsInclude(baseTriBox, t0p2);
+
+        for (uint cIdx = 0u; cIdx < nbActiveCloths; ++cIdx)
+        {
+            const uint clothId1 = activeClothes[cIdx];
+            if (clothId0 == clothId1 && disableSelf0)
+                continue;
+            const PxgFEMCloth cloth1 = (clothId1 == clothId0) ? cloth0 : clothes[clothId1];
+            const float4 info1 = (clothId1 == clothId0) ? info0 : ogcClothInfo[clothId1];
+            const uint vb1 = ogcVertBase[clothId1];
+            const float contactDist = (clothId0 == clothId1) ? info0.z : (0.5f * (info0.z + info1.z));
+            const float localContactDist = contactDist + vPad;
+            const PxgBounds3 t0_bounds = pxgDefBoundsFattenFast(baseTriBox, localContactDist);
+            const PxgBounds3 t0_bv32_bounds = pxgDefBoundsFattenFast(t0_bounds, dRefit);
+            uint8_t* triMeshPtr = (uint8_t*)cloth1.mTriMeshData;
+            PxgBV32DataPacked* bv32PackedNodes = (PxgBV32DataPacked*)(triMeshPtr + 16u);
+
+            pxgDefOgcDirtyTriTraversal(bv32PackedNodes, maxContacts, localContactDist,
+                filterDist * filterDist, clothId0, clothId1, vb1, cloth0.mRestPosition,
+                t0p0, t0p1, t0p2, t0_bounds, t0_bv32_bounds, t0, tri0, ogcVertDirtyStamp, dirtyStamp,
+                outVtContactInfo, vtTotalContactCount, outEeContactInfo, eeTotalContactCount,
+                cloth1.mPosition_InvMass, cloth1.mRestPosition, cloth1.mTriangleVertexIndices,
+                cloth1.mNbTriangles);
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Warp-per-primitive predicted self-contact candidates. The high word of the
+// first (cloth) index carries the per-leaf query distance to the sparse compiler.
+// Test the same material witnesses along the predicted sweep. A closest point
+// sampled at the midpoint can be separating even when the step started compressed.
+bool pxgDefOgcSweptRestPass(PxgVec3 midpointGap, PxgVec3 startGap, float limitSq)
+{
+    const PxgVec3 delta = midpointGap - startGap;
+    const float alpha = clamp(-pxgDot(midpointGap, delta) / max(pxgMagnitudeSquared(delta), 1.0e-20f), -1.0f, 1.0f);
+    return pxgMagnitudeSquared(midpointGap + delta * alpha) < limitSq;
+}
+
+#if !PXG_WGSL
+void pxgDefOgcMidphaseVTTraversal(
+    PxgBV32DataPacked* bv32PackedNodes, uint clothId, uint vertexIdx, PxgVec3 vertex,
+    float vPad, float fallbackQuery, bool useSnapNormal, float filterDistSq,
+    float4* posPtr, float4* snapPtr, float4* restPtr,
+    uint4* triIndices, uint numTriangles, uint* contactCount, uint4* contactInfos, uint contactCapacity)
+{
+    const uint idxInWarp = WaveGetLaneIndex();
+    const bool hasRest = (restPtr != (float4*)0);
+
+    const float vPadSq = vPad * vPad;
+
+    uint currentNodeIndex = 0u;
+    uint2 dfsStack[16];
+    uint stackDepth = 0u;
+    bool haveNode = true;
+
+    while (haveNode)
+    {
+        const PxgBV32DataPacked node = bv32PackedNodes[currentNodeIndex >> 6];
+        const uint parentBase = currentNodeIndex & 0xFFFFFFC0u;
+
+        bool pushed = false;
+        uint pushLane = 0u;
+        uint pushedValue = 0u;
+        uint remMask = 0u;
+
+        if ((currentNodeIndex & 1u) != 0u)
+        {
+            const uint leafOffset = (currentNodeIndex >> 1) & 31u;
+            const uint nbPrimitives = pxgDefBv32DataNbPrimitives(node, leafOffset);
+            const uint primStartIndex = pxgDefBv32DataPrimStart(node, leafOffset);
+            const float leafPad1 = useSnapNormal ? node.mMin[leafOffset].w : 0.0f;
+            const float pairQuery = useSnapNormal ? (vPad + leafPad1) : fallbackQuery;
+            const float pairQuerySq = pairQuery * pairQuery;
+            const bool speculativePair = (pairQuerySq > max(1.96f * filterDistSq, 1.0e-8f));
+
+            uint primitiveIdx = 0xffffffffu;
+            if (idxInWarp < nbPrimitives)
+                primitiveIdx = idxInWarp + primStartIndex;
+
+            bool emitHit = false;
+
+            if (primitiveIdx < numTriangles)
+            {
+                const uint4 triIdx1 = triIndices[primitiveIdx];
+                if (!(vertexIdx == triIdx1.x || vertexIdx == triIdx1.y || vertexIdx == triIdx1.z))
+                {
+                    const PxgVec3 x1 = pxgFloat4ToVec3(posPtr[triIdx1.x]);
+                    const PxgVec3 x2 = pxgFloat4ToVec3(posPtr[triIdx1.y]);
+                    const PxgVec3 x3 = pxgFloat4ToVec3(posPtr[triIdx1.z]);
+
+                    PxgBounds3 bounds;
+                    bounds.minimum = pxgMinimum(x1, pxgMinimum(x2, x3));
+                    bounds.maximum = pxgMaximum(x1, pxgMaximum(x2, x3));
+                    bounds = pxgDefBoundsFattenFast(bounds, pairQuery);
+                    if (pxgDefBoundsContains(bounds, vertex))
+                    {
+                        float s = 0.0f;
+                        float t = 0.0f;
+                        const PxgVec3 closestPt = pxgDefClosestPtPointTriangle(vertex, x1, x2, x3, s, t);
+                        const PxgVec3 gapVec = vertex - closestPt;
+                        const float distSq = pxgMagnitudeSquared(gapVec);
+
+                        if (distSq < pairQuerySq)
+                        {
+                            bool restPass = true;
+                            const float wA = 1.0f - s - t;
+                            if (hasRest)
+                            {
+                                const PxgVec3 rv = pxgFloat4ToVec3(restPtr[vertexIdx]);
+                                const PxgVec3 rA = pxgFloat4ToVec3(restPtr[triIdx1.x]);
+                                const PxgVec3 rB = pxgFloat4ToVec3(restPtr[triIdx1.y]);
+                                const PxgVec3 rC = pxgFloat4ToVec3(restPtr[triIdx1.z]);
+                                const float minVertSq = min(pxgMagnitudeSquared(rA - rv),
+                                    min(pxgMagnitudeSquared(rB - rv), pxgMagnitudeSquared(rC - rv)));
+                                if (!(minVertSq > filterDistSq))
+                                    restPass = false;
+
+                                if (restPass && speculativePair && distSq > 2.25f * filterDistSq)
+                                {
+                                    const PxgVec3 rClosest = rA * wA + rB * s + rC * t;
+                                    const float matRestSq = pxgMagnitudeSquared(rv - rClosest);
+                                    const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.90f : 0.65f;
+                                    if (!(distSq < ratioCap * matRestSq))
+                                    {
+                                        restPass = useSnapNormal && pxgDefOgcSweptRestPass(gapVec,
+                                            pxgFloat4ToVec3(snapPtr[vertexIdx]) - (pxgFloat4ToVec3(snapPtr[triIdx1.x]) * wA +
+                                            pxgFloat4ToVec3(snapPtr[triIdx1.y]) * s + pxgFloat4ToVec3(snapPtr[triIdx1.z]) * t), ratioCap * matRestSq);
+                                    }
+                                }
+
+                            }
+
+                            emitHit = restPass;
+                        }
+                    }
+                }
+            }
+
+            const uint ogcIdx = pxgDefGlobalScanExclusiveSingleWarp(emitHit, contactCount);
+            if (emitHit)
+            {
+                if (ogcIdx < contactCapacity)
+                {
+                    const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, vertexIdx), asuint(pairQuery),
+                        pxgDefEncodeClothIndex(clothId, primitiveIdx), 0u);
+                    contactInfos[ogcIdx] = hit;
+                }
+            }
+        }
+        else
+        {
+            const uint nbChildren = node.mNbNodes;
+            PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
+            PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
+            const bool hasBox = idxInWarp < nbChildren;
+            if (hasBox)
+            {
+                mn = pxgVec3(node.mMin[idxInWarp].x, node.mMin[idxInWarp].y, node.mMin[idxInWarp].z);
+                mx = pxgVec3(node.mMax[idxInWarp].x, node.mMax[idxInWarp].y, node.mMax[idxInWarp].z);
+            }
+
+            bool intersect = false;
+            if (hasBox)
+            {
+                const PxgVec3 closest = pxgMaximum(mn, pxgMinimum(vertex, mx));
+                intersect = pxgMagnitudeSquared(closest - vertex) <= vPadSq;
+            }
+
+            uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
+            bool isValidNode = false;
+            if (idxInWarp < nbChildren)
+            {
+                isValidNode = intersect;
+                if (isValidNode && pxgDefBv32DataIsLeaf(node, idxInWarp) == 0u)
+                    currentIndex = pxgDefBv32DataChildOffset(node, idxInWarp) << 6;
+            }
+
+            const uint resultWarp = pxgBallot(isValidNode);
+            if (resultWarp != 0u)
+            {
+                pushed = true;
+                pushLane = uint(firstbithigh(resultWarp));
+                pushedValue = currentIndex;
+                remMask = resultWarp & ~(1u << (pushLane & 31u));
+            }
+        }
+
+        const uint shuffled = pxgShfl(pushedValue, pushLane);
+        if (pushed)
+        {
+            if (remMask != 0u && stackDepth < 16u)
+            {
+                dfsStack[stackDepth] = uint2(parentBase, remMask);
+                stackDepth += 1u;
+            }
+            currentNodeIndex = shuffled;
+        }
+        else if (stackDepth > 0u)
+        {
+            stackDepth -= 1u;
+            const uint2 top = dfsStack[stackDepth];
+            const uint popParentBase = top.x;
+            const uint popMask = top.y;
+            const uint popChild = uint(firstbithigh(popMask));
+            const uint nextRem = popMask & ~(1u << (popChild & 31u));
+            if (nextRem != 0u)
+            {
+                dfsStack[stackDepth] = uint2(popParentBase, nextRem);
+                stackDepth += 1u;
+            }
+            const PxgBV32DataPacked popNode = bv32PackedNodes[popParentBase >> 6];
+            if (pxgDefBv32DataIsLeaf(popNode, popChild) == 0u)
+                currentNodeIndex = pxgDefBv32DataChildOffset(popNode, popChild) << 6;
+            else
+                currentNodeIndex = popParentBase | (popChild << 1) | 1u;
+        }
+        else
+        {
+            haveNode = false;
+        }
+    }
+}
+
+void pxgDefOgcMidphaseEETraversal(
+    PxgBV32DataPacked* bv32PackedNodes, uint clothId, uint t0_index, uint4 t0_triVerts,
+    PxgVec3 t0p0, PxgVec3 t0p1, PxgVec3 t0p2,
+    PxgBounds3 t0RawBounds, PxgBounds3 t0Bv32Bounds, float t0Pad, float fallbackQuery,
+    bool useSnapNormal, float filterDistSq, float4* posPtr,
+    float4* snapPtr, float4* restPtr, uint4* triIndices, uint numTriangles, uint* contactCount,
+    uint4* contactInfos, uint contactCapacity)
+{
+    const uint idxInWarp = WaveGetLaneIndex();
+    const bool hasRest = (restPtr != (float4*)0);
+
+    const uint t0_auth = t0_triVerts.w;
+
+    uint currentNodeIndex = 0u;
+    uint2 dfsStack[16];
+    uint stackDepth = 0u;
+    bool haveNode = true;
+
+    while (haveNode)
+    {
+        const PxgBV32DataPacked node = bv32PackedNodes[currentNodeIndex >> 6];
+        const uint parentBase = currentNodeIndex & 0xFFFFFFC0u;
+
+        bool pushed = false;
+        uint pushLane = 0u;
+        uint pushedValue = 0u;
+        uint remMask = 0u;
+
+        if ((currentNodeIndex & 1u) != 0u)
+        {
+            const uint leafOffset = (currentNodeIndex >> 1) & 31u;
+            const uint nbPrimitives = pxgDefBv32DataNbPrimitives(node, leafOffset);
+            const uint primStartIndex = pxgDefBv32DataPrimStart(node, leafOffset);
+            const float leafPad1 = useSnapNormal ? node.mMin[leafOffset].w : 0.0f;
+            const float pairQuery = useSnapNormal ? (t0Pad + leafPad1) : fallbackQuery;
+            const float pairQuerySq = pairQuery * pairQuery;
+            const bool speculativePair = (pairQuerySq > max(1.96f * filterDistSq, 1.0e-8f));
+            const PxgBounds3 t0LeafBounds = pxgDefBoundsFattenFast(t0RawBounds, pairQuery);
+
+            uint primitiveIdx = 0xffffffffu;
+            if (idxInWarp < nbPrimitives)
+                primitiveIdx = idxInWarp + primStartIndex;
+
+            uint edgeHitMask = 0u;
+            uint4 tv1 = uint4(0u, 0u, 0u, 0u);
+            PxgVec3 t1p0 = pxgVec3(0.0f, 0.0f, 0.0f);
+            PxgVec3 t1p1 = pxgVec3(0.0f, 0.0f, 0.0f);
+            PxgVec3 t1p2 = pxgVec3(0.0f, 0.0f, 0.0f);
+
+            if (primitiveIdx < numTriangles && t0_index > primitiveIdx)
+            {
+                tv1 = triIndices[primitiveIdx];
+                const uint auth1 = tv1.w;
+                if ((auth1 & 7u) != 0u)
+                {
+                    t1p0 = pxgFloat4ToVec3(posPtr[tv1.x]);
+                    t1p1 = pxgFloat4ToVec3(posPtr[tv1.y]);
+                    t1p2 = pxgFloat4ToVec3(posPtr[tv1.z]);
+                    PxgBounds3 t1_bounds;
+                    t1_bounds.minimum = pxgMinimum(t1p0, pxgMinimum(t1p1, t1p2));
+                    t1_bounds.maximum = pxgMaximum(t1p0, pxgMaximum(t1p1, t1p2));
+
+                    if (pxgDefBoundsIntersect(t0LeafBounds, t1_bounds))
+                    {
+                        const PxgVec3 qPad = pxgVec3(pairQuery, pairQuery, pairQuery);
+                        [unroll]
+                        for (uint e0 = 0u; e0 < 3u; ++e0)
+                        {
+                            if (!pxgDefIsType0EdgeActive(t0_auth, e0))
+                                continue;
+                            const uint e0_v0 = (e0 == 0u) ? t0_triVerts.x : ((e0 == 1u) ? t0_triVerts.y : t0_triVerts.z);
+                            const uint e0_v1 = (e0 == 0u) ? t0_triVerts.y : ((e0 == 1u) ? t0_triVerts.z : t0_triVerts.x);
+                            const PxgVec3 e0_x0 = (e0 == 0u) ? t0p0 : ((e0 == 1u) ? t0p1 : t0p2);
+                            const PxgVec3 e0_x1 = (e0 == 0u) ? t0p1 : ((e0 == 1u) ? t0p2 : t0p0);
+                            const PxgVec3 e0Min = pxgMinimum(e0_x0, e0_x1) - qPad;
+                            const PxgVec3 e0Max = pxgMaximum(e0_x0, e0_x1) + qPad;
+
+                            if (e0Max.x < t1_bounds.minimum.x || t1_bounds.maximum.x < e0Min.x ||
+                                e0Max.y < t1_bounds.minimum.y || t1_bounds.maximum.y < e0Min.y ||
+                                e0Max.z < t1_bounds.minimum.z || t1_bounds.maximum.z < e0Min.z)
+                                continue;
+
+                            [unroll]
+                            for (uint e1 = 0u; e1 < 3u; ++e1)
+                            {
+                                if (!pxgDefIsType0EdgeActive(auth1, e1))
+                                    continue;
+                                const uint e1_v0 = (e1 == 0u) ? tv1.x : ((e1 == 1u) ? tv1.y : tv1.z);
+                                const uint e1_v1 = (e1 == 0u) ? tv1.y : ((e1 == 1u) ? tv1.z : tv1.x);
+                                if (e0_v0 == e1_v0 || e0_v0 == e1_v1 || e0_v1 == e1_v0 || e0_v1 == e1_v1)
+                                    continue;
+
+                                const PxgVec3 e1_x0 = (e1 == 0u) ? t1p0 : ((e1 == 1u) ? t1p1 : t1p2);
+                                const PxgVec3 e1_x1 = (e1 == 0u) ? t1p1 : ((e1 == 1u) ? t1p2 : t1p0);
+                                const PxgVec3 e1Min = pxgMinimum(e1_x0, e1_x1);
+                                const PxgVec3 e1Max = pxgMaximum(e1_x0, e1_x1);
+                                if (!(e0Max.x >= e1Min.x && e1Max.x >= e0Min.x &&
+                                      e0Max.y >= e1Min.y && e1Max.y >= e0Min.y &&
+                                      e0Max.z >= e1Min.z && e1Max.z >= e0Min.z))
+                                    continue;
+
+                                float s = 0.0f;
+                                float t = 0.0f;
+                                float distSq = 0.0f;
+                                if (!pxgDefClosestPtLineLine(e0_x0, e0_x1, e1_x0, e1_x1, s, t, distSq))
+                                    continue;
+                                if (s < 1.0e-6f || s > 1.0f - 1.0e-6f || t < 1.0e-6f || t > 1.0f - 1.0e-6f)
+                                    continue;
+                                if (distSq >= pairQuerySq)
+                                    continue;
+
+                                if (hasRest)
+                                {
+                                    const PxgVec3 er0_0 = pxgFloat4ToVec3(restPtr[e0_v0]);
+                                    const PxgVec3 er0_1 = pxgFloat4ToVec3(restPtr[e0_v1]);
+                                    const PxgVec3 er1_0 = pxgFloat4ToVec3(restPtr[e1_v0]);
+                                    const PxgVec3 er1_1 = pxgFloat4ToVec3(restPtr[e1_v1]);
+                                    const float minVertSq = min(
+                                        min(pxgMagnitudeSquared(er0_0 - er1_0), pxgMagnitudeSquared(er0_0 - er1_1)),
+                                        min(pxgMagnitudeSquared(er0_1 - er1_0), pxgMagnitudeSquared(er0_1 - er1_1)));
+                                    if (!(minVertSq > filterDistSq))
+                                        continue;
+
+                                    if (speculativePair && distSq > 2.25f * filterDistSq)
+                                    {
+                                        const PxgVec3 rp0 = er0_0 + (er0_1 - er0_0) * s;
+                                        const PxgVec3 rp1 = er1_0 + (er1_1 - er1_0) * t;
+                                        const float matRestSq = pxgMagnitudeSquared(rp0 - rp1);
+                                        const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.90f : 0.65f;
+                                        if (!(distSq < ratioCap * matRestSq))
+                                        {
+                                            if (!useSnapNormal) continue;
+                                            const PxgVec3 startGap = pxgFloat4ToVec3(snapPtr[e0_v0]) * (1.0f - s) +
+                                                pxgFloat4ToVec3(snapPtr[e0_v1]) * s - pxgFloat4ToVec3(snapPtr[e1_v0]) * (1.0f - t) -
+                                                pxgFloat4ToVec3(snapPtr[e1_v1]) * t;
+                                            const PxgVec3 midGap = e0_x0 + (e0_x1 - e0_x0) * s - (e1_x0 + (e1_x1 - e1_x0) * t);
+                                            if (!pxgDefOgcSweptRestPass(midGap, startGap, ratioCap * matRestSq)) continue;
+                                        }
+                                    }
+
+                                }
+
+
+                                edgeHitMask |= (1u << (e0 * 3u + e1));
+                            }
+                        }
+                    }
+                }
+            }
+
+            const uint intersectCount = countbits(edgeHitMask);
+            const uint resultWarp = pxgBallot(intersectCount > 0u);
+            if (resultWarp != 0u)
+            {
+                const uint baseIndex = pxgDefGlobalScanExclusiveSingleWarp(intersectCount, contactCount);
+                if (intersectCount != 0u)
+                {
+                    uint mask = edgeHitMask;
+                    uint outIndex = baseIndex;
+                    while (mask != 0u)
+                    {
+                        const uint bit = firstbitlow(mask);
+                        mask &= (mask - 1u);
+                        const uint e0 = bit / 3u;
+                        const uint e1 = bit - e0 * 3u;
+
+                        if (outIndex < contactCapacity)
+                        {
+                            const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, t0_index), asuint(pairQuery),
+                                pxgDefEncodeClothIndex(clothId, primitiveIdx), PXG_DEF_PAIR_TYPE_FLAG_MASK | e0 | (e1 << 14u));
+                            contactInfos[outIndex] = hit;
+                        }
+                        ++outIndex;
+                    }
+                }
+            }
+        }
+        else
+        {
+            const uint nbChildren = node.mNbNodes;
+            PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
+            PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
+            const bool hasBox = idxInWarp < nbChildren;
+            if (hasBox)
+            {
+                mn = pxgVec3(node.mMin[idxInWarp].x, node.mMin[idxInWarp].y, node.mMin[idxInWarp].z);
+                mx = pxgVec3(node.mMax[idxInWarp].x, node.mMax[idxInWarp].y, node.mMax[idxInWarp].z);
+            }
+
+            bool intersect = false;
+            if (hasBox)
+            {
+                PxgBounds3 t1_bounds;
+                t1_bounds.minimum = mn;
+                t1_bounds.maximum = mx;
+                intersect = pxgDefBoundsIntersect(t0Bv32Bounds, t1_bounds);
+            }
+
+            uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
+            bool isValidNode = false;
+            if (idxInWarp < nbChildren)
+            {
+                isValidNode = intersect;
+                if (isValidNode)
+                {
+                    if (pxgDefBv32DataIsLeaf(node, idxInWarp) == 0u)
+                    {
+                        const uint child = pxgDefBv32DataChildOffset(node, idxInWarp);
+                        // EE pairs have a strictly smaller target triangle index.
+                        isValidNode = bv32PackedNodes[child].padding[0] < t0_index;
+                        currentIndex = child << 6u;
+                    }
+                    else if (pxgDefBv32DataPrimStart(node, idxInWarp) >= t0_index)
+                        isValidNode = false;
+                }
+            }
+
+            const uint resultWarp = pxgBallot(isValidNode);
+            if (resultWarp != 0u)
+            {
+                pushed = true;
+                pushLane = uint(firstbithigh(resultWarp));
+                pushedValue = currentIndex;
+                remMask = resultWarp & ~(1u << (pushLane & 31u));
+            }
+        }
+
+        const uint shuffled = pxgShfl(pushedValue, pushLane);
+        if (pushed)
+        {
+            if (remMask != 0u && stackDepth < 16u)
+            {
+                dfsStack[stackDepth] = uint2(parentBase, remMask);
+                stackDepth += 1u;
+            }
+            currentNodeIndex = shuffled;
+        }
+        else if (stackDepth > 0u)
+        {
+            stackDepth -= 1u;
+            const uint2 top = dfsStack[stackDepth];
+            const uint popParentBase = top.x;
+            const uint popMask = top.y;
+            const uint popChild = uint(firstbithigh(popMask));
+            const uint nextRem = popMask & ~(1u << (popChild & 31u));
+            if (nextRem != 0u)
+            {
+                dfsStack[stackDepth] = uint2(popParentBase, nextRem);
+                stackDepth += 1u;
+            }
+            const PxgBV32DataPacked popNode = bv32PackedNodes[popParentBase >> 6];
+            if (pxgDefBv32DataIsLeaf(popNode, popChild) == 0u)
+                currentNodeIndex = pxgDefBv32DataChildOffset(popNode, popChild) << 6;
+            else
+                currentNodeIndex = popParentBase | (popChild << 1) | 1u;
+        }
+        else
+        {
+            haveNode = false;
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(32, 2, 1)]
+void cloth_ogcMidphaseVTLaunch(
+    uint* activeClothes,
+    PxgFEMCloth* femClothes,
+    float4* ogcClothInfo,
+    uint* contactCount,
+    uint4* contactInfos,
+    uint contactCapacity,
+    uint8_t* updateContactPairs,
+    uint3 groupThreadId : SV_GroupThreadID,
+    uint3 groupId : SV_GroupID,
+    uint3 groupDim)
+{
+    if (updateContactPairs[0] != 1u)
+        return;
+
+    const uint clothId = activeClothes[groupId.y];
+    const PxgFEMCloth cloth = femClothes[clothId];
+    if ((uint(cloth.mBodyFlags) & PXG_DEF_DISABLE_SELF_COLLISION) != 0u)
+        return;
+
+    const uint globalWarpIdx = groupThreadId.y + groupId.x * groupDim.y;
+    if (globalWarpIdx >= cloth.mNbVerts)
+        return;
+
+    const float4 info = ogcClothInfo[clothId];
+    const float rContact = 2.0f * max(info.x, 1.0e-4f);
+    const float hChar = max(info.y, 1.0e-4f);
+    const bool useSnapNormal = (info.w <= 8.0f * rContact);
+    const float filterDist = cloth.mSelfCollisionFilterDistance;
+
+    float4* posPtr = cloth.mPosition_InvMass;
+    float4* snapPtr = cloth.mPrevPositionInContactOffset;
+    const PxgVec3 vertex = pxgFloat4ToVec3(posPtr[globalWarpIdx]);
+    float vPad = info.z;
+    if (useSnapNormal)
+    {
+        const PxgVec3 snapV = pxgFloat4ToVec3(snapPtr[globalWarpIdx]);
+        const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
+        vPad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(pxgMagnitudeSquared(vertex - snapV), 0.0f)));
+    }
+
+    uint8_t* triMeshPtr = (uint8_t*)cloth.mTriMeshData;
+    PxgBV32DataPacked* bv32PackedNodes = (PxgBV32DataPacked*)(triMeshPtr + 16u);
+
+    pxgDefOgcMidphaseVTTraversal(bv32PackedNodes, clothId, globalWarpIdx, vertex,
+        vPad, info.z, useSnapNormal, filterDist * filterDist,
+        posPtr, snapPtr, cloth.mRestPosition,
+        cloth.mTriangleVertexIndices, cloth.mNbTriangles,
+        contactCount, contactInfos, contactCapacity);
+}
+
+[shader("compute")]
+[numthreads(32, 2, 1)]
+void cloth_ogcMidphaseEELaunch(
+    uint* activeClothes,
+    PxgFEMCloth* femClothes,
+    float4* ogcClothInfo,
+    uint* contactCount,
+    uint4* contactInfos,
+    uint contactCapacity,
+    uint8_t* updateContactPairs,
+    uint3 groupThreadId : SV_GroupThreadID,
+    uint3 groupId : SV_GroupID,
+    uint3 groupDim)
+{
+    if (updateContactPairs[0] != 1u)
+        return;
+
+    const uint clothId = activeClothes[groupId.y];
+    const PxgFEMCloth cloth = femClothes[clothId];
+    if ((uint(cloth.mBodyFlags) & PXG_DEF_DISABLE_SELF_COLLISION) != 0u)
+        return;
+
+    const uint globalWarpIdx = groupThreadId.y + groupId.x * groupDim.y;
+    if (globalWarpIdx >= cloth.mNbTrianglesWithActiveEdges)
+        return;
+
+    const float4 info = ogcClothInfo[clothId];
+    const float rContact = 2.0f * max(info.x, 1.0e-4f);
+    const float hChar = max(info.y, 1.0e-4f);
+    const bool useSnapNormal = (info.w <= 8.0f * rContact);
+    const float filterDist = cloth.mSelfCollisionFilterDistance;
+
+    float4* posPtr = cloth.mPosition_InvMass;
+    float4* snapPtr = cloth.mPrevPositionInContactOffset;
+    uint4* triIndices = cloth.mTriangleVertexIndices;
+
+    const uint t0 = cloth.mTrianglesWithActiveEdges[globalWarpIdx];
+    const uint4 t0_triVerts = triIndices[t0];
+    const PxgVec3 t0p0 = pxgFloat4ToVec3(posPtr[t0_triVerts.x]);
+    const PxgVec3 t0p1 = pxgFloat4ToVec3(posPtr[t0_triVerts.y]);
+    const PxgVec3 t0p2 = pxgFloat4ToVec3(posPtr[t0_triVerts.z]);
+
+    float t0Pad = info.z;
+    if (useSnapNormal)
+    {
+        const PxgVec3 t0s0 = pxgFloat4ToVec3(snapPtr[t0_triVerts.x]);
+        const PxgVec3 t0s1 = pxgFloat4ToVec3(snapPtr[t0_triVerts.y]);
+        const PxgVec3 t0s2 = pxgFloat4ToVec3(snapPtr[t0_triVerts.z]);
+        const float dSqMax = max(pxgMagnitudeSquared(t0p0 - t0s0),
+            max(pxgMagnitudeSquared(t0p1 - t0s1), pxgMagnitudeSquared(t0p2 - t0s2)));
+        const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
+        t0Pad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(dSqMax, 0.0f)));
+    }
+
+    const uint auth0 = t0_triVerts.w;
+    PxgBounds3 t0RawBounds = pxgDefBoundsSetEmpty();
+    if ((auth0 & 5u) != 0u) t0RawBounds = pxgDefBoundsInclude(t0RawBounds, t0p0);
+    if ((auth0 & 3u) != 0u) t0RawBounds = pxgDefBoundsInclude(t0RawBounds, t0p1);
+    if ((auth0 & 6u) != 0u) t0RawBounds = pxgDefBoundsInclude(t0RawBounds, t0p2);
+    const PxgBounds3 t0Bv32Bounds = pxgDefBoundsFattenFast(t0RawBounds, t0Pad);
+
+    uint8_t* triMeshPtr = (uint8_t*)cloth.mTriMeshData;
+    PxgBV32DataPacked* bv32PackedNodes = (PxgBV32DataPacked*)(triMeshPtr + 16u);
+
+    pxgDefOgcMidphaseEETraversal(bv32PackedNodes, clothId, t0, t0_triVerts,
+        t0p0, t0p1, t0p2, t0RawBounds, t0Bv32Bounds, t0Pad, info.z,
+        useSnapNormal, filterDist * filterDist,
+        posPtr, snapPtr, cloth.mRestPosition,
+        triIndices, cloth.mNbTriangles, contactCount, contactInfos, contactCapacity);
+}
+#endif
+
+#if PXG_WGSL
+void pxgDefOgcMidphaseVTTraversalWgsl<let singleWarpWorkgroup : bool>(
+    uint bv32PackedNodes, uint clothId, uint vertexIdx, PxgVec3 vertex,
+    float vPad, float fallbackQuery, bool useSnapNormal, float filterDistSq,
+    uint posPtr, uint snapPtr, uint restPtr,
+    uint triIndices, uint numTriangles, uint contactInfos, uint contactCapacity)
+{
+    const uint idxInWarp = pxgLaneIndex();
+    const bool hasRest = (restPtr != 0u);
+
+    const float vPadSq = vPad * vPad;
+
+    uint currentNodeIndex = 0u;
+    uint2 dfsStack[16];
+    uint stackDepth = 0u;
+    bool haveNode = true;
+
+    while (singleWarpWorkgroup ? pxgWgUniformB(haveNode) : haveNode)
+    {
+        const uint nodeOff = bv32PackedNodes + currentNodeIndex * 1168u;
+
+        const uint nbChildren = pxgBv32LdNbNodesWgsl(nodeOff);
+        PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
+        PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
+        const bool hasBox = idxInWarp < nbChildren;
+        if (hasBox)
+        {
+            mn = pxgBv32LdMinWgsl(nodeOff, idxInWarp);
+            mx = pxgBv32LdMaxWgsl(nodeOff, idxInWarp);
+        }
+
+        bool intersect = false;
+        if (hasBox)
+        {
+            const PxgVec3 closest = pxgMaximum(mn, pxgMinimum(vertex, mx));
+            intersect = pxgMagnitudeSquared(closest - vertex) <= vPadSq;
+        }
+
+        uint childData = 0u;
+        if (intersect)
+            childData = pxgBv32LdDataWgsl(nodeOff, idxInWarp);
+        const bool leaf = pxgBv32DataIsLeaf(childData) != 0u;
+        // Consume leaf siblings at their parent. Only internal branches need DFS state.
+        uint leaves = pxgBallot(intersect && leaf);
+        uint branches = pxgBallot(intersect && !leaf);
+        if (singleWarpWorkgroup)
+        {
+            leaves = pxgWgUniform(leaves);
+            branches = pxgWgUniform(branches);
+        }
+        while (leaves != 0u)
+        {
+            const uint leafOffset = uint(firstbithigh(leaves));
+            leaves &= ~(1u << leafOffset);
+            const uint leafData = pxgShfl(childData, leafOffset);
+            const uint nbPrimitives = pxgBv32DataGetNbReferencedPrimitives(leafData);
+            const uint primStartIndex = pxgBv32DataGetPrimitiveStartIndex(leafData);
+            const float leafPad1 = useSnapNormal ? pxgArenaF(nodeOff + leafOffset * 16u + 12u) : 0.0f;
+            const float pairQuery = useSnapNormal ? (vPad + leafPad1) : fallbackQuery;
+            const float pairQuerySq = pairQuery * pairQuery;
+            const bool speculativePair = (pairQuerySq > max(1.96f * filterDistSq, 1.0e-8f));
+
+            uint primitiveIdx = 0xffffffffu;
+            if (idxInWarp < nbPrimitives)
+                primitiveIdx = idxInWarp + primStartIndex;
+
+            bool emitHit = false;
+
+            if (primitiveIdx < numTriangles)
+            {
+                const uint4 triIdx1 = pxgArenaLdUint4(triIndices + primitiveIdx * 16u);
+                if (!(vertexIdx == triIdx1.x || vertexIdx == triIdx1.y || vertexIdx == triIdx1.z))
+                {
+                    const PxgVec3 x1 = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + triIdx1.x * 16u));
+                    const PxgVec3 x2 = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + triIdx1.y * 16u));
+                    const PxgVec3 x3 = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + triIdx1.z * 16u));
+
+                    PxgBounds3 bounds;
+                    bounds.minimum = pxgMinimum(x1, pxgMinimum(x2, x3));
+                    bounds.maximum = pxgMaximum(x1, pxgMaximum(x2, x3));
+                    bounds = pxgDefBoundsFattenFast(bounds, pairQuery);
+                    if (pxgDefBoundsContains(bounds, vertex))
+                    {
+                        float s = 0.0f;
+                        float t = 0.0f;
+                        const PxgVec3 closestPt = pxgDefClosestPtPointTriangle(vertex, x1, x2, x3, s, t);
+                        const PxgVec3 gapVec = vertex - closestPt;
+                        const float distSq = pxgMagnitudeSquared(gapVec);
+
+                        if (distSq < pairQuerySq)
+                        {
+                            bool restPass = true;
+                            const float wA = 1.0f - s - t;
+                            if (hasRest)
+                            {
+                                const PxgVec3 rv = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + vertexIdx * 16u));
+                                const PxgVec3 rA = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.x * 16u));
+                                const PxgVec3 rB = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.y * 16u));
+                                const PxgVec3 rC = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.z * 16u));
+                                const float minVertSq = min(pxgMagnitudeSquared(rA - rv),
+                                    min(pxgMagnitudeSquared(rB - rv), pxgMagnitudeSquared(rC - rv)));
+                                if (!(minVertSq > filterDistSq))
+                                    restPass = false;
+
+                                if (restPass && speculativePair && distSq > 2.25f * filterDistSq)
+                                {
+                                    const PxgVec3 rClosest = rA * wA + rB * s + rC * t;
+                                    const float matRestSq = pxgMagnitudeSquared(rv - rClosest);
+                                    const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.90f : 0.65f;
+                                    if (!(distSq < ratioCap * matRestSq))
+                                    {
+                                        restPass = useSnapNormal && pxgDefOgcSweptRestPass(gapVec,
+                                            pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + vertexIdx * 16u)) - (pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.x * 16u)) * wA +
+                                            pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.y * 16u)) * s + pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.z * 16u)) * t), ratioCap * matRestSq);
+                                    }
+                                }
+
+                            }
+
+                            emitHit = restPass;
+                        }
+                    }
+                }
+            }
+
+            if (emitHit)
+            {
+                const uint ogcIdx = pxgScratchAtomicAddU(0u, 1u);
+                if (ogcIdx < contactCapacity)
+                {
+                    const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, vertexIdx), asuint(pairQuery),
+                        pxgDefEncodeClothIndex(clothId, primitiveIdx), 0u);
+                    pxgArenaStUint4(contactInfos + ogcIdx * 16u, hit);
+                }
+            }
+        }
+        if (branches != 0u)
+        {
+            const uint lane = uint(firstbithigh(branches));
+            const uint remaining = branches & ~(1u << lane);
+            if (remaining != 0u && stackDepth < 16u)
+                dfsStack[stackDepth++] = uint2(currentNodeIndex, remaining);
+            currentNodeIndex = pxgBv32DataGetChildOffset(pxgShfl(childData, lane));
+        }
+        else if (stackDepth != 0u)
+        {
+            const uint2 top = dfsStack[--stackDepth];
+            const uint lane = uint(firstbithigh(top.y));
+            const uint remaining = top.y & ~(1u << lane);
+            if (remaining != 0u)
+                dfsStack[stackDepth++] = uint2(top.x, remaining);
+            const uint sibling = pxgBv32LdDataWgsl(bv32PackedNodes + top.x * 1168u, lane);
+            currentNodeIndex = pxgBv32DataGetChildOffset(sibling);
+        }
+        else
+            haveNode = false;
+    }
+}
+
+void pxgDefOgcMidphaseEETraversalWgsl<let singleWarpWorkgroup : bool>(
+    uint bv32PackedNodes, uint clothId, uint t0_index, uint4 t0_triVerts,
+    PxgVec3 t0p0, PxgVec3 t0p1, PxgVec3 t0p2,
+    PxgBounds3 t0RawBounds, PxgBounds3 t0Bv32Bounds, float t0Pad, float fallbackQuery,
+    bool useSnapNormal, float filterDistSq, uint posPtr,
+    uint snapPtr, uint restPtr, uint triIndices, uint numTriangles, uint contactInfos, uint contactCapacity)
+{
+    const uint idxInWarp = pxgLaneIndex();
+    const bool hasRest = (restPtr != 0u);
+
+    const uint t0_auth = t0_triVerts.w;
+
+    uint currentNodeIndex = 0u;
+    uint2 dfsStack[16];
+    uint stackDepth = 0u;
+    bool haveNode = true;
+
+    while (singleWarpWorkgroup ? pxgWgUniformB(haveNode) : haveNode)
+    {
+        const uint nodeOff = bv32PackedNodes + currentNodeIndex * 1168u;
+
+        const uint nbChildren = pxgBv32LdNbNodesWgsl(nodeOff);
+        PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
+        PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
+        const bool hasBox = idxInWarp < nbChildren;
+        if (hasBox)
+        {
+            mn = pxgBv32LdMinWgsl(nodeOff, idxInWarp);
+            mx = pxgBv32LdMaxWgsl(nodeOff, idxInWarp);
+        }
+
+        bool intersect = false;
+        if (hasBox)
+        {
+            PxgBounds3 t1_bounds;
+            t1_bounds.minimum = mn;
+            t1_bounds.maximum = mx;
+            intersect = pxgDefBoundsIntersect(t0Bv32Bounds, t1_bounds);
+        }
+
+        uint childData = 0u;
+        if (intersect)
+            childData = pxgBv32LdDataWgsl(nodeOff, idxInWarp);
+        const bool leaf = pxgBv32DataIsLeaf(childData) != 0u;
+        if (intersect)
+        {
+            const uint firstTriangle = leaf ? pxgBv32DataGetPrimitiveStartIndex(childData)
+                : pxgArenaU(bv32PackedNodes + pxgBv32DataGetChildOffset(childData) * 1168u + 1160u);
+            intersect = firstTriangle < t0_index;
+        }
+        // Consume leaf siblings at their parent. Only internal branches need DFS state.
+        uint leaves = pxgBallot(intersect && leaf);
+        uint branches = pxgBallot(intersect && !leaf);
+        if (singleWarpWorkgroup)
+        {
+            leaves = pxgWgUniform(leaves);
+            branches = pxgWgUniform(branches);
+        }
+        while (leaves != 0u)
+        {
+            const uint leafOffset = uint(firstbithigh(leaves));
+            leaves &= ~(1u << leafOffset);
+            const uint leafData = pxgShfl(childData, leafOffset);
+            const uint nbPrimitives = pxgBv32DataGetNbReferencedPrimitives(leafData);
+            const uint primStartIndex = pxgBv32DataGetPrimitiveStartIndex(leafData);
+            const float leafPad1 = useSnapNormal ? pxgArenaF(nodeOff + leafOffset * 16u + 12u) : 0.0f;
+            const float pairQuery = useSnapNormal ? (t0Pad + leafPad1) : fallbackQuery;
+            const float pairQuerySq = pairQuery * pairQuery;
+            const bool speculativePair = (pairQuerySq > max(1.96f * filterDistSq, 1.0e-8f));
+            const PxgBounds3 t0LeafBounds = pxgDefBoundsFattenFast(t0RawBounds, pairQuery);
+
+            uint primitiveIdx = 0xffffffffu;
+            if (idxInWarp < nbPrimitives)
+                primitiveIdx = idxInWarp + primStartIndex;
+
+            uint edgeHitMask = 0u;
+            uint4 tv1 = uint4(0u, 0u, 0u, 0u);
+            PxgVec3 t1p0 = pxgVec3(0.0f, 0.0f, 0.0f);
+            PxgVec3 t1p1 = pxgVec3(0.0f, 0.0f, 0.0f);
+            PxgVec3 t1p2 = pxgVec3(0.0f, 0.0f, 0.0f);
+
+            if (primitiveIdx < numTriangles && t0_index > primitiveIdx)
+            {
+                tv1 = pxgArenaLdUint4(triIndices + primitiveIdx * 16u);
+                const uint auth1 = tv1.w;
+                if ((auth1 & 7u) != 0u)
+                {
+                    t1p0 = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + tv1.x * 16u));
+                    t1p1 = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + tv1.y * 16u));
+                    t1p2 = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + tv1.z * 16u));
+                    PxgBounds3 t1_bounds;
+                    t1_bounds.minimum = pxgMinimum(t1p0, pxgMinimum(t1p1, t1p2));
+                    t1_bounds.maximum = pxgMaximum(t1p0, pxgMaximum(t1p1, t1p2));
+
+                    if (pxgDefBoundsIntersect(t0LeafBounds, t1_bounds))
+                    {
+                        const PxgVec3 qPad = pxgVec3(pairQuery, pairQuery, pairQuery);
+                        [unroll]
+                        for (uint e0 = 0u; e0 < 3u; ++e0)
+                        {
+                            if (!pxgDefIsType0EdgeActive(t0_auth, e0))
+                                continue;
+                            const uint e0_v0 = (e0 == 0u) ? t0_triVerts.x : ((e0 == 1u) ? t0_triVerts.y : t0_triVerts.z);
+                            const uint e0_v1 = (e0 == 0u) ? t0_triVerts.y : ((e0 == 1u) ? t0_triVerts.z : t0_triVerts.x);
+                            const PxgVec3 e0_x0 = (e0 == 0u) ? t0p0 : ((e0 == 1u) ? t0p1 : t0p2);
+                            const PxgVec3 e0_x1 = (e0 == 0u) ? t0p1 : ((e0 == 1u) ? t0p2 : t0p0);
+                            const PxgVec3 e0Min = pxgMinimum(e0_x0, e0_x1) - qPad;
+                            const PxgVec3 e0Max = pxgMaximum(e0_x0, e0_x1) + qPad;
+
+                            if (e0Max.x < t1_bounds.minimum.x || t1_bounds.maximum.x < e0Min.x ||
+                                e0Max.y < t1_bounds.minimum.y || t1_bounds.maximum.y < e0Min.y ||
+                                e0Max.z < t1_bounds.minimum.z || t1_bounds.maximum.z < e0Min.z)
+                                continue;
+
+                            [unroll]
+                            for (uint e1 = 0u; e1 < 3u; ++e1)
+                            {
+                                if (!pxgDefIsType0EdgeActive(auth1, e1))
+                                    continue;
+                                const uint e1_v0 = (e1 == 0u) ? tv1.x : ((e1 == 1u) ? tv1.y : tv1.z);
+                                const uint e1_v1 = (e1 == 0u) ? tv1.y : ((e1 == 1u) ? tv1.z : tv1.x);
+                                if (e0_v0 == e1_v0 || e0_v0 == e1_v1 || e0_v1 == e1_v0 || e0_v1 == e1_v1)
+                                    continue;
+
+                                const PxgVec3 e1_x0 = (e1 == 0u) ? t1p0 : ((e1 == 1u) ? t1p1 : t1p2);
+                                const PxgVec3 e1_x1 = (e1 == 0u) ? t1p1 : ((e1 == 1u) ? t1p2 : t1p0);
+                                const PxgVec3 e1Min = pxgMinimum(e1_x0, e1_x1);
+                                const PxgVec3 e1Max = pxgMaximum(e1_x0, e1_x1);
+                                if (!(e0Max.x >= e1Min.x && e1Max.x >= e0Min.x &&
+                                      e0Max.y >= e1Min.y && e1Max.y >= e0Min.y &&
+                                      e0Max.z >= e1Min.z && e1Max.z >= e0Min.z))
+                                    continue;
+
+                                float s = 0.0f;
+                                float t = 0.0f;
+                                float distSq = 0.0f;
+                                if (!pxgDefClosestPtLineLine(e0_x0, e0_x1, e1_x0, e1_x1, s, t, distSq))
+                                    continue;
+                                if (s < 1.0e-6f || s > 1.0f - 1.0e-6f || t < 1.0e-6f || t > 1.0f - 1.0e-6f)
+                                    continue;
+                                if (distSq >= pairQuerySq)
+                                    continue;
+
+                                if (hasRest)
+                                {
+                                    const PxgVec3 er0_0 = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + e0_v0 * 16u));
+                                    const PxgVec3 er0_1 = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + e0_v1 * 16u));
+                                    const PxgVec3 er1_0 = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + e1_v0 * 16u));
+                                    const PxgVec3 er1_1 = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + e1_v1 * 16u));
+                                    const float minVertSq = min(
+                                        min(pxgMagnitudeSquared(er0_0 - er1_0), pxgMagnitudeSquared(er0_0 - er1_1)),
+                                        min(pxgMagnitudeSquared(er0_1 - er1_0), pxgMagnitudeSquared(er0_1 - er1_1)));
+                                    if (!(minVertSq > filterDistSq))
+                                        continue;
+
+                                    if (speculativePair && distSq > 2.25f * filterDistSq)
+                                    {
+                                        const PxgVec3 rp0 = er0_0 + (er0_1 - er0_0) * s;
+                                        const PxgVec3 rp1 = er1_0 + (er1_1 - er1_0) * t;
+                                        const float matRestSq = pxgMagnitudeSquared(rp0 - rp1);
+                                        const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.90f : 0.65f;
+                                        if (!(distSq < ratioCap * matRestSq))
+                                        {
+                                            if (!useSnapNormal) continue;
+                                            const PxgVec3 startGap = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + e0_v0 * 16u)) * (1.0f - s) +
+                                                pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + e0_v1 * 16u)) * s - pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + e1_v0 * 16u)) * (1.0f - t) -
+                                                pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + e1_v1 * 16u)) * t;
+                                            const PxgVec3 midGap = e0_x0 + (e0_x1 - e0_x0) * s - (e1_x0 + (e1_x1 - e1_x0) * t);
+                                            if (!pxgDefOgcSweptRestPass(midGap, startGap, ratioCap * matRestSq)) continue;
+                                        }
+                                    }
+
+                                }
+
+
+                                edgeHitMask |= (1u << (e0 * 3u + e1));
+                            }
+                        }
+                    }
+                }
+            }
+
+            const uint intersectCount = countbits(edgeHitMask);
+            if (intersectCount != 0u)
+            {
+                // Each emitting lane owns one contiguous slice for its edges.
+                const uint baseIndex = pxgScratchAtomicAddU(0u, intersectCount);
+                uint mask = edgeHitMask;
+                uint outIndex = baseIndex;
+                while (mask != 0u)
+                {
+                    const uint bit = firstbitlow(mask);
+                    mask &= (mask - 1u);
+                    const uint e0 = bit / 3u;
+                    const uint e1 = bit - e0 * 3u;
+
+                    if (outIndex < contactCapacity)
+                    {
+                        const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, t0_index), asuint(pairQuery),
+                            pxgDefEncodeClothIndex(clothId, primitiveIdx), PXG_DEF_PAIR_TYPE_FLAG_MASK | e0 | (e1 << 14u));
+                        pxgArenaStUint4(contactInfos + outIndex * 16u, hit);
+                    }
+                    ++outIndex;
+                }
+            }
+        }
+        if (branches != 0u)
+        {
+            const uint lane = uint(firstbithigh(branches));
+            const uint remaining = branches & ~(1u << lane);
+            if (remaining != 0u && stackDepth < 16u)
+                dfsStack[stackDepth++] = uint2(currentNodeIndex, remaining);
+            currentNodeIndex = pxgBv32DataGetChildOffset(pxgShfl(childData, lane));
+        }
+        else if (stackDepth != 0u)
+        {
+            const uint2 top = dfsStack[--stackDepth];
+            const uint lane = uint(firstbithigh(top.y));
+            const uint remaining = top.y & ~(1u << lane);
+            if (remaining != 0u)
+                dfsStack[stackDepth++] = uint2(top.x, remaining);
+            const uint sibling = pxgBv32LdDataWgsl(bv32PackedNodes + top.x * 1168u, lane);
+            currentNodeIndex = pxgBv32DataGetChildOffset(sibling);
+        }
+        else
+            haveNode = false;
+    }
+}
+
+void cloth_ogcMidphaseVTLaunch_WarpBodyWgsl<let singleWarpWorkgroup : bool>(
+    uint activeClothes, uint femClothes, uint ogcClothInfo, uint contactInfos, uint contactCapacity,
+    uint3 groupThreadId, uint3 groupId, uint3 groupDim)
+{
+    const uint clothId = pxgArenaU(activeClothes + groupId.y * 4u);
+    const uint clothBase = femClothes + clothId * 400u;
+    const PxgFEMClothWgsl cloth = pxgArenaLdFEMClothWgsl(clothBase);
+
+    const uint globalWarpIdx = groupThreadId.y + groupId.x * groupDim.y;
+    const bool skip = (cloth.mBodyFlags & PXG_DEF_DISABLE_SELF_COLLISION) != 0u || globalWarpIdx >= cloth.mNbVerts;
+    if (singleWarpWorkgroup ? pxgWgUniformB(skip) : skip)
+        return;
+
+    const float4 info = pxgArenaLdFloat4(ogcClothInfo + clothId * 16u);
+    const float rContact = 2.0f * max(info.x, 1.0e-4f);
+    const float hChar = max(info.y, 1.0e-4f);
+    const bool useSnapNormal = (info.w <= 8.0f * rContact);
+    const float filterDist = cloth.mSelfCollisionFilterDistance;
+
+    const uint posPtr = cloth.mPosition_InvMass;
+    const uint snapPtr = pxgArenaU(clothBase + 32u);
+    const PxgVec3 vertex = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + globalWarpIdx * 16u));
+    float vPad = info.z;
+    if (useSnapNormal)
+    {
+        const PxgVec3 snapV = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + globalWarpIdx * 16u));
+        const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
+        vPad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(pxgMagnitudeSquared(vertex - snapV), 0.0f)));
+    }
+
+    const uint bv32PackedNodes = cloth.mTriMeshDataLo + 16u;
+    pxgDefOgcMidphaseVTTraversalWgsl<singleWarpWorkgroup>(bv32PackedNodes, clothId, globalWarpIdx, vertex,
+        vPad, info.z, useSnapNormal, filterDist * filterDist,
+        posPtr, snapPtr, cloth.mRestPosition,
+        cloth.mTriangleVertexIndices, cloth.mNbTriangles,
+        contactInfos, contactCapacity);
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void cloth_ogcMidphaseVTLaunch(
+    uint activeClothes,
+    uint femClothes,
+    uint ogcClothInfo,
+    uint contactCount,
+    uint contactInfos,
+    uint contactCapacity,
+    uint updateContactPairs,
+    uint3 groupThreadId : SV_GroupThreadID,
+    uint3 groupId : SV_GroupID,
+    uint3 groupDim)
+{
+    if (pxgWgUniformB(pxgArenaLdU8(updateContactPairs) != 1u))
+        return;
+    const uint effBlockDimY = (groupDim.y != 0u && groupDim.y <= 2u) ? groupDim.y : 2u;
+    const uint3 effGroupDim = uint3(32u, effBlockDimY, 1u);
+    for (uint warpY = 0u; warpY < effBlockDimY; ++warpY)
+    {
+        cloth_ogcMidphaseVTLaunch_WarpBodyWgsl<true>(activeClothes, femClothes, ogcClothInfo,
+            contactInfos, contactCapacity,
+            uint3(groupThreadId.x, warpY, 0u), groupId, effGroupDim);
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cloth_ogcMidphaseVTLaunchSubgroups(
+    uint activeClothes,
+    uint femClothes,
+    uint ogcClothInfo,
+    uint contactCount,
+    uint contactInfos,
+    uint contactCapacity,
+    uint updateContactPairs,
+    uint3 groupThreadId : SV_GroupThreadID,
+    uint3 groupId : SV_GroupID,
+    uint3 groupDim)
+{
+    if (pxgArenaLdU8(updateContactPairs) != 1u)
+        return;
+
+    // Each physical subgroup owns a BV32 traversal. The dispatch dimensions
+    // describe two logical warps per workgroup, as on the SPIR-V path.
+    const uint warpY = groupThreadId.x >> 5u;
+    if (warpY < groupDim.y)
+        cloth_ogcMidphaseVTLaunch_WarpBodyWgsl<false>(activeClothes, femClothes, ogcClothInfo, contactInfos,
+            contactCapacity, uint3(groupThreadId.x & 31u, warpY, 0u), groupId, groupDim);
+}
+
+void cloth_ogcMidphaseEELaunch_WarpBodyWgsl<let singleWarpWorkgroup : bool>(
+    uint activeClothes, uint femClothes, uint ogcClothInfo, uint contactInfos, uint contactCapacity,
+    uint3 groupThreadId, uint3 groupId, uint3 groupDim)
+{
+    const uint clothId = pxgArenaU(activeClothes + groupId.y * 4u);
+    const uint clothBase = femClothes + clothId * 400u;
+    const PxgFEMClothWgsl cloth = pxgArenaLdFEMClothWgsl(clothBase);
+
+    const uint globalWarpIdx = groupThreadId.y + groupId.x * groupDim.y;
+    const bool skip = (cloth.mBodyFlags & PXG_DEF_DISABLE_SELF_COLLISION) != 0u || globalWarpIdx >= cloth.mNbTrianglesWithActiveEdges;
+    if (singleWarpWorkgroup ? pxgWgUniformB(skip) : skip)
+        return;
+
+    const float4 info = pxgArenaLdFloat4(ogcClothInfo + clothId * 16u);
+    const float rContact = 2.0f * max(info.x, 1.0e-4f);
+    const float hChar = max(info.y, 1.0e-4f);
+    const bool useSnapNormal = (info.w <= 8.0f * rContact);
+    const float filterDist = cloth.mSelfCollisionFilterDistance;
+
+    const uint posPtr = cloth.mPosition_InvMass;
+    const uint snapPtr = pxgArenaU(clothBase + 32u);
+    const uint triIndices = cloth.mTriangleVertexIndices;
+
+    const uint t0 = pxgArenaU(cloth.mTrianglesWithActiveEdges + globalWarpIdx * 4u);
+    const uint4 t0_triVerts = pxgArenaLdUint4(triIndices + t0 * 16u);
+    const PxgVec3 t0p0 = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + t0_triVerts.x * 16u));
+    const PxgVec3 t0p1 = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + t0_triVerts.y * 16u));
+    const PxgVec3 t0p2 = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + t0_triVerts.z * 16u));
+
+    float t0Pad = info.z;
+    if (useSnapNormal)
+    {
+        const PxgVec3 t0s0 = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + t0_triVerts.x * 16u));
+        const PxgVec3 t0s1 = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + t0_triVerts.y * 16u));
+        const PxgVec3 t0s2 = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + t0_triVerts.z * 16u));
+        const float dSqMax = max(pxgMagnitudeSquared(t0p0 - t0s0),
+            max(pxgMagnitudeSquared(t0p1 - t0s1), pxgMagnitudeSquared(t0p2 - t0s2)));
+        const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
+        t0Pad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(dSqMax, 0.0f)));
+    }
+
+    const uint auth0 = t0_triVerts.w;
+    PxgBounds3 t0RawBounds = pxgDefBoundsSetEmpty();
+    if ((auth0 & 5u) != 0u) t0RawBounds = pxgDefBoundsInclude(t0RawBounds, t0p0);
+    if ((auth0 & 3u) != 0u) t0RawBounds = pxgDefBoundsInclude(t0RawBounds, t0p1);
+    if ((auth0 & 6u) != 0u) t0RawBounds = pxgDefBoundsInclude(t0RawBounds, t0p2);
+    const PxgBounds3 t0Bv32Bounds = pxgDefBoundsFattenFast(t0RawBounds, t0Pad);
+
+    const uint bv32PackedNodes = cloth.mTriMeshDataLo + 16u;
+    pxgDefOgcMidphaseEETraversalWgsl<singleWarpWorkgroup>(bv32PackedNodes, clothId, t0, t0_triVerts,
+        t0p0, t0p1, t0p2, t0RawBounds, t0Bv32Bounds, t0Pad, info.z,
+        useSnapNormal, filterDist * filterDist,
+        posPtr, snapPtr, cloth.mRestPosition,
+        triIndices, cloth.mNbTriangles, contactInfos, contactCapacity);
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void cloth_ogcMidphaseEELaunch(
+    uint activeClothes,
+    uint femClothes,
+    uint ogcClothInfo,
+    uint contactCount,
+    uint contactInfos,
+    uint contactCapacity,
+    uint updateContactPairs,
+    uint3 groupThreadId : SV_GroupThreadID,
+    uint3 groupId : SV_GroupID,
+    uint3 groupDim)
+{
+    if (pxgWgUniformB(pxgArenaLdU8(updateContactPairs) != 1u))
+        return;
+    const uint effBlockDimY = (groupDim.y != 0u && groupDim.y <= 2u) ? groupDim.y : 2u;
+    const uint3 effGroupDim = uint3(32u, effBlockDimY, 1u);
+    for (uint warpY = 0u; warpY < effBlockDimY; ++warpY)
+    {
+        cloth_ogcMidphaseEELaunch_WarpBodyWgsl<true>(activeClothes, femClothes, ogcClothInfo,
+            contactInfos, contactCapacity,
+            uint3(groupThreadId.x, warpY, 0u), groupId, effGroupDim);
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cloth_ogcMidphaseEELaunchSubgroups(
+    uint activeClothes,
+    uint femClothes,
+    uint ogcClothInfo,
+    uint contactCount,
+    uint contactInfos,
+    uint contactCapacity,
+    uint updateContactPairs,
+    uint3 groupThreadId : SV_GroupThreadID,
+    uint3 groupId : SV_GroupID,
+    uint3 groupDim)
+{
+    if (pxgArenaLdU8(updateContactPairs) != 1u)
+        return;
+
+    // Each physical subgroup owns a BV32 traversal. The dispatch dimensions
+    // describe two logical warps per workgroup, as on the SPIR-V path.
+    const uint warpY = groupThreadId.x >> 5u;
+    if (warpY < groupDim.y)
+        cloth_ogcMidphaseEELaunch_WarpBodyWgsl<false>(activeClothes, femClothes, ogcClothInfo, contactInfos,
+            contactCapacity, uint3(groupThreadId.x & 31u, warpY, 0u), groupId, groupDim);
 }
 #endif
 

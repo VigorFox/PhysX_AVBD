@@ -708,9 +708,10 @@ public:
 			}
 			else if(residentBlocks && cooperativeLaunch)
 			{
-				gridBlocks = 1+(schedule.maxMultiWidth-1)/128;
+				const PxU32 lanes = useSlang ? 128u : 32u;
+				gridBlocks = 1+(schedule.maxMultiWidth-1)/lanes;
 				if(useSlang) error = cuda.memsetD8Async(gridSync, 0, 2*sizeof(PxU32), stream).value;
-				if(!error) error = cooperativeLaunch(*manager, activeKernels()[VelocityGrid], stream, 128,
+				if(!error) error = cooperativeLaunch(*manager, activeKernels()[VelocityGrid], stream, lanes,
 					gridBlocks, residentBlocks, args);
 				gridLaunched = !error && residentBlocks;
 			}
@@ -887,7 +888,7 @@ private:
 	}
 	PxU32 launch(PxCudaContext& cuda, Entry id, PxU32 count, void** params)
 	{
-		const PxU32 lanes = 128;
+		const PxU32 lanes = !useSlang && (id == VelocityColor || id == VelocityCheck) ? 32u : 128u;
 		return cuda.launchKernel(activeKernels()[id], 1 + (count - 1) / lanes, 1, 1,
 			lanes, 1, 1, 0, stream, params, NULL, PX_FL).value;
 	}

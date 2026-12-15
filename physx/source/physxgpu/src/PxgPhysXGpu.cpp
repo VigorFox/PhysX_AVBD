@@ -37,6 +37,9 @@
 #include "PxgSimulationController.h"
 #include "PxgArticulationCore.h"
 #include "PxgDynamicsContext.h"
+#if !defined(PX_PHYSX_NO_CUDA)
+#include "PxgAvbdDynamicsContext.h"
+#endif
 #include "PxgTGSDynamicsContext.h"
 #include "CudaKernelWrangler.h"
 #include "CudaContextManager.h"
@@ -242,7 +245,7 @@ PxsSimulationController* PxgPhysXGpu::createGpuSimulationController(PxsKernelWra
 	PxgAllocatorDesc allocDesc = PxgCreateAllocatorDesc(static_cast<PxgHeapMemoryAllocatorManager&>(heapMemoryManager));
 
 	return PX_PLACEMENT_NEW(PX_ALLOC(sizeof(PxgSimulationController), "PxgSimulationController"),
-		PxgSimulationController)(gpuWranglerManagers, cudaContextManager, static_cast<PxgDynamicsContext*>(dynamicContext), static_cast<PxgNphaseImplementationContext*>(npContext),
+		PxgSimulationController)(gpuWranglerManagers, cudaContextManager, static_cast<PxgGpuContext*>(dynamicContext), static_cast<PxgNphaseImplementationContext*>(npContext),
 		bp, useGpuBroadphase, callback, allocDesc, maxDeformableVolumeContacts, 
 			maxDeformableSurfaceContacts, maxParticleContacts, collisionStackSizeBytes, enableBodyAccelerations);
 }
@@ -254,14 +257,24 @@ Dy::Context* PxgPhysXGpu::createGpuDynamicsContext(Cm::FlushPool& taskPool, PxsK
 	PxReal maxBiasCoefficient, PxU32 /*gpuComputeVersion*/, PxvSimStats& simStats, PxsHeapMemoryAllocatorManager& heapMemoryManager,
 	PxSolverType::Enum solverType, PxReal lengthScale, PxU64 contextID, PxSceneFlags sceneFlags)
 {
-	if(!gpuKernelWrangler || !cudaContextManager || (solverType != PxSolverType::ePGS && solverType != PxSolverType::eTGS))
+	if(!gpuKernelWrangler || !cudaContextManager || (solverType != PxSolverType::ePGS && solverType != PxSolverType::eTGS && solverType != PxSolverType::eAVBD))
 		return NULL;
 
 	PxgAllocatorDesc allocDesc = PxgCreateAllocatorDesc(static_cast<PxgHeapMemoryAllocatorManager&>(heapMemoryManager));
 
+#if !defined(PX_PHYSX_NO_CUDA)
+	if(solverType == PxSolverType::eAVBD && cudaContextManager->getCudaContext()->isCudaBackend())
+		return PX_PLACEMENT_NEW(PX_ALLOC(sizeof(PxgAvbdDynamicsContext), "PxgAvbdDynamicsContext"), PxgAvbdDynamicsContext)(taskPool, gpuKernelWrangler, cudaContextManager, config, islandManager,
+			maxNumPartitions, maxNumStaticPartitions, maxBiasCoefficient, simStats,
+			allocDesc, lengthScale, contextID, sceneFlags);
+#endif
 	if(solverType == PxSolverType::eTGS)
 		return PX_PLACEMENT_NEW(PX_ALLOC(sizeof(PxgTGSDynamicsContext), "PxgDynamicsContext"), PxgTGSDynamicsContext)(taskPool, gpuKernelWrangler, cudaContextManager, config, islandManager,
 			maxNumPartitions, maxNumStaticPartitions, maxBiasCoefficient, simStats, 
+			allocDesc, lengthScale, contextID, sceneFlags);
+	else if(solverType == PxSolverType::eAVBD)
+		return PX_PLACEMENT_NEW(PX_ALLOC(sizeof(PxgSlangAvbdDynamicsContext), "PxgDynamicsContext"), PxgSlangAvbdDynamicsContext)(taskPool, gpuKernelWrangler, cudaContextManager, config, islandManager,
+			maxNumPartitions, maxNumStaticPartitions, maxBiasCoefficient, simStats,
 			allocDesc, lengthScale, contextID, sceneFlags);
 	else
 		return PX_PLACEMENT_NEW(PX_ALLOC(sizeof(PxgDynamicsContext), "PxgDynamicsContext"), PxgDynamicsContext)(taskPool, gpuKernelWrangler, cudaContextManager, config, islandManager,
@@ -545,5 +558,13 @@ void PxGpuReleasePhysicsGpu()
 		PxgPhysicsGpu::sInstance = NULL;
 	}
 }
+
+#ifdef PX_PHYSX_GPU_STATIC
+PX_C_EXPORT PX_PHYSX_GPU_API physx::PxPhysicsGpu* PX_CALL_CONV PxGetPhysicsGpu();
+physx::PxPhysicsGpu* PxGetPhysicsGpu()
+{
+	return PxGpuCreatePhysicsGpu();
+}
+#endif
 
 //----------------------------------------------------------------------------//

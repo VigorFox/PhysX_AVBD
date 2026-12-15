@@ -1560,9 +1560,9 @@ bool NpScene::addDeformableSurface(PxDeformableSurface& deformableSurface)
 	const bool cpuAvbd = deformableSurface.getDeformableSurfaceBackend() == PxDeformableSurfaceBackend::eCPU_AVBD;
 	if(cpuAvbd)
 	{
-		if(getSolverType() != PxSolverType::eAVBD)
+		if(getSolverType() != PxSolverType::eAVBD || (getFlags() & PxSceneFlag::eENABLE_GPU_DYNAMICS))
 			return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__,
-				"PxScene::addActor(): CPU deformable surfaces require PxSolverType::eAVBD.");
+				"PxScene::addActor(): CPU deformable surfaces require CPU PxSolverType::eAVBD.");
 	}
 	else if(!(getFlags() & PxSceneFlag::eENABLE_GPU_DYNAMICS))
 		return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__,

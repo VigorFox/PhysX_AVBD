@@ -43,7 +43,8 @@ struct PxDeformableSurfaceFlag
 	enum Enum
 	{
 		eUSE_ANISOTROPIC_MODEL		= 1 << 0,	// 0: use isotropic model, 1: use anistropic model
-		eENABLE_FLATTENING			= 1 << 1	// 0: query rest bending angle from rest shape, 1: use zero rest bending angle
+		eENABLE_FLATTENING			= 1 << 1,	// 0: query rest bending angle from rest shape, 1: use zero rest bending angle
+		eENABLE_OGC_SELF_COLLISION	= 1 << 2	// 0: native PhysX XPBD cloth-cloth collision, 1: GPU OGC cloth-cloth collision
 	};
 };
 

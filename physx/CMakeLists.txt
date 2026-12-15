@@ -221,8 +221,14 @@ elseif(APPLE)
 endif()
 
 if(NOT DEFINED PX_OUTPUT_ARCH)
-  if(TARGET_BUILD_PLATFORM STREQUAL "windows" OR TARGET_BUILD_PLATFORM STREQUAL "mac")
+  if(TARGET_BUILD_PLATFORM STREQUAL "windows")
     set(PX_OUTPUT_ARCH "x86" CACHE INTERNAL "Output architecture")
+  elseif(TARGET_BUILD_PLATFORM STREQUAL "mac")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+      set(PX_OUTPUT_ARCH "arm" CACHE INTERNAL "Output architecture")
+    else()
+      set(PX_OUTPUT_ARCH "x86" CACHE INTERNAL "Output architecture")
+    endif()
   elseif(TARGET_BUILD_PLATFORM STREQUAL "linux")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
       set(PX_OUTPUT_ARCH "arm" CACHE INTERNAL "Output architecture")
@@ -609,11 +615,15 @@ if(PX_ENABLE_INSTALL)
           FILES_MATCHING PATTERN "*.h*")
 
   # Set RPATH on shared libraries so they can find each other after installation
+  set(_PX_INSTALL_RPATH "$ORIGIN")
+  if(APPLE)
+    set(_PX_INSTALL_RPATH "@loader_path")
+  endif()
   foreach(_lib IN LISTS PHYSX_LIBS)
     if(TARGET ${_lib})
       get_target_property(_lib_type ${_lib} TYPE)
       if(_lib_type STREQUAL "SHARED_LIBRARY")
-        set_target_properties(${_lib} PROPERTIES INSTALL_RPATH "$ORIGIN")
+        set_target_properties(${_lib} PROPERTIES INSTALL_RPATH "${_PX_INSTALL_RPATH}")
       endif()
     endif()
   endforeach()
@@ -674,10 +684,14 @@ else()
 
   # Only set properties and install if we have shared libraries
   if(SHARED_LIBS_TO_INSTALL)
+    set(_PX_SUBPROJ_RPATH "$ORIGIN")
+    if(APPLE)
+      set(_PX_SUBPROJ_RPATH "@loader_path")
+    endif()
     # Install with proper RPATH settings so libraries can find each other
     set_target_properties(${SHARED_LIBS_TO_INSTALL}
         PROPERTIES
-        INSTALL_RPATH "$ORIGIN"
+        INSTALL_RPATH "${_PX_SUBPROJ_RPATH}"
         BUILD_WITH_INSTALL_RPATH TRUE)
 
     install(TARGETS ${SHARED_LIBS_TO_INSTALL}

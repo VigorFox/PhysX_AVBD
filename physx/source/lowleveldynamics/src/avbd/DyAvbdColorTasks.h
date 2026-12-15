@@ -4,6 +4,7 @@
 #define DY_AVBD_COLOR_TASKS_H
 #include "DyAvbdLocalWork.h"
 #include "DyAvbdNodalShell.h"
+#include "UnifiedPrimalState.h"
 
 namespace physx { namespace Dy {
 struct AvbdColorTasks : PxUserAllocated
@@ -34,8 +35,15 @@ struct AvbdColorTasks : PxUserAllocated
     PxArray<PxU32> incidenceOffsets,incidenceShape;
     PxU32 workers=0,firstTile=0,lanes=0,tileCount=0;
     volatile PxI32 nextTile=0;
+    AvbdUnifiedPrimal* unified=nullptr;
+    PxU32 materialCompileCursor=0;
+    bool materialCompiling=false;
+    bool materialSchedulePending=false;
+    ~AvbdColorTasks(){PX_DELETE(unified);}
     void clear()
     {
+        if(unified){PX_ASSERT(!unified->active);unified->available=false;}
+        materialCompiling=false;materialSchedulePending=false;materialCompileCursor=0;
         offsets.clear();wideOffsets.clear();wideBlocks.clear();tiles.clear();waves.clear();splits.clear();nodal.clear();rigid.clear();
         incidenceOffsets.clear();incidenceShape.clear();
     }

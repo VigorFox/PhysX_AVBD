@@ -1064,7 +1064,9 @@ static bool runV3DeformableVolume(
 		PxTetrahedronMeshGeometry(dvMesh->getCollisionMesh()), &dvMat, 1, true,
 		PxShapeFlag::eVISUALIZATION | PxShapeFlag::eSCENE_QUERY_SHAPE | PxShapeFlag::eSIMULATION_SHAPE);
 	CHECK_E2E(shape != nullptr, "create DeformableVolume shape");
-	dv->attachShape(*shape);
+	CHECK_E2E(dv->attachShape(*shape), "attach DeformableVolume shape");
+	// Drop the creator reference while the volume still owns its collision mesh.
+	shape->release();
 	dv->attachSimulationMesh(*dvMesh->getSimulationMesh(), *dvMesh->getDeformableVolumeAuxData());
 	scene->addActor(*dv);
 
@@ -1187,7 +1189,7 @@ static bool runV3DeformableSurface(
 		PxTriangleMeshGeometry(triMesh), &dsMat, 1, true,
 		PxShapeFlag::eVISUALIZATION | PxShapeFlag::eSCENE_QUERY_SHAPE | PxShapeFlag::eSIMULATION_SHAPE);
 	CHECK_E2E(surfShape != nullptr, "create DeformableSurface shape");
-	ds->attachShape(*surfShape);
+	CHECK_E2E(ds->attachShape(*surfShape), "attach DeformableSurface shape");
 	scene->addActor(*ds);
 
 	PxVec4* posPin = nullptr, * velPin = nullptr, * restPin = nullptr;
@@ -1198,6 +1200,7 @@ static bool runV3DeformableSurface(
 	surfShape->setContactOffset(2.0f * thickness);
 	surfShape->setRestOffset(thickness);
 	surfShape->setDeformableSurfaceMaterials(&dsMat, 1);
+	surfShape->release();
 	PxDeformableSurfaceExt::copyToDevice(*ds, PxDeformableSurfaceDataFlag::eALL, verts.size(), posPin, velPin, restPin);
 	ds->setDeformableBodyFlag(PxDeformableBodyFlag::eDISABLE_SELF_COLLISION, false);
 	ds->setSelfCollisionFilterDistance(thickness * 2.5f);

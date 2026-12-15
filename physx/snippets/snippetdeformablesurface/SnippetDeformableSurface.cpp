@@ -32,11 +32,15 @@
 
 #include <ctype.h>
 #include "PxPhysicsAPI.h"
+#if PX_EMSCRIPTEN
+#include <emscripten/emscripten.h>
+#endif
 #include "extensions/PxDeformableSurfaceExt.h"
 #include "../snippetcommon/SnippetPrint.h"
 #include "../snippetcommon/SnippetPVD.h"
 #include "../snippetutils/SnippetUtils.h"
 #include "../snippetdeformablesurface/SnippetDeformableSurface.h"
+#include "../snippetdeformablesurface/SnippetDeformableSurfaceHeadless.h"
 
 using namespace physx;
 
@@ -67,6 +71,73 @@ static DeformableSurfacePostSolveCallback gSurfacePostSolveCallback;
 #endif
 
 PxRigidDynamic* sphere;
+extern PxReal simTime;
+static bool						gUseSolverOverride	= false;
+static PxSolverType::Enum		gSolverOverride		= PxSolverType::eTGS;
+static bool						gUseOgcSelfCollision = true;
+static PxArray<PxVec4>			gInitPosInvMass;
+static PxArray<PxVec4>			gInitVelInvMass;
+
+void snippetDeformableSurfaceSetSolverOverride(bool useOverride, PxSolverType::Enum solverType)
+{
+	gUseSolverOverride = useOverride;
+	gSolverOverride = solverType;
+}
+
+void snippetDeformableSurfaceSetOgcSelfCollision(bool enable)
+{
+	gUseOgcSelfCollision = enable;
+	for (PxU32 i = 0; i < gTestSurfaces.size(); ++i)
+	{
+		if (gTestSurfaces[i].mDeformableSurface)
+			gTestSurfaces[i].mDeformableSurface->setDeformableSurfaceFlag(PxDeformableSurfaceFlag::eENABLE_OGC_SELF_COLLISION, gUseOgcSelfCollision);
+	}
+	printf("[SELF_COLLISION] mode=%s\n", gUseOgcSelfCollision ? "OGC" : "NATIVE");
+	fflush(stdout);
+}
+
+bool snippetDeformableSurfaceGetOgcSelfCollision()
+{
+	return gUseOgcSelfCollision;
+}
+
+void snippetDeformableSurfaceResetCloth()
+{
+	if (!gCudaContextManager || gTestSurfaces.empty())
+		return;
+
+	PxScopedCudaLock _lock(*gCudaContextManager);
+	PxCudaContext* cudaCtx = gCudaContextManager->getCudaContext();
+	for (PxU32 i = 0; i < gTestSurfaces.size(); ++i)
+	{
+		TestSurface& ts = gTestSurfaces[i];
+		PxDeformableSurface* ds = ts.mDeformableSurface;
+		if (!ds || !ts.mTriangleMesh)
+			continue;
+		const PxU32 nbVerts = ts.mTriangleMesh->getNbVertices();
+		if (cudaCtx && gInitPosInvMass.size() >= nbVerts && gInitVelInvMass.size() >= nbVerts)
+		{
+			cudaCtx->memcpyHtoD(CUdeviceptr(ds->getPositionInvMassBufferD()), gInitPosInvMass.begin(), sizeof(PxVec4) * nbVerts);
+			cudaCtx->memcpyHtoD(CUdeviceptr(ds->getVelocityBufferD()), gInitVelInvMass.begin(), sizeof(PxVec4) * nbVerts);
+			cudaCtx->streamSynchronize(0);
+		}
+		if (ts.mPositionsInvMass && gInitPosInvMass.size() >= nbVerts)
+		{
+			for (PxU32 v = 0; v < nbVerts; ++v)
+				ts.mPositionsInvMass[v] = gInitPosInvMass[v];
+		}
+		ds->markDirty(PxDeformableSurfaceDataFlags(PxDeformableSurfaceDataFlag::ePOSITION_INVMASS) | PxDeformableSurfaceDataFlag::eVELOCITY);
+	}
+	if (sphere)
+	{
+		const PxTransform initPose(PxVec3(0.f, 5.f, 0.f));
+		sphere->setGlobalPose(initPose);
+		sphere->setKinematicTarget(initPose);
+	}
+	simTime = 0.0f;
+	printf("[SELF_COLLISION] reset mode=%s\n", gUseOgcSelfCollision ? "OGC" : "NATIVE");
+	fflush(stdout);
+}
 
 static void initObstacles()
 {
@@ -213,6 +284,14 @@ static PxDeformableSurface* addQuadDeformableSurface(PxPhysics& physics, const P
 	surfaceShape->setDeformableSurfaceMaterials(materials, PxU16(nbMaterials));
 
 	PxDeformableSurfaceExt::copyToDevice(*deformableSurface, PxDeformableSurfaceDataFlag::eALL, vertices.size(), posInvMassPinned, velocityPinned, restPositionPinned);
+
+	gInitPosInvMass.resize(vertices.size());
+	gInitVelInvMass.resize(vertices.size());
+	for (PxU32 v = 0; v < vertices.size(); ++v)
+	{
+		gInitPosInvMass[v] = posInvMassPinned[v];
+		gInitVelInvMass[v] = velocityPinned[v];
+	}
 	
 	TestSurface testSurface(deformableSurface, gCudaContextManager);
 
@@ -241,6 +320,7 @@ static void createScene(PxCookingParams& cookingParams)
 		deformableSurface->setSelfCollisionFilterDistance(thickness * 2.5f);
 		deformableSurface->setLinearDamping(0.f);
 		deformableSurface->setDeformableBodyFlag(PxDeformableBodyFlag::eDISABLE_SELF_COLLISION, false);
+		deformableSurface->setDeformableSurfaceFlag(PxDeformableSurfaceFlag::eENABLE_OGC_SELF_COLLISION, gUseOgcSelfCollision);
 
 		deformableSurface->setMaxLinearVelocity(1000.0f);
 
@@ -248,17 +328,21 @@ static void createScene(PxCookingParams& cookingParams)
 		PxU32 nbCollisionSubsteps = 1;
 		deformableSurface->setNbCollisionPairUpdatesPerTimestep(collisionPairUpdateFrequency);
 		deformableSurface->setNbCollisionSubsteps(nbCollisionSubsteps);
+		printf("[SELF_COLLISION] mode=%s\n", gUseOgcSelfCollision ? "OGC" : "NATIVE");
 	}
 
 	initObstacles();
 }
 
-void initPhysics(bool /*interactive*/)
+void initDeformableSurfacePhysics(bool connectPvd)
 {
 	gFoundation = PxCreateFoundation(PX_PHYSICS_VERSION, gAllocator, gErrorCallback);
-	gPvd = PxCreatePvd(*gFoundation);
-	PxPvdTransport* transport = PxDefaultPvdSocketTransportCreate(PVD_HOST, 5425, 10);
-	gPvd->connect(*transport,PxPvdInstrumentationFlag::eALL);
+	if (connectPvd)
+	{
+		gPvd = PxCreatePvd(*gFoundation);
+		PxPvdTransport* transport = PxDefaultPvdSocketTransportCreate(PVD_HOST, 5425, 10);
+		gPvd->connect(*transport,PxPvdInstrumentationFlag::eALL);
+	}
 	
 	// initialize cuda
 	PxCudaContextManagerDesc cudaContextManagerDesc;
@@ -300,9 +384,14 @@ void initPhysics(bool /*interactive*/)
 	sceneDesc.broadPhaseType = PxBroadPhaseType::eGPU;
 	sceneDesc.gpuMaxNumPartitions = 8;
 
-	sceneDesc.solverType = PxSolverType::eTGS;
-
 #if PX_EMSCRIPTEN
+	if (EM_ASM_INT({ return new URLSearchParams(location.search).get('solver') === 'avbd' ? 1 : 0; }))
+		snippetDeformableSurfaceSetSolverOverride(true, PxSolverType::eAVBD);
+#endif
+	sceneDesc.solverType = gUseSolverOverride ? gSolverOverride : PxSolverType::eTGS;
+#if PX_EMSCRIPTEN
+	printf("[CLOTH_SOLVER] %s\n", sceneDesc.solverType == PxSolverType::eAVBD ? "AVBD" : "XPBD/TGS");
+
 	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 16 * 1024 * 1024;
 	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 65536;
 	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 16384;
@@ -310,7 +399,7 @@ void initPhysics(bool /*interactive*/)
 	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 32768;
 	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
 	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
-	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 524288;
+	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 655360;
 	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 65536;
 	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 65536;
 	sceneDesc.gpuDynamicsConfig.collisionStackSize = 32 * 1024 * 1024;
@@ -335,6 +424,11 @@ void initPhysics(bool /*interactive*/)
 	gScene->addActor(*groundPlane);
 
 	createScene(params);
+}
+
+void initPhysics(bool /*interactive*/)
+{
+	initDeformableSurfacePhysics(true);
 }
 
 PxReal simTime = 0;
@@ -372,6 +466,10 @@ void cleanupPhysics(bool /*interactive*/)
 	for (PxU32 i = 0; i < gTestSurfaces.size(); i++)
 		gTestSurfaces[i].release();
 	gTestSurfaces.reset();
+	gInitPosInvMass.reset();
+	gInitVelInvMass.reset();
+	sphere = NULL;
+	simTime = 0.0f;
 
 	PX_RELEASE(gScene);
 	PX_RELEASE(gDispatcher);
@@ -389,8 +487,11 @@ void cleanupPhysics(bool /*interactive*/)
 	printf("SnippetDeformableSurface done.\n");
 }
 
-int snippetMain(int, const char*const*)
+int snippetMain(int argc, const char*const* argv)
 {
+	if (snippetDeformableSurfaceHeadlessShouldRun(argc, argv))
+		return snippetDeformableSurfaceHeadlessMain(argc, argv);
+
 #ifdef RENDER_SNIPPET
 	extern void renderLoop();
 	renderLoop();

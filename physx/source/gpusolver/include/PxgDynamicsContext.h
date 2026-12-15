@@ -59,6 +59,16 @@ namespace physx
 
 		virtual PxSolverType::Enum			getSolverType()	const PX_OVERRIDE { return PxSolverType::ePGS; }
 	};
+
+	class PxgSlangAvbdDynamicsContext : public PxgDynamicsContext
+	{
+		PX_NOCOPY(PxgSlangAvbdDynamicsContext)
+
+	public:
+		using PxgDynamicsContext::PxgDynamicsContext;
+
+		virtual PxSolverType::Enum			getSolverType()	const PX_OVERRIDE { return PxSolverType::eAVBD; }
+	};
 }
 
 #endif

@@ -224,6 +224,22 @@ KERNEL_DEF(APPLY_TGS_SUBSTEP_GRAVITY, "applyTGSSubstepGravity")
 KERNEL_DEF(MARK_ACTIVE_SLAB_PGS, "markActiveSlabPGS")
 KERNEL_DEF(MARK_ACTIVE_SLAB_TGS, "markActiveSlabTGS")
 
+////////////////////////////////////////////////////////////////
+//AVBD solver kernels
+///////////////////////////////////////////////////////////////
+KERNEL_CUDA_ONLY(AVBD_CLEAR_DESTROYED_WARM, "avbdGpuClearDestroyedWarmLaunch")
+KERNEL_CUDA_ONLY(AVBD_PRE_INTEGRATION_ALL, "avbdGpuPreIntegrationAllLaunch")
+KERNEL_CUDA_ONLY(AVBD_BUILD_CONTACTS, "avbdGpuBuildContactsLaunch")
+KERNEL_CUDA_ONLY(AVBD_GRAPH_AND_COLOR_COOP, "avbdGpuGraphAndColorCoopLaunch")
+KERNEL_CUDA_ONLY(AVBD_PRIMAL_DUAL_COOP, "avbdGpuPrimalDualCoopLaunch")
+KERNEL_CUDA_ONLY(AVBD_SURFACE_COOP, "avbdGpuSurfaceCoopLaunch")
+KERNEL_CUDA_ONLY(AVBD_SURFACE_EPOCH, "beginSurfaceEpoch")
+KERNEL_CUDA_ONLY(AVBD_SURFACE_ROWS, "compileNativeSurfaceRows")
+KERNEL_CUDA_ONLY(AVBD_SURFACE_QUERY, "writeSurfaceQueryDistance")
+KERNEL_CUDA_ONLY(AVBD_VELOCITY_PREPARE, "avbdGpuVelocityPrepareLaunch")
+KERNEL_CUDA_ONLY(AVBD_VELOCITY_SOLVE_COOP, "avbdGpuVelocitySolveCoopLaunch")
+KERNEL_CUDA_ONLY(AVBD_INTEGRATE_CORE_PARALLEL, "avbdGpuIntegrateCoreParallelLaunch")
+
 //////////////////////////////////////////////////////////////////
 //radix sort kernels
 //////////////////////////////////////////////////////////////////
@@ -497,6 +513,50 @@ KERNEL_DEF(CLOTH_SLEEPING, "cloth_sleeping")
 KERNEL_DEF(CLOTH_IN_PLANE_DAMPING, "cloth_accumulateInPlaneDampingDeltaVelocity")
 KERNEL_DEF(CLOTH_BENDING_DAMPING, "cloth_accumulateBendingDampingDeltaVelocity")
 KERNEL_DEF(CLOTH_APPLY_ACCUMULATED_DAMPING, "cloth_applyAccumulatedDeltaVelocity")
+
+// AVBD Particle3 + OGC GPU cloth kernels
+KERNEL_SLANG_ONLY(AVBD_CLOTH_PREINTEGRATE, "avbd_clothPreIntegrateLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_INFLATE_CONTACT_DIST, "avbd_clothInflateContactDistLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_OGC_INIT_BOUNDS, "avbd_clothOgcInitBoundsLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_OGC_COMPILE_CLOTH_CONTACTS, "avbd_clothOgcCompileClothContactsLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_OGC_COMPILE_RIGID_CONTACTS, "avbd_clothOgcCompileRigidContactsLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_WARM_PREDICT, "avbd_clothWarmPredictLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_COLOR_SNAPSHOT, "avbd_clothColorSnapshotLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_COLOR_PRIMAL, "avbd_clothColorPrimalLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_SHEET_PACK, "avbd_clothSheetPackLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_SHEET_BOUNDS, "avbd_clothSheetBoundsLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_SHEET_PAIRS, "avbd_clothSheetPairsLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_SHEET_COMPILE, "avbd_clothSheetCompileLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_SHEET_RECENTER, "avbd_clothSheetRecenterLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_RESIDUAL, "avbd_clothResidualLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_RESTRICT, "avbd_clothRestrictLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_PROLONG, "avbd_clothProlongLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_OGC_DUAL_UPDATE, "avbd_clothOgcDualUpdateLaunch")
+KERNEL_SLANG_ONLY(AVBD_CLOTH_BDF_FINALIZE, "avbd_clothBdfFinalizeLaunch")
+
+// GPU OGC kernels for native FEMCloth XPBD (TGS/PGS)
+KERNEL_SLANG_ONLY(CLOTH_OGC_PREPARE_DISTANCES, "cloth_ogcPrepareDistancesLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_CHECK_EPOCH, "cloth_ogcCheckEpochLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_INIT_EPOCH, "cloth_ogcInitEpochLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_MEMBRANE_PREDICT, "cloth_ogcMembranePredictLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_SHELL_BOUNDS, "cloth_ogcShellBoundsLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_REDUCE_SHELL_BOUNDS, "cloth_ogcReduceShellBoundsLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_COMPILE_PAIRS, "cloth_ogcCompilePairsLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_CHECK_DIRTY, "cloth_ogcCheckDirtyLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_DECIDE_DIRTY, "cloth_ogcDecideDirtyLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_INVALIDATE_DIRTY_PAIRS, "cloth_ogcInvalidateDirtyPairsLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_COLLECT_DIRTY_TRIS, "cloth_ogcCollectDirtyTrisLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_DIRTY_MIDPHASE_VT, "cloth_ogcDirtyMidphaseVTLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_DIRTY_MIDPHASE_TRI, "cloth_ogcDirtyMidphaseTriLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_FILTER_ACTIVE_PAIRS, "cloth_ogcFilterActivePairsLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_SOLVE_CONTACTS, "cloth_ogcSolveContactsLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_CLAMP_BOUNDS, "cloth_ogcClampBoundsLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_FIND_ESCAPED_LEAVES, "cloth_ogcFindEscapedLeavesLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_SELF_MIDPHASE_LEAF, "cloth_ogcSelfMidphaseLeafLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_REFIT_LEAVES, "cloth_ogcRefitLeavesLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_REFIT_INTERNAL, "cloth_ogcRefitInternalLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_MIDPHASE_VT, "cloth_ogcMidphaseVTLaunch")
+KERNEL_SLANG_ONLY(CLOTH_OGC_MIDPHASE_EE, "cloth_ogcMidphaseEELaunch")
 
 //////////////////////////////////////////////////////////////
 //FEM common kernel

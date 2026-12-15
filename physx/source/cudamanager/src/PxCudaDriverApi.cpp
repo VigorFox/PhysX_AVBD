@@ -49,6 +49,9 @@
 #undef cuEventRecord
 #undef cuEventSynchronize
 #undef cuLaunchKernel
+#undef cuFuncGetAttribute
+#undef cuFuncSetAttribute
+#undef cuGetErrorString
 #undef cuLaunchCooperativeKernel
 #undef cuOccupancyMaxActiveBlocksPerMultiprocessor
 #undef cuMemcpyDtoH
@@ -173,6 +176,9 @@ PxGpuDriverApi::PxGpuDriverApi()
 	ok &= resolve(cuEventSynchronize, "cuEventSynchronize");
 
 	ok &= resolve(cuLaunchKernel, "cuLaunchKernel");
+	ok &= resolve(cuFuncGetAttribute, "cuFuncGetAttribute");
+	ok &= resolve(cuFuncSetAttribute, "cuFuncSetAttribute");
+	ok &= resolve(cuGetErrorString, "cuGetErrorString");
 	ok &= resolve(cuLaunchCooperativeKernel, "cuLaunchCooperativeKernel");
 	ok &= resolve(cuOccupancyMaxActiveBlocksPerMultiprocessor,
 		"cuOccupancyMaxActiveBlocksPerMultiprocessor");

@@ -79,7 +79,7 @@ static const size_t kArenaAlign = 256u;
 #if PX_EMSCRIPTEN
 static const size_t kDefaultArenaBytes = 768ull * 1024ull * 1024ull;
 #else
-static const size_t kDefaultArenaBytes = 1024ull * 1024ull * 1024ull;
+static const size_t kDefaultArenaBytes = 1536ull * 1024ull * 1024ull;
 #endif
 
 static size_t alignUp(size_t v, size_t a)
@@ -1192,6 +1192,7 @@ public:
 	std::vector<void*> watchAddrs;
 	std::vector<uint8_t> syncReadScratch;
 	std::vector<uint8_t> diffReadScratch;
+	size_t diffReadPrefixBytes = 4096u;
 	std::vector<uint8_t> fillScratch;
 	std::vector<uint8_t> uniformHostStaging;
 	std::vector<uint8_t> globalDimsHostStaging;
@@ -1220,7 +1221,6 @@ public:
 	static constexpr size_t kMaxPendingDtoHBufBytes = 64ull * 1024ull * 1024ull;
 	static constexpr uint32_t kMaxDiffRecords = 524287u;
 	static constexpr size_t kDiffBufBytes = 4194560u; // alignUp((1 + 524287 * 2) * 4, 256)
-	static constexpr size_t kInitialDiffReadBytes = 1572864u;
 	static constexpr size_t kInitialStagingBytes = 4ull * 1024ull * 1024ull + kDiffBufBytes;
 #if PX_EMSCRIPTEN
 	static constexpr size_t kInitialShadowBytes = 64ull * 1024ull * 1024ull;
@@ -1311,7 +1311,8 @@ public:
 
 	bool initialize(int ordinal, PxErrorCallback& errorCallback)
 	{
-		if(ordinal >= 0)
+		if(ordinal > 0 && !std::getenv("PXG_WEBGPU_DEVICE") && !std::getenv("PHYSX_GPU_DEVICE") &&
+			!std::getenv("PHYSX_AVBD_GPU_ADAPTER"))
 		{
 			char idx[16];
 			std::snprintf(idx, sizeof(idx), "%d", ordinal);
@@ -2574,8 +2575,13 @@ public:
 				return true;
 			}
 
-			const size_t totalStageRead = pendingReadBytes + kInitialDiffReadBytes;
-			if(ensureStaging(pendingReadBytes + kDiffBufBytes))
+			// Each mapped word can emit at most one (index, value) record.
+			// The extra word holds the count, including the overflow case.
+			const size_t maxRecords = PxMin(totalPinnedWords, kMaxDiffRecords);
+			const size_t maxDiffBytes = alignUp(sizeof(uint32_t) * (1u + 2u * maxRecords), 8u);
+			const size_t initialDiffBytes = PxMin(diffReadPrefixBytes, maxDiffBytes);
+			const size_t totalStageRead = pendingReadBytes + initialDiffBytes;
+			if(ensureStaging(pendingReadBytes + maxDiffBytes))
 			{
 				const uint32_t gridX = PxMax<uint32_t>(1u, PxMin<uint32_t>((totalPinnedWords + 255u) / 256u, 4096u));
 				PinnedDiffParamsGpu params = {
@@ -2593,7 +2599,7 @@ public:
 				device.endComputePass();
 				if(pendingReadBytes > 0u)
 					device.cmdCopyBuffer(pendingDtoHBuf, 0u, staging, 0u, pendingReadBytes);
-				device.cmdCopyBuffer(pinnedDiffBuf, 0u, staging, pendingReadBytes, kInitialDiffReadBytes);
+				device.cmdCopyBuffer(pinnedDiffBuf, 0u, staging, pendingReadBytes, initialDiffBytes);
 				if(!uploadPendingBatchUniforms())
 				{
 					resetBatchState();
@@ -2608,8 +2614,8 @@ public:
 					abortMode = true;
 					return false;
 				}
-				if(diffReadScratch.size() < pendingReadBytes + kDiffBufBytes)
-					diffReadScratch.resize(pendingReadBytes + kDiffBufBytes);
+				if(diffReadScratch.size() < pendingReadBytes + maxDiffBytes)
+					diffReadScratch.resize(pendingReadBytes + maxDiffBytes);
 				if(!device.readBuffer(staging, 0u, diffReadScratch.data(), totalStageRead))
 					return false;
 				if(pendingReadBytes > 0u)
@@ -2621,19 +2627,21 @@ public:
 
 				const uint32_t* diffW = reinterpret_cast<const uint32_t*>(diffReadScratch.data() + pendingReadBytes);
 				const uint32_t diffCount = diffW[0];
-				if(diffCount <= kMaxDiffRecords)
+				if(diffCount <= maxRecords)
 				{
 					const size_t needTotal = (1ull + static_cast<size_t>(diffCount) * 2ull) * 4ull;
-					if(needTotal > kInitialDiffReadBytes)
+					if(needTotal > initialDiffBytes)
 					{
-						const size_t remBytes = alignUp(needTotal - kInitialDiffReadBytes, 8u);
+						const size_t remBytes = alignUp(needTotal - initialDiffBytes, 8u);
 						if(!device.beginCommands())
 							return false;
-						device.cmdCopyBuffer(pinnedDiffBuf, kInitialDiffReadBytes, staging, 0, remBytes);
+						device.cmdCopyBuffer(pinnedDiffBuf, initialDiffBytes, staging, 0, remBytes);
 						if(!submitForReadback())
 							return false;
-						if(!device.readBuffer(staging, 0, diffReadScratch.data() + pendingReadBytes + kInitialDiffReadBytes, remBytes))
+						if(!device.readBuffer(staging, 0, diffReadScratch.data() + pendingReadBytes + initialDiffBytes, remBytes))
 							return false;
+						// Reuse enough space for subsequent batches of this density.
+						diffReadPrefixBytes = alignUp(needTotal, 4096u);
 					}
 					size_t curIdx = 0u;
 					for(uint32_t i = 0; i < diffCount; ++i)
@@ -3108,6 +3116,18 @@ public:
 		if(wgslDir.empty())
 			return nullptr;
 
+		// A native 32-lane subgroup can run a logical traversal independently.
+		// Devices emulating shuffle and ballot retain the one-warp workgroup.
+		if (!device.supportsNativeSubgroups() &&
+			(name == "cloth_ogcMidphaseVTLaunchSubgroups" || name == "cloth_ogcMidphaseEELaunchSubgroups"))
+			return nullptr;
+		if (device.supportsNativeSubgroups() &&
+			(name == "cloth_ogcMidphaseVTLaunch" || name == "cloth_ogcMidphaseEELaunch"))
+		{
+			const std::string variant = name + "Subgroups";
+			if (manifestMap.find(variant) != manifestMap.end())
+				return loadKernel(variant, allowCompile);
+		}
 		WebGpuKernelEntry* e = new WebGpuKernelEntry();
 		e->name = name;
 
@@ -4049,7 +4069,8 @@ public:
 				okMirrors = addMirror(0u, 9u, 0u);
 			else if(e->name == "cloth_SphereContactGenLaunch")
 				okMirrors = addMirror(0u, 14u, 32u) && addMirror(1u, 13u, 0u);
-			else if(e->name == "cloth_planeVertContactGenLaunch")
+			else if(e->name == "cloth_planeVertContactGenLaunch" ||
+				e->name == "cloth_SphereVertexContactGenLaunch")
 				okMirrors = addMirror(0u, 10u, 32u);
 			else if(e->name == "sb_sbMidphaseGeneratePairsLaunch")
 				okMirrors = addMirror(0u, 7u, 40u);
@@ -4063,6 +4084,27 @@ public:
 				okMirrors = addSpanMirror(0u, 10u, 0u, 0u, 16u);
 			else if(e->name == "constraintContactBlockPrePrepLaunch")
 				okMirrors = addSpanMirror(0u, 0u, 0u, 260u, 12u);
+			else if(e->name == "cloth_ogcCompilePairsLaunch")
+				okMirrors = addSpanMirror(0u, 6u, 0u, 0u, 8u);
+			else if(e->name == "cloth_ogcCheckDirtyLaunch")
+				okMirrors = addSpanMirror(0u, 6u, 0u, 0u, 8u);
+			else if(e->name == "cloth_ogcInvalidateDirtyPairsLaunch")
+				okMirrors = addSpanMirror(0u, 0u, 0u, 24u, 4u);
+			else if(e->name == "cloth_ogcCollectDirtyTrisLaunch")
+				okMirrors = addSpanMirror(0u, 4u, 0u, 16u, 4u);
+			else if(e->name == "cloth_ogcDirtyMidphaseVTLaunch")
+				okMirrors = addMirror(0u, 9u, 0u);
+			else if(e->name == "cloth_ogcDirtyMidphaseTriLaunch")
+				okMirrors = addMirror(0u, 10u, 0u) && addMirror(1u, 12u, 0u);
+			else if(e->name == "cloth_ogcFilterActivePairsLaunch")
+				okMirrors = true; // Publishes its own counts from scratch slots 8 and 9.
+			else if(e->name == "cloth_ogcFindEscapedLeavesLaunch")
+				okMirrors = addMirror(0u, 7u, 0u);
+			else if(e->name == "cloth_ogcSelfMidphaseLeafLaunch")
+				okMirrors = addSpanMirror(0u, 4u, 0u, 0u, 8u);
+			else if(e->name == "cloth_ogcMidphaseVTLaunch" || e->name == "cloth_ogcMidphaseEELaunch" ||
+				e->name == "cloth_ogcMidphaseVTLaunchSubgroups" || e->name == "cloth_ogcMidphaseEELaunchSubgroups")
+				okMirrors = addMirror(0u, 3u, 0u);
 			else if(e->name == "ps_diffuseParticleCompact" ||
 				e->name == "ps_diffuseParticleCreate" ||
 				e->name == "ps_diffuseParticleCopy" ||

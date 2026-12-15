@@ -2023,7 +2023,7 @@ void PxgGpuContext::doFEMClothGPU()
 {
 	// "I quickly checked, and it currently only resets Lagrange multiplier lambda used in the PBD framework.
 	// For TGS, we don't use the Lagrange multiplier so no need to reset. Calling it on PGS only sounds okay to me."
-	if(!mIsTGS)
+	if(!mIsTGS && getSolverType() != PxSolverType::eAVBD)
 	{
 		PxgFEMClothCore* femClothCore = static_cast<PxgSimulationController*>(mSimulationController)->getFEMClothCore();
 		if(femClothCore)

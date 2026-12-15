@@ -42,6 +42,10 @@
 #include "PxsHeapMemoryAllocator.h"
 #include "PxsMemoryManager.h"
 #include "PxPhysXGpu.h"
+#if !defined(PX_PHYSX_NO_CUDA)
+#include "cudamanager/PxCudaContext.h"
+#include "cudamanager/PxCudaContextManager.h"
+#endif
 #include "PxvGlobals.h"
 #include "ScDeformableSurfaceSim.h"
 #endif
@@ -528,11 +532,22 @@ void NpDeformableSurface::setDeformableSurfaceFlag(PxDeformableSurfaceFlag::Enum
 	else
 		flags.clear(flag);
 
-	mCore.setSurfaceFlags(flags);
+	setDeformableSurfaceFlags(flags);
 }
 
 void NpDeformableSurface::setDeformableSurfaceFlags(PxDeformableSurfaceFlags flags)
 {
+#if PX_SUPPORT_GPU_PHYSX && !defined(PX_PHYSX_NO_CUDA)
+	// The selectable XPBD collision kernels are Slang-only. Native AVBD
+	// handles its sheet contacts inside the unified cooperative solve.
+	if (flags.isSet(PxDeformableSurfaceFlag::eENABLE_OGC_SELF_COLLISION) && mCudaContextManager &&
+		mCudaContextManager->getCudaContext() && mCudaContextManager->getCudaContext()->isCudaBackend())
+	{
+		PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+			"PxDeformableSurface: eENABLE_OGC_SELF_COLLISION requires Vulkan or WebGPU.");
+		return;
+	}
+#endif
 	mCore.setSurfaceFlags(flags);
 }
 

@@ -217,9 +217,16 @@ typedef enum CUdevice_attribute_enum
 	CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
 	CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76,
 	CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK = 8,
+	CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97,
 	CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR = 81,
 	CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH = 95
 } CUdevice_attribute;
+
+typedef enum CUfunction_attribute_enum
+{
+	CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1,
+	CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
+} CUfunction_attribute;
 
 // ---------------------------------------------------------------------------
 // Runtime-resolved entry points.
@@ -274,6 +281,9 @@ struct PxGpuDriverApi
 	// Launches
 	CUresult (*cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int,
 		unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**, void**);
+	CUresult (*cuFuncGetAttribute)(int*, CUfunction_attribute, CUfunction);
+	CUresult (*cuFuncSetAttribute)(CUfunction, CUfunction_attribute, int);
+	CUresult (*cuGetErrorString)(CUresult, const char**);
 	CUresult (*cuLaunchCooperativeKernel)(CUfunction, unsigned int, unsigned int, unsigned int,
 		unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void**);
 	CUresult (*cuOccupancyMaxActiveBlocksPerMultiprocessor)(int*, CUfunction, int, size_t);
@@ -353,6 +363,9 @@ private:
 #define cuEventRecord physx::PxGpuDriverApi::get().cuEventRecord
 #define cuEventSynchronize physx::PxGpuDriverApi::get().cuEventSynchronize
 #define cuLaunchKernel physx::PxGpuDriverApi::get().cuLaunchKernel
+#define cuFuncGetAttribute physx::PxGpuDriverApi::get().cuFuncGetAttribute
+#define cuFuncSetAttribute physx::PxGpuDriverApi::get().cuFuncSetAttribute
+#define cuGetErrorString physx::PxGpuDriverApi::get().cuGetErrorString
 #define cuLaunchCooperativeKernel physx::PxGpuDriverApi::get().cuLaunchCooperativeKernel
 #define cuOccupancyMaxActiveBlocksPerMultiprocessor \
 	physx::PxGpuDriverApi::get().cuOccupancyMaxActiveBlocksPerMultiprocessor

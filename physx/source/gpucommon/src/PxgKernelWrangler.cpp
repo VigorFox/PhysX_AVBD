@@ -30,18 +30,29 @@
 #include "CudaKernelWrangler.h"
 #include "foundation/PxAllocator.h"
 #include "cudamanager/PxCudaContext.h"
+#include "cudamanager/PxCudaContextManager.h"
 #if defined(PX_GPU_SLANG_COMMON) && !defined(PX_PHYSX_NO_CUDA)
 #include "PxgSlangPtx.h"
 #endif
 
 using namespace physx;
 
-static const char* kernelNames[]
+// Keep kernel IDs stable across devices. Only register entries provided by this backend.
+template<bool NativeCuda>
+static auto& getKernelNames()
 {
+	static const char* names[] =
+	{
 #define KERNEL_DEF(id, name) name,
+#define KERNEL_CUDA_ONLY(id, name) NativeCuda ? name : NULL,
+#define KERNEL_SLANG_ONLY(id, name) NativeCuda ? NULL : name,
 #include "PxgKernelNames.h"
+#undef KERNEL_SLANG_ONLY
+#undef KERNEL_CUDA_ONLY
 #undef KERNEL_DEF
-};
+	};
+	return names;
+}
 
 #ifdef PX_GPU_SLANG_COMMON
 static const char* const sGpuCommonSlangEntries[] =
@@ -129,6 +140,7 @@ static const char* const sGpuBroadphaseSlangEntries[] =
 PxgCudaKernelWranglerManager::PxgCudaKernelWranglerManager(PxCudaContextManager& cudaContextManager, PxErrorCallback& errorCallback)
 {
 	mCudaContextManager = &cudaContextManager;
+	const char** kernelNames = cudaContextManager.getCudaContext()->isCudaBackend() ? getKernelNames<true>() : getKernelNames<false>();
 #if defined(PX_GPU_SLANG_COMMON) || defined(PX_GPU_SLANG_BROADPHASE)
 	SlangModuleOverride overrides[2] = {};
 	uint32_t numOverrides = 0;
@@ -146,10 +158,10 @@ PxgCudaKernelWranglerManager::PxgCudaKernelWranglerManager(PxCudaContextManager&
 	overrides[numOverrides].entryCount = uint32_t(sizeof(sGpuBroadphaseSlangEntries) / sizeof(sGpuBroadphaseSlangEntries[0]));
 	++numOverrides;
 #endif
-	mKernelWrangler = PX_NEW(KernelWrangler)(cudaContextManager, errorCallback, kernelNames, sizeof(kernelNames) / sizeof(char*),
+	mKernelWrangler = PX_NEW(KernelWrangler)(cudaContextManager, errorCallback, kernelNames, sizeof(getKernelNames<true>()) / sizeof(const char*),
 		overrides, numOverrides);
 #else
-	mKernelWrangler = PX_NEW(KernelWrangler)(cudaContextManager, errorCallback, kernelNames, sizeof(kernelNames) / sizeof(char*));
+	mKernelWrangler = PX_NEW(KernelWrangler)(cudaContextManager, errorCallback, kernelNames, sizeof(getKernelNames<true>()) / sizeof(const char*));
 #endif
 }
 

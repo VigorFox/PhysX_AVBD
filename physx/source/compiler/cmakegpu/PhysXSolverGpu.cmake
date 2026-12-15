@@ -47,6 +47,7 @@ SET(PHYXGPU_SOLVER_HEADERS
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgConstraintWriteBack.h
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgCudaSolverCore.h
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgTGSCudaSolverCore.h
+	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgAvbdCudaSolverCore.h
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgD6Joint.h
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgD6JointData.h
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgD6JointLimit.h
@@ -54,6 +55,7 @@ SET(PHYXGPU_SOLVER_HEADERS
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgDynamicsConfiguration.h
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgDynamicsContext.h
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgTGSDynamicsContext.h
+	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgAvbdDynamicsContext.h
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgFrictionPatch.h
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgIslandContext.h
 	${PHYSX_SOURCE_DIR}/gpusolver/include/PxgPartitionNode.h
@@ -70,6 +72,8 @@ SET(PHYXGPU_SOLVER_HEADERS
 SOURCE_GROUP("solver include" FILES ${PHYXGPU_SOLVER_HEADERS})
 
 IF(PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
+	# CUDA 13 cooperative groups require C++17 in this translation unit.
+	SET_PROPERTY(SOURCE ${GPUSOLVER_SOURCE_DIR}/CUDA/avbdSolver.cu APPEND PROPERTY COMPILE_OPTIONS --std=c++17)
 	SET(PHYXGPU_SOLVER_CUDA_KERNELS
 		${GPUSOLVER_SOURCE_DIR}/CUDA/solverMultiBlock.cu
 		${GPUSOLVER_SOURCE_DIR}/CUDA/solverMultiBlockTGS.cu
@@ -83,6 +87,7 @@ IF(PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
 		${GPUSOLVER_SOURCE_DIR}/CUDA/preIntegrationTGS.cu
 		${GPUSOLVER_SOURCE_DIR}/CUDA/solver.cu
 		${GPUSOLVER_SOURCE_DIR}/CUDA/constraintBlockPrepTGS.cu
+		${GPUSOLVER_SOURCE_DIR}/CUDA/avbdSolver.cu
 	)
 ELSE()
 	SET(PHYXGPU_SOLVER_CUDA_KERNELS "")
@@ -101,6 +106,8 @@ SET(PHYXGPU_SOLVER_CUDA_INCLUDE
 	${GPUSOLVER_SOURCE_DIR}/CUDA/solver.cuh
 	${GPUSOLVER_SOURCE_DIR}/CUDA/preIntegration.cuh
 	${GPUSOLVER_SOURCE_DIR}/CUDA/integration.cuh
+	${GPUSOLVER_SOURCE_DIR}/CUDA/avbdSolver.cuh
+	${GPUSOLVER_SOURCE_DIR}/CUDA/avbdSurfaceRows.cuh
 
 )
 SOURCE_GROUP("solver kernels cuda include" FILES ${PHYXGPU_SOLVER_CUDA_INCLUDE})
@@ -115,6 +122,13 @@ SET(PHYXGPU_SOLVER_SOURCE
 	${GPUSOLVER_SOURCE_DIR}/PxgContext.cpp
 	${GPUSOLVER_SOURCE_DIR}/PxgSolver.cpp
 )
+IF(PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
+	LIST(APPEND PHYXGPU_SOLVER_SOURCE
+		${GPUSOLVER_SOURCE_DIR}/PxgAvbdCudaSolverCore.cpp
+		${GPUSOLVER_SOURCE_DIR}/PxgAvbdDynamicsContext.cpp
+		${GPUSOLVER_SOURCE_DIR}/PxgAvbdSurfaceProgram.h
+	)
+ENDIF()
 SOURCE_GROUP("solver src" FILES ${PHYXGPU_SOLVER_SOURCE})
 
 ADD_LIBRARY(PhysXSolverGpu ${PHYSXSOLVERGPU_LIBTYPE}

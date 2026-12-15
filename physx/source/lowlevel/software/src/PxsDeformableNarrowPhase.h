@@ -40,13 +40,20 @@ class PxsDeformableNpBatch : public PxUserAllocated
     {
         PxsContactGeometry* facts;PxsDeformableContactOutput* output;
         PxU32 soft,treeSide,roots,queries;
-        PxReal reach;bool self,plane,enabled;
-        PxReal marginSquared;
+        PxReal reach;PxReal restDistance;bool self,plane,enabled;
+        PxReal marginSquared;PxReal rigidTravel,softTravel;
     };
     static bool simplexBox(const Pair& pair)
     {
         return !pair.facts->deformable[1-pair.soft] &&
             pair.facts->shapes[1-pair.soft].kind==PxsContactShapeGeometry::eBOX;
+    }
+    static bool simplexSphere(const Pair& pair)
+    {
+        return !pair.self && !pair.facts->deformable[1-pair.soft] &&
+            pair.facts->shapes[1-pair.soft].kind==PxsContactShapeGeometry::eSPHERE &&
+            pair.facts->deformable[pair.soft]->simulation.arity==3 &&
+            pair.facts->deformable[pair.soft]->state->mesh.arity==3;
     }
     struct Range {PxU32 object,first,jobs,items,width;};
     class Task : public Cm::Task
@@ -111,6 +118,22 @@ class PxsDeformableNpBatch : public PxUserAllocated
     }
     static PxVec3 point(const PxsDeformableMesh& mesh,PxU32 vertex)
     {const auto& p=mesh.points[vertex];return PxVec3(PxReal(p.x),PxReal(p.y),PxReal(p.z));}
+    PxReal vertexReach(const Pair& pair,const PxsDeformableGeometry& view,
+        const PxsDeformableMesh& mesh,PxU32 vertex,const PxVec3& outward) const
+    {
+        if(!view.velocities || !*view.velocities || !(dt>0.f))return pair.reach;
+        const auto& sup=mesh.supports[vertex];
+        PxVec3 vel(0.f);
+        for(PxU32 k=0;k<sup.count;++k)
+        {
+            const PxVec3 v=(*view.velocities)[sup.nodes[k]].getXYZ();
+            if(!v.isFinite())return pair.reach;
+            vel+=v*PxReal(sup.weights[k]);
+        }
+        const PxReal approach=PxMax(0.f,-outward.dot(vel)*dt)+view.inertialGravityReach;
+        const PxReal elasticMargin=PxMax(pair.facts->contactDistance,0.30f*pair.softTravel);
+        return PxMin(pair.reach,pair.facts->contactDistance+pair.rigidTravel+approach+elasticMargin);
+    }
     static PxBounds3 expanded(PxBounds3 b,PxReal distance)
     {
         b.fattenFast(distance);
@@ -229,7 +252,7 @@ class PxsDeformableNpBatch : public PxUserAllocated
             case QueryScan:if(!pair.plane)range(p,pair.queries,ScanWidth);break;
             case Contact:
             {
-                const PxU32 lanes=simplexBox(pair)?1u+pair.facts->deformable[pair.soft]->state->mesh.arity:1u;
+                const PxU32 lanes=(simplexBox(pair)||simplexSphere(pair))?1u+pair.facts->deformable[pair.soft]->state->mesh.arity:1u;
                 if(out.candidates.size()>PX_MAX_U32/lanes){failed=1;return;}
                 const PxU32 count=out.candidates.size()*lanes;
                 out.rawContacts.resize(count);out.active.resize(count);out.offsets.resize(count);
@@ -321,10 +344,10 @@ class PxsDeformableNpBatch : public PxUserAllocated
     void feature(Pair& pair,PxU32 index)
     {
         auto& out=*pair.output;out.active[index]=0;
-        const bool patch=simplexBox(pair);
-        const PxU32 lanes=patch?1u+pair.facts->deformable[pair.soft]->state->mesh.arity:1u;
+        const bool boxPatch=simplexBox(pair),spherePatch=simplexSphere(pair);
+        const PxU32 lanes=(boxPatch||spherePatch)?1u+pair.facts->deformable[pair.soft]->state->mesh.arity:1u;
         const auto& candidate=out.candidates[index/lanes];auto& contact=out.rawContacts[index];
-        if(patch)
+        if(boxPatch)
         {
             const PxU32 side=pair.soft,other=1-side,element=candidate.feature[side];
             const auto& mesh=pair.facts->deformable[side]->state->mesh;
@@ -369,19 +392,100 @@ class PxsDeformableNpBatch : public PxUserAllocated
                 faceOf(shape.shapeToWorld.transformInv(point(mesh,ids[2])))==face &&
                 (mesh.arity==3 || faceOf(shape.shapeToWorld.transformInv(point(mesh,ids[3])))==face))return;
         }
+        if(spherePatch)
+        {
+            const PxU32 side=pair.soft,other=1-side,element=candidate.feature[side];
+            const auto& view=*pair.facts->deformable[side];
+            const auto& mesh=view.state->mesh;
+            const auto& sphere=pair.facts->shapes[other];
+            const PxU32 lane=index%lanes;
+            if(lane)
+            {
+                const PxU32 id=mesh.vertices[3*element+lane-1];
+                if(mesh.firstIncidentElement[id]!=element)return;
+                const PxVec3 world=point(mesh,id);
+                const PxVec3 delta=world-sphere.shapeToWorld.p;
+                const PxReal distSq=delta.magnitudeSquared();
+                const PxReal maxDist=sphere.radius+pair.reach;
+                if(distSq>maxDist*maxDist)return;
+                const PxReal minDist=16.f*PX_EPS_F32*(sphere.radius+1.f);
+                if(!(distSq>minDist*minDist))return;
+                const PxReal dist=PxSqrt(distSq);
+                const PxVec3 outward=delta/dist;
+                if(!outward.isFinite() || !world.isFinite()){PxAtomicExchange(&failed,1);return;}
+                const PxReal gap=dist-sphere.radius;
+                if(gap>vertexReach(pair,view,mesh,id,outward))return;
+                contact.normal=side==0?outward:-outward;
+                contact.separation=gap;
+                contact.point[side]=world;
+                contact.point[other]=sphere.shapeToWorld.p+outward*sphere.radius;
+                contact.weights[side]=PxVec4(1.f,0.f,0.f,0.f);
+                contact.weights[other]=PxVec4(0.f);
+                contact.feature[side]=id;
+                contact.feature[other]=candidate.feature[other];
+                contact.vertexMask=PxU8(1u<<side);
+                out.active[index]=1;return;
+            }
+            if(view.restPositions && *view.restPositions)
+            {
+                const PxU32* ids=mesh.vertices.begin()+3*element;
+                const PxVec3 r0=(*view.restPositions)[ids[0]].getXYZ();
+                const PxVec3 r1=(*view.restPositions)[ids[1]].getXYZ();
+                const PxVec3 r2=(*view.restPositions)[ids[2]].getXYZ();
+                const PxReal maxRestEdgeSq=PxMax((r1-r0).magnitudeSquared(),
+                    PxMax((r2-r1).magnitudeSquared(),(r0-r2).magnitudeSquared()));
+                // A swept sheet needs the face witness even when the rest edge
+                // is short. Its deformed span can grow during the same step.
+                if(!view.selfCollision() && maxRestEdgeSq<=2.f*sphere.radius*pair.restDistance)return;
+            }
+        }
         contact.feature[0]=candidate.feature[0];contact.feature[1]=candidate.feature[1];contact.vertexMask=candidate.vertexMask;
         if(pair.plane)
         {
             const PxU32 soft=pair.soft,rigid=1-soft;
-            const auto& mesh=pair.facts->deformable[soft]->state->mesh;
+            const auto& view=*pair.facts->deformable[soft];
+            const auto& mesh=view.state->mesh;
             const auto& plane=pair.facts->shapes[rigid];
             const PxVec3 normal=plane.shapeToWorld.q.getBasisVector0();
-            const PxVec3 p=point(mesh,candidate.feature[soft]);
+            const PxU32 id=candidate.feature[soft];
+            const PxVec3 p=point(mesh,id);
             const PxReal gap=normal.dot(p-plane.shapeToWorld.p);
-            if(gap>pair.reach)return;
+            if(gap>vertexReach(pair,view,mesh,id,normal))return;
             contact.normal=soft==0?normal:-normal;contact.separation=gap;
             contact.point[soft]=p;contact.point[rigid]=p-normal*gap;
             contact.weights[soft]=PxVec4(1,0,0,0);contact.weights[rigid]=PxVec4(0.0f);out.active[index]=1;return;
+        }
+        if(!pair.self && !pair.facts->deformable[1-pair.soft] &&
+            pair.facts->shapes[1-pair.soft].kind==PxsContactShapeGeometry::eSPHERE &&
+            pair.facts->deformable[pair.soft]->state->mesh.arity==3 &&
+            !(candidate.vertexMask&(1u<<pair.soft)))
+        {
+            const PxU32 soft=pair.soft,rigid=1-soft;
+            const auto& mesh=pair.facts->deformable[soft]->state->mesh;
+            const auto& sphere=pair.facts->shapes[rigid];
+            PxVec3 x[3];
+            for(PxU32 k=0;k<3;++k)
+                x[k]=point(mesh,mesh.vertices[3*candidate.feature[soft]+k]);
+            PxReal u,v;
+            const PxVec3 pSoft=Gu::closestPtPointTriangle(sphere.shapeToWorld.p,x[0],x[1],x[2],u,v);
+            const PxVec3 delta=pSoft-sphere.shapeToWorld.p;
+            const PxReal distSq=delta.magnitudeSquared();
+            const PxReal maxDist=sphere.radius+pair.reach;
+            if(distSq>maxDist*maxDist)return;
+            const PxReal minDist=16.f*PX_EPS_F32*(sphere.radius+1.f);
+            if(distSq>minDist*minDist)
+            {
+                const PxReal dist=PxSqrt(distSq);
+                const PxVec3 outward=delta/dist;
+                if(!outward.isFinite() || !pSoft.isFinite()){PxAtomicExchange(&failed,1);return;}
+                contact.normal=soft==0?outward:-outward;
+                contact.separation=dist-sphere.radius;
+                contact.point[soft]=pSoft;
+                contact.point[rigid]=sphere.shapeToWorld.p+outward*sphere.radius;
+                contact.weights[soft]=PxVec4(1.f-u-v,u,v,0.f);
+                contact.weights[rigid]=PxVec4(0.f);
+                out.active[index]=1;return;
+            }
         }
         PxsNpFiniteSupport a(pair.facts->shapes[0]),b(pair.facts->shapes[1]);
         PxsNpFiniteSupport* support[2]={&a,&b};PxTransform pose[2];
@@ -658,10 +762,17 @@ public:
             PxsCombineMaterials(material[0],material[1],staticFriction,dynamicFriction,restitution,materialFlags,damping);
             facts.deformableOutput->friction=PxMax(staticFriction,dynamicFriction);
             facts.deformableOutput->restitution=restitution;facts.deformableOutput->damping=damping;
-            Pair pair={&facts,facts.deformableOutput,facts.deformable[0]?0u:1u,0,0,0,
-                PxMax(facts.contactDistance,context.getContactDistances()[cache[0]]+context.getContactDistances()[cache[1]]),false,
+            const PxU32 softSide=facts.deformable[0]?0u:1u;
+            const PxU32 otherSide=1u-softSide;
+            const PxReal softTravel=PxMax(0.f,context.getContactDistances()[cache[softSide]]-source[softSide]->mContactOffset);
+            const PxReal rigidTravel=facts.deformable[otherSide]?0.f:
+                PxMax(0.f,context.getContactDistances()[cache[otherSide]]-source[otherSide]->mContactOffset);
+            Pair pair={&facts,facts.deformableOutput,softSide,0,0,0,
+                PxMax(facts.contactDistance,context.getContactDistances()[cache[0]]+context.getContactDistances()[cache[1]]),
+                unit.mRestDistance,false,
                 facts.shapes[0].kind==PxsContactShapeGeometry::ePLANE || facts.shapes[1].kind==PxsContactShapeGeometry::ePLANE,
-                (unit.mFlags&PxcNpWorkUnitFlag::eDETECT_DISCRETE_CONTACT)!=0};
+                (unit.mFlags&PxcNpWorkUnitFlag::eDETECT_DISCRETE_CONTACT)!=0,
+                0.f,rigidTravel,softTravel};
             if((!facts.deformable[0] && facts.shapes[0].kind==PxsContactShapeGeometry::eNONE) ||
                 (!facts.deformable[1] && facts.shapes[1].kind==PxsContactShapeGeometry::eNONE))failed=1;
             pairs.pushBack(pair);
@@ -674,7 +785,7 @@ public:
             facts.deformable[0]=facts.deformable[1]=geometry;facts.contactDistance=2*geometry->contactOffset;
             if(!state.selfContacts.birthEpoch) state.selfContacts.birthEpoch=context.mCpuDeformableEpoch;
             state.selfContacts.friction=*geometry->friction;state.selfEpoch=context.mCpuDeformableEpoch;
-            pairs.pushBack({&facts,&state.selfContacts,0,1,1,0,facts.contactDistance,true,false,true});
+            pairs.pushBack({&facts,&state.selfContacts,0,1,1,0,facts.contactDistance,0.f,true,false,true,0.f,0.f,0.f});
         }
         treeSource.resize(shapes.size());treeRoots.resize(shapes.size());treeLevels.resize(shapes.size());
         for(PxU32 i=0;i<shapes.size();++i)

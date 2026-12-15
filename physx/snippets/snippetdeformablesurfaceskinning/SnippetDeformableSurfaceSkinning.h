@@ -104,4 +104,7 @@ public:
 	physx::PxTriangleMesh* mTriangleMesh;
 };
 
+void snippetDeformableSurfaceSkinningSetSolverOverride(bool useOverride, physx::PxSolverType::Enum solverType);
+void snippetDeformableSurfaceSkinningSetRotatingSphere(bool enabled);
+
 #endif

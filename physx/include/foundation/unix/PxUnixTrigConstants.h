@@ -38,7 +38,7 @@ namespace aos
 {
 
 #if PX_CLANG
-#if PX_LINUX
+#if PX_LINUX || PX_OSX
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wmissing-variable-declarations"
 #endif
@@ -66,7 +66,7 @@ PX_GLOBALCONST PX_VECTORF32 g_PXReciprocalTwoPi = { { PxInvTwoPi, PxInvTwoPi, Px
 PX_GLOBALCONST PX_VECTORF32 g_PXTwoPi = { { PxTwoPi, PxTwoPi, PxTwoPi, PxTwoPi } };
 
 #if PX_CLANG
-#if PX_LINUX
+#if PX_LINUX || PX_OSX
 #pragma clang diagnostic pop
 #endif
 #endif

@@ -33,6 +33,43 @@
 
 #include "pxg_sc_descs_femcloth.slang"
 
+float pxgFoldLimit(uint key)
+{
+    return asfloat((key & 0x80000000u) != 0u ? key ^ 0x80000000u : ~key);
+}
+
+// Prediction, membrane initialization and both shell partitions use the
+// same limits on total substep displacement. A vertex shared by folds with
+// disjoint intervals minimizes its largest violation at their midpoint.
+float3 pxgFoldMotion(
+#if PXG_WGSL
+    uint bounds,
+#else
+    uint* bounds,
+#endif
+    uint vertex, float3 trial)
+{
+    const uint at = vertex * 6u;
+#if PXG_WGSL
+    if (pxgArenaU(bounds + 4u * at) == 0xffffffffu) return trial;
+#else
+    if (bounds[at] == 0xffffffffu) return trial;
+#endif
+    float3 result;
+    for (uint axis = 0u; axis < 3u; ++axis)
+    {
+#if PXG_WGSL
+        const float lo = -pxgFoldLimit(pxgArenaU(bounds + 4u * (at + axis + 3u)));
+        const float hi = pxgFoldLimit(pxgArenaU(bounds + 4u * (at + axis)));
+#else
+        const float lo = -pxgFoldLimit(bounds[at + axis + 3u]);
+        const float hi = pxgFoldLimit(bounds[at + axis]);
+#endif
+        result[axis] = lo <= hi ? clamp(trial[axis], lo, hi) : (lo + hi) * 0.5f;
+    }
+    return result;
+}
+
 // PxgFEMClothCoreKernelIndices.h
 static const uint PXG_SC_FEMCLOTH_PREINTEGRATION = 512u;
 static const uint PXG_SC_FEMCLOTH_STEP = 1024u;
@@ -246,8 +283,8 @@ void cloth_preIntegrateLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
                 *EEContactCounts = 0u;
             }
 
-            // For TGS, updateContactPairs is updated in "cloth_stepLaunch"
-            *updateContactPairs = uint8_t(!isTGS);
+            // Always refit bounds after preIntegrate; OGC / TGS step manages pair refresh counts.
+            *updateContactPairs = 1u;
         }
     }
 
@@ -307,28 +344,25 @@ void cloth_preIntegrateLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
         }
     }
 
-    // Query maximum velocity and speculativeCCDContactOffset per cloth.
-    if (adaptiveCollisionPairUpdate)
+    // Query maximum velocity and speculativeCCDContactOffset per cloth for adaptive rigid/cloth CCD bounds.
+    if (warpIndex == 0u) // Initialize shared memory to prevent reading garbage values.
+        pxgScFemClothMaxMagnitudeVelSq[threadIdxInWarp] = 0.0f;
+
+    GroupMemoryBarrierWithGroupSync(); // Ensure all threads initialize shared memory
+
+    pxgScFemClothMaxMagnitudeVelSq[warpIndex] = pxgWarpReductionMax(maxMagVelSq);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Max vertex velocity in a block
+    if (warpIndex == 0u)
     {
-        if (warpIndex == 0u) // Initialize shared memory to prevent reading garbage values.
-            pxgScFemClothMaxMagnitudeVelSq[threadIdxInWarp] = 0.0f;
+        float maxMagInBlock = pxgWarpReductionMax(pxgScFemClothMaxMagnitudeVelSq[threadIdxInWarp]);
 
-        GroupMemoryBarrierWithGroupSync(); // Ensure all threads initialize shared memory
-
-        pxgScFemClothMaxMagnitudeVelSq[warpIndex] = pxgWarpReductionMax(maxMagVelSq);
-
-        GroupMemoryBarrierWithGroupSync();
-
-        // Max vertex velocity in a block
-        if (warpIndex == 0u)
+        if (threadIdxInWarp == 0u)
         {
-            float maxMagInBlock = pxgWarpReductionMax(pxgScFemClothMaxMagnitudeVelSq[threadIdxInWarp]);
-
-            if (threadIdxInWarp == 0u)
-            {
-                maxMagInBlock = sqrt(maxMagInBlock) * dt;
-                pxgFcAtomicMaxFloat(&speculativeCCDContactOffset[id], maxMagInBlock);
-            }
+            maxMagInBlock = sqrt(maxMagInBlock) * dt;
+            pxgFcAtomicMaxFloat(&speculativeCCDContactOffset[id], maxMagInBlock);
         }
     }
 }
@@ -345,7 +379,7 @@ void cloth_stepLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     PxgFEMCloth* femCloths, uint* activeId, float dt, PxgVec3 gravity,
     bool externalForcesEveryTgsIterationEnabled, bool adaptiveCollisionPairUpdate,
     bool forceUpdateClothContactPairs, uint8_t* updateContactPairs, uint* VTContactCount,
-    uint* EEContactCount)
+    uint* EEContactCount, uint* bases, uint* bounds, uint motionStride)
 {
     if (groupThreadId.x == 0u)
         pxgScFemClothHasInvalidContacts = 0u;
@@ -408,6 +442,18 @@ void cloth_stepLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
             }
         }
 
+        if (motionStride == 1u && bounds != (uint*)0 && tPos.w > 0.0f)
+        {
+            const float limitSq = asfloat(bounds[bases[id] + globalThreadIndex]);
+            const float motionSq = pxgMagnitudeSquared(vel) * dt * dt;
+            if (motionSq > limitSq) vel = vel * sqrt(limitSq / motionSq);
+        }
+        else if (bounds != (uint*)0 && tPos.w > 0.0f)
+        {
+            const float3 motion = float3(vel.x, vel.y, vel.z) * dt;
+            const float3 admitted = pxgFoldMotion(bounds, bases[id] + globalThreadIndex, motion);
+            vel += pxgVec3(admitted.x - motion.x, admitted.y - motion.y, admitted.z - motion.z) * (1.0f / dt);
+        }
         const PxgVec3 delta = vel * dt;
         pos += delta;
         accumDelta += delta;
@@ -501,7 +547,7 @@ void cloth_refitBoundLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     float nbCollisionPairUpdatesPerTimestep, uint8_t* updateContactPairs)
 {
     // Early exit if contact pairs are not updated.
-    if (updateContactPairs[0] == 0u)
+    if (updateContactPairs[0] != 1u)
         return;
 
     const uint idx = groupThreadId.x;
@@ -543,7 +589,7 @@ void cloth_refitBoundLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
         const uint depthOffset = info.offset;
         const uint count = pxgWgUniform(info.count);
 
-        for (uint j = 0u; j < count; ++j)
+        for (uint j = warpIndex; j < count; j += 32u)
         {
             const uint nodeIndex = remapPackedNodeIndex[j + depthOffset];
             PxgBV32DataPacked* currentNode = &bv32PackedNodes[nodeIndex];
@@ -566,8 +612,8 @@ void cloth_refitBoundLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
                 const uint nbPrimitives = pxgFcBv32NbReferencedPrimitives(currentNode, indexInWarp);
                 const uint startIndex = pxgFcBv32PrimitiveStartIndex(currentNode, indexInWarp);
 
-                PxgVec3 tMin = minV;
-                PxgVec3 tMax = maxV;
+                PxgVec3 tMin = pxgVec3(PXG_SC_MAX_REAL, PXG_SC_MAX_REAL, PXG_SC_MAX_REAL);
+                PxgVec3 tMax = pxgVec3(-PXG_SC_MAX_REAL, -PXG_SC_MAX_REAL, -PXG_SC_MAX_REAL);
 
                 // each thread in a warp deal with one primitive (maximum 32 primitives)
                 const uint primitiveIndex = idx + startIndex;
@@ -605,8 +651,13 @@ void cloth_refitBoundLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
                     tMax.z = max(tMax.z, tz);
                 }
 
-                minV = pxgWarpShuffleMin(tMin);
-                maxV = pxgWarpShuffleMax(tMax);
+                const PxgVec3 lMin = pxgWarpShuffleMin(tMin);
+                const PxgVec3 lMax = pxgWarpShuffleMax(tMax);
+                if (idx == indexInWarp)
+                {
+                    minV = lMin;
+                    maxV = lMax;
+                }
             }
 
             if (idx < nbChildren && pxgFcBv32IsLeaf(currentNode, idx) == 0u)
@@ -628,7 +679,7 @@ void cloth_refitBoundLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
             sPackedNodeBounds[nodeIndex].maximum = pxgWarpShuffleMax(maxV);
         }
 
-        GroupMemoryBarrierWithGroupSync();
+        AllMemoryBarrierWithGroupSync();
     }
 
     // update the bound phase bound
@@ -665,7 +716,7 @@ void cloth_refitBoundLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
 [numthreads(1024, 1, 1)]
 void cloth_averageTrianglePairVertsLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint blockDimX, uint gridDimX,
-    PxgFEMCloth* gFEMCloths, uint* activeFEMCloths, float invDt, bool isSharedPartition)
+    PxgFEMCloth* gFEMCloths, uint* activeFEMCloths, float invDt, bool isSharedPartition, uint* bases, uint* bounds, uint motionStride)
 {
     const uint femClothId = activeFEMCloths[groupId.y];
     const PxgFEMCloth femCloth = gFEMCloths[femClothId];
@@ -716,6 +767,20 @@ void cloth_averageTrianglePairVertsLaunch(uint3 dispatchThreadId : SV_DispatchTh
                 const float triPairScale = 1.0f / float(triPairNbCopies);
                 float4 delta = triPairDiff * triPairScale;
                 delta.w = 0.0f;
+                if (motionStride == 1u && bounds != (uint*)0)
+                {
+                    const float limitSq = asfloat(bounds[bases[femClothId] + groupThreadIdx]);
+                    const float3 motion = velocities[groupThreadIdx].xyz / invDt;
+                    const float3 trial = motion + delta.xyz;
+                    const float trialSq = dot(trial, trial);
+                    if (trialSq > limitSq) delta.xyz = trial * sqrt(limitSq / trialSq) - motion;
+                }
+                else if (bounds != (uint*)0)
+                {
+                    const float3 motion = velocities[groupThreadIdx].xyz / invDt;
+                    const float3 trial = motion + delta.xyz;
+                    delta.xyz += pxgFoldMotion(bounds, bases[femClothId] + groupThreadIdx, trial) - trial;
+                }
 
                 const float4 pos = pos_invMass + delta;
                 const float4 vel = velocities[groupThreadIdx] + delta * invDt;
@@ -844,7 +909,7 @@ void cloth_solveNonSharedTriangleEnergyClusterLaunch(uint3 dispatchThreadId : SV
         if (workIndex < endInd)
             pxgFcUpdateNonSharedTriangle(shFEMCloth, clothMaterials, workIndex, dt, isTGS);
 
-        GroupMemoryBarrierWithGroupSync();
+        pxgStorageGroupBarrier();
     }
 }
 #endif
@@ -853,7 +918,7 @@ void cloth_solveNonSharedTriangleEnergyClusterLaunch(uint3 dispatchThreadId : SV
 // FEMCloth.cu: solve triangle-pair constraints.
 
 void pxgFcUpdateTrianglePairs(PxgFEMCloth* shFEMCloth,
-    PxsDeformableSurfaceMaterialData* clothMaterials, uint workIndex, float dt, bool isShared, bool isTGS)
+    PxsDeformableSurfaceMaterialData* clothMaterials, uint workIndex, float dt, bool isShared, bool isTGS, float4* predicted)
 {
     uint* writeIndices;
     uint* triPairAccumulatedCopies;
@@ -876,7 +941,7 @@ void pxgFcUpdateTrianglePairs(PxgFEMCloth* shFEMCloth,
     }
 
     float4* curTriPairPositions = shFEMCloth->mPosition_InvMassCP;
-    float4* positions = shFEMCloth->mPosition_InvMass;
+    float4* positions = predicted != (float4*)0 ? predicted : shFEMCloth->mPosition_InvMass;
 
     uint vertexIndexPtr[4];
     vertexIndexPtr[0] = vertexIndex.x;
@@ -952,7 +1017,7 @@ void pxgFcUpdateTrianglePairs(PxgFEMCloth* shFEMCloth,
 void cloth_solveTrianglePairEnergyLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint blockDimX, uint gridDimX,
     PxgFEMCloth* gFEMCloths, uint* activeFEMCloths, PxsDeformableSurfaceMaterialData* clothMaterials,
-    float dt, uint partitionId, bool isSharedPartition, bool isTGS)
+    float dt, uint partitionId, bool isSharedPartition, bool isTGS, float4* predicted)
 {
     const uint femClothId = activeFEMCloths[groupId.y];
     PxgFEMCloth* shFEMCloth = &gFEMCloths[femClothId];
@@ -976,7 +1041,7 @@ void cloth_solveTrianglePairEnergyLaunch(uint3 dispatchThreadId : SV_DispatchThr
         const uint workIndex = startInd + groupThreadIdx;
 
         if (workIndex < endInd)
-            pxgFcUpdateTrianglePairs(shFEMCloth, clothMaterials, workIndex, dt, isSharedPartition, isTGS);
+            pxgFcUpdateTrianglePairs(shFEMCloth, clothMaterials, workIndex, dt, isSharedPartition, isTGS, predicted);
     }
 }
 #endif
@@ -987,7 +1052,7 @@ void cloth_solveTrianglePairEnergyLaunch(uint3 dispatchThreadId : SV_DispatchThr
 void cloth_solveTrianglePairEnergyClusterLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint blockDimX, uint gridDimX,
     PxgFEMCloth* gFEMCloths, uint* activeFEMCloths, PxsDeformableSurfaceMaterialData* clothMaterials,
-    float dt, uint firstClusterId, bool isSharedPartition, bool isTGS)
+    float dt, uint firstClusterId, bool isSharedPartition, bool isTGS, float4* predicted)
 {
     const uint femClothId = activeFEMCloths[groupId.y];
     PxgFEMCloth* shFEMCloth = &gFEMCloths[femClothId];
@@ -1010,9 +1075,9 @@ void cloth_solveTrianglePairEnergyClusterLaunch(uint3 dispatchThreadId : SV_Disp
         const uint workIndex = startInd + groupThreadIdx;
 
         if (workIndex < endInd)
-            pxgFcUpdateTrianglePairs(shFEMCloth, clothMaterials, workIndex, dt, isSharedPartition, isTGS);
+            pxgFcUpdateTrianglePairs(shFEMCloth, clothMaterials, workIndex, dt, isSharedPartition, isTGS, predicted);
 
-        GroupMemoryBarrierWithGroupSync();
+        pxgStorageGroupBarrier();
     }
 }
 #endif
@@ -1980,25 +2045,15 @@ void pxgFcQueryRigidClothContactReferenceCount(PxgFEMCloth* femClothes,
             const PxgVec3 deformableInvMasses = pxgFcFemCollisionReadCloth(femCollision, cloth, elementId,
                 bc, nullptr, checkOnlyActivity);
 
-            if (wasActive)
-            {
-                // Once activated, keep the contact pair active to maintain a
-                // conservative reference count.
-                isActive = true;
-            }
-            else
-            {
-                pxgFcFemCollisionReadRigidBody(femCollision, rigidId, globalRigidBodyId,
-                    fricTan0_invMass0.w, nullptr, nullptr);
+            const bool ogc = (uint(cloth->mSurfaceFlags) & 4u) != 0u;
+            const float appliedForce = appliedForces[workIndex];
+            isActive = ogc ? (appliedForce > 0.0f) : wasActive;
+            if (!isActive)
                 isActive = pxgFcFemCollisionInitialize(femCollision, fricTan0_invMass0, constraint,
-                    appliedForces[workIndex], rigidId, velocityReader, dt, bcVec, wasActive,
-                    checkOnlyActivity, threadIndexInWarp);
-
-                if (isActive)
-                {
-                    pxgFcFemOtherMarkInCollision(contactInfo, true);
-                    contactInfos[workIndex] = contactInfo;
-                }
+                    appliedForce, rigidId, velocityReader, dt, bcVec, false, checkOnlyActivity, threadIndexInWarp);
+            if (isActive != wasActive)
+            {
+                pxgFcFemOtherMarkInCollision(contactInfo, isActive);
             }
 
             if (isActive)
@@ -3787,7 +3842,7 @@ void cloth_preIntegrateLaunch(uint3 groupThreadId : SV_GroupThreadID, uint3 grou
                 pxgArenaSetU(EEContactCounts, 0u);
             }
 
-            pxgArenaStU8(updateContactPairs, isTGS == 0u ? 1u : 0u);
+            pxgArenaStU8(updateContactPairs, 1u);
         }
     }
 
@@ -3850,7 +3905,7 @@ void cloth_preIntegrateLaunch(uint3 groupThreadId : SV_GroupThreadID, uint3 grou
 
     GroupMemoryBarrierWithGroupSync();
 
-    if (adaptiveCollisionPairUpdate != 0u && warpIndex == 0u && threadIdxInWarp == 0u)
+    if (warpIndex == 0u && threadIdxInWarp == 0u)
     {
         float maxMagInBlock = 0.0f;
         for (uint w = 0u; w < 16u; ++w)
@@ -3866,7 +3921,7 @@ void cloth_preIntegrateLaunch(uint3 groupThreadId : SV_GroupThreadID, uint3 grou
 [shader("compute")]
 [numthreads(1024, 1, 1)]
 void cloth_averageTrianglePairVertsLaunch(uint3 groupThreadId : SV_GroupThreadID,
-    uint3 groupId : SV_GroupID, uint gFEMCloths, uint activeFEMCloths, float invDt, uint isSharedPartition,
+    uint3 groupId : SV_GroupID, uint gFEMCloths, uint activeFEMCloths, float invDt, uint isSharedPartition, uint bases, uint bounds, uint motionStride,
     uint blockDimX, uint gridDimX)
 {
     const uint femClothId = pxgArenaU(activeFEMCloths + groupId.y * 4u);
@@ -3919,6 +3974,20 @@ void cloth_averageTrianglePairVertsLaunch(uint3 groupThreadId : SV_GroupThreadID
                 const float triPairScale = 1.0f / float(triPairNbCopies);
                 float4 delta = triPairDiff * triPairScale;
                 delta.w = 0.0f;
+                if (motionStride == 1u && bounds != 0u)
+                {
+                    const float limitSq = pxgArenaF(bounds + (pxgArenaU(bases + femClothId * 4u) + groupThreadIdx) * 4u);
+                    const float3 motion = pxgArenaLdFloat4(velocities + groupThreadIdx * 16u).xyz / invDt;
+                    const float3 trial = motion + delta.xyz;
+                    const float trialSq = dot(trial, trial);
+                    if (trialSq > limitSq) delta.xyz = trial * sqrt(limitSq / trialSq) - motion;
+                }
+                else if (bounds != 0u)
+                {
+                    const float3 motion = pxgArenaLdFloat4(velocities + groupThreadIdx * 16u).xyz / invDt;
+                    const float3 trial = motion + delta.xyz;
+                    delta.xyz += pxgFoldMotion(bounds, pxgArenaU(bases + femClothId * 4u) + groupThreadIdx, trial) - trial;
+                }
 
                 const float4 pos = pos_invMass + delta;
                 const float4 vel = pxgArenaLdFloat4(velocities + groupThreadIdx * 16u) + delta * invDt;
@@ -4807,18 +4876,11 @@ void pxgFcStBounds3Wgsl(uint w, PxgVec3 mn, PxgVec3 mx)
 }
 
 static const uint PXG_FC_REFIT_WARPS = 16u;
-groupshared uint pxgFcRefitLeafBits[PXG_FC_REFIT_WARPS][32];
-groupshared uint pxgFcRefitMask[PXG_FC_REFIT_WARPS];
+groupshared uint pxgFcRefitLeafCount[PXG_FC_REFIT_WARPS];
 groupshared uint pxgFcRefitMaxLeaves;
-groupshared float pxgFcRefitMinX[PXG_FC_REFIT_WARPS][32];
-groupshared float pxgFcRefitMinY[PXG_FC_REFIT_WARPS][32];
-groupshared float pxgFcRefitMinZ[PXG_FC_REFIT_WARPS][32];
-groupshared float pxgFcRefitMaxX[PXG_FC_REFIT_WARPS][32];
-groupshared float pxgFcRefitMaxY[PXG_FC_REFIT_WARPS][32];
-groupshared float pxgFcRefitMaxZ[PXG_FC_REFIT_WARPS][32];
 
 [shader("compute")]
-[numthreads(32, 16, 1)]
+[numthreads(512, 1, 1)]
 void cloth_refitBoundLaunch(
     uint3 dispatchThreadId : SV_DispatchThreadID,
     uint3 groupThreadId : SV_GroupThreadID,
@@ -4835,11 +4897,11 @@ void cloth_refitBoundLaunch(
     float nbCollisionPairUpdatesPerTimestep,
     uint updateContactPairs)
 {
-    if (pxgWgUniformB(pxgArenaLdU8(updateContactPairs) == 0u))
+    if (pxgWgUniformB(pxgArenaLdU8(updateContactPairs) != 1u))
         return;
 
-    const uint idx = groupThreadId.x;
-    const uint warpIdx = groupThreadId.y;
+    const uint idx = groupThreadId.x & 31u;
+    const uint warpIdx = groupThreadId.x >> 5u;
 
     const uint femClothId = pxgArenaU(activeFemCloths + groupId.x * 4u);
 
@@ -4889,28 +4951,21 @@ void cloth_refitBoundLaunch(
             }
 
             const bool isLeaf = warpHasNode && (idx < nbChildren) && ((laneData & 1u) != 0u);
-            pxgFcRefitLeafBits[warpIdx][idx] = isLeaf ? (1u << idx) : 0u;
-            GroupMemoryBarrierWithGroupSync();
-
+            const uint kInit = pxgBallot(isLeaf);
             if (idx == 0u)
-            {
-                uint m = 0u;
-                for (uint l = 0u; l < 32u; ++l)
-                    m |= pxgFcRefitLeafBits[warpIdx][l];
-                pxgFcRefitMask[warpIdx] = m;
-            }
+                pxgFcRefitLeafCount[warpIdx] = countbits(kInit);
             GroupMemoryBarrierWithGroupSync();
 
             if (warpIdx == 0u && idx == 0u)
             {
                 uint ml = 0u;
                 for (uint w = 0u; w < PXG_FC_REFIT_WARPS; ++w)
-                    ml = max(ml, countbits(pxgFcRefitMask[w]));
+                    ml = max(ml, pxgFcRefitLeafCount[w]);
                 pxgFcRefitMaxLeaves = ml;
             }
             GroupMemoryBarrierWithGroupSync();
 
-            uint k = pxgFcRefitMask[warpIdx];
+            uint k = kInit;
             const uint maxLeaves = pxgWgUniform(pxgFcRefitMaxLeaves);
 
             PxgVec3 minV = pxgVec3(PXG_SC_MAX_REAL, PXG_SC_MAX_REAL, PXG_SC_MAX_REAL);
@@ -4955,31 +5010,17 @@ void cloth_refitBoundLaunch(
                     }
                 }
 
-                pxgFcRefitMinX[warpIdx][idx] = tMin.x;
-                pxgFcRefitMinY[warpIdx][idx] = tMin.y;
-                pxgFcRefitMinZ[warpIdx][idx] = tMin.z;
-                pxgFcRefitMaxX[warpIdx][idx] = tMax.x;
-                pxgFcRefitMaxY[warpIdx][idx] = tMax.y;
-                pxgFcRefitMaxZ[warpIdx][idx] = tMax.z;
-                GroupMemoryBarrierWithGroupSync();
-
+                const float lMinX = pxgWarpReductionMinWgsl(tMin.x);
+                const float lMinY = pxgWarpReductionMinWgsl(tMin.y);
+                const float lMinZ = pxgWarpReductionMinWgsl(tMin.z);
+                const float lMaxX = pxgWarpReductionMaxWgsl(tMax.x);
+                const float lMaxY = pxgWarpReductionMaxWgsl(tMax.y);
+                const float lMaxZ = pxgWarpReductionMaxWgsl(tMax.z);
                 if (hasLeaf && idx == indexInWarp)
                 {
-                    PxgVec3 lMin = pxgVec3(pxgFcRefitMinX[warpIdx][0], pxgFcRefitMinY[warpIdx][0], pxgFcRefitMinZ[warpIdx][0]);
-                    PxgVec3 lMax = pxgVec3(pxgFcRefitMaxX[warpIdx][0], pxgFcRefitMaxY[warpIdx][0], pxgFcRefitMaxZ[warpIdx][0]);
-                    for (uint l = 1u; l < 32u; ++l)
-                    {
-                        lMin.x = min(lMin.x, pxgFcRefitMinX[warpIdx][l]);
-                        lMin.y = min(lMin.y, pxgFcRefitMinY[warpIdx][l]);
-                        lMin.z = min(lMin.z, pxgFcRefitMinZ[warpIdx][l]);
-                        lMax.x = max(lMax.x, pxgFcRefitMaxX[warpIdx][l]);
-                        lMax.y = max(lMax.y, pxgFcRefitMaxY[warpIdx][l]);
-                        lMax.z = max(lMax.z, pxgFcRefitMaxZ[warpIdx][l]);
-                    }
-                    minV = lMin;
-                    maxV = lMax;
+                    minV = pxgVec3(lMinX, lMinY, lMinZ);
+                    maxV = pxgVec3(lMaxX, lMaxY, lMaxZ);
                 }
-                GroupMemoryBarrierWithGroupSync();
             }
 
             if (warpHasNode && idx < nbChildren && (laneData & 1u) == 0u)
@@ -5003,30 +5044,15 @@ void cloth_refitBoundLaunch(
             }
 
             const bool validChild = warpHasNode && (idx < nbChildren);
-            pxgFcRefitMinX[warpIdx][idx] = validChild ? minV.x : PXG_SC_MAX_REAL;
-            pxgFcRefitMinY[warpIdx][idx] = validChild ? minV.y : PXG_SC_MAX_REAL;
-            pxgFcRefitMinZ[warpIdx][idx] = validChild ? minV.z : PXG_SC_MAX_REAL;
-            pxgFcRefitMaxX[warpIdx][idx] = validChild ? maxV.x : -PXG_SC_MAX_REAL;
-            pxgFcRefitMaxY[warpIdx][idx] = validChild ? maxV.y : -PXG_SC_MAX_REAL;
-            pxgFcRefitMaxZ[warpIdx][idx] = validChild ? maxV.z : -PXG_SC_MAX_REAL;
-            GroupMemoryBarrierWithGroupSync();
-
+            const float nMinX = pxgWarpReductionMinWgsl(validChild ? minV.x : PXG_SC_MAX_REAL);
+            const float nMinY = pxgWarpReductionMinWgsl(validChild ? minV.y : PXG_SC_MAX_REAL);
+            const float nMinZ = pxgWarpReductionMinWgsl(validChild ? minV.z : PXG_SC_MAX_REAL);
+            const float nMaxX = pxgWarpReductionMaxWgsl(validChild ? maxV.x : -PXG_SC_MAX_REAL);
+            const float nMaxY = pxgWarpReductionMaxWgsl(validChild ? maxV.y : -PXG_SC_MAX_REAL);
+            const float nMaxZ = pxgWarpReductionMaxWgsl(validChild ? maxV.z : -PXG_SC_MAX_REAL);
             if (warpHasNode && idx == 0u)
-            {
-                PxgVec3 nMin = pxgVec3(pxgFcRefitMinX[warpIdx][0], pxgFcRefitMinY[warpIdx][0], pxgFcRefitMinZ[warpIdx][0]);
-                PxgVec3 nMax = pxgVec3(pxgFcRefitMaxX[warpIdx][0], pxgFcRefitMaxY[warpIdx][0], pxgFcRefitMaxZ[warpIdx][0]);
-                for (uint l = 1u; l < 32u; ++l)
-                {
-                    nMin.x = min(nMin.x, pxgFcRefitMinX[warpIdx][l]);
-                    nMin.y = min(nMin.y, pxgFcRefitMinY[warpIdx][l]);
-                    nMin.z = min(nMin.z, pxgFcRefitMinZ[warpIdx][l]);
-                    nMax.x = max(nMax.x, pxgFcRefitMaxX[warpIdx][l]);
-                    nMax.y = max(nMax.y, pxgFcRefitMaxY[warpIdx][l]);
-                    nMax.z = max(nMax.z, pxgFcRefitMaxZ[warpIdx][l]);
-                }
-                pxgFcStBounds3Wgsl(sPackedNodeBounds + nodeIndex * 24u, nMin, nMax);
-            }
-            pxgStorageGroupBarrier();
+                pxgFcStBounds3Wgsl(sPackedNodeBounds + nodeIndex * 24u,
+                    pxgVec3(nMinX, nMinY, nMinZ), pxgVec3(nMaxX, nMaxY, nMaxZ));
         }
 
         pxgStorageGroupBarrier();
@@ -5413,16 +5439,33 @@ uint pxgFcReadVelocitiesTGSWgsl(PxgFcVelocityReaderWgsl reader, PxgNodeIndexWgsl
     return solverBodyIdx;
 }
 
-int pxgFcFemCollisionGlobalRigidBodyIdWgsl(
-    uint prePrepDesc, PxgNodeIndexWgsl rigidId, uint numSolverBodies, uint maxLinksPerArticulation)
+// All contacts in a workgroup use the same scene descriptors. Only populated
+// groups need the velocity arrays, including those used by articulation links.
+groupshared PxgFcVelocityReaderWgsl sRigidClothReader;
+groupshared uint sRigidClothContacts;
+void pxgFcLoadRigidClothBatch(uint lane, uint group, uint blockSize, uint gridSize,
+    uint numContacts, uint preDesc, uint solverDesc, uint artiDesc, uint sharedDesc)
+{
+    if (lane == 0u)
+    {
+        const uint count = pxgArenaU(numContacts);
+        sRigidClothContacts = count;
+        const uint blocks = (count + blockSize - 1u) / blockSize;
+        const uint iterations = (blocks + gridSize - 1u) / gridSize;
+        if (group * iterations < blocks)
+            sRigidClothReader = pxgFcMakeVelocityReaderWgsl(preDesc, solverDesc, artiDesc, sharedDesc,
+                pxgArenaU(solverDesc + 268u));
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+int pxgFcFemCollisionGlobalRigidBodyIdWgsl(PxgFcVelocityReaderWgsl reader, PxgNodeIndexWgsl rigidId)
 {
     if (pxgFcNodeIndexIsStaticBodyWgsl(rigidId))
         return -1;
-
-    const uint solverBodyIdx = pxgArenaU(pxgArenaU(prePrepDesc + 272u) + pxgNodeIndexIndexWgsl(rigidId) * 4u);
-
+    const uint solverBodyIdx = pxgArenaU(reader.solverBodyIndices + pxgNodeIndexIndexWgsl(rigidId) * 4u);
     return (pxgNodeIndexIsArticulationWgsl(rigidId) != 0u)
-        ? int(numSolverBodies + solverBodyIdx * maxLinksPerArticulation + pxgNodeIndexArticulationLinkIdWgsl(rigidId))
+        ? int(reader.numSolverBodies + solverBodyIdx * reader.maxLinks + pxgNodeIndexArticulationLinkIdWgsl(rigidId))
         : int(solverBodyIdx);
 }
 
@@ -5446,7 +5489,7 @@ void pxgFcFemCollisionReadRigidBodyWgsl(inout FEMCollision c, PxgNodeIndexWgsl r
     }
 }
 
-PxgVec3 pxgFcFemCollisionReadClothWgsl(inout FEMCollision c, PxgFEMClothWgsl cloth, uint elementId, float4 bc,
+PxgVec3 pxgFcFemCollisionReadClothWgsl(inout FEMCollision c, uint cloth, uint elementId, float4 bc,
     uint materials, bool countReferenceOnly)
 {
     if (elementId == PXG_SC_MAX_NB_DEFORMABLE_SURFACE_TRI)
@@ -5455,12 +5498,12 @@ PxgVec3 pxgFcFemCollisionReadClothWgsl(inout FEMCollision c, PxgFEMClothWgsl clo
         return c.deformableVertexInvMasses;
     }
 
-    const uint clothPosDeltas = cloth.mAccumulatedDeltaPos;
+    const uint clothPosDeltas = pxgArenaU(cloth + 256u);
     float4 clothDelta;
 
     if (bc.w == 0.0f)
     {
-        const uint4 triVertId = pxgArenaLdUint4(cloth.mTriangleVertexIndices + elementId * 16u);
+        const uint4 triVertId = pxgArenaLdUint4(pxgArenaU(cloth + 72u) + elementId * 16u);
         const float4 pd0 = pxgArenaLdFloat4(clothPosDeltas + triVertId.x * 16u);
         const float4 pd1 = pxgArenaLdFloat4(clothPosDeltas + triVertId.y * 16u);
         const float4 pd2 = pxgArenaLdFloat4(clothPosDeltas + triVertId.z * 16u);
@@ -5470,13 +5513,13 @@ PxgVec3 pxgFcFemCollisionReadClothWgsl(inout FEMCollision c, PxgFEMClothWgsl clo
 
         if (!countReferenceOnly)
         {
-            const uint16_t globalMaterialIndex = pxgArenaLdU16(cloth.mMaterialIndices + elementId * 2u);
+            const uint16_t globalMaterialIndex = pxgArenaLdU16(pxgArenaU(cloth + 56u) + elementId * 2u);
             c.deformableFriction = materials != 0u ? pxgArenaF(materials + uint(globalMaterialIndex) * 32u + 8u) : 0.0f;
 
             PxgVec3 deformableVertexReferenceCount;
-            deformableVertexReferenceCount.x = pxgArenaF(cloth.mDeltaPos + triVertId.x * 16u + 12u);
-            deformableVertexReferenceCount.y = pxgArenaF(cloth.mDeltaPos + triVertId.y * 16u + 12u);
-            deformableVertexReferenceCount.z = pxgArenaF(cloth.mDeltaPos + triVertId.z * 16u + 12u);
+            deformableVertexReferenceCount.x = pxgArenaF(pxgArenaU(cloth + 248u) + triVertId.x * 16u + 12u);
+            deformableVertexReferenceCount.y = pxgArenaF(pxgArenaU(cloth + 248u) + triVertId.y * 16u + 12u);
+            deformableVertexReferenceCount.z = pxgArenaF(pxgArenaU(cloth + 248u) + triVertId.z * 16u + 12u);
 
             c.deformableVertexInvMasses = pxgMul(c.deformableVertexInvMasses, deformableVertexReferenceCount);
         }
@@ -5488,9 +5531,9 @@ PxgVec3 pxgFcFemCollisionReadClothWgsl(inout FEMCollision c, PxgFEMClothWgsl clo
 
         if (!countReferenceOnly)
         {
-            c.deformableFriction = materials != 0u ? pxgArenaF(cloth.mDynamicFrictions + elementId * 4u) : 0.0f;
+            c.deformableFriction = materials != 0u ? pxgArenaF(pxgArenaU(cloth + 48u) + elementId * 4u) : 0.0f;
 
-            const float deformableVertexReferenceCount = pxgArenaF(cloth.mDeltaPos + elementId * 16u + 12u);
+            const float deformableVertexReferenceCount = pxgArenaF(pxgArenaU(cloth + 248u) + elementId * 16u + 12u);
 
             c.deformableVertexInvMasses.x *= deformableVertexReferenceCount;
         }
@@ -5502,8 +5545,11 @@ PxgVec3 pxgFcFemCollisionReadClothWgsl(inout FEMCollision c, PxgFEMClothWgsl clo
 }
 
 void pxgFcFemCollisionWriteClothWgsl(
-    FEMCollision c, PxgFEMClothWgsl cloth, uint elementId, float4 bc, PxgVec3 deltaPos)
+    FEMCollision c, uint cloth, uint elementId, float4 bc, PxgVec3 deltaPos)
 {
+    if (pxgFcIsZero(deltaPos))
+        return;
+    const uint deltaBuffer = pxgArenaU(cloth + 248u);
     if (bc.w == 0.0f)
     {
         float bcPtr[4];
@@ -5511,7 +5557,7 @@ void pxgFcFemCollisionWriteClothWgsl(
         bcPtr[1] = bc.y;
         bcPtr[2] = bc.z;
         bcPtr[3] = bc.w;
-        const uint4 triVertInds = pxgArenaLdUint4(cloth.mTriangleVertexIndices + elementId * 16u);
+        const uint4 triVertInds = pxgArenaLdUint4(pxgArenaU(cloth + 72u) + elementId * 16u);
         uint triVertices[4];
         triVertices[0] = triVertInds.x;
         triVertices[1] = triVertInds.y;
@@ -5523,9 +5569,9 @@ void pxgFcFemCollisionWriteClothWgsl(
             if (pxgGet(c.deformableVertexInvMasses, it) > 0.0f)
             {
                 const PxgVec3 dP = deltaPos * (pxgGet(c.deformableVertexInvMasses, it) * bcPtr[it]);
-                pxgArenaAtomicAddF(cloth.mDeltaPos + triVertices[it] * 16u + 0u, dP.x);
-                pxgArenaAtomicAddF(cloth.mDeltaPos + triVertices[it] * 16u + 4u, dP.y);
-                pxgArenaAtomicAddF(cloth.mDeltaPos + triVertices[it] * 16u + 8u, dP.z);
+                pxgArenaAtomicAddF(deltaBuffer + triVertices[it] * 16u + 0u, dP.x);
+                pxgArenaAtomicAddF(deltaBuffer + triVertices[it] * 16u + 4u, dP.y);
+                pxgArenaAtomicAddF(deltaBuffer + triVertices[it] * 16u + 8u, dP.z);
             }
         }
     }
@@ -5534,9 +5580,9 @@ void pxgFcFemCollisionWriteClothWgsl(
         if (c.deformableVertexInvMasses.x > 0.0f)
         {
             const PxgVec3 dP = deltaPos * c.deformableVertexInvMasses.x;
-            pxgArenaAtomicAddF(cloth.mDeltaPos + elementId * 16u + 0u, dP.x);
-            pxgArenaAtomicAddF(cloth.mDeltaPos + elementId * 16u + 4u, dP.y);
-            pxgArenaAtomicAddF(cloth.mDeltaPos + elementId * 16u + 8u, dP.z);
+            pxgArenaAtomicAddF(deltaBuffer + elementId * 16u + 0u, dP.x);
+            pxgArenaAtomicAddF(deltaBuffer + elementId * 16u + 4u, dP.y);
+            pxgArenaAtomicAddF(deltaBuffer + elementId * 16u + 8u, dP.z);
         }
     }
 }
@@ -5553,8 +5599,6 @@ bool pxgFcFemCollisionInitializeWgsl(inout FEMCollision c, float4 fricTan0_invMa
     const uint lane = threadIndexInWarp * 16u;
     const float4 raXn_resp = pxgArenaLdFloat4(constraint + lane + 0u);
     const float4 normal_biasW = pxgArenaLdFloat4(constraint + lane + 1536u);
-    const float4 raXnF0_resp = pxgArenaLdFloat4(constraint + lane + 512u);
-    const float4 raXnF1_resp = pxgArenaLdFloat4(constraint + lane + 1024u);
     const float maxPenBias = pxgArenaF(constraint + threadIndexInWarp * 4u + 3072u);
 
     c.normal = pxgVec3(normal_biasW.x, normal_biasW.y, normal_biasW.z);
@@ -5626,6 +5670,8 @@ bool pxgFcFemCollisionInitializeWgsl(inout FEMCollision c, float4 fricTan0_invMa
     c.deltaLambdaN = max(-CN * invDenom, -c.accumulatedDeltaLambdaN);
     c.accumulatedDeltaLambdaN += c.deltaLambdaN;
 
+    const float4 raXnF0_resp = pxgArenaLdFloat4(constraint + lane + 512u);
+    const float4 raXnF1_resp = pxgArenaLdFloat4(constraint + lane + 1024u);
     const PxgVec3 raXnF0 = pxgVec3(raXnF0_resp.x, raXnF0_resp.y, raXnF0_resp.z);
     const PxgVec3 raXnF1 = pxgVec3(raXnF1_resp.x, raXnF1_resp.y, raXnF1_resp.z);
 
@@ -5703,14 +5749,6 @@ void pxgFcFemOtherMarkInCollisionWgsl(inout PxgFcFemOtherContactInfoWgsl info, b
         info.rigidMatInd &= ~PXG_SC_OTHER_COLLISION_FLAG_MASK;
 }
 
-void pxgFcStFemOtherContactInfoWgsl(uint w, PxgFcFemOtherContactInfoWgsl d)
-{
-    pxgArenaSetU(w + 0u, d.pairInd0Lo);
-    pxgArenaSetU(w + 4u, d.pairInd0Hi);
-    pxgArenaSetU(w + 8u, d.pairInd1);
-    pxgArenaSetU(w + 12u, d.rigidMatInd);
-}
-
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void cloth_queryRigidClothContactReferenceCountLaunch(
@@ -5732,11 +5770,10 @@ void cloth_queryRigidClothContactReferenceCountLaunch(
     uint rigidBodyReferenceCounts)
 {
     const bool isTGS = false;
-    const uint numSolverBodies = pxgArenaU(solverCoreDesc + 268u);
-    const PxgFcVelocityReaderWgsl velocityReader =
-        pxgFcMakeVelocityReaderWgsl(prePrepDesc, solverCoreDesc, artiCoreDesc, sharedDesc, numSolverBodies);
 
-    const uint tNumContacts = pxgArenaU(numContacts);
+    pxgFcLoadRigidClothBatch(groupThreadId.x, groupId.x, blockDimX, gridDimX,
+        numContacts, prePrepDesc, solverCoreDesc, artiCoreDesc, sharedDesc);
+    const uint tNumContacts = sRigidClothContacts;
 
     const uint nbBlocksRequired = (tNumContacts + blockDimX - 1u) / blockDimX;
     const uint nbIterationsPerBlock = (nbBlocksRequired + gridDimX - 1u) / gridDimX;
@@ -5752,7 +5789,6 @@ void cloth_queryRigidClothContactReferenceCountLaunch(
             return;
 
         PxgFcFemOtherContactInfoWgsl contactInfo = pxgFcLdFemOtherContactInfoWgsl(contactInfos + workIndex * 16u);
-        const bool wasActive = pxgFcFemOtherIsInCollisionWgsl(contactInfo);
         const PxgNodeIndexWgsl rigidId = pxgFcBitCastNodeIndexWgsl(contactInfo.pairInd0Lo, contactInfo.pairInd0Hi);
         const uint pairInd1 = contactInfo.pairInd1;
 
@@ -5768,53 +5804,46 @@ void cloth_queryRigidClothContactReferenceCountLaunch(
             const bool checkOnlyActivity = true;
             bool isActive = false;
 
-            const PxgFEMClothWgsl cloth = pxgArenaLdFEMClothWgsl(femClothes + clothId * 400u);
+            const uint cloth = femClothes + clothId * 400u;
 
             FEMCollision femCollision = pxgFcMakeFEMCollision();
             femCollision.isTGS = isTGS;
 
-            const int globalRigidBodyId = pxgFcFemCollisionGlobalRigidBodyIdWgsl(
-                prePrepDesc, rigidId, numSolverBodies, pxgArenaU(artiCoreDesc + 248u));
+            const int globalRigidBodyId = pxgFcFemCollisionGlobalRigidBodyIdWgsl(sRigidClothReader, rigidId);
 
             const PxgVec3 bcVec = (bc.w == 0.0f) ? pxgVec3(bc.x, bc.y, bc.z) : pxgVec3(1.0f, 0.0f, 0.0f);
             const PxgVec3 deformableInvMasses =
                 pxgFcFemCollisionReadClothWgsl(femCollision, cloth, elementId, bc, 0u, checkOnlyActivity);
 
-            if (wasActive)
-            {
-                isActive = true;
-            }
-            else
-            {
-                pxgFcFemCollisionReadRigidBodyWgsl(
-                    femCollision, rigidId, globalRigidBodyId, fricTan0_invMass0.w, 0u, 0u);
+            const bool wasActive = pxgFcFemOtherIsInCollisionWgsl(contactInfo);
+            const bool ogc = (pxgArenaLdU16(cloth + 378u) & 4u) != 0u;
+            const float appliedForce = pxgArenaF(appliedForces + workIndex * 4u);
+            isActive = ogc ? (appliedForce > 0.0f) : wasActive;
+            if (!isActive)
                 isActive = pxgFcFemCollisionInitializeWgsl(femCollision, fricTan0_invMass0, constraint,
-                    pxgArenaF(appliedForces + workIndex * 4u), rigidId, velocityReader, dt, bcVec, wasActive,
-                    checkOnlyActivity, threadIndexInWarp);
-
-                if (isActive)
-                {
-                    pxgFcFemOtherMarkInCollisionWgsl(contactInfo, true);
-                    pxgFcStFemOtherContactInfoWgsl(contactInfos + workIndex * 16u, contactInfo);
-                }
+                    appliedForce, rigidId, sRigidClothReader, dt, bcVec, false, checkOnlyActivity, threadIndexInWarp);
+            if (isActive != wasActive)
+            {
+                pxgFcFemOtherMarkInCollisionWgsl(contactInfo, isActive);
+                pxgArenaSetU(contactInfos + workIndex * 16u + 12u, contactInfo.rigidMatInd);
             }
 
             if (isActive)
             {
                 if (bc.w == 0.0f)
                 {
-                    const uint4 triVertId = pxgArenaLdUint4(cloth.mTriangleVertexIndices + elementId * 16u);
+                    const uint4 triVertId = pxgArenaLdUint4(pxgArenaU(cloth + 72u) + elementId * 16u);
                     if (bc.x > 1e-3f && deformableInvMasses.x != 0.0f)
-                        pxgArenaAtomicAddF(cloth.mDeltaPos + triVertId.x * 16u + 12u, 1.0f);
+                        pxgArenaAtomicAddF(pxgArenaU(cloth + 248u) + triVertId.x * 16u + 12u, 1.0f);
                     if (bc.y > 1e-3f && deformableInvMasses.y != 0.0f)
-                        pxgArenaAtomicAddF(cloth.mDeltaPos + triVertId.y * 16u + 12u, 1.0f);
+                        pxgArenaAtomicAddF(pxgArenaU(cloth + 248u) + triVertId.y * 16u + 12u, 1.0f);
                     if (bc.z > 1e-3f && deformableInvMasses.z != 0.0f)
-                        pxgArenaAtomicAddF(cloth.mDeltaPos + triVertId.z * 16u + 12u, 1.0f);
+                        pxgArenaAtomicAddF(pxgArenaU(cloth + 248u) + triVertId.z * 16u + 12u, 1.0f);
                 }
                 else
                 {
                     if (deformableInvMasses.x != 0.0f)
-                        pxgArenaAtomicAddF(cloth.mDeltaPos + elementId * 16u + 12u, 1.0f);
+                        pxgArenaAtomicAddF(pxgArenaU(cloth + 248u) + elementId * 16u + 12u, 1.0f);
                 }
 
                 if (globalRigidBodyId != -1 && fricTan0_invMass0.w != 0.0f)
@@ -5845,11 +5874,10 @@ void cloth_queryRigidClothContactReferenceCountTGSLaunch(
     uint rigidBodyReferenceCounts)
 {
     const bool isTGS = true;
-    const uint numSolverBodies = pxgArenaU(solverCoreDesc + 268u);
-    const PxgFcVelocityReaderWgsl velocityReader =
-        pxgFcMakeVelocityReaderWgsl(prePrepDesc, solverCoreDesc, artiCoreDesc, sharedDesc, numSolverBodies);
 
-    const uint tNumContacts = pxgArenaU(numContacts);
+    pxgFcLoadRigidClothBatch(groupThreadId.x, groupId.x, blockDimX, gridDimX,
+        numContacts, prePrepDesc, solverCoreDesc, artiCoreDesc, sharedDesc);
+    const uint tNumContacts = sRigidClothContacts;
 
     const uint nbBlocksRequired = (tNumContacts + blockDimX - 1u) / blockDimX;
     const uint nbIterationsPerBlock = (nbBlocksRequired + gridDimX - 1u) / gridDimX;
@@ -5865,7 +5893,6 @@ void cloth_queryRigidClothContactReferenceCountTGSLaunch(
             return;
 
         PxgFcFemOtherContactInfoWgsl contactInfo = pxgFcLdFemOtherContactInfoWgsl(contactInfos + workIndex * 16u);
-        const bool wasActive = pxgFcFemOtherIsInCollisionWgsl(contactInfo);
         const PxgNodeIndexWgsl rigidId = pxgFcBitCastNodeIndexWgsl(contactInfo.pairInd0Lo, contactInfo.pairInd0Hi);
         const uint pairInd1 = contactInfo.pairInd1;
 
@@ -5881,53 +5908,46 @@ void cloth_queryRigidClothContactReferenceCountTGSLaunch(
             const bool checkOnlyActivity = true;
             bool isActive = false;
 
-            const PxgFEMClothWgsl cloth = pxgArenaLdFEMClothWgsl(femClothes + clothId * 400u);
+            const uint cloth = femClothes + clothId * 400u;
 
             FEMCollision femCollision = pxgFcMakeFEMCollision();
             femCollision.isTGS = isTGS;
 
-            const int globalRigidBodyId = pxgFcFemCollisionGlobalRigidBodyIdWgsl(
-                prePrepDesc, rigidId, numSolverBodies, pxgArenaU(artiCoreDesc + 248u));
+            const int globalRigidBodyId = pxgFcFemCollisionGlobalRigidBodyIdWgsl(sRigidClothReader, rigidId);
 
             const PxgVec3 bcVec = (bc.w == 0.0f) ? pxgVec3(bc.x, bc.y, bc.z) : pxgVec3(1.0f, 0.0f, 0.0f);
             const PxgVec3 deformableInvMasses =
                 pxgFcFemCollisionReadClothWgsl(femCollision, cloth, elementId, bc, 0u, checkOnlyActivity);
 
-            if (wasActive)
-            {
-                isActive = true;
-            }
-            else
-            {
-                pxgFcFemCollisionReadRigidBodyWgsl(
-                    femCollision, rigidId, globalRigidBodyId, fricTan0_invMass0.w, 0u, 0u);
+            const bool wasActive = pxgFcFemOtherIsInCollisionWgsl(contactInfo);
+            const bool ogc = (pxgArenaLdU16(cloth + 378u) & 4u) != 0u;
+            const float appliedForce = pxgArenaF(appliedForces + workIndex * 4u);
+            isActive = ogc ? (appliedForce > 0.0f) : wasActive;
+            if (!isActive)
                 isActive = pxgFcFemCollisionInitializeWgsl(femCollision, fricTan0_invMass0, constraint,
-                    pxgArenaF(appliedForces + workIndex * 4u), rigidId, velocityReader, dt, bcVec, wasActive,
-                    checkOnlyActivity, threadIndexInWarp);
-
-                if (isActive)
-                {
-                    pxgFcFemOtherMarkInCollisionWgsl(contactInfo, true);
-                    pxgFcStFemOtherContactInfoWgsl(contactInfos + workIndex * 16u, contactInfo);
-                }
+                    appliedForce, rigidId, sRigidClothReader, dt, bcVec, false, checkOnlyActivity, threadIndexInWarp);
+            if (isActive != wasActive)
+            {
+                pxgFcFemOtherMarkInCollisionWgsl(contactInfo, isActive);
+                pxgArenaSetU(contactInfos + workIndex * 16u + 12u, contactInfo.rigidMatInd);
             }
 
             if (isActive)
             {
                 if (bc.w == 0.0f)
                 {
-                    const uint4 triVertId = pxgArenaLdUint4(cloth.mTriangleVertexIndices + elementId * 16u);
+                    const uint4 triVertId = pxgArenaLdUint4(pxgArenaU(cloth + 72u) + elementId * 16u);
                     if (bc.x > 1e-3f && deformableInvMasses.x != 0.0f)
-                        pxgArenaAtomicAddF(cloth.mDeltaPos + triVertId.x * 16u + 12u, 1.0f);
+                        pxgArenaAtomicAddF(pxgArenaU(cloth + 248u) + triVertId.x * 16u + 12u, 1.0f);
                     if (bc.y > 1e-3f && deformableInvMasses.y != 0.0f)
-                        pxgArenaAtomicAddF(cloth.mDeltaPos + triVertId.y * 16u + 12u, 1.0f);
+                        pxgArenaAtomicAddF(pxgArenaU(cloth + 248u) + triVertId.y * 16u + 12u, 1.0f);
                     if (bc.z > 1e-3f && deformableInvMasses.z != 0.0f)
-                        pxgArenaAtomicAddF(cloth.mDeltaPos + triVertId.z * 16u + 12u, 1.0f);
+                        pxgArenaAtomicAddF(pxgArenaU(cloth + 248u) + triVertId.z * 16u + 12u, 1.0f);
                 }
                 else
                 {
                     if (deformableInvMasses.x != 0.0f)
-                        pxgArenaAtomicAddF(cloth.mDeltaPos + elementId * 16u + 12u, 1.0f);
+                        pxgArenaAtomicAddF(pxgArenaU(cloth + 248u) + elementId * 16u + 12u, 1.0f);
                 }
 
                 if (globalRigidBodyId != -1 && fricTan0_invMass0.w != 0.0f)
@@ -6656,16 +6676,15 @@ void pxgFcSolveRigidClothContactWgsl(uint femClothes, uint contactInfos, uint co
     uint appliedForces, uint rigidBodyReferenceCounts, uint materials, uint rigidBodyMaterials, bool isTGS,
     uint blockDimX, uint gridDimX, uint idx, uint groupIdX)
 {
-    const uint numSolverBodies = pxgArenaU(solverCoreDesc + 268u);
-    const uint tNumContacts = pxgArenaU(numContacts);
+    pxgFcLoadRigidClothBatch(idx, groupIdX, blockDimX, gridDimX,
+        numContacts, prePrepDesc, solverCoreDesc, artiCoreDesc, sharedDesc);
+    const uint tNumContacts = sRigidClothContacts;
 
     const uint nbBlocksRequired = (tNumContacts + blockDimX - 1u) / blockDimX;
     const uint nbIterationsPerBlock = (nbBlocksRequired + gridDimX - 1u) / gridDimX;
 
     const uint threadIndexInWarp = idx & 31u;
 
-    const PxgFcVelocityReaderWgsl velocityReader =
-        pxgFcMakeVelocityReaderWgsl(prePrepDesc, solverCoreDesc, artiCoreDesc, sharedDesc, numSolverBodies);
 
     for (uint i = 0u; i < nbIterationsPerBlock; ++i)
     {
@@ -6679,10 +6698,6 @@ void pxgFcSolveRigidClothContactWgsl(uint femClothes, uint contactInfos, uint co
         const PxgNodeIndexWgsl rigidId = pxgFcBitCastNodeIndexWgsl(contactInfo.pairInd0Lo, contactInfo.pairInd0Hi);
         const uint pairInd1 = contactInfo.pairInd1;
 
-        const uint constraint = constraints + (workIndex / 32u) * 3200u;
-        const float4 fricTan0_invMass0 = pxgArenaLdFloat4(constraint + threadIndexInWarp * 16u + 2048u);
-        const float4 bc = pxgArenaLdFloat4(constraint + threadIndexInWarp * 16u + 2560u);
-
         const uint clothId = pxgScGetClothId(pairInd1);
         const uint elementId = pxgFcGetClothElementIndex(pairInd1);
 
@@ -6693,15 +6708,17 @@ void pxgFcSolveRigidClothContactWgsl(uint femClothes, uint contactInfos, uint co
             FEMCollision femCollision = pxgFcMakeFEMCollision();
             femCollision.isTGS = isTGS;
 
-            const int globalRigidBodyId = pxgFcFemCollisionGlobalRigidBodyIdWgsl(
-                prePrepDesc, rigidId, numSolverBodies, pxgArenaU(artiCoreDesc + 248u));
             PxgVec3 deltaLinVel0 = pxgVec3Zero();
             PxgVec3 deltaAngVel0 = pxgVec3Zero();
             float count = 0.0f;
 
             if (isActive)
             {
-                const PxgFEMClothWgsl cloth = pxgArenaLdFEMClothWgsl(femClothes + clothId * 400u);
+                const uint constraint = constraints + (workIndex / 32u) * 3200u;
+                const float4 fricTan0_invMass0 = pxgArenaLdFloat4(constraint + threadIndexInWarp * 16u + 2048u);
+                const float4 bc = pxgArenaLdFloat4(constraint + threadIndexInWarp * 16u + 2560u);
+                const int globalRigidBodyId = pxgFcFemCollisionGlobalRigidBodyIdWgsl(sRigidClothReader, rigidId);
+                const uint cloth = femClothes + clothId * 400u;
 
                 const PxgVec3 bcVec = (bc.w == 0.0f) ? pxgVec3(bc.x, bc.y, bc.z) : pxgVec3(1.0f, 0.0f, 0.0f);
 
@@ -6711,7 +6728,7 @@ void pxgFcSolveRigidClothContactWgsl(uint femClothes, uint contactInfos, uint co
                 pxgFcFemCollisionReadClothWgsl(femCollision, cloth, elementId, bc, materials, checkOnlyActivity);
 
                 pxgFcFemCollisionInitializeWgsl(femCollision, fricTan0_invMass0, constraint,
-                    pxgArenaF(appliedForces + workIndex * 4u), rigidId, velocityReader, dt, bcVec, isActive,
+                    pxgArenaF(appliedForces + workIndex * 4u), rigidId, sRigidClothReader, dt, bcVec, isActive,
                     checkOnlyActivity, threadIndexInWarp);
 
                 PxgVec3 deltaPos;
@@ -6730,8 +6747,6 @@ void pxgFcSolveRigidClothContactWgsl(uint femClothes, uint contactInfos, uint co
             pxgFcFemCollisionWriteRigidBodyWgsl(
                 deltaLinVel0, deltaAngVel0, rigidDeltaVel, workIndex, workIndex + tNumContacts, count);
         }
-
-        pxgFcStFemOtherContactInfoWgsl(contactInfos + workIndex * 16u, contactInfo);
     }
 }
 
@@ -7578,7 +7593,7 @@ void pxgFcClothSharedEnergySolvePerTrianglePairWgsl(uint orderedSharedRestEdge0_
 }
 
 void pxgFcUpdateTrianglePairsWgsl(
-    PxgFEMClothWgsl shFEMCloth, uint clothMaterials, uint workIndex, float dt, bool isShared, bool isTGS)
+    PxgFEMClothWgsl shFEMCloth, uint clothMaterials, uint workIndex, float dt, bool isShared, bool isTGS, uint predicted)
 {
     uint writeIndices;
     uint triPairAccumulatedCopies;
@@ -7601,7 +7616,7 @@ void pxgFcUpdateTrianglePairsWgsl(
     }
 
     const uint curTriPairPositions = shFEMCloth.mPosition_InvMassCP;
-    const uint positions = shFEMCloth.mPosition_InvMass;
+    const uint positions = predicted != 0u ? predicted : shFEMCloth.mPosition_InvMass;
 
     uint vertexIndexPtr[4];
     vertexIndexPtr[0] = vertexIndex.x;
@@ -7687,7 +7702,7 @@ void cloth_solveTrianglePairEnergyLaunch(
     float dt,
     uint partitionId,
     uint isSharedPartition,
-    uint isTGS)
+    uint isTGS, uint predicted)
 {
     const uint femClothId = pxgArenaU(activeFEMCloths + groupId.y * 4u);
     const PxgFEMClothWgsl shFEMCloth = pxgArenaLdFEMClothWgsl(gFEMCloths + femClothId * 400u);
@@ -7712,7 +7727,7 @@ void cloth_solveTrianglePairEnergyLaunch(
 
         if (workIndex < endInd)
             pxgFcUpdateTrianglePairsWgsl(
-                shFEMCloth, clothMaterials, workIndex, dt, isSharedPartition != 0u, isTGS != 0u);
+                shFEMCloth, clothMaterials, workIndex, dt, isSharedPartition != 0u, isTGS != 0u, predicted);
     }
 }
 
@@ -7730,7 +7745,7 @@ void cloth_solveTrianglePairEnergyClusterLaunch(
     float dt,
     uint firstClusterId,
     uint isSharedPartition,
-    uint isTGS)
+    uint isTGS, uint predicted)
 {
     const uint femClothId = pxgArenaU(activeFEMCloths + groupId.y * 4u);
     const PxgFEMClothWgsl shFEMCloth = pxgArenaLdFEMClothWgsl(gFEMCloths + femClothId * 400u);
@@ -7754,7 +7769,7 @@ void cloth_solveTrianglePairEnergyClusterLaunch(
 
         if (workIndex < endInd)
             pxgFcUpdateTrianglePairsWgsl(
-                shFEMCloth, clothMaterials, workIndex, dt, isSharedPartition != 0u, isTGS != 0u);
+                shFEMCloth, clothMaterials, workIndex, dt, isSharedPartition != 0u, isTGS != 0u, predicted);
 
         pxgStorageGroupBarrier();
     }
@@ -7765,6 +7780,10 @@ void cloth_solveTrianglePairEnergyClusterLaunch(
 #if PXG_WGSL
 // ---------------------------------------------------------------------------
 // cloth_stepLaunch, arena form.
+
+groupshared PxgFEMClothWgsl sClothStepDesc;
+groupshared uint sClothStepBoundBase;
+groupshared Atomic<uint> sClothStepInvalid;
 
 [shader("compute")]
 [numthreads(1024, 1, 1)]
@@ -7783,16 +7802,17 @@ void cloth_stepLaunch(
     uint forceUpdateClothContactPairs,
     uint updateContactPairs,
     uint VTContactCount,
-    uint EEContactCount)
+    uint EEContactCount, uint bases, uint bounds, uint motionStride)
 {
     if (groupThreadId.x == 0u)
-        pxgScFemClothHasInvalidContacts = 0u;
-
+    {
+        const uint id = pxgArenaU(activeId + groupId.y * 4u);
+        sClothStepDesc = pxgArenaLdFEMClothWgsl(femCloths + id * 400u);
+        sClothStepBoundBase = bounds != 0u ? pxgArenaU(bases + id * 4u) : 0u;
+        sClothStepInvalid.store(0u);
+    }
     GroupMemoryBarrierWithGroupSync();
-
-    const uint id = pxgArenaU(activeId + groupId.y * 4u);
-    const PxgFEMClothWgsl femCloth = pxgArenaLdFEMClothWgsl(femCloths + id * 400u);
-
+    const PxgFEMClothWgsl femCloth = sClothStepDesc;
     const uint nbVerts = femCloth.mNbVerts;
 
     const uint velocities = femCloth.mVelocity_InvMass;
@@ -7845,6 +7865,18 @@ void cloth_stepLaunch(
             }
         }
 
+        if (motionStride == 1u && bounds != 0u && tPos.w > 0.0f)
+        {
+            const float limitSq = pxgArenaF(bounds + (sClothStepBoundBase + globalThreadIndex) * 4u);
+            const float motionSq = pxgMagnitudeSquared(vel) * dt * dt;
+            if (motionSq > limitSq) vel = vel * sqrt(limitSq / motionSq);
+        }
+        else if (bounds != 0u && tPos.w > 0.0f)
+        {
+            const float3 motion = float3(vel.x, vel.y, vel.z) * dt;
+            const float3 admitted = pxgFoldMotion(bounds, sClothStepBoundBase + globalThreadIndex, motion);
+            vel += pxgVec3(admitted.x - motion.x, admitted.y - motion.y, admitted.z - motion.z) * (1.0f / dt);
+        }
         const PxgVec3 delta = vel * dt;
         pos += delta;
         accumDelta += delta;
@@ -7903,18 +7935,95 @@ void cloth_stepLaunch(
         }
     }
 
-    GroupMemoryBarrierWithGroupSync();
-
-    if (invalidContact == 1u)
-        pxgScFemClothHasInvalidContacts = 1u;
-
-    GroupMemoryBarrierWithGroupSync();
-
-    if (adaptiveCollisionPairUpdate != 0u && pxgScFemClothHasInvalidContacts == 1u && groupThreadId.x == 0u)
+    if (adaptiveCollisionPairUpdate != 0u)
     {
-        pxgArenaStU8(updateContactPairs, 1u);
+        if (invalidContact != 0u)
+            sClothStepInvalid.or(1u);
+        GroupMemoryBarrierWithGroupSync();
+        if (groupThreadId.x == 0u && sClothStepInvalid.load() != 0u)
+            pxgArenaStU8(updateContactPairs, 1u);
     }
 }
 #endif
 
 #endif
+
+// Hierarchical XPBD initial iterate, in the same TGS substep as the fine
+// membrane. A row is the tensile part of a straight, equal-width strip:
+// compliance adds in series, and the chord is a lower bound on arc length.
+// Symmetric degree weights conserve pair momentum. Positions/velocities
+// are published only by the usual, OGC-bounded triangle-pair reduction.
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void cloth_ogcMembranePredictLaunch(uint3 tid : SV_DispatchThreadID,
+#if PXG_WGSL
+    uint cloths, uint active, uint materials, float dt, uint stencil, uint level, uint predicted, uint shellBounds)
+#else
+    PxgFEMCloth* cloths, uint* active, PxsDeformableSurfaceMaterialData* materials,
+    float dt, uint2* stencil, uint level, float4* predicted, uint* shellBounds)
+#endif
+{
+    const uint v = tid.x;
+#if PXG_WGSL
+    const PxgFEMClothWgsl fc = pxgArenaLdFEMClothWgsl(cloths + pxgArenaU(active)*400u);
+    if (v >= fc.mNbVerts) return;
+    const uint handle = uint(pxgArenaLdU16(fc.mMaterialIndices));
+    const PxsDeformableSurfaceMaterialData mat = pxgFcLdDeformableSurfaceMaterialWgsl(materials + 32u*handle);
+    const float4 x = pxgArenaLdFloat4(fc.mPosition_InvMass + 16u*v);
+    const float3 r = pxgArenaLdFloat4(fc.mRestPosition + 16u*v).xyz;
+    const uint base = stencil + (level*fc.mNbVerts+v)*8u;
+    const uint2 row = uint2(pxgArenaU(base), pxgArenaU(base+4u));
+#else
+    PxgFEMCloth* fc = &cloths[active[0]];
+    if (v >= fc->mNbVerts) return;
+    const PxsDeformableSurfaceMaterialData mat = materials[fc->mMaterialIndices[0]];
+    const float4 x = fc->mPosition_InvMass[v];
+    const float3 r = fc->mRestPosition[v].xyz;
+    const uint2 row = stencil[level*fc->mNbVerts+v];
+#endif
+    const float stiffness = mat.youngs * mat.thickness;
+    float3 dx = float3(0.0f);
+    if (x.w > 0.0f && stiffness > 0.0f)
+    {
+        const float span = float(2u << level);
+        const float alpha = span / (stiffness*dt*dt);
+        for (uint j = row.x; j < row.x+row.y; ++j)
+        {
+#if PXG_WGSL
+            const uint u = pxgArenaU(stencil+8u*j);
+            const float weight = pxgArenaF(stencil+8u*j+4u);
+            const float4 y = pxgArenaLdFloat4(fc.mPosition_InvMass+16u*u);
+            const float3 q = pxgArenaLdFloat4(fc.mRestPosition+16u*u).xyz;
+#else
+            const uint u = stencil[j].x;
+            const float weight = asfloat(stencil[j].y);
+            const float4 y = fc->mPosition_InvMass[u];
+            const float3 q = fc->mRestPosition[u].xyz;
+#endif
+            const float3 chord = y.xyz-x.xyz;
+            const float dist = length(chord);
+            const float rest = length(q-r);
+            if (dist > rest)
+                dx += chord * (weight*x.w*(dist-rest)/(dist*(x.w+y.w+alpha)));
+        }
+        // Prolong the chord extension as strain per fine edge. Overlap
+        // weights partition the rows, but the extension itself sums over
+        // span edges. Applying that sum at either end overdrives recoil.
+        dx /= span;
+    }
+    // The fine pair solve reads all four predicted corners. Admit the
+    // coarse iterate to the same substep limits as the predictor and final
+    // reduction, so a blocked corner cannot pull its neighbors through it.
+#if PXG_WGSL
+    const float3 motion = pxgArenaLdFloat4(fc.mVelocity_InvMass + 16u*v).xyz * dt;
+#else
+    const float3 motion = fc->mVelocity_InvMass[v].xyz * dt;
+#endif
+    const float3 trial = motion + dx;
+    if (x.w > 0.0f) dx += pxgFoldMotion(shellBounds, v, trial) - trial;
+#if PXG_WGSL
+    pxgArenaStFloat4(predicted+16u*v, float4(x.xyz+dx, x.w));
+#else
+    predicted[v] = float4(x.xyz+dx, x.w);
+#endif
+}

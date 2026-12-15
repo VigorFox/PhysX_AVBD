@@ -95,6 +95,26 @@ PxU32 PxgFEMClothUtil::loadOutTriangleMesh(void* mem, const Gu::TriangleMesh* tr
 
 	// Midphase
 	PxMemCopy(m, bv32Tree->mPackedNodes, sizeof(Gu::BV32DataPacked) * bv32Tree->mNbPackedNodes);
+	// Store the minimum triangle index of each subtree in the cloth GPU copy.
+	// Bounds refits only update mMin/mMax, so this topology field survives refits.
+	Gu::BV32DataPacked* packed = reinterpret_cast<Gu::BV32DataPacked*>(m);
+	for (PxU32 depth = bv32Tree->mMaxTreeDepth; depth > 0; --depth)
+	{
+		const Gu::BV32DataDepthInfo& level = bv32Tree->mTreeDepthInfo[depth - 1];
+		for (PxU32 i = 0; i < level.count; ++i)
+		{
+			const PxU32 index = bv32Tree->mRemapPackedNodeIndexWithDepth[level.offset + i];
+			const Gu::BV32DataPacked& node = bv32Tree->mPackedNodes[index];
+			PxU32 firstTriangle = nbTriangles;
+			for (PxU32 slot = 0; slot < node.mNbNodes; ++slot)
+			{
+				const PxU32 first = node.isLeaf(slot) ? node.getPrimitiveStartIndex(slot)
+					: packed[node.getChildOffset(slot)].padding[0];
+				firstTriangle = PxMin(firstTriangle, first);
+			}
+			packed[index].padding[0] = firstTriangle;
+		}
+	}
 	m += sizeof(Gu::BV32DataPacked) * bv32Tree->mNbPackedNodes;
 
 	PX_ASSERT(bv32Tree->mNbPackedNodes > 0);

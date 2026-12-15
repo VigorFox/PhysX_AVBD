@@ -1911,6 +1911,7 @@ void PxgSimulationCore::gpuMemDmaUpFEMCloths(Cm::PinnableArray<PxgFEMCloth>& new
 		femCloth.mNonSharedTriPair_hasActiveBending = newFEMCloth.mNonSharedTriPair_hasActiveBending;
 
 		PxgFEMClothData& femClothData = femClothDataPool[gpuRemapIndex];
+		femClothData.mMaterialForDampingCheck = newFEMClothData.mMaterialForDampingCheck;
 
 		femCloth.mNbNonSharedTriPartitions = newFEMCloth.mNbNonSharedTriPartitions;
 		femClothData.mMaxNbNonSharedTrisPerPartition = newFEMClothData.mMaxNbNonSharedTrisPerPartition;

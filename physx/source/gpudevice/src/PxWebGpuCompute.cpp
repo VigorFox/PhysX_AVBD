@@ -1564,7 +1564,12 @@ bool WebGpuComputeDevice::initialize()
 		int score = -1;
 		if(match)
 		{
+			const bool discreteVendor = containsInsensitive(combined, "nvidia") ||
+				containsInsensitive(combined, "geforce") ||
+				containsInsensitive(combined, "rtx") ||
+				containsInsensitive(combined, "radeon");
 			if(deviceOrdinal >= 0) score = 1000 - static_cast<int>(i);
+			else if(discreteVendor) score = (info.adapterType == WGPUAdapterType_DiscreteGPU) ? 140 : 120;
 			else if(info.adapterType == WGPUAdapterType_DiscreteGPU) score = 100;
 			else if(info.adapterType == WGPUAdapterType_IntegratedGPU) score = 50;
 			else if(info.adapterType == WGPUAdapterType_Unknown) score = 20;

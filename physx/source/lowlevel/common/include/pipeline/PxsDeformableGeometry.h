@@ -63,6 +63,7 @@ struct PxsDeformableGeometry
     PxsDeformableNpState* state=NULL;
     PxU32 transformCache=PX_MAX_U32;
     PxReal contactOffset=0;
+    PxReal inertialGravityReach=0;
     bool selfCollision() const {return flags && !(*flags&PxDeformableBodyFlag::eDISABLE_SELF_COLLISION);}
     PxsDeformableTopology collision,simulation;
     const PxU32* embeddingElements=NULL;

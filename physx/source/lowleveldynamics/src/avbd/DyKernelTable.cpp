@@ -22,6 +22,7 @@
 #include "avbd/DyAvbdMembraneBatch.h"
 #include "foundation/PxMemory.h"
 #include "foundation/PxMath.h"
+#include <cstring>
 
 #if defined(PX_AVBD_AVX256)
 #include <cstdio>
@@ -30,7 +31,12 @@
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
-namespace physx { namespace Dy { void avbdContactMaterialAvx256(void*); void avbdRankOneAvx256(void*); } }
+namespace physx { namespace Dy { void avbdContactMaterialAvx256(void*); void avbdRankOneAvx256(void*); void avbdHingeBatch8Avx256(void*); void avbdMembraneBatch8Avx256(void*); } }
+#elif PX_A64 && PX_NEON
+#include <arm_neon.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #endif
 
 using namespace physx;
@@ -79,6 +85,24 @@ void launchRigidRankOne(void* data)
         _mm_storeu_ps(y+2,_mm_add_ps(_mm_loadu_ps(y+2),_mm_mul_ps(odd,high)));
     }
 }
+#elif PX_A64 && PX_NEON
+void launchRigidRankOne(void* data)
+{
+    const AvbdRankOneArgs& a=*static_cast<AvbdRankOneArgs*>(data);
+    const PxReal j[6]={a.linear.x,a.linear.y,a.linear.z,a.angular.x,a.angular.y,a.angular.z};
+    const float32x4_t low=vld1q_f32(j), high=vld1q_f32(j+2);
+    const PxReal midVals[4]={j[4],j[5],j[0],j[1]};
+    const float32x4_t middle=vld1q_f32(midVals);
+    for(PxU32 r=0;r<6;r+=2)
+    {
+        const float32x4_t even=vdupq_n_f32(a.scale*j[r]), odd=vdupq_n_f32(a.scale*j[r+1]);
+        const float32x4_t evenOdd=vcombine_f32(vget_low_f32(even),vget_low_f32(odd));
+        PxReal* x=a.matrix[r]; PxReal* y=a.matrix[r+1];
+        vst1q_f32(x,vaddq_f32(vld1q_f32(x),vmulq_f32(even,low)));
+        vst1q_f32(x+4,vaddq_f32(vld1q_f32(x+4),vmulq_f32(evenOdd,middle)));
+        vst1q_f32(y+2,vaddq_f32(vld1q_f32(y+2),vmulq_f32(odd,high)));
+    }
+}
 #endif
 
 void launchNodalShell(void* args)
@@ -87,6 +111,10 @@ void launchNodalHingeBatch(void* args)
 {AvbdHingeBatchKernel<AvbdNodalReal>::sample(*static_cast<AvbdHingeBatchArgs*>(args));}
 void launchMembraneBatch(void* args)
 {AvbdMembraneBatchKernel<AvbdNodalReal>::sample(*static_cast<AvbdMembraneBatchArgs*>(args));}
+void launchNodalHingeBatch8(void* args)
+{AvbdHingeBatch8Kernel<AvbdNodalReal>::sample(*static_cast<AvbdHingeBatch8Args*>(args));}
+void launchMembraneBatch8(void* args)
+{AvbdMembraneBatch8Kernel<AvbdNodalReal>::sample(*static_cast<AvbdMembraneBatch8Args*>(args));}
 void launchNodalSolve3(void* args)
 {
     auto& a=*static_cast<AvbdNodalSolveArgs*>(args);
@@ -232,6 +260,8 @@ KernelTable KernelTable::makeAvbdCpuScalar()
     t.bound[AVBD_NODAL_SHELL]=&launchNodalShell;
     t.bound[AVBD_NODAL_HINGE_BATCH]=&launchNodalHingeBatch;
     t.bound[AVBD_MEMBRANE_BATCH]=&launchMembraneBatch;
+    t.bound[AVBD_NODAL_HINGE_BATCH8]=&launchNodalHingeBatch8;
+    t.bound[AVBD_MEMBRANE_BATCH8]=&launchMembraneBatch8;
     t.bound[AVBD_CONTACT_MATERIAL_BATCH]=&avbdContactMaterialBatchImpl<contactMaterial::ScalarSpatial>;
     t.bound[AVBD_RIGID_RANK_ONE]=&launchScalarRankOne;
     t.bound[AVBD_MEMBRANE_PRIMAL]=&launchMembranePrimal;
@@ -281,8 +311,22 @@ KernelTable KernelTable::makeAvbdCpu()
         t.device=DEVICE_AVX256;
         t.bound[AVBD_CONTACT_MATERIAL_BATCH]=&avbdContactMaterialAvx256;
         t.bound[AVBD_RIGID_RANK_ONE]=&avbdRankOneAvx256;
+        t.bound[AVBD_NODAL_HINGE_BATCH8]=&avbdHingeBatch8Avx256;
+        t.bound[AVBD_MEMBRANE_BATCH8]=&avbdMembraneBatch8Avx256;
     }
 #endif
+#elif PX_A64 && PX_NEON
+    const char* cap=std::getenv("PHYSX_AVBD_CPU_ISA");
+    const bool useNeon=!(cap && std::strcmp(cap,"scalar")==0);
+    if(std::getenv("PHYSX_AVBD_MATERIAL_STATS"))
+        std::fprintf(stderr,"[AVBD_CPU_KERNELS] rigidRankOne=%s contactMaterial=%s\n",
+            useNeon?"neon":"scalar",useNeon?"neon":"scalar");
+    if(useNeon)
+    {
+        t.device=DEVICE_NEON;
+        t.bound[AVBD_CONTACT_MATERIAL_BATCH]=&avbdContactMaterialBatch;
+        t.bound[AVBD_RIGID_RANK_ONE]=&launchRigidRankOne;
+    }
 #endif
     return t;
 }

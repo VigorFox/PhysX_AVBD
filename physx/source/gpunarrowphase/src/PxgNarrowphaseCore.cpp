@@ -1158,11 +1158,10 @@ void PxgGpuNarrowphaseCore::testSDKConvexCoreClothmeshGjkEpaGpu(
 			PX_CUDA_KERNEL_PARAM(stackSizeBytes)
 		};
 
-		//each warp deals with one test
-		PxU32 numWarpsPerBlock = MIDPHASE_WARPS_PER_BLOCK;
-		PxU32 numBlocks = (numTests + numWarpsPerBlock - 1) / numWarpsPerBlock;
+		//each workgroup shards one root child
+		const PxU32 numBlocks = numTests * 32u;
 		CUfunction kernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CLOTH_MIDPHASE_PRIMITIVES);
-		result = mCudaContext->launchKernel(kernelFunction, numBlocks, 1, 1, WARP_SIZE, numWarpsPerBlock, 1, 0, femClothStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+		result = mCudaContext->launchKernel(kernelFunction, numBlocks, 1, 1, WARP_SIZE, 1, 1, 0, femClothStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 
 		if (result != CUDA_SUCCESS)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU cloth_midphaseGeneratePairsLaunch fail to launch kernel!!\n");
@@ -5683,10 +5682,13 @@ void PxgGpuNarrowphaseCore::testSDKFemClothSphere(PxgGpuContactManagers& gpuMana
 	PxgFEMClothCore* femClothCore = mGpuContext->mGpuFEMClothCore;
 
 	PxgCudaPagedLinearAllocator& stackAlloc = femClothCore->getStackAllocator();
-	stackAlloc.mMutex.lock();
 
 	CUstream femClothStream = femClothCore->getStream();
+	contactDistanced = reinterpret_cast<const PxReal*>(mGpuContext->getGpuSolverCore()->surfaceContactDistances(
+		mGpuContactDistance.getDevicePtr(), mGpuContactDistance.getSize(), femClothStream));
+	if(!contactDistanced) return;
 
+	stackAlloc.mMutex.lock();
 	CUdeviceptr gpuMidphasePairsNumOnDevice = reinterpret_cast<CUdeviceptr>(stackAlloc.allocateAligned(sizeof(PxU32), sizeof(PxU32)));
 
 	const PxU32 stackSizeBytes = mCollisionStackSizeBytes;
@@ -5718,10 +5720,9 @@ void PxgGpuNarrowphaseCore::testSDKFemClothSphere(PxgGpuContactManagers& gpuMana
 			PX_CUDA_KERNEL_PARAM(stackSizeBytes)
 		};
 
-		PxU32 numWarpsPerBlock = MIDPHASE_WARPS_PER_BLOCK;
-		PxU32 numBlocks = (numTests + numWarpsPerBlock - 1) / numWarpsPerBlock;
-		//each warp deal with one test. 
-		result = mCudaContext->launchKernel(femClothMidphaseFirstkernelFunction, numBlocks, 1, 1, WARP_SIZE, numWarpsPerBlock, 1, 0, femClothStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+		const PxU32 numBlocks = numTests * 32u;
+		//each workgroup shards one root child.
+		result = mCudaContext->launchKernel(femClothMidphaseFirstkernelFunction, numBlocks, 1, 1, WARP_SIZE, 1, 1, 0, femClothStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 
 		if (result != CUDA_SUCCESS)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU cloth_midphaseGeneratePairsLaunch fail to launch kernel!!\n");
@@ -5800,6 +5801,7 @@ void PxgGpuNarrowphaseCore::testSDKFemClothSphere(PxgGpuContactManagers& gpuMana
 
 	if (1)	//contact gen
 	{
+		const PxU32 sweptFaces = femClothCore->needsSweptSurfaceWitnesses() ? 1u : 0u;
 		CUfunction fcTriangleCollisionKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CLOTH_SPHERE_CG);
 
 		PxCudaKernelParam kernelParams[] =
@@ -5818,7 +5820,8 @@ void PxgGpuNarrowphaseCore::testSDKFemClothSphere(PxgGpuContactManagers& gpuMana
 			PX_CUDA_KERNEL_PARAM(nbPairs),
 			PX_CUDA_KERNEL_PARAM(stackSizeBytes),
 			PX_CUDA_KERNEL_PARAM(stackSizeNeededOnDevice),
-			PX_CUDA_KERNEL_PARAM(writer)
+			PX_CUDA_KERNEL_PARAM(writer),
+			PX_CUDA_KERNEL_PARAM(sweptFaces)
 		};
 
 		PxU32 numThreadsPerBlock = 128;
@@ -5836,7 +5839,7 @@ void PxgGpuNarrowphaseCore::testSDKFemClothSphere(PxgGpuContactManagers& gpuMana
 #endif
 	}
 
-	if (0) // cloth vertex vs. sphere contact gen.
+	if (1) // cloth vertex vs. sphere contact gen.
 	{
 		CUfunction fcVertCollisionKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CLOTH_VERT_SPHERE_CG);
 
@@ -5856,9 +5859,8 @@ void PxgGpuNarrowphaseCore::testSDKFemClothSphere(PxgGpuContactManagers& gpuMana
 			PX_CUDA_KERNEL_PARAM(writer)
 		};
 
-		const PxU32 numVertBlocks = numTests;
-		//const PxU32 numWarpPerBlock = 16;
-		const PxU32 numWarpPerBlock = 1;
+		const PxU32 numVertBlocks = numTests * 32u;
+		const PxU32 numWarpPerBlock = 16;
 		const PxU32 numThreadsPerWarp = 32;
 
 		//each thread deal with a vert
@@ -5900,6 +5902,9 @@ void PxgGpuNarrowphaseCore::testSDKFemClothPlane(PxgGpuContactManagers& gpuManag
 	PxgFEMClothCore* femClothCore = mGpuContext->mGpuFEMClothCore;
 
 	CUstream femClothStream = femClothCore->getStream();
+	contactDistanced = reinterpret_cast<const PxReal*>(mGpuContext->getGpuSolverCore()->surfaceContactDistances(
+		mGpuContactDistance.getDevicePtr(), mGpuContactDistance.getSize(), femClothStream));
+	if(!contactDistanced) return;
 
 	CUdeviceptr femClothesd = simulationCore->getFEMClothBuffer().getDevicePtr();
 
@@ -5932,7 +5937,7 @@ void PxgGpuNarrowphaseCore::testSDKFemClothPlane(PxgGpuContactManagers& gpuManag
 			PX_CUDA_KERNEL_PARAM(writer)
 		};
 
-		const PxU32 numVertBlocks = numTests;
+		const PxU32 numVertBlocks = numTests * 32u;
 		const PxU32 numWarpPerBlock = 16;
 		const PxU32 numThreadsPerWarp = 32;
 
@@ -6022,10 +6027,9 @@ void PxgGpuNarrowphaseCore::testSDKFemClothBox(PxgGpuContactManagers& gpuManager
 			PX_CUDA_KERNEL_PARAM(stackSizeBytes)
 		};
 
-		PxU32 numWarpsPerBlock = MIDPHASE_WARPS_PER_BLOCK;
-		PxU32 numBlocks = (numTests + numWarpsPerBlock - 1) / numWarpsPerBlock;
-		//each warp deal with one test. 
-		result = mCudaContext->launchKernel(femClothMidphaseFirstkernelFunction, numBlocks, 1, 1, WARP_SIZE, numWarpsPerBlock, 1, 0, femClothStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+		const PxU32 numBlocks = numTests * 32u;
+		//each workgroup shards one root child.
+		result = mCudaContext->launchKernel(femClothMidphaseFirstkernelFunction, numBlocks, 1, 1, WARP_SIZE, 1, 1, 0, femClothStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 
 		if (result != CUDA_SUCCESS)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU cloth_midphaseGeneratePairsLaunch fail to launch kernel!!\n");
@@ -6258,10 +6262,9 @@ void PxgGpuNarrowphaseCore::testSDKFemClothConvexes(PxgGpuContactManagers& gpuMa
 			PX_CUDA_KERNEL_PARAM(stackSizeBytes)
 		};
 
-		PxU32 numWarpsPerBlock = MIDPHASE_WARPS_PER_BLOCK;
-		PxU32 numBlocks = (numTests + numWarpsPerBlock - 1) / numWarpsPerBlock;
-		//each warp deal with one test. 
-		result = mCudaContext->launchKernel(femClothMidphaseFirstkernelFunction, numBlocks, 1, 1, WARP_SIZE, numWarpsPerBlock, 1, 0, femClothStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+		const PxU32 numBlocks = numTests * 32u;
+		//each workgroup shards one root child.
+		result = mCudaContext->launchKernel(femClothMidphaseFirstkernelFunction, numBlocks, 1, 1, WARP_SIZE, 1, 1, 0, femClothStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 
 		if (result != CUDA_SUCCESS)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU cloth_midphaseGeneratePairsLaunch fail to launch kernel!!\n");
@@ -8967,7 +8970,11 @@ void PxgGpuNarrowphaseCore::prepareGpuNarrowphase(PxsTransformCache& cache, cons
 {
 
 	if (hasContactDistanceChanged)
+	{
 		updateContactDistance(contactDistances, cache.getTotalSize());
+		if (mGpuContext && mGpuContext->mGpuFEMClothCore)
+			mGpuContext->mGpuFEMClothCore->prepareOgcClothRigidDistances(mStream);
+	}
 
 	uploadDataChunksToGpu();
 

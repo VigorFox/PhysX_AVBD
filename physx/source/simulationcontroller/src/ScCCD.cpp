@@ -108,13 +108,16 @@ void BodySim::updateInertialDcdContactDistance(PxReal* contactDistance, PxReal d
 	// publish every feature from which the backend constructs an OGC region.
 	const PxReal linearInflation = llBody.getLinearVelocity().magnitude() * dt;
 	const PxReal angularStep = llBody.getAngularVelocity().magnitude() * dt;
+	const PxTransform& body2Actor = llBody.getCore().getBody2Actor();
 	PxU32 nbElems = getNbElements();
 	ElementSim** elems = getElements();
 	while(nbElems--)
 	{
 		ShapeSim* current = static_cast<ShapeSim*>(*elems++);
 		const PxU32 index = current->getElementID();
-		const PxReal radius = boundsArray.getBounds(index).getExtents().magnitude();
+		const PxReal radius = current->getGeometryType() == PxGeometryType::eSPHERE
+			? body2Actor.transformInv(current->getCore().getShape2Actor().p).magnitude()
+			: boundsArray.getBounds(index).getExtents().magnitude();
 		contactDistance[index] = current->getContactOffset() + linearInflation +
 			angularStep * radius;
 	}

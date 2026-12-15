@@ -1584,53 +1584,156 @@ void pxgBv32ClothMidphaseCore(uint numNPWorkItems, float toleranceLength,
     float* contactDistance, PxgShape* gpuShapes, PxgFEMCloth* femClothes, uint8_t* stackPtr,
     uint* midphasePairsNum, uint stackSize, uint3 groupThreadId, uint3 groupId, uint3 groupDim)
 {
-    const uint warpIdx = groupThreadId.y;
-    const uint cmIdx = warpIdx + groupId.x * groupDim.y;
+    const uint idxInWarp = groupThreadId.x & 31u;
+    const uint cmIdx = groupId.x >> 5u;
+    const uint shardIdx = groupId.x & 31u;
 
-    const bool active = cmIdx < numNPWorkItems;
+    if (cmIdx >= numNPWorkItems)
+        return;
 
-    PxgBv32ClothTreeTraverser t;
-    t.mBox = pxgBv32BoundsEmpty();
-    t.stackPtr = (uint4*)stackPtr;
-    t.midphasePairsNum = midphasePairsNum;
-    t.cmIdx = cmIdx;
-    t.stackSize = stackSize;
-    t.meshVerts = (float4*)0;
-    t.meshVertsIndices = (uint4*)0;
+    PxgShape clothShape;
+    PxgShape rigidShape;
+    uint clothCacheRef;
+    uint rigidCacheRef;
+    pxgLoadShapePairWarp(PXG_GEOMETRY_TRIANGLEMESH, 0xffffffffu, cmInputs, cmIdx, gpuShapes,
+        clothShape, clothCacheRef, rigidShape, rigidCacheRef);
 
-    PxgBV32DataPacked* bv32PackedNodes = (PxgBV32DataPacked*)0;
+    const uint femClothId = clothShape.particleOrSoftbodyId;
+    const PxgFEMCloth femCloth = femClothes[femClothId];
+    uint8_t* trimeshGeomPtr = (uint8_t*)femCloth.mTriMeshData;
+    trimeshGeomPtr = trimeshGeomPtr + 16u;
+    float4* meshVerts = femCloth.mPosition_InvMass;
+    uint4* meshVertsIndices = femCloth.mTriangleVertexIndices;
+    PxgBV32DataPacked* bv32PackedNodes = (PxgBV32DataPacked*)(trimeshGeomPtr);
 
-    if (active)
+    PxgBounds3 aabb;
+    pxgBoundsReadWarp(aabb, bounds + rigidCacheRef);
+    const float contactDist = contactDistance[clothCacheRef] + contactDistance[rigidCacheRef];
+    aabb = pxgBv32BoundsFattenFast(aabb, contactDist);
+
+    const uint nbRootChildren = bv32PackedNodes[0].mNbNodes;
+    if (shardIdx >= nbRootChildren)
+        return;
+
+    PxgBounds3 rootBox;
+    rootBox.minimum = pxgVec3(bv32PackedNodes[0].mMin[shardIdx].x, bv32PackedNodes[0].mMin[shardIdx].y, bv32PackedNodes[0].mMin[shardIdx].z);
+    rootBox.maximum = pxgVec3(bv32PackedNodes[0].mMax[shardIdx].x, bv32PackedNodes[0].mMax[shardIdx].y, bv32PackedNodes[0].mMax[shardIdx].z);
+    if (!pxgBv32BoundsIntersect(aabb, rootBox))
+        return;
+
+    uint currentNodeIndex = (pxgBv32IsLeaf(bv32PackedNodes[0], shardIdx) != 0u)
+        ? ((shardIdx << 1) | 1u)
+        : (pxgBv32GetChildOffset(bv32PackedNodes[0], shardIdx) << 6);
+
+    uint2 dfsStack[16];
+    uint stackDepth = 0u;
+    bool haveNode = true;
+
+    while (haveNode)
     {
-        PxgShape clothShape;
-        PxgShape rigidShape;
-        uint clothCacheRef;
-        uint rigidCacheRef;
-        pxgLoadShapePairWarp(PXG_GEOMETRY_TRIANGLEMESH, 0xffffffffu, cmInputs, cmIdx, gpuShapes,
-            clothShape, clothCacheRef, rigidShape, rigidCacheRef);
+        const uint nodeSlot = currentNodeIndex >> 6;
+        const uint parentBase = currentNodeIndex & 0xFFFFFFC0u;
 
-        const uint femClothId = clothShape.particleOrSoftbodyId;
+        bool pushed = false;
+        uint pushLane = 0u;
+        uint pushedValue = 0u;
+        uint remMask = 0u;
 
-        const PxgFEMCloth femCloth = femClothes[femClothId];
+        if ((currentNodeIndex & 1u) != 0u)
+        {
+            const uint leafOffset = (currentNodeIndex >> 1) & 31u;
+            const PxgBV32DataPacked leafNode = bv32PackedNodes[nodeSlot];
+            const uint nbPrimitives = pxgBv32GetNbReferencedPrimitives(leafNode, leafOffset);
+            const uint primStartIndex = pxgBv32GetPrimitiveStartIndex(leafNode, leafOffset);
 
-        uint8_t* trimeshGeomPtr = (uint8_t*)femCloth.mTriMeshData;
-        trimeshGeomPtr = trimeshGeomPtr + 16u;
+            uint primitiveIdx = 0xffffffffu;
+            if (idxInWarp < nbPrimitives)
+                primitiveIdx = idxInWarp + primStartIndex;
 
-        t.meshVerts = femCloth.mPosition_InvMass;
-        t.meshVertsIndices = femCloth.mTriangleVertexIndices;
+            bool intersect = false;
+            if (primitiveIdx != 0xffffffffu)
+            {
+                const uint4 triIdx = meshVertsIndices[primitiveIdx];
+                const PxgVec3 worldV0 = pxgFloat4ToVec3(meshVerts[triIdx.x]);
+                const PxgVec3 worldV1 = pxgFloat4ToVec3(meshVerts[triIdx.y]);
+                const PxgVec3 worldV2 = pxgFloat4ToVec3(meshVerts[triIdx.z]);
 
-        bv32PackedNodes = (PxgBV32DataPacked*)(trimeshGeomPtr);
+                intersect = pxgBv32BoundsIntersect(pxgBv32TriBoundingBox(worldV0, worldV1, worldV2), aabb);
+            }
 
-        PxgBounds3 aabb;
-        pxgBoundsReadWarp(aabb, bounds + rigidCacheRef);
-        const float contactDist = contactDistance[clothCacheRef] + contactDistance[rigidCacheRef];
-        aabb = pxgBv32BoundsFattenFast(aabb, contactDist);
+            pxgBv32PushOntoStackFullWarp(intersect, midphasePairsNum, (uint4*)stackPtr, stackSize,
+                uint4(cmIdx, primitiveIdx, 0u, 0u));
+        }
+        else
+        {
+            const uint nbChildren = bv32PackedNodes[nodeSlot].mNbNodes;
+            bool intersect = false;
+            if (idxInWarp < nbChildren)
+            {
+                PxgBounds3 b;
+                b.minimum = pxgVec3(bv32PackedNodes[nodeSlot].mMin[idxInWarp].x, bv32PackedNodes[nodeSlot].mMin[idxInWarp].y, bv32PackedNodes[nodeSlot].mMin[idxInWarp].z);
+                b.maximum = pxgVec3(bv32PackedNodes[nodeSlot].mMax[idxInWarp].x, bv32PackedNodes[nodeSlot].mMax[idxInWarp].y, bv32PackedNodes[nodeSlot].mMax[idxInWarp].z);
+                intersect = pxgBv32BoundsIntersect(aabb, b);
+            }
 
-        t.mBox = aabb;
+            uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
+            bool isValidNode = false;
+            if (idxInWarp < nbChildren)
+            {
+                isValidNode = intersect;
+                if (isValidNode)
+                {
+                    const PxgBV32DataPacked branchNode = bv32PackedNodes[nodeSlot];
+                    if (pxgBv32IsLeaf(branchNode, idxInWarp) == 0u)
+                        currentIndex = pxgBv32GetChildOffset(branchNode, idxInWarp) << 6;
+                }
+            }
+
+            const uint resultWarp = pxgBallot(isValidNode);
+            if (resultWarp != 0u)
+            {
+                pushed = true;
+                pushLane = uint(firstbithigh(resultWarp));
+                pushedValue = currentIndex;
+                remMask = resultWarp & ~(1u << (pushLane & 31u));
+            }
+        }
+
+        const uint shuffled = pxgShfl(pushedValue, pushLane);
+
+        if (pushed)
+        {
+            if (remMask != 0u && stackDepth < 16u)
+            {
+                dfsStack[stackDepth] = uint2(parentBase, remMask);
+                stackDepth += 1u;
+            }
+            currentNodeIndex = shuffled;
+        }
+        else if (stackDepth > 0u)
+        {
+            stackDepth -= 1u;
+            const uint2 top = dfsStack[stackDepth];
+            const uint popParentBase = top.x;
+            const uint popMask = top.y;
+            const uint popChild = uint(firstbithigh(popMask));
+            const uint nextRem = popMask & ~(1u << (popChild & 31u));
+            if (nextRem != 0u)
+            {
+                dfsStack[stackDepth] = uint2(popParentBase, nextRem);
+                stackDepth += 1u;
+            }
+            const PxgBV32DataPacked popNode = bv32PackedNodes[popParentBase >> 6];
+            if (pxgBv32IsLeaf(popNode, popChild) == 0u)
+                currentNodeIndex = pxgBv32GetChildOffset(popNode, popChild) << 6;
+            else
+                currentNodeIndex = popParentBase | (popChild << 1) | 1u;
+        }
+        else
+        {
+            haveNode = false;
+        }
     }
-
-    pxgBv32TreeTraversal<PxgBv32ClothTreeTraverser>(bv32PackedNodes,
-        warpIdx * PXG_BV32_STACK_SIZE, warpIdx, groupDim.y, active, t);
 }
 
 #if PXG_WGSL
@@ -1670,145 +1773,157 @@ void cloth_midphaseGeneratePairsLaunch(
     const uint idxInWarp = groupThreadId.x & 31u;
     const uint stackSize = stackSizeBytes / 16u;
 
-    for (uint warpIdx = 0u; warpIdx < 2u; ++warpIdx)
+    const uint cmIdx = groupId.x >> 5u;
+    const uint shardIdx = groupId.x & 31u;
+    if (cmIdx >= numWorkItems)
+        return;
+
+    PxgShapeWgsl clothShape;
+    PxgShapeWgsl rigidShape;
+    uint clothCacheRef;
+    uint rigidCacheRef;
+    pxgLoadShapePairWarpWgsl(PXG_GEOMETRY_TRIANGLEMESH, 0xffffffffu, cmInputs, cmIdx, gpuShapes,
+        clothShape, clothCacheRef, rigidShape, rigidCacheRef);
+
+    const uint femClothId = clothShape.particleOrSoftbodyId;
+    const PxgFEMClothBv32Wgsl femCloth = pxgArenaLdFEMClothBv32Wgsl(femClothes + femClothId * 400u);
+    const uint bv32PackedNodes = femCloth.mTriMeshDataLo + 16u;
+
+    PxgBounds3 aabb = pxgArenaLdBounds3(bounds + rigidCacheRef * 24u);
+    const float contactDist =
+        pxgArenaF(contactDistance + clothCacheRef * 4u) +
+        pxgArenaF(contactDistance + rigidCacheRef * 4u);
+    aabb = pxgBv32BoundsFattenFast(aabb, contactDist);
+
+    const uint nbRootChildren = pxgBv32LdNbNodesWgsl(bv32PackedNodes);
+    if (shardIdx >= nbRootChildren)
+        return;
+
+    PxgBounds3 rootBox;
+    rootBox.minimum = pxgBv32LdMinWgsl(bv32PackedNodes, shardIdx);
+    rootBox.maximum = pxgBv32LdMaxWgsl(bv32PackedNodes, shardIdx);
+    if (!pxgBv32BoundsIntersect(aabb, rootBox))
+        return;
+
+    const uint rootChildData = pxgBv32LdDataWgsl(bv32PackedNodes, shardIdx);
+    uint currentNodeIndex = (pxgBv32DataIsLeaf(rootChildData) != 0u)
+        ? ((shardIdx << 1) | 1u)
+        : (pxgBv32DataGetChildOffset(rootChildData) << 6);
+
+    uint2 dfsStack[16];
+    uint stackDepth = 0u;
+    bool haveNode = true;
+
+    while (haveNode)
     {
-        const uint cmIdx = warpIdx + groupId.x * 2u;
-        if (cmIdx >= numWorkItems)
-            continue;
+        const uint nodeOff = bv32PackedNodes + (currentNodeIndex >> 6) * 1168u;
+        const uint parentBase = currentNodeIndex & 0xFFFFFFC0u;
 
-        PxgShapeWgsl clothShape;
-        PxgShapeWgsl rigidShape;
-        uint clothCacheRef;
-        uint rigidCacheRef;
-        pxgLoadShapePairWarpWgsl(PXG_GEOMETRY_TRIANGLEMESH, 0xffffffffu, cmInputs, cmIdx, gpuShapes,
-            clothShape, clothCacheRef, rigidShape, rigidCacheRef);
+        bool pushed = false;
+        uint pushLane = 0u;
+        uint pushedValue = 0u;
+        uint remMask = 0u;
 
-        const uint femClothId = clothShape.particleOrSoftbodyId;
-        const PxgFEMClothBv32Wgsl femCloth = pxgArenaLdFEMClothBv32Wgsl(femClothes + femClothId * 400u);
-        const uint bv32PackedNodes = femCloth.mTriMeshDataLo + 16u;
-
-        PxgBounds3 aabb = pxgArenaLdBounds3(bounds + rigidCacheRef * 24u);
-        const float contactDist =
-            pxgArenaF(contactDistance + clothCacheRef * 4u) +
-            pxgArenaF(contactDistance + rigidCacheRef * 4u);
-        aabb = pxgBv32BoundsFattenFast(aabb, contactDist);
-
-        uint currentNodeIndex = 0u;
-        uint2 dfsStack[16];
-        uint stackDepth = 0u;
-        bool haveNode = true;
-
-        while (haveNode)
+        if ((currentNodeIndex & 1u) != 0u)
         {
-            const uint nodeOff = bv32PackedNodes + (currentNodeIndex >> 6) * 1168u;
-            const uint parentBase = currentNodeIndex & 0xFFFFFFC0u;
+            const uint leafOffset = (currentNodeIndex >> 1) & 31u;
+            const uint leafData = pxgBv32LdDataWgsl(nodeOff, leafOffset);
+            const uint nbPrimitives = pxgBv32DataGetNbReferencedPrimitives(leafData);
+            const uint primStartIndex = pxgBv32DataGetPrimitiveStartIndex(leafData);
 
-            bool pushed = false;
-            uint pushLane = 0u;
-            uint pushedValue = 0u;
-            uint remMask = 0u;
+            uint primitiveIdx = 0xffffffffu;
+            if (idxInWarp < nbPrimitives)
+                primitiveIdx = idxInWarp + primStartIndex;
 
-            if ((currentNodeIndex & 1u) != 0u)
+            bool intersect = false;
+            if (primitiveIdx != 0xffffffffu)
             {
-                const uint leafOffset = (currentNodeIndex >> 1) & 31u;
-                const uint leafData = pxgBv32LdDataWgsl(nodeOff, leafOffset);
-                const uint nbPrimitives = pxgBv32DataGetNbReferencedPrimitives(leafData);
-                const uint primStartIndex = pxgBv32DataGetPrimitiveStartIndex(leafData);
+                const uint4 triIdx = pxgArenaLdUint4(femCloth.mTriangleVertexIndices + primitiveIdx * 16u);
+                const PxgVec3 worldV0 = pxgFloat4ToVec3(pxgArenaLdFloat4(femCloth.mPosition_InvMass + triIdx.x * 16u));
+                const PxgVec3 worldV1 = pxgFloat4ToVec3(pxgArenaLdFloat4(femCloth.mPosition_InvMass + triIdx.y * 16u));
+                const PxgVec3 worldV2 = pxgFloat4ToVec3(pxgArenaLdFloat4(femCloth.mPosition_InvMass + triIdx.z * 16u));
 
-                uint primitiveIdx = 0xffffffffu;
-                if (idxInWarp < nbPrimitives)
-                    primitiveIdx = idxInWarp + primStartIndex;
-
-                bool intersect = false;
-                if (primitiveIdx != 0xffffffffu)
-                {
-                    const uint4 triIdx = pxgArenaLdUint4(femCloth.mTriangleVertexIndices + primitiveIdx * 16u);
-                    const PxgVec3 worldV0 = pxgFloat4ToVec3(pxgArenaLdFloat4(femCloth.mPosition_InvMass + triIdx.x * 16u));
-                    const PxgVec3 worldV1 = pxgFloat4ToVec3(pxgArenaLdFloat4(femCloth.mPosition_InvMass + triIdx.y * 16u));
-                    const PxgVec3 worldV2 = pxgFloat4ToVec3(pxgArenaLdFloat4(femCloth.mPosition_InvMass + triIdx.z * 16u));
-
-                    intersect = pxgBv32BoundsIntersect(pxgBv32TriBoundingBox(worldV0, worldV1, worldV2), aabb);
-                }
-
-                pxgBv32PushOntoStackFullWarpScratchWgsl(intersect, 0u, stackPtr, stackSize,
-                    uint4(cmIdx, primitiveIdx, 0u, 0u), idxInWarp);
+                intersect = pxgBv32BoundsIntersect(pxgBv32TriBoundingBox(worldV0, worldV1, worldV2), aabb);
             }
+
+            pxgBv32PushOntoStackFullWarpScratchWgsl(intersect, 0u, stackPtr, stackSize,
+                uint4(cmIdx, primitiveIdx, 0u, 0u), idxInWarp);
+        }
+        else
+        {
+            const uint nbChildren = pxgBv32LdNbNodesWgsl(nodeOff);
+            bool intersect = false;
+            if (idxInWarp < nbChildren)
+            {
+                PxgBounds3 b;
+                b.minimum = pxgBv32LdMinWgsl(nodeOff, idxInWarp);
+                b.maximum = pxgBv32LdMaxWgsl(nodeOff, idxInWarp);
+                intersect = pxgBv32BoundsIntersect(aabb, b);
+            }
+
+            uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
+            bool isValidNode = false;
+            if (idxInWarp < nbChildren)
+            {
+                isValidNode = intersect;
+                if (isValidNode)
+                {
+                    const uint childData = pxgBv32LdDataWgsl(nodeOff, idxInWarp);
+                    if (pxgBv32DataIsLeaf(childData) == 0u)
+                        currentIndex = pxgBv32DataGetChildOffset(childData) << 6;
+                }
+            }
+
+            const uint resultWarp = pxgBallot(isValidNode);
+            if (resultWarp != 0u)
+            {
+                pushed = true;
+                pushLane = uint(firstbithigh(resultWarp));
+                pushedValue = currentIndex;
+                remMask = resultWarp & ~(1u << (pushLane & 31u));
+            }
+        }
+
+        const uint shuffled = pxgShfl(pushedValue, pushLane);
+
+        if (pushed)
+        {
+            if (remMask != 0u && stackDepth < 16u)
+            {
+                dfsStack[stackDepth] = uint2(parentBase, remMask);
+                stackDepth += 1u;
+            }
+            currentNodeIndex = shuffled;
+        }
+        else if (stackDepth > 0u)
+        {
+            stackDepth -= 1u;
+            const uint2 top = dfsStack[stackDepth];
+            const uint popParentBase = top.x;
+            const uint popMask = top.y;
+            const uint popChild = uint(firstbithigh(popMask));
+            const uint nextRem = popMask & ~(1u << (popChild & 31u));
+            if (nextRem != 0u)
+            {
+                dfsStack[stackDepth] = uint2(popParentBase, nextRem);
+                stackDepth += 1u;
+            }
+            const uint popParentOff = bv32PackedNodes + (popParentBase >> 6) * 1168u;
+            const uint popChildData = pxgBv32LdDataWgsl(popParentOff, popChild);
+            if (pxgBv32DataIsLeaf(popChildData) == 0u)
+                currentNodeIndex = pxgBv32DataGetChildOffset(popChildData) << 6;
             else
-            {
-                const uint nbChildren = pxgBv32LdNbNodesWgsl(nodeOff);
-                bool intersect = false;
-                if (idxInWarp < nbChildren)
-                {
-                    PxgBounds3 b;
-                    b.minimum = pxgBv32LdMinWgsl(nodeOff, idxInWarp);
-                    b.maximum = pxgBv32LdMaxWgsl(nodeOff, idxInWarp);
-                    intersect = pxgBv32BoundsIntersect(aabb, b);
-                }
-
-                uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
-                bool isValidNode = false;
-                if (idxInWarp < nbChildren)
-                {
-                    isValidNode = intersect;
-                    if (isValidNode)
-                    {
-                        const uint childData = pxgBv32LdDataWgsl(nodeOff, idxInWarp);
-                        if (pxgBv32DataIsLeaf(childData) == 0u)
-                            currentIndex = pxgBv32DataGetChildOffset(childData) << 6;
-                    }
-                }
-
-                const uint resultWarp = pxgBallot(isValidNode);
-                if (resultWarp != 0u)
-                {
-                    pushed = true;
-                    pushLane = uint(firstbithigh(resultWarp));
-                    pushedValue = currentIndex;
-                    remMask = resultWarp & ~(1u << (pushLane & 31u));
-                }
-            }
-
-            const uint shuffled = pxgShfl(pushedValue, pushLane);
-
-            if (pushed)
-            {
-                if (remMask != 0u && stackDepth < 16u)
-                {
-                    dfsStack[stackDepth] = uint2(parentBase, remMask);
-                    stackDepth += 1u;
-                }
-                currentNodeIndex = shuffled;
-            }
-            else if (stackDepth > 0u)
-            {
-                stackDepth -= 1u;
-                const uint2 top = dfsStack[stackDepth];
-                const uint popParentBase = top.x;
-                const uint popMask = top.y;
-                const uint popChild = uint(firstbithigh(popMask));
-                const uint nextRem = popMask & ~(1u << (popChild & 31u));
-                if (nextRem != 0u)
-                {
-                    dfsStack[stackDepth] = uint2(popParentBase, nextRem);
-                    stackDepth += 1u;
-                }
-                const uint popParentOff = bv32PackedNodes + (popParentBase >> 6) * 1168u;
-                const uint popChildData = pxgBv32LdDataWgsl(popParentOff, popChild);
-                if (pxgBv32DataIsLeaf(popChildData) == 0u)
-                    currentNodeIndex = pxgBv32DataGetChildOffset(popChildData) << 6;
-                else
-                    currentNodeIndex = popParentBase | (popChild << 1) | 1u;
-            }
-            else
-            {
-                haveNode = false;
-            }
+                currentNodeIndex = popParentBase | (popChild << 1) | 1u;
+        }
+        else
+        {
+            haveNode = false;
         }
     }
 }
 #else
 [shader("compute")]
-[numthreads(32, 2, 1)]
+[numthreads(32, 1, 1)]
 void cloth_midphaseGeneratePairsLaunch(
     uint numWorkItems,
     float tolerenceLength,

@@ -284,6 +284,9 @@ namespace physx
 		virtual void contactConstraintPrepareParallel(PxU32 nbContactBatches) = 0;
 		virtual void artiJointConstraintPrepare(PxU32 nbArtiJointBatches) = 0;
 		virtual void artiContactConstraintPrepare(PxU32 nbArtiContactBatches) = 0;
+		// Most solvers query the authored offsets. A swept surface program can
+		// supply its own search radii without modifying the physical rest gaps.
+		virtual CUdeviceptr surfaceContactDistances(CUdeviceptr distances, size_t, CUstream) { return distances; }
 		virtual void nonRigidConstraintPrepare(PxU32 nbParticulations) = 0;
 
 		virtual void solveContactMultiBlockParallel(PxgIslandContext* islandContexts, const PxU32 numIslands, const PxU32 maxPartitions,
@@ -343,7 +346,7 @@ namespace physx
 		void precomputeReferenceCount(PxgIslandContext* islandContext, PxU32 islandIndex, Cm::PinnableArray<PxU32>& constraintsPerPartition,
 			Cm::PinnableArray<PxU32>& artiConstraintsPerPartition, bool isTGS, PxReal minPen = 0.0f, PxReal elapsedTime = 0.0f);
 		
-		void resetVelocities(bool isTGS);
+		virtual void resetVelocities(bool isTGS);
 
 		PX_FORCE_INLINE	void	resetMemoryAllocator()
 		{

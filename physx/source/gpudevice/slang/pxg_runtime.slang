@@ -363,6 +363,7 @@ uint pxgArenaAtomicAddU(uint w, uint v) { return gPxgArena[w >> 2].add(v); }
 uint pxgArenaAtomicOr(uint w, uint v) { return gPxgArena[w >> 2].or(v); }
 uint pxgArenaAtomicAnd(uint w, uint v) { return gPxgArena[w >> 2].and(v); }
 uint pxgArenaAtomicMaxU(uint w, uint v) { return gPxgArena[w >> 2].max(v); }
+uint pxgArenaAtomicMinU(uint w, uint v) { return gPxgArena[w >> 2].min(v); }
 uint pxgArenaAtomicExchangeU(uint w, uint v) { return gPxgArena[w >> 2].exchange(v); }
 uint pxgArenaAtomicCompareExchangeU(uint w, uint cmp, uint v) { return gPxgArena[w >> 2].compareExchange(cmp, v); }
 

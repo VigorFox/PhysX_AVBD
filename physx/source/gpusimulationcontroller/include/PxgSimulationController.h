@@ -542,6 +542,7 @@ namespace physx
 		PX_FORCE_INLINE PxU32* getSoftBodyNodeIndex() { return mSoftBodyNodeIndexPool.begin(); }
 
 		PX_FORCE_INLINE PxgFEMCloth* getFEMCloths() { return mFEMClothPool.begin(); }
+		PX_FORCE_INLINE const PxgFEMClothData& getFEMClothData(PxU32 id) const { return mFEMClothDataPool[id]; }
 		PX_FORCE_INLINE PxU32 getNbFEMCloths() { return mFEMClothPool.size(); }
 
 		PX_FORCE_INLINE PxU32* getActiveFEMCloths() { return mBodySimManager.mActiveFEMCloths.begin(); }

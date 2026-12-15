@@ -149,7 +149,8 @@ template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFi
             const PxU32 obstacle=f.soft(0)?1u:0u;
             if(f.soft(obstacle))return alternative();
             const auto& shape=f.shape(obstacle);
-            if(shape.kind!=PxsContactShapeGeometry::eBOX && shape.kind!=PxsContactShapeGeometry::eVERTICES)return false;
+            if(shape.kind!=PxsContactShapeGeometry::eBOX && shape.kind!=PxsContactShapeGeometry::eVERTICES &&
+                shape.kind!=PxsContactShapeGeometry::eSPHERE)return false;
             const bool moving=rigid!=2;
             const PxTransform start=shape.shapeToWorld*shape.shapeToBody.getInverse();
             if(!moving)a=b=Q(start.q.x,start.q.y,start.q.z,start.q.w).getNormalized();
@@ -166,15 +167,15 @@ template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFi
                 R extent=0;
                 if(shape.kind==PxsContactShapeGeometry::eBOX)
                     extent=normalShape.abs().dot(convert(shape.halfExtents));
-                else
+                else if(shape.kind==PxsContactShapeGeometry::eVERTICES)
                 {
                     if(!shape.count || shape.count>256)return false;
                     extent=-std::numeric_limits<R>::max();
                     for(PxU32 i=0;i<shape.count;++i)
                         extent=PxMax(extent,normalShape.dot(convert(f.rigidVertex(obstacle,i))));
                 }
-                if(visits)*visits+=shape.kind==PxsContactShapeGeometry::eBOX?3:shape.count;
-                extent+=local.dot(convert(shape.shapeToBody.p))+radius;
+                if(visits)*visits+=shape.kind==PxsContactShapeGeometry::eBOX?3:(shape.kind==PxsContactShapeGeometry::eSPHERE?1:shape.count);
+                extent+=local.dot(convert(shape.shapeToBody.p))+radius*local.magnitude();
                 const V n0=rotation(a,local),n2=rotation(dq,local),n1=rotation(b,local)-n0-n2;
                 const auto side=1-obstacle;
                 for(PxU32 i=0;i<f.count(side);++i)
@@ -194,9 +195,10 @@ template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFi
             };
             if(moving && dq.magnitudeSquared()>0 && separates(initial))return true;
             const PxU32 soft=1-obstacle;
-            if(!moving && shape.kind==PxsContactShapeGeometry::eBOX &&
-                f.meshArity(soft)==3 && !f.vertexMask())
+            if((f.meshArity(soft)==3 && !f.vertexMask() && !moving && shape.kind==PxsContactShapeGeometry::eBOX) ||
+                (shape.kind==PxsContactShapeGeometry::eSPHERE && ((f.vertexMask()&(1u<<soft))!=0 || (f.meshArity(soft)==3 && !f.vertexMask()))))
                 return alternative();
+            if(shape.kind==PxsContactShapeGeometry::eSPHERE)return false;
             if(f.simulationArity(1-obstacle)!=4)return false;
             // GJK can report an edge axis even though a box face separates
             // the complete path. Test the three shape axes in its own frame.

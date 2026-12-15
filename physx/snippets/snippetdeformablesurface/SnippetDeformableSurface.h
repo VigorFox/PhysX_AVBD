@@ -107,4 +107,9 @@ public:
 	physx::PxTriangleMesh* mTriangleMesh;
 };
 
+void snippetDeformableSurfaceSetSolverOverride(bool useOverride, physx::PxSolverType::Enum solverType);
+void snippetDeformableSurfaceSetOgcSelfCollision(bool enable);
+bool snippetDeformableSurfaceGetOgcSelfCollision();
+void snippetDeformableSurfaceResetCloth();
+
 #endif // PHYSX_SNIPPET_DEFORMABLE_SURFACE_H

@@ -43,6 +43,7 @@ namespace physx
 	extern "C" void initSolverKernels10();
 	extern "C" void initSolverKernels11();
 	extern "C" void initSolverKernels13();
+	extern "C" void initSolverKernelsAvbd();
 
 	void createPxgSolver()
 	{
@@ -60,6 +61,7 @@ namespace physx
 		initSolverKernels10();
 		initSolverKernels11();
 		initSolverKernels13();
+		initSolverKernelsAvbd();
 #endif
 	}
 

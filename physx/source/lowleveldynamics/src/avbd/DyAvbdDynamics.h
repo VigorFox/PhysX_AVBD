@@ -62,9 +62,12 @@ struct AvbdCommonPublication;
 struct AvbdBoundedResponse;
 struct AvbdLocalWork;
 struct AvbdLocalBlockState;
+struct AvbdRigidTrialStep;
 struct AvbdLocalPartial;
 struct AvbdColorTasks;
 struct AvbdNodalAssembly;
+struct AvbdNodalOpenChunks;
+struct AvbdLocalTetScratch;
 struct AvbdNodalTrial;
 struct AvbdNodalEnergy;
 struct AvbdWideNomination;
@@ -312,21 +315,92 @@ struct AvbdIslandSoftCache
 
 // One GPU workgroup owns the complete vertex set. Each mask is a set of
 // independent triangle lanes, consumed in the same order by the CPU Table.
+struct AvbdMembraneCache;
 struct AvbdMembranePacket
 {
-    PxU32 first=0,masks[32]={};
+    PxU32 faceOffsets[32]={},masks[32]={},nodeOffsets[32]={};
+    const AvbdMembraneCache* ownerCache=NULL;
+    PxU32 seedNode=0,packetIndex=0;
     PxU8 rows=0,nodes=0,passes=0,parallelFaces=0;
+};
+struct AvbdMembraneCoarseBlock
+{
+    PxU32 nodeBegin=0,nodeEnd=0;
+    PxU32 boundaryTriBegin=0,boundaryTriEnd=0;
+    PxU32 allTriBegin=0,allTriEnd=0;
+    PxU32 boundaryHingeBegin=0,boundaryHingeEnd=0;
+    PxU32 allHingeBegin=0,allHingeEnd=0;
+};
+struct AvbdMembraneCoarseBoundaryTri
+{
+    PxU32 triIndex;
+    PxU8 corner; // inside corner if sign > 0, outside corner if sign < 0
+    PxI8 sign;   // +1 if 1 corner inside, -1 if 2 corners inside
+};
+struct AvbdMembraneCoarseBoundaryHinge
+{
+    PxU32 hingeIndex;
+    PxU8 mask; // 4-bit mask of corners (0..3) inside this block
+};
+struct AvbdMembraneCoarseLevel
+{
+    PxArray<AvbdMembraneCoarseBlock> blocks;
+    PxArray<PxU32> nodes;
+    PxArray<AvbdMembraneCoarseBoundaryTri> boundaryTris;
+    PxArray<PxU32> allTris;
+    PxArray<AvbdMembraneCoarseBoundaryHinge> boundaryHinges;
+    PxArray<PxU32> allHinges;
+    PxArray<PxU32> colorOffsets;
+    PxArray<PxU32> colorBlocks;
+    void clear()
+    {
+        blocks.clear();nodes.clear();boundaryTris.clear();allTris.clear();
+        boundaryHinges.clear();allHinges.clear();colorOffsets.clear();colorBlocks.clear();
+    }
+};
+struct AvbdStagedTri
+{
+    const AvbdNodalShellRest* rest;
+    PxU8 v[3];
+    PxU8 pad;
+};
+struct AvbdStagedHinge
+{
+    const AvbdNodalShellRest* rest;
+    PxU8 v[4];
+};
+struct AvbdStagedPacket
+{
+    PxU32 vertBegin=0,vertEnd=0;
+    PxU32 triBegin=0,triEnd=0;
+    PxU32 hingeBegin=0,hingeEnd=0;
+    PxU32 triIncBegin=0,hingeIncBegin=0;
+    PxU32 neighborMask[32]={};
+    PxU16 nodeTriOffset[33]={};
+    PxU16 nodeHingeOffset[33]={};
+    bool valid=false;
 };
 struct AvbdMembraneCache : PxUserAllocated
 {
     PxArray<PxU32> offsets,faces;
+    PxArray<PxU32> vertNbrOffsets,vertNbrs;
     PxArray<AvbdMembranePacket> packets;
+    PxArray<AvbdStagedPacket> stagedPackets;
+    PxArray<PxU32> stagedVerts;
+    PxArray<AvbdStagedTri> stagedTris;
+    PxArray<AvbdStagedHinge> stagedHinges;
+    PxArray<PxU8> stagedTriIdx,stagedTriCorner,stagedHingeCorner;
+    PxArray<PxU16> stagedHingeIdx;
     PxArray<PxVec3> response;
+    AvbdMembraneCoarseLevel coarseLevels[3];
+    PxU32 nbCoarseLevels=0;
     PxU32 firstRow=0,published=0;
     PxReal dt=0;
-    AvbdNodalReal mu=0,lambda=0;
+    AvbdNodalReal mu=0,lambda=0,bending=0;
+    bool bakedBending=false;
 };
 
+struct AvbdSurfaceProgram;
 struct AvbdIslandSurfaceCache
 {
     PxU64 topologyRevision;
@@ -338,6 +412,7 @@ struct AvbdIslandSurfaceCache
     bool bakedFlattening;
     PxReal meanRestArea, longitudinalAreaModulus;
     AvbdMembraneCache* membrane;
+    AvbdSurfaceProgram* sheet;
 	const PxTriangleMesh* restMesh;
 	DeformableSurface* surface;
 	AvbdSoftTri* triangles;
@@ -392,6 +467,13 @@ private:
 	friend class AvbdBlockSolveTask;
     friend class AvbdReadyTask;
     friend class AvbdColorLane;
+    friend class AvbdUnifiedPrimalLane;
+    bool dispatchUnifiedPrimal();
+    void runUnifiedPrimalLane(PxU32 slot);
+    void assembleColorLeaf(PxU32 tile);
+    void finishColorSplit(PxU32 split);
+    void solveUnifiedWideJob(PxU32 scope,PxU32 phase,PxU32 level,PxU32 job);
+    template<class Work>void solveLocalWorkJobImpl(PxU32 job,Work& work);
 	friend class AvbdAdvanceTask;
 	void compileBlockColors();
 	void advancePrimal();
@@ -410,21 +492,24 @@ private:
     PxU32 localColorStart(PxU32 color) const;
     PxU32 localDualRows() const;
     void runColorLane(PxU32 slot);
+    void runLocalWaveLane(PxU32 slot,PxU32 begin,PxU32 end,PxU32 stage);
     void executeColorLeaf(PxU32 tile);
-    void assembleNodalRows(PxU32 block,PxU32 begin,PxU32 end,AvbdNodalAssembly& out);
-    void finishNodalAssembly(PxU32 block,const AvbdNodalAssembly& rows);
+    void assembleNodalRows(PxU32 block,PxU32 begin,PxU32 end,AvbdNodalAssembly& out,AvbdNodalOpenChunks* chunks=NULL);
+    void finishNodalAssembly(PxU32 block,const AvbdNodalAssembly& rows,const AvbdNodalAssembly* splitLeaves=NULL,PxU32 splitCount=0,const AvbdNodalOpenChunks* chunks=NULL);
     PxReal finishRigidAssembly(AvbdLocalBlockState& state,AvbdLocalPartial& partial);
     bool dispatchLocalWork();
     void beginNodalTrial(PxU32 block,const AvbdNodalAssembly& rows,AvbdNodalTrial& trial);
+    void evaluateRejectedNodalRow(PxU32 block,PxU32 failed,const AvbdNodalTrial& trial,PxU32 attempt,AvbdNodalEnergy& out);
     void makeNodalCandidate(AvbdNodalTrial& trial);
     bool sampleNodalCandidate(PxU32 row,PxU32 block,const PxVec3& candidate,AvbdNodalReal& energy,
-        PxU32 peer=PX_MAX_U32,const PxVec3* peerCandidate=NULL,AvbdNodalTrialVertices* vertices=NULL);
-    void sampleNodalTrial(PxU32 block,PxU32 begin,PxU32 end,const AvbdNodalTrial& trial,AvbdNodalEnergy& out);
+        PxU32 peer=PX_MAX_U32,const PxVec3* peerCandidate=NULL,AvbdNodalTrialVertices* vertices=NULL,
+        AvbdLocalTetScratch* tetScratch=NULL);
+    void sampleNodalTrial(PxU32 block,PxU32 begin,PxU32 end,const AvbdNodalTrial& trial,PxU32 attempt,AvbdNodalEnergy& out);
     void acceptNodalTrial(PxU32 block,const AvbdNodalAssembly& rows,AvbdNodalTrial& trial,const AvbdNodalEnergy& sample);
     void solveLocalWorkJob(PxU32 job);
     void sampleLocalBlock(const AvbdLocalBlockState& state,PxU32 begin,PxU32 end,AvbdLocalPartial& partial,bool trial);
     void directLocalBlock(AvbdLocalBlockState& state,const AvbdLocalPartial& partial);
-    void finishLocalBlockTrial(AvbdLocalBlockState& state,const AvbdLocalPartial& partial);
+    void finishLocalBlockTrial(AvbdLocalBlockState& state,const AvbdLocalPartial& partial,const AvbdRigidTrialStep& trial);
     PxReal solveLocalRigidBlock(PxU32 body);
     bool localRowDomainAdmissible(const AvbdRowConstRef& row,const AvbdRigidPoseView& poses);
     double localBlockInertialEnergy(PxU32 body,const PxTransform& pose) const;
@@ -532,26 +617,33 @@ private:
     AvbdColorTasks* mColorTasks=NULL;
     PxU32 incidenceHistoryEnd(bool includeScatter) const;
     PxU32 incidenceHistoryRows(PxU32 job) const;
-    PxVec3 gatherIncidenceHistory(PxU32 block,PxU32 first,PxU32 end);
-    void scatterIncidenceHistory(PxU32 block,PxU32 first,PxU32 end,const PxVec3& sum);
     void prepareIncidenceHistory(PxU32 block);
     bool compileIncidencePrimal();
 
     void bakeMembranePackets(AvbdIslandSurfaceCache& surface);
+    void bakeCoarseMembraneLevel(AvbdIslandSurfaceCache& surface,AvbdMembraneCoarseLevel& level,PxU32 aggLimit,bool hasBending);
+    void solveCoarseMembraneBlock(AvbdIslandSurfaceCache& surface,const AvbdMembraneCoarseLevel& level,PxU32 blockIdx);
+    void solveCoarseMembraneRange(PxU32 begin,PxU32 end);
+    bool dispatchCoarseMembrane();
     void solveIncidenceFace(PxU32 row);
     void solveIncidencePrimal(PxU32 row);
     struct ContactPacket {PxU8 rows,entries;};
     PxArray<ContactPacket> mIncidencePackets;
     PxArray<const AvbdMembranePacket*> mIncidenceFacePackets;
+    PxArray<PxU32> mIncidenceFacePacketRows;
+    PxU32 mIncidenceDirtySupportStart=0;
     void solveIncidenceContact(PxU32 row);
-    enum { NodalMatchStage=4, NodalLoadStage=5, IncidenceHistoryStage=6, NodalImpactStage=7, WarmCheckStage=8, SurfacePackStage=9, MaterialSolveStage=10, MaterialResidualStage=11, MaterialIslandStage=12, PointInterfaceStage=13, NpContactPackStage=14, HostCollectStage=15, LocalStageCount=16 };
+    enum { NodalMatchStage=4, NodalLoadStage=5, IncidenceHistoryStage=6, NodalImpactStage=7, WarmCheckStage=8, SurfacePackStage=9, MaterialSolveStage=10, MaterialResidualStage=11, MaterialIslandStage=12, PointInterfaceStage=13, NpContactPackStage=14, HostCollectStage=15, MaterialCompileStage=16, SheetRangeStage=17, LocalStageCount=18 };
     AvbdNodalShellSampleT<AvbdNodalReal> sampleNodalRow(PxU32 row,PxU32 block,const PxVec3* candidate=NULL,
         PxU32 peer=PX_MAX_U32,const PxVec3* peerCandidate=NULL,AvbdNodalWorkT<AvbdNodalReal>* work=NULL,
-        AvbdNodalPlaneRange* plane=NULL,AvbdNodalTrialVertices* vertices=NULL);
+        AvbdNodalPlaneRange* plane=NULL,AvbdNodalTrialVertices* vertices=NULL,PxReal* rowOpenRadius=NULL,
+        AvbdLocalTetScratch* tetScratch=NULL);
     PxU32 gatherNodalHinges(PxU32 block,PxU32 begin,PxU32 end,const PxVec3* candidate,AvbdHingeBatchArgs& args);
+    PxU32 gatherNodalHinges8(PxU32 block,PxU32 begin,PxU32 end,const PxVec3* candidate,AvbdHingeBatch8Args& args);
     bool isNodalHinge(PxU32 row) const;
     PxU32 gatherNodalMembranes(PxU32 block,PxU32 begin,PxU32 end,AvbdMembraneBatchArgs& args);
-    bool sampleNodalCandidates(PxU32 block,PxU32 begin,PxU32 end,const PxVec3& candidate,AvbdNodalReal& energy);
+    PxU32 gatherNodalMembranes8(PxU32 block,PxU32 begin,PxU32 end,AvbdMembraneBatch8Args& args);
+    PxU32 firstInvalidNodalRow(PxU32 block,PxU32 begin,PxU32 end,const PxVec3& candidate,AvbdNodalReal& energy,const AvbdNodalAssembly* splitLeaves=NULL,PxU32 splitCount=0,const AvbdNodalOpenChunks* chunks=NULL);
 	void compileVelocityComponents(PxArray<PxU32>& parents) const;
 	void buildJointSources(PxU32 nbIslands, const IG::IslandId* islandIds);
 	void buildArticJointSources();
@@ -592,6 +684,9 @@ private:
 	void applyDual();
     void applyDualRange(PxU32 begin,PxU32 end);
 	void prepareImpactMaterial(PxReal dt,const PxArray<PxU8>& materialBody,PxU32 materialEnd);
+	void compileImpactMaterialRange(PxU32 begin,PxU32 end);
+	template<bool InlineSeal> void compileImpactMaterialRangeImpl(PxU32 begin,PxU32 end);
+	void sealImpactMaterial();
 	void applyHeterogeneousContactMaterial();
 	void seedAnchoredJointReactions();
 	void writeJointDualState();
@@ -671,7 +766,14 @@ private:
 	PxArray<PxU8> mMaterialBodyScratch;
 	PxArray<PxU8> mMaterialIncidentScratch;
 	PxArray<PxU32> mMaterialComponentParentScratch;
+	struct AvbdSealedMaterialDelta
+	{
+		double linA[3], angA[3], linB[3], angB[3];
+		PxU32 bodyA, bodyB;
+		PxU8 mask;
+	};
 	PxArray<AvbdMaterialRow> mMaterialRowsScratch;
+	PxArray<AvbdSealedMaterialDelta> mMaterialDeltaScratch;
     AvbdContactMaterial mContactMaterial;
     bool advanceContactMaterial();
     void publishContactMaterial();
@@ -687,7 +789,9 @@ private:
 	PxArray<PxQuat> mChebyPrevRotScratch;
 	PxArray<PxQuat> mChebyPrevPrevRotScratch;
 	PxArray<AvbdIslandSoftCache> mIslandSoftCache;
-	PxArray<AvbdIslandSurfaceCache> mIslandSurfaceCache;
+	bool compileSheetProgram();
+    bool dispatchSheetRanges();
+    PxArray<AvbdIslandSurfaceCache> mIslandSurfaceCache;
 	// Rebuilt for each Particle3 solve; capacity survives, GS state does not.
 	PxU32 mIslandSoftLiveStamp;
 	PxU32 mIslandSurfaceLiveStamp;
@@ -736,6 +840,8 @@ private:
         PxU64 prepareCheckpoint=0;
         PxU32 nominationCursor=0,loadCursor=0,historyCursor=0;
         bool incidencePrimal=false,hasWideNodes=false;
+        PxU32 coarseSurface=0,coarseLevel=0,coarsePass=0,coarseColor=0,coarseActiveSurface=0,coarseActiveLevel=0;
+        PxU8 coarsePhase=3;
         PxU32 membranePacketFaces=0,membranePacketColors=0,membraneParallelFaces=0;
         volatile PxI32 membranePrimalSolves=0,contactPrimalSolves=0;
 		PxU32 submittedTasks = 0, workers = 0;
@@ -751,7 +857,7 @@ private:
         PxU64 jobTotal=0,jobMaximum=0,groupTicks=0,tailTicks=0;
         PxU64 compileTicks=0,setupTicks=0,responseTicks=0,admissionTicks=0;
         PxU64 backendStart=0,packTicks=0,contactPackTicks=0,cpuAssemblyStart=0;
-        PxU64 prepareTicks[8]={},localShape[17][3]={};
+        PxU64 prepareTicks[8]={},localShape[LocalStageCount][3]={};
         PxU64 warmTicks=0,warmDomainTests=0,warmDomainReuses=0;
         PxU64 responseBuilds=0,responseResets=0;
         PxArray<PxU32> commonOffsets,commonBlocks;
@@ -761,6 +867,7 @@ private:
 		PxReal chebyOmega = 1.0f;
 		bool hasParticleBlocks = false, rowProgramValid = false, contactJointClosure = false;
         bool commonProgram = false, boundedCommon = false;
+        AvbdSurfaceProgram* sheet = NULL;
         PxU32 localBudget=0,localCursor=0,dualCursor=0,queryCursor=0;
         PxU64 localBlocks=0,localRows=0,localColorWork=0;
         AvbdRigidGroup retiredGroupStats={};
@@ -779,7 +886,7 @@ private:
         PxU64 localTraceSpan=0,localTraceLpt=0,localTraceLoss=0;
         PxU32 localTraceStage=0,localTraceJobs=0,localTraceLanes=0;
         PxU32 localWaveTaskCount=0;
-        PxU32 localWaveStage=0,localWaveJobs=0;
+        PxU32 localWaveStage=0,localWaveJobs=0,localWaveLanes=0;
         PxU32 localQueuePeak=0,localPrimalMaxBlocks=0,localPrimalMaxRows=0,localDualMaxRows=0,localQueryMaxRows=0;
         PxU64 tiledBlocks=0,tiledLeaves=0,tiledJobs=0,tiledWaves=0,tiledScratchBytes=0;
         PxU32 tiledMaxRows=0;
@@ -806,9 +913,16 @@ private:
 	PxArray<PxU32> mColorOffsets,mColorBlocks;
 	volatile PxI32 mColorCursor=0;
 	PxU32 mColorEnd=0;
+	volatile PxI32 mMaterialCursor=0;
+	PxU32 mMaterialEnd=0,mMaterialStep=0;
 	PxArray<PxReal> mPrimalSteps;
 	PxArray<PxU32> mPrimalIdleIteration,mPrimalChangedIteration,mPrimalIdleSkips;
+	PxArray<AvbdLocalTetScratch> mLocalTetScratch;
 	volatile PxI32 mActivePrimalTasks=0,mPeakPrimalTasks=0;
+    struct TreePhaseProfile
+    {
+        PxU64 span, work, longest, boundaryWait, waves, retryWaves;
+    } mTreeProfile[6];
 };
 
 } // namespace Dy

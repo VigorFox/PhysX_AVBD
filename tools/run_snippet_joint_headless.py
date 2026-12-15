@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 
+import avbd_benchmark_host
 import avbd_gate
 
 
@@ -60,8 +61,13 @@ def parse_fields(line):
     return fields, errors
 
 
+def resolve_executable(bin_dir):
+    found = avbd_benchmark_host.find_snippet(bin_dir, "SnippetJoint")
+    return str(found) if found is not None else os.path.join(bin_dir, EXECUTABLE)
+
+
 def run_exe(bin_dir, extra_args, timeout):
-    exe = os.path.join(bin_dir, EXECUTABLE)
+    exe = resolve_executable(bin_dir)
     argv = [exe, "--headless"] + extra_args
     env = os.environ.copy()
     env["PHYSX_SNIPPET_HEADLESS"] = "1"
@@ -209,7 +215,7 @@ def main():
     )
     args = parser.parse_args()
     bin_dir = os.path.abspath(args.bin_dir)
-    exe = os.path.join(bin_dir, EXECUTABLE)
+    exe = resolve_executable(bin_dir)
     if not os.path.isfile(exe):
         print("[JOINT_HEADLESS_ERROR] missing executable: %s" % exe)
         return 2

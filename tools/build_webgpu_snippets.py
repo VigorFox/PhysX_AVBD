@@ -89,13 +89,30 @@ SNIPPETS: list[dict] = [
     },
     {
         "id": "deformable_surface",
-        "title": "DeformableSurface · 有限元布料与自碰撞",
-        "subtitle": "PxDeformableSurface + 旋转运动学球体",
-        "desc": "启用布料弯曲刚度与自碰撞过滤（200×200 网格），垂落在下方旋转的运动学球体上自然褶皱滑动。",
-        "tags": ["FEM Cloth", "Self-Collision", "Deformable Surface"],
+        "title": "DeformableSurface · XPBD 有限元布料 (OGC 防穿透)",
+        "subtitle": "PxSolverType::eTGS FEMCloth XPBD + GPU OGC 自碰撞（200×200）",
+        "desc": "200×200 有限元布料（40,000 顶点）采用原生 GPU FEMCloth XPBD（TGS）膜与弯曲求解及刚体摩擦，支持按 O 键实时切换 OGC 与原生 XPBD 自碰撞，按 R 键重置布料。",
+        "tags": ["FEM Cloth", "XPBD TGS", "OGC / Native Toggle"],
         "sources": [
             "snippetdeformablesurface/SnippetDeformablesurface.cpp",
             "snippetdeformablesurface/SnippetDeformableSurfaceRender.cpp",
+            "snippetdeformablesurface/SnippetDeformableSurfaceHeadless.cpp",
+        ],
+        "actions": [
+            {"key": "O", "label": "O · 自碰撞: OGC"},
+            {"key": "R", "label": "R · 重置布料"},
+        ],
+    },
+    {
+        "id": "deformable_surface_skinning",
+        "title": "DeformableSurfaceSkinning · GPU AVBD + OGC 蒙皮防穿透",
+        "subtitle": "PxSolverType::eAVBD + OGC 保守防穿透 + 高清蒙皮曲面",
+        "desc": "双层叠放布料通过 GPU AVBD + OGC 求解器垂落在旋转球体上，驱动高细分蒙皮网格无穿透自然垂坠与搓动。",
+        "tags": ["AVBD OGC", "Anti-Penetration", "Deformable Skinning"],
+        "sources": [
+            "snippetdeformablesurfaceskinning/SnippetDeformableSurfaceSkinning.cpp",
+            "snippetdeformablesurfaceskinning/SnippetDeformableSurfaceSkinningRender.cpp",
+            "snippetdeformablesurfaceskinning/SnippetDeformableSurfaceSkinningHeadless.cpp",
         ],
         "actions": [],
     },
@@ -363,7 +380,7 @@ if (navigator.gpu) {
 }
 
 function selectSnippet(id) {
-  const url = 'viewer.html?snippet=' + encodeURIComponent(id);
+  const url = 'viewer.html?snippet=' + encodeURIComponent(id) + '&v=__BUILD_STAMP__';
   // Force full reload of iframe so WASM64 module tears down cleanly between demos
   frameEl.src = 'about:blank';
   setTimeout(() => { frameEl.src = url; }, 30);
@@ -510,18 +527,43 @@ const ov = document.getElementById('overlay');
 const ovTitle = document.getElementById('ovTitle');
 const ovSub = document.getElementById('ovSub');
 const spinnerEl = document.getElementById('spinner');
-document.getElementById('snippetTitle').textContent = snippetCfg.title;
+const sheetDemo = snippetId === 'deformable_surface';
+const avbdSheet = sheetDemo && qs.get('solver') === 'avbd';
+document.getElementById('snippetTitle').textContent = avbdSheet
+  ? 'DeformableSurface · AVBD + OGC（实验）' : snippetCfg.title;
 
 const ctrlBar = document.getElementById('ctrlBar');
 const pendingKeys = [];
+const actionButtons = {};
+if (sheetDemo) {
+  const toggle = document.createElement('button');
+  toggle.className = 'ctrl';
+  toggle.textContent = avbdSheet ? 'XPBD / TGS' : 'AVBD（实验）';
+  toggle.addEventListener('click', () => {
+    const target = new URL(location.href);
+    if (avbdSheet) target.searchParams.delete('solver');
+    else target.searchParams.set('solver', 'avbd');
+    target.searchParams.delete('selfCollision');
+    location.assign(target.href);
+  });
+  ctrlBar.appendChild(toggle);
+}
 for (const act of (snippetCfg.actions || [])) {
+  if (avbdSheet && act.key === 'O') continue;
   const b = document.createElement('button');
   b.className = 'ctrl';
   b.textContent = act.label;
+  if (snippetId === 'deformable_surface' && act.key === 'O') {
+    b.classList.add('active');
+  }
   b.addEventListener('click', () => {
     pendingKeys.push(act.key.charCodeAt(0));
   });
+  actionButtons[act.key] = b;
   ctrlBar.appendChild(b);
+}
+if (sheetDemo && !avbdSheet && qs.get('selfCollision') === 'native') {
+  pendingKeys.push('O'.charCodeAt(0));
 }
 
 let paused = false;
@@ -1019,6 +1061,7 @@ canvas.addEventListener('wheel', (e) => {
 window.addEventListener('keydown', (e) => {
   if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
   const ch = e.key.toUpperCase();
+  if (avbdSheet && ch === 'O') return;
   if (['W','A','S','D','Q','E'].includes(ch)) { heldKeys.add(ch); return; }
   if (e.key === ' ') { e.preventDefault(); pendingKeys.push(32); return; }
   if (e.key.length === 1) pendingKeys.push(e.key.charCodeAt(0));
@@ -1470,7 +1513,7 @@ globalThis.__pxSnippetViewer = {
 
     let prewarmList = null;
     try {
-      const mr = await fetch('prewarm_manifest.json');
+      const mr = await fetch('prewarm_manifest.json?v=__BUILD_STAMP__', { cache: 'no-store' });
       if (mr.ok) {
         const mj = await mr.json();
         if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
@@ -1482,11 +1525,21 @@ globalThis.__pxSnippetViewer = {
       : ('正在加载 ' + snippetCfg.id + '.wasm（首次未预热着色器会在运行初期延迟编译）…');
 
     globalThis.Module = {
+      locateFile: (p, prefix) => (prefix || '') + p + (p.includes('?') ? '&' : '?') + 'v=__BUILD_STAMP__',
       preinitializedWebGPUDevice: dev,
       preinitializedWebGPUAdapterInfo: preInfo,
       prewarmWebGPUKernels: prewarmList,
       print: (t) => {
         console.log('[PX]', t);
+        if (snippetId === 'deformable_surface' && actionButtons['O']) {
+          if (t.includes('[SELF_COLLISION]') && t.includes('mode=OGC')) {
+            actionButtons['O'].textContent = 'O · 自碰撞: OGC';
+            actionButtons['O'].classList.add('active');
+          } else if (t.includes('[SELF_COLLISION]') && t.includes('mode=NATIVE')) {
+            actionButtons['O'].textContent = 'O · 自碰撞: 原生 XPBD';
+            actionButtons['O'].classList.remove('active');
+          }
+        }
         if (autorunFrames > 0) fetch('/log', { method: 'POST', body: '[OUT] ' + t }).catch(() => {});
       },
       printErr: (t) => {
@@ -1508,7 +1561,7 @@ globalThis.__pxSnippetViewer = {
       },
     };
     const s = document.createElement('script');
-    s.src = snippetCfg.id + '.js';
+    s.src = snippetCfg.id + '.js?v=__BUILD_STAMP__';
     s.onerror = () => {
       spinnerEl.style.display = 'none';
       ovTitle.textContent = '加载失败';
@@ -1531,8 +1584,15 @@ globalThis.__pxSnippetViewer = {
 def write_web_ui(out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     sj = json.dumps(SNIPPETS, ensure_ascii=False)
-    (out_dir / "index.html").write_text(INDEX_HTML.replace("__SNIPPETS_JSON__", sj), encoding="utf-8")
-    (out_dir / "viewer.html").write_text(VIEWER_HTML.replace("__SNIPPETS_JSON__", sj), encoding="utf-8")
+    stamp = str(int(time.time()))
+    (out_dir / "index.html").write_text(
+        INDEX_HTML.replace("__SNIPPETS_JSON__", sj).replace("__BUILD_STAMP__", stamp),
+        encoding="utf-8",
+    )
+    (out_dir / "viewer.html").write_text(
+        VIEWER_HTML.replace("__SNIPPETS_JSON__", sj).replace("__BUILD_STAMP__", stamp),
+        encoding="utf-8",
+    )
 
 
 class CoopCoepHandler(http.server.SimpleHTTPRequestHandler):
@@ -1577,7 +1637,7 @@ class CoopCoepHandler(http.server.SimpleHTTPRequestHandler):
 
 
 def verify_one_snippet(
-    chrome: Path, out_dir: Path, sid: str, frames: int = 15, timeout_s: int = 360, screenshot: bool = False
+    chrome: Path, out_dir: Path, sid: str, frames: int = 15, timeout_s: int = 360, screenshot: bool = False, query: str = ""
 ) -> dict:
     holder: dict = {}
     ev = threading.Event()
@@ -1587,13 +1647,15 @@ def verify_one_snippet(
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     prof = tempfile.mkdtemp(prefix=f"pxg_snip_{sid}_")
-    url = f"http://127.0.0.1:{port}/viewer.html?snippet={sid}&autorun={frames}" + ("&screenshot=1" if screenshot else "")
+    extra_q = f"&{query.lstrip('&')}" if query else ""
+    url = f"http://127.0.0.1:{port}/viewer.html?snippet={sid}&autorun={frames}" + ("&screenshot=1" if screenshot else "") + extra_q
     cmd = [
         str(chrome),
         "--headless=new",
         "--no-first-run",
         "--window-size=1280,720",
         "--disable-gpu-sandbox",
+        "--force_high_performance_gpu",
         "--disable-background-timer-throttling",
         "--enable-unsafe-webgpu",
         "--enable-experimental-web-assembly-features",
@@ -1619,7 +1681,7 @@ def verify_one_snippet(
 
 
 def verify_all(
-    chrome: Path, out_dir: Path, selected: list[dict], frames: int = 15, screenshots_dir: Path | None = None
+    chrome: Path, out_dir: Path, selected: list[dict], frames: int = 15, screenshots_dir: Path | None = None, query: str = ""
 ) -> bool:
     manifest_path = out_dir / "prewarm_manifest.json"
     manifest: dict[str, list[str]] = {}
@@ -1644,7 +1706,7 @@ def verify_all(
     for s in selected:
         sid = s["id"]
         print(f"[VERIFY] launching Chrome 158 for {sid} ({frames} frames)...", flush=True)
-        res = verify_one_snippet(chrome, out_dir, sid, frames=frames, screenshot=(screenshots_dir is not None))
+        res = verify_one_snippet(chrome, out_dir, sid, frames=frames, screenshot=(screenshots_dir is not None), query=query)
         shot_url = res.pop("screenshotDataUrl", None)
         if screenshots_dir is not None and isinstance(shot_url, str) and shot_url.startswith("data:image/png;base64,"):
             png_bytes = base64.b64decode(shot_url.split(",", 1)[1])
@@ -1710,11 +1772,12 @@ def main() -> int:
     ap.add_argument("--wgsl-dir", type=Path, default=DEFAULT_WGSL_DIR)
     ap.add_argument("--emsdk", type=Path, default=DEFAULT_EMSDK)
     ap.add_argument("--chrome", type=Path, default=Path(os.environ.get("PX_CHROME_EXE", str(DEFAULT_CHROME))))
-    ap.add_argument("--snippets", default=None, help="Comma-separated snippet ids (default: all 7)")
+    ap.add_argument("--snippets", default=None, help="Comma-separated snippet ids (default: all)")
     ap.add_argument("--no-build", action="store_true")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--verify-frames", type=int, default=15)
     ap.add_argument("--save-screenshots", type=Path, default=None)
+    ap.add_argument("--query", default="")
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--port", type=int, default=8090)
     args = ap.parse_args()
@@ -1727,8 +1790,15 @@ def main() -> int:
     if not args.no_build:
         build_all(empp, args.out_dir, args.wgsl_dir, target_ids)
 
+    if any(s["id"] == "deformable_surface" for s in selected):
+        launchers = Path(__file__).with_name("webgpu_snippets")
+        shutil.copyfile(launchers / "serve.py", args.out_dir / "serve.py")
+        for name in ("start_demo.bat", "start_avbd.bat"):
+            script = (launchers / name).read_text(encoding="ascii")
+            (args.out_dir / name).write_bytes(script.replace("\n", "\r\n").encode("ascii"))
+
     if args.verify:
-        if not verify_all(args.chrome, args.out_dir, selected, frames=args.verify_frames, screenshots_dir=args.save_screenshots):
+        if not verify_all(args.chrome, args.out_dir, selected, frames=args.verify_frames, screenshots_dir=args.save_screenshots, query=args.query):
             return 1
 
     if args.serve:

@@ -143,6 +143,30 @@ SET(LLDYNAMICS_SOURCE
 	${LLDYNAMICS_BASE_DIR}/src/DySleep.h
 	${LLDYNAMICS_BASE_DIR}/src/DySleep.cpp
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdDynamics.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceAxisBounds.cuh
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceBasis.cuh
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceBasisCook.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceCook.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceCpu.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceDispatch.inl
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceEndPlane.cuh
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceOgc.cuh
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceOps.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfacePairBatch.cuh
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfacePairDomain.cuh
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfacePlaneRanges.cuh
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfacePrimal.cuh
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceRowSeed.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceRows.cuh
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceSupport.cuh
+	${LLDYNAMICS_BASE_DIR}/src/avbd/surface/SurfaceTable.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRowTiles.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRowTree.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdTetSeparation.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/UnifiedPrimalFlow.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/UnifiedPrimalState.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/UnifiedScopePlan.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/WideWorkView.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidLoop.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdPointResponse.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdPointResponse.inl

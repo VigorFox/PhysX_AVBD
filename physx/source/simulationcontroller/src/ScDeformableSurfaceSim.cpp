@@ -30,6 +30,7 @@
 
 #include "ScDeformableSurfaceSim.h"
 
+#include "PxDeformableSurface.h"
 #include "geometry/PxTriangleMesh.h"
 
 using namespace physx;
@@ -116,9 +117,15 @@ void Sc::DeformableSurfaceSim::attachShapeCore(ShapeCore* core)
 
 PxBounds3 Sc::DeformableSurfaceSim::getWorldBounds(PxReal* maximumSpeed) const
 {
-    if(maximumSpeed)*maximumSpeed=0;
-#if !PX_SUPPORT_GPU_PHYSX
-	if(mLLDeformableSurface)
+	if(maximumSpeed)
+		*maximumSpeed = 0;
+	// The native GPU surface stores CUdeviceptr values in the same core fields.
+	// Its initial host bound is the cooked mesh bound; device refit owns subsequent bounds.
+	if(mLLDeformableSurface
+#if PX_SUPPORT_GPU_PHYSX
+		&& static_cast<const PxDeformableSurface*>(getPxActor())->getDeformableSurfaceBackend() == PxDeformableSurfaceBackend::eCPU_AVBD
+#endif
+	)
 	{
 		const Dy::DeformableSurfaceCore& core = mLLDeformableSurface->getCore();
 		PxTriangleMesh* mesh = mLLDeformableSurface->getTriangleMesh();
@@ -136,7 +143,6 @@ PxBounds3 Sc::DeformableSurfaceSim::getWorldBounds(PxReal* maximumSpeed) const
 				return bounds;
 		}
 	}
-#endif
 	const PxTriangleMeshGeometry& triGeom = static_cast<const PxTriangleMeshGeometry&>(mShapeSim.getCore().getGeometry());
 
 	// PT: are you sure you want to go through the Px API here?

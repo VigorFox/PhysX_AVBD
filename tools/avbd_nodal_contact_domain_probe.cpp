@@ -319,8 +319,8 @@ static bool compareAffineTets()
             if(vertex==k%4)p.x+=(side?.5f:-1.f)*PxReal(k/4)*.25f;
             return p;
         };
-        c.separatedTets=false;const bool reference=avbdNodalContactPath(c,node,unused);
-        c.separatedTets=certified;
+        c.projection=AvbdNodalContact::General;const bool reference=avbdNodalContactPath(c,node,unused);
+        c.projection=certified?AvbdNodalContact::SeparatedTets:AvbdNodalContact::General;
         if(avbdNodalContactPath(c,node,unused)!=reference)return false;
         reference?++accepted:++rejected;
         if(!reference)continue;

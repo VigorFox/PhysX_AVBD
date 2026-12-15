@@ -69,14 +69,79 @@ void writeTrajectory(FILE* file, PxU32 frame, const PxTriangleMesh& mesh, const 
 			double(p[i].x), double(p[i].y), double(p[i].z));
 }
 
+// Track the same material points across reversals, including points that leave the sphere.
+struct RotatingSheetMarkers
+{
+	struct RingVertex { PxU32 id; double x, z; };
+	PxVec3 origin;
+	std::vector<RingVertex> ring;
+	std::vector<PxU32> rim;
+
+	void init(const PxVec4* p, PxU32 count, const PxVec3& sphereCenter)
+	{
+		origin = sphereCenter;
+		PxBounds3 bounds = PxBounds3::empty();
+		for(PxU32 i = 0; i < count; ++i) bounds.include(p[i].getXYZ());
+		for(PxU32 i = 0; i < count; ++i)
+		{
+			if(p[i].x == bounds.minimum.x || p[i].x == bounds.maximum.x ||
+				p[i].z == bounds.minimum.z || p[i].z == bounds.maximum.z)
+				rim.push_back(i);
+			const double x = p[i].x - origin.x, z = p[i].z - origin.z;
+			const double r2 = x*x + z*z;
+			if(r2 > 1.0 && r2 < 6.25) ring.push_back({i, x/std::sqrt(r2), z/std::sqrt(r2)});
+		}
+	}
+
+	void report(PxU32 frame, PxReal dt, const PxVec4* p, PxReal areaRatio) const
+	{
+		double sumY = 0.0, sine = 0.0, cosine = 0.0;
+		for(PxU32 i : rim) sumY += p[i].y;
+		PxU32 valid = 0;
+		for(const RingVertex& v : ring)
+		{
+			const double x = p[v.id].x - origin.x, z = p[v.id].z - origin.z;
+			const double radius = std::hypot(x, z);
+			if(radius == 0.0) continue;
+			sine += (v.z*x - v.x*z)/radius;
+			cosine += (v.x*x + v.z*z)/radius;
+			++valid;
+		}
+		std::printf("[ROTATING_SPHERE_TRAJECTORY] frame=%u time=%.6f rimNodes=%u rimY=%.8g "
+			"ringNodes=%u signedRingRad=%.8g ringCoherence=%.8g areaRatio=%.8g\n",
+			frame, double(frame)*dt, unsigned(rim.size()), sumY / double(rim.size()), valid,
+			std::atan2(sine, cosine), valid ? std::hypot(sine, cosine)/valid : 0.0, double(areaRatio));
+	}
+};
+
+PxVec3 closestPointOnTriangle(const PxVec3& p, const PxVec3& a, const PxVec3& b, const PxVec3& c)
+{
+	const PxVec3 ab = b - a, ac = c - a, ap = p - a;
+	const PxReal d1 = ab.dot(ap), d2 = ac.dot(ap);
+	if(d1 <= 0.0f && d2 <= 0.0f) return a;
+	const PxVec3 bp = p - b;
+	const PxReal d3 = ab.dot(bp), d4 = ac.dot(bp);
+	if(d3 >= 0.0f && d4 <= d3) return b;
+	const PxReal vc = d1 * d4 - d3 * d2;
+	if(vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) return a + ab * (d1 / (d1 - d3));
+	const PxVec3 cp = p - c;
+	const PxReal d5 = ab.dot(cp), d6 = ac.dot(cp);
+	if(d6 >= 0.0f && d5 <= d6) return c;
+	const PxReal vb = d5 * d2 - d1 * d6;
+	if(vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) return a + ac * (d2 / (d2 - d6));
+	const PxReal va = d3 * d6 - d5 * d4;
+	if(va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f)
+		return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+	const PxReal denom = 1.0f / (va + vb + vc);
+	return a + ab * (vb * denom) + ac * (vc * denom);
+}
+
 // K + gravitational potential is a lower bound on mechanical energy here:
 // the drape starts flat and at rest, with zero nonnegative elastic energy.
 // Thus exceeding its initial value witnesses energy creation independently
 // of the production membrane/contact formulas.
-double kineticGravityEnergy(PxDeformableSurface& surface, PxU32 count)
+double kineticGravityEnergy(const PxVec4* p, const PxVec4* v, PxU32 count)
 {
-	const PxVec4* p = surface.getPositionInvMassBufferH();
-	const PxVec4* v = surface.getVelocityBufferH();
 	double energy = 0.0;
 	for(PxU32 i = 0; i < count; ++i)
 		if(p[i].w > 0.0f)
@@ -84,8 +149,15 @@ double kineticGravityEnergy(PxDeformableSurface& surface, PxU32 count)
 	return energy;
 }
 
+bool isRotatingSheetCase(const char* name)
+{
+	return Snippets::equalsIgnoreCase(name, "rotating-sphere") ||
+		Snippets::equalsIgnoreCase(name, "rotating-sphere-reference");
+}
+
 struct Fixture
 {
+	SurfaceAvbdSnippet::SurfaceBuffers buffers;
 	JointSoftBodySnippet::PvdVisualization pvd;
 	Snippets::TrackingErrorCallback errors;
 	PxDefaultAllocator allocator;
@@ -97,14 +169,16 @@ struct Fixture
 	PxTriangleMesh* mesh;
 	PxDeformableSurfaceMaterial* material;
 	PxMaterial* rigidMaterial;
+	PxRigidDynamic* sphere;
 	PxU32 width;
 	PxU32 height;
 	bool extensions;
 	Fixture() : foundation(NULL), physics(NULL), dispatcher(NULL), scene(NULL),
-		surface(NULL), mesh(NULL), material(NULL), rigidMaterial(NULL), width(kWidth),
-		height(kHeight), extensions(false) {}
+		surface(NULL), mesh(NULL), material(NULL), rigidMaterial(NULL), sphere(NULL),
+		width(kWidth), height(kHeight), extensions(false) {}
 	~Fixture()
 	{
+		sphere = NULL;
 		PX_RELEASE(surface);
 		PX_RELEASE(mesh);
 		PX_RELEASE(scene);
@@ -113,6 +187,7 @@ struct Fixture
 		PX_RELEASE(dispatcher);
 		if(extensions) PxCloseExtensions();
 		PX_RELEASE(physics);
+		buffers.release();
 		pvd.release();
 		PX_RELEASE(foundation);
 	}
@@ -129,11 +204,13 @@ struct Fixture
 		desc.solverType = options.solverType;
 		desc.cpuDispatcher = dispatcher;
 		desc.filterShader = PxDefaultSimulationFilterShader;
+		if(isRotatingSheetCase(caseName) && !buffers.configure(*foundation, desc)) return false;
 		scene = physics->createScene(desc);
 		if(!scene) return false;
 		pvd.configureScene(*scene);
 		const bool groundCase = Snippets::equalsIgnoreCase(caseName, "ground");
 		const bool boxCase = Snippets::equalsIgnoreCase(caseName, "static-box");
+		const bool rotatingSphereCase = isRotatingSheetCase(caseName);
 		const bool freeFallFlat = Snippets::equalsIgnoreCase(caseName, "free-fall-flat");
 		const bool freeFlight = Snippets::equalsIgnoreCase(caseName, "free-flight");
 		const bool bendingCase = Snippets::equalsIgnoreCase(caseName, "bending");
@@ -154,6 +231,23 @@ struct Fixture
 			width = grid.width; height = grid.height;
 			surface = SurfaceAvbdSnippet::createDrapedSurface(*physics, *scene,
 				mesh, material, 0.2f, grid);
+		}
+		else if(rotatingSphereCase)
+		{
+			rigidMaterial = physics->createMaterial(0.5f, 0.5f, 0.0f);
+			if(!rigidMaterial) return false;
+			PxRigidStatic* ground = PxCreatePlane(*physics, PxPlane(0.0f, 1.0f, 0.0f, 0.0f),
+				*rigidMaterial);
+			if(!ground || !scene->addActor(*ground)) return false;
+			sphere = SurfaceAvbdSnippet::createRotatingSphereObstacle(
+				*physics, *scene, *rigidMaterial);
+			if(!sphere) return false;
+			width = 200; height = 200;
+			const auto& sheet = SurfaceAvbdSnippet::kOfficialSheet;
+			surface = SurfaceAvbdSnippet::createRotatingSphereSurface(
+				*physics, *scene, mesh, material, buffers, sheet, width, height);
+			std::printf("[ROTATING_SPHERE_MATERIAL] youngs=%.9g bending=%.9g selfCollision=%u\n",
+				double(sheet.youngs), double(sheet.bending), unsigned(sheet.selfCollision));
 		}
 		else if(freeFallFlat || freeFlight)
 		{
@@ -178,11 +272,12 @@ struct Fixture
 				mesh, material, kWidth, kHeight,Snippets::equalsIgnoreCase(caseName,"membrane")?0.0f:0.1f);
         // These are isolated material probes. Contact scenes keep their
         // authored collision flags and must pass the complete NP path.
-        if(surface && !groundCase && !boxCase)
+        if(surface && !groundCase && !boxCase && !rotatingSphereCase)
             surface->setDeformableBodyFlag(PxDeformableBodyFlag::eDISABLE_SELF_COLLISION,true);
         // Minimal constitutive contract: damping has its own future operator
         // and is explicitly absent in this authored test, not silently ignored.
-		return extensions && surface != NULL;
+		return extensions && surface && !errors.getFatalCount() &&
+			(rotatingSphereCase || buffers.bind(*surface, mesh->getNbVertices()));
 	}
 };
 
@@ -195,7 +290,8 @@ bool supported(const char* name)
 		Snippets::equalsIgnoreCase(name, "bending") ||
 		Snippets::equalsIgnoreCase(name, "buffer-mutation") ||
 		Snippets::equalsIgnoreCase(name, "ground") ||
-		Snippets::equalsIgnoreCase(name, "static-box");
+		Snippets::equalsIgnoreCase(name, "static-box") ||
+		isRotatingSheetCase(name);
 }
 
 const char* unsupportedReason(const char* name)
@@ -333,7 +429,7 @@ struct DrapeReplica
 			mesh, material, 0.2f, grid, origin);
 		if(!surface) return false;
 		local.resize(mesh->getNbVertices());
-		initialEnergy = kineticGravityEnergy(*surface, mesh->getNbVertices());
+		initialEnergy = kineticGravityEnergy(surface->getPositionInvMassBufferH(), surface->getVelocityBufferH(), mesh->getNbVertices());
 		return true;
 	}
 
@@ -351,7 +447,7 @@ struct DrapeReplica
 		centerY = p[center].y;
 		finalStretch = measureStrain(*mesh, surface->getRestPositionBufferH(), p).principal;
 		peakStretch = PxMax(peakStretch, finalStretch);
-		peakEnergy = PxMax(peakEnergy, kineticGravityEnergy(*surface, mesh->getNbVertices()));
+		peakEnergy = PxMax(peakEnergy, kineticGravityEnergy(surface->getPositionInvMassBufferH(), surface->getVelocityBufferH(), mesh->getNbVertices()));
 		bool valid = false;
 		coreHits += countBoxCoreTriangleIntersections(*mesh, local.data(), valid);
 		finite &= valid;
@@ -378,7 +474,11 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 {
 	Snippets::HeadlessOptions defaults;
 	defaults.headless = true;
+#if defined(SNIPPET_AVBD_NATIVE_CUDA)
+	defaults.caseName = "rotating-sphere";
+#else
 	defaults.caseName = "static-box";
+#endif
 	defaults.solverType = PxSolverType::eAVBD;
 	defaults.frames = 360;
 	defaults.dispatcherThreads = 4;
@@ -389,6 +489,13 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 	for(int i = 1; i < argc; ++i)
 		if(!Snippets::isCommonHeadlessOption(argv[i])) return Snippets::eHEADLESS_CONFIG_ERROR;
 	const char* sceneCase = options.caseName.c_str();
+#if defined(SNIPPET_AVBD_NATIVE_CUDA)
+	if(!isRotatingSheetCase(sceneCase))
+	{
+		std::fprintf(stderr, "The CUDA surface build supports the rotating-sphere case. Use the CPU SDK for other fixtures.\n");
+		return Snippets::eHEADLESS_UNSUPPORTED;
+	}
+#endif
 	const bool fourSheets = Snippets::equalsIgnoreCase(sceneCase, "static-box-four-sheets");
 	SurfaceAvbdSnippet::DrapeGrid grid = SurfaceAvbdSnippet::kDrapeGrid;
 	if(Snippets::equalsIgnoreCase(sceneCase, "static-box-25"))
@@ -455,7 +562,7 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 	PxVec3 initialCenter(0.0f), initialPin0(0.0f), initialPin1(0.0f);
 	if(ok)
 	{
-		PxVec4* p = fixture.surface->getPositionInvMassBufferH();
+		PxVec4* p = fixture.buffers.positions;
 		initialCenter = p[center].getXYZ(); initialPin0 = p[pin0].getXYZ(); initialPin1 = p[pin1].getXYZ();
 		if(!mutationReadback)
 		{
@@ -471,6 +578,13 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 	PxReal maximumPlanarityError = 0.0f;
     PxReal maximumBallisticError=0,maximumMomentumError=0;
     const bool drape=Snippets::equalsIgnoreCase(sceneCase,"static-box");
+	const bool rotatingSphereCase = isRotatingSheetCase(sceneCase);
+	RotatingSheetMarkers sphereMarkers;
+	if(ok && rotatingSphereCase)
+		sphereMarkers.init(fixture.buffers.positions, fixture.mesh->getNbVertices(),
+			fixture.sphere->getGlobalPose().p);
+	PxReal minSphereSdf = PX_MAX_F32;
+	PxReal peakSwirlAngle = 0.0f, finalSwirlAngle = 0.0f;
     PxVec3 settledCenter(0);
     double settledSpeedSquared=0;
     PxReal settledDrift=0;
@@ -480,24 +594,30 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
     PxU32 rimSamples=0;
 	SurfaceStrain finalStrain, peakStrain;
 	PxU32 peakStrainFrame = 0;
-	const double initialKineticGravity = ok ? kineticGravityEnergy(*fixture.surface,
+	const double initialKineticGravity = ok ? kineticGravityEnergy(fixture.buffers.positions, fixture.buffers.velocities,
 		fixture.mesh->getNbVertices()) : 0.0;
 	double peakKineticGravity = initialKineticGravity;
 	std::vector<double> stepMs;
+	PxReal sphereTime = 0.0f;
 	for(PxU32 frame = 0; ok && frame < options.frames; ++frame)
 	{
+		if(fixture.sphere)
+			SurfaceAvbdSnippet::updateRotatingSphereTarget(*fixture.sphere, sphereTime);
 		if(fixture.pvd.connected())
-			fixture.pvd.wireMesh(*fixture.scene, *fixture.mesh, fixture.surface->getPositionInvMassBufferH(), 0xfff25729);
+			fixture.pvd.wireMesh(*fixture.scene, *fixture.mesh, fixture.buffers.positions, 0xfff25729);
 		const auto start = std::chrono::steady_clock::now();
-		if(!fixture.scene->simulate(options.dt) || !fixture.scene->fetchResults(true) || fixture.errors.getFatalCount()) { ok = false; break; }
+		PxU32 errorState = 0;
+		if(!fixture.scene->simulate(options.dt) || !fixture.scene->fetchResults(true, &errorState) || errorState || fixture.errors.getFatalCount()) { ok = false; break; }
 		stepMs.push_back(std::chrono::duration<double, std::milli>(
 			std::chrono::steady_clock::now() - start).count());
+		if(!fixture.buffers.read(*fixture.surface, true)) { ok = false; break; }
 		++completed;
+		if(fixture.sphere) sphereTime += options.dt;
 		if(fourSheets)
 			for(DrapeReplica& replica : replicas) replica.sample(center);
-		const PxVec4* p = fixture.surface->getPositionInvMassBufferH();
+		const PxVec4* p = fixture.buffers.positions;
 		writeTrajectory(trajectory, completed, *fixture.mesh, p);
-		const PxVec4* v = fixture.surface->getVelocityBufferH();
+		const PxVec4* v = fixture.buffers.velocities;
         if(drape && completed>=38 && completed<=90)
         {
             // Post-impact motion of the authored free perimeter, in world metres.
@@ -544,7 +664,7 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
             for(PxU32 i=0;i<fixture.width*fixture.height;++i)
             {
                 maximumBallisticError=PxMax(maximumBallisticError,(p[i].getXYZ()-
-                    fixture.surface->getRestPositionBufferH()[i].getXYZ()-PxVec3(.5f,-.25f,.2f)*(completed*options.dt)).magnitude());
+                    fixture.buffers.rest[i].getXYZ()-PxVec3(.5f,-.25f,.2f)*(completed*options.dt)).magnitude());
                 if(p[i].w>0){mass+=1/p[i].w;momentum+=v[i].getXYZ()/p[i].w;}
             }
             const PxVec3 initialMomentum=PxVec3(.5f,-.25f,.2f)*mass;
@@ -554,13 +674,55 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 			if(!p[i].isFinite() || !v[i].isFinite()) ++nonFinite;
 		if(!nonFinite)
 		{
-			finalStrain = measureStrain(*fixture.mesh, fixture.surface->getRestPositionBufferH(), p);
+			finalStrain = measureStrain(*fixture.mesh, fixture.buffers.rest, p);
 			if(finalStrain.principal > peakStrain.principal) peakStrainFrame = completed;
 			peakStrain.edge = PxMax(peakStrain.edge, finalStrain.edge);
 			peakStrain.principal = PxMax(peakStrain.principal, finalStrain.principal);
 			peakStrain.area = PxMax(peakStrain.area, finalStrain.area);
 			peakKineticGravity = PxMax(peakKineticGravity,
-				kineticGravityEnergy(*fixture.surface, fixture.mesh->getNbVertices()));
+				kineticGravityEnergy(fixture.buffers.positions, fixture.buffers.velocities, fixture.mesh->getNbVertices()));
+			if(rotatingSphereCase)
+			{
+				if(completed == 38 || completed == 48 || completed % 15 == 0 || completed == options.frames)
+					sphereMarkers.report(completed, options.dt, p, finalStrain.area);
+				const PxVec4* rest = fixture.buffers.rest;
+				const PxVec3 sphereCenter(0.0f, 5.0f, 0.0f);
+				double swirlSum = 0.0;
+				PxU32 swirlCount = 0;
+				for(PxU32 i = 0; i < fixture.width * fixture.height; ++i)
+				{
+					const PxVec3 pos = p[i].getXYZ();
+					const PxReal sdf = (pos - sphereCenter).magnitude() - 3.0f;
+					minSphereSdf = PxMin(minSphereSdf, sdf);
+					const PxReal r2 = pos.x * pos.x + pos.z * pos.z;
+					if(pos.y > 5.0f && r2 >= 0.25f && r2 <= 8.5f)
+					{
+						const PxReal r0x = rest[i].x - 7.5f;
+						const PxReal r0z = rest[i].z - 7.5f;
+						const double crossY = double(r0x) * double(pos.z) - double(r0z) * double(pos.x);
+						const double dotXZ = double(r0x) * double(pos.x) + double(r0z) * double(pos.z);
+						swirlSum += std::atan2(crossY, dotXZ);
+						++swirlCount;
+					}
+				}
+				const bool small = fixture.mesh->getTriangleMeshFlags().isSet(PxTriangleMeshFlag::e16_BIT_INDICES);
+				const PxU16* ids16 = static_cast<const PxU16*>(fixture.mesh->getTriangles());
+				const PxU32* ids32 = static_cast<const PxU32*>(fixture.mesh->getTriangles());
+				const PxU32 triCount = fixture.mesh->getNbTriangles();
+				for(PxU32 t = 0; t < triCount; ++t)
+				{
+					const PxU32 i0 = small ? ids16[3*t] : ids32[3*t];
+					const PxVec3 p0 = p[i0].getXYZ();
+					if((p0 - sphereCenter).magnitudeSquared() >= 25.0f) continue;
+					const PxU32 i1 = small ? ids16[3*t+1] : ids32[3*t+1];
+					const PxU32 i2 = small ? ids16[3*t+2] : ids32[3*t+2];
+					const PxVec3 closest = closestPointOnTriangle(sphereCenter, p0, p[i1].getXYZ(), p[i2].getXYZ());
+					minSphereSdf = PxMin(minSphereSdf, (closest - sphereCenter).magnitude() - 3.0f);
+				}
+				const PxReal meanSwirl = swirlCount ? PxReal(std::abs(swirlSum / double(swirlCount))) : 0.0f;
+				finalSwirlAngle = meanSwirl;
+				peakSwirlAngle = PxMax(peakSwirlAngle, meanSwirl);
+			}
 		}
 		if(freeFallFlat || drape)
 		{
@@ -617,7 +779,7 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 	PxVec3 minBoxPosition(0.0f);
 	if(ok)
 	{
-		const PxVec4* p = fixture.surface->getPositionInvMassBufferH();
+		const PxVec4* p = fixture.buffers.positions;
 		centerY = p[center].y;
 		if(Snippets::equalsIgnoreCase(options.caseName.c_str(), "stretch") ||
             Snippets::equalsIgnoreCase(options.caseName.c_str(), "membrane") ||
@@ -641,7 +803,7 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 			}
 		}
 		averageY /= PxReal(fixture.width * fixture.height);
-		const PxVec4* rest = fixture.surface->getRestPositionBufferH();
+		const PxVec4* rest = fixture.buffers.rest;
 		for(PxU32 x = 0; x < fixture.width; ++x)
 			for(PxU32 y = 1; y < fixture.height; ++y)
 		{
@@ -672,11 +834,32 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 			maximumPlanarityError < 1.0e-4f && maxStretch < 1.001f;
 	else if(bendingCase)
 	{
-		const PxVec4* p = fixture.surface->getPositionInvMassBufferH();
+		const PxVec4* p = fixture.buffers.positions;
 		pinError = PxMax(pinError,
-			(p[2].getXYZ() - fixture.surface->getRestPositionBufferH()[2].getXYZ()).magnitude());
+			(p[2].getXYZ() - fixture.buffers.rest[2].getXYZ()).magnitude());
 		physical = pinError < 1.0e-5f && initialCenter.y - centerY > 0.05f &&
 			PxAbs(centerY) < initialCenter.y - 0.05f && maxStretch < 1.05f;
+	}
+	else if(rotatingSphereCase)
+	{
+		physical = minY > -0.05f && minSphereSdf > -0.02f &&
+			peakKineticGravity <= 1.05 * initialKineticGravity &&
+			peakStrain.principal < 1.80f && peakStrain.area < 1.22f &&
+			finalStrain.area < 1.12f && finalStrain.principal < 1.50f && maxStretch < 1.45f;
+		if(options.frames >= 120)
+			physical = physical && centerY > 7.85f && centerY < 8.35f &&
+				minY < 4.5f && averageY > 2.4f && averageY < 7.5f && peakSwirlAngle > 0.02f;
+		if(options.frames >= 200)
+			physical = physical && averageY > 2.8f;
+		if(options.frames >= 300)
+			physical = physical && finalStrain.principal < 1.30f &&
+				maxStretch < 1.30f && finalStrain.area < 1.06f;
+		std::printf("[ROTATING_SPHERE_METRICS] vertices=%u triangles=%u minSphereSdf=%.9g "
+			"peakSwirlRad=%.9g finalSwirlRad=%.9g meanStepMs=%.9g\n",
+			fixture.mesh ? fixture.mesh->getNbVertices() : 0u,
+			fixture.mesh ? fixture.mesh->getNbTriangles() : 0u,
+			double(minSphereSdf), double(peakSwirlAngle), double(finalSwirlAngle),
+			meanStepMs);
 	}
     if(drape && fixture.surface && options.frames*options.dt>=40.f)
     {
