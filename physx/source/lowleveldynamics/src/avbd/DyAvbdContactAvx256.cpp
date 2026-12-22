@@ -99,7 +99,7 @@ PX_FORCE_INLINE Avx8Vec3 avxCross(const Avx8Vec3& a, const Avx8Vec3& b)
 }
 PX_FORCE_INLINE __m256 avxLaneBitMask(PxU32 count)
 {
-    static alignas(32) const PxU32 masks[9][8] = {
+    alignas(32) static const PxU32 masks[9][8] = {
         {0u,0u,0u,0u,0u,0u,0u,0u},
         {0xFFFFFFFFu,0u,0u,0u,0u,0u,0u,0u},
         {0xFFFFFFFFu,0xFFFFFFFFu,0u,0u,0u,0u,0u,0u},
