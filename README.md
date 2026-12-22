@@ -1,0 +1,114 @@
+# PhysX AVBD
+
+An experimental **Augmented Vertex Block Descent** solver for [NVIDIA PhysX 5.9.0](https://github.com/NVIDIA-Omniverse/PhysX/tree/110.1-omni-and-physx-5.9.0). Select AVBD when creating a PhysX scene. PGS and TGS remain available.
+
+```cpp
+// Start with a configured PxSceneDesc, including a dispatcher and filter shader.
+sceneDesc.solverType = physx::PxSolverType::eAVBD;
+physx::PxScene* scene = physics->createScene(sceneDesc);
+```
+
+The solver combines contact, joint and material contributions in local blocks. Rigid bodies and links use six degrees of freedom. Particle3 vertices use three. A step predicts motion, solves independent blocks of each color in parallel, updates shared reactions, then reconstructs velocities and publishes the accepted state.
+
+**Upgrading from the previous main branch?** This branch starts a new history and changes the public API. Read the [migration guide](docs/MIGRATION.md) before rebuilding. The previous source remains available at [avbd-legacy-20260826](https://github.com/VigorFox/PhysX_AVBD/tree/avbd-legacy-20260826).
+
+## Which path should I use?
+
+| Path | What you can try | Current limits |
+| --- | --- | --- |
+| CPU AVBD | Rigid contacts, joints and drives, loaded scissors, Chainmail, Particle3 cloth and volumes, Rigid6 comparisons | Deformable material combinations and attachment support are limited. Several physical regressions remain open. |
+| Hybrid CUDA | A CPU scene with a CUDA context. Eligible rigid contacts run on the GPU. | The host still assembles contacts, handles reports and publishes state. Eligibility depends on the entire program. |
+| Native CUDA | GPU broad phase and dynamics for supported rigid contacts, plus a specialized 40,000-vertex cloth demo | General joints, articulations, volumes and particle systems are unsupported. Device-side island management remains incomplete. |
+
+Start with the CPU build for the widest coverage. The five-body volume can exceed its final strain limit. The rotating-sphere cloth can overstretch on **both** CPU and CUDA. See [open issues and exit criteria](docs/ROADMAP.md) before choosing a backend for an application.
+
+## Build on Windows
+
+Use Visual Studio 2022 with the x64 C++ tools, CMake, Python 3 and Git LFS. The PhysX project generator uses Packman to fetch dependencies. Run in PowerShell from the repository root.
+
+```powershell
+git lfs install
+git lfs pull
+Push-Location physx
+.\generate_projects.bat vc17win64-cpu-only
+cmake --build compiler\vc17win64-cpu-only --config checked --target SnippetHelloWorld SnippetJoint SnippetJointDrive SnippetArticulationRC SnippetChainmail SnippetDeformableVolumeAVBD SnippetDeformableSurfaceAVBD
+Pop-Location
+```
+
+### Try a CPU scene
+
+```powershell
+$bin = ".\physx\bin\win.x86_64.vc143.md\checked"
+& "$bin\SnippetHelloWorld_64.exe" --headless --solver=avbd --case=sub-bounce-stack --frames=360
+python tools/run_snippet_joint_headless.py --solver avbd --cases gated
+python tools/run_snippet_articulation_rc_headless.py --solver avbd --cases gated
+python tools/run_snippet_avbd_migrations.py --snippet chainmail
+```
+
+Run a snippet without `--headless` to open its viewer. For the Particle3 demonstrations, the following commands exercise the same workloads without a window. Check the final `[AVBD_GATE]` status even if all frames complete.
+
+```powershell
+& "$bin\SnippetDeformableVolumeAVBD_64.exe" --headless --case=visual-showcase --frames=360 --dispatcher-threads=4
+& "$bin\SnippetDeformableSurfaceAVBD_64.exe" --headless --case=rotating-sphere --frames=100 --dispatcher-threads=4
+```
+
+### Try native CUDA
+
+Use a separate checkout for this build. Both presets write DLLs with the same names. Install the CUDA toolkit with Visual Studio integration and use a compatible NVIDIA driver. The Windows Checked build was exercised with CUDA 12.8. The sheet requires cooperative launch support.
+
+```powershell
+Push-Location physx
+.\generate_projects.bat vc17win64
+cmake --build compiler\vc17win64 --config checked --target PhysXGpu SnippetDeformableSurfaceAVBD
+Pop-Location
+$bin = ".\physx\bin\win.x86_64.vc143.md\checked"
+python tools/run_avbd_gpu_full_pipeline_probe.py "$bin" --no-bench
+& "$bin\SnippetDeformableSurfaceAVBD_64.exe" --headless --case=rotating-sphere --frames=100 --dispatcher-threads=4
+```
+
+The GPU probe builds a small client with the Visual Studio 2022 Community toolchain. One of its eleven tests checks rejection of a joint scene. Look for `backend=cuda` in the cloth route record. For the exact scene flags, eligibility rules and transfer boundaries, see [architecture](docs/AVBD_ARCHITECTURE.md).
+
+## Developer guide
+
+- [Architecture and headless checks](docs/AVBD_ARCHITECTURE.md) covers the shared step and the CPU, hybrid and native GPU paths.
+- [Roadmap](docs/ROADMAP.md) lists reproducible failures, planned GPU capabilities and promotion criteria.
+- [Migration guide](docs/MIGRATION.md) covers the branch reset, SDK changes and legacy comparisons.
+- [Parallel performance contract](docs/AVBD_PARALLEL_HARNESS.md) (中文) defines the workload, measurements and decision rules. Run `python -B -m unittest discover -s tools -p "test_*.py"` to test the tooling.
+- [CPU solver](physx/source/lowleveldynamics/src/avbd/), [GPU solver](physx/source/gpusolver/src/PxgAvbdCudaSolverCore.cpp), [examples](physx/snippets/) and [regression tools](tools/) are the main entry points.
+
+This repository retains the [PhysX SDK](physx/), [ovphysx](ovphysx/), [Omniverse extensions](omni/), [Blast](blast/) and [Flow](flow/) from upstream. The AVBD validation described here targets the PhysX C++ SDK. For a fork-specific [issue](https://github.com/VigorFox/PhysX_AVBD/issues), include the revision, build preset, solver, worker count, command and final gate record.
+
+## License
+
+See [LICENSE.md](LICENSE.md), component license files, [contributing guidelines](CONTRIBUTING.md) and [security policy](SECURITY.md).
+
+<details>
+<summary>Copyright & License</summary>
+
+Copyright (c) 2008-2025 NVIDIA Corporation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+ * Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+ * Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+ * Neither the name of NVIDIA CORPORATION nor the names of its
+   contributors may be used to endorse or promote products derived
+   from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS "AS IS" AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+</details>

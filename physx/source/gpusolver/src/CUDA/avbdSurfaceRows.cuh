@@ -1,0 +1,126 @@
+#pragma once
+#include "avbd/surface/SurfaceRowSeed.h"
+#include "PxgFEMCloth.h"
+#include "PxgDeformableContactInfo.h"
+#include "PxgSimulationCoreDesc.h"
+#include "PxgSolverCoreDesc.h"
+#include "PxsMaterialCombiner.h"
+#include "PxsDeformableSurfaceMaterialCore.h"
+using namespace physx;
+
+extern "C" __global__ void compileNativeSurfaceRows(
+    const PxgFEMCloth* cloths, PxU32 clothSlots, const PxU32* count, PxU32 capacity,
+    const PxgFemOtherContactInfo* infos, const float4* points, const float4* normals,
+    const float4* barycentrics, const PxU32* solverIndices, PxU32 solverBodies,
+    SurfaceRigidRow* rows, PxU32* totals, SurfaceTable table,
+    const PxgSolverSharedDesc<IterativeSolveDataAvbd>* shared,
+    const PxsMaterialData* rigidMaterials, PxU32 rigidMaterialCount,
+    const PxsDeformableSurfaceMaterialData* clothMaterials, PxU32 clothMaterialCount)
+{
+    const PxU32 size = *count;
+    if (size > capacity)
+    {
+        if (!blockIdx.x && !threadIdx.x) atomicAdd(totals + 3, 1u);
+        return;
+    }
+    for (PxU32 i = blockIdx.x * blockDim.x + threadIdx.x; i < size; i += gridDim.x * blockDim.x)
+    {
+        const PxgFemOtherContactInfo info = infos[i];
+        const PxU32 slot = PxGetClothId(info.pairInd1);
+        const PxU32 element = PxGetClothElementIndex(info.pairInd1);
+        const PxNodeIndex& node = reinterpret_cast<const PxNodeIndex&>(info.pairInd0);
+        SurfaceRigidRow row = {};
+        rows[i].arity = 0;
+        if (slot >= clothSlots || node.isArticulation())
+        {
+            atomicAdd(totals + 3, 1u);
+            continue;
+        }
+        if (element == PX_MAX_NB_DEFORMABLE_SURFACE_TRI)
+        {
+            atomicAdd(totals + 2, 1u);
+            continue;
+        }
+        const PxgFEMCloth& cloth = cloths[slot];
+        const float4 b = barycentrics[i], n = normals[i], p = points[i];
+        row.body = node.isStaticBody() ? 0 : solverIndices[node.index()];
+        row.normal = PxVec3(n.x, n.y, n.z);
+        row.endPoint = PxVec3(p.x, p.y, p.z);
+        row.gap = n.w - p.w;
+        if (row.body >= solverBodies || !row.normal.isNormalized() ||
+            !row.endPoint.isFinite() || !PxIsFinite(row.gap))
+        {
+            atomicAdd(totals + 3, 1u);
+            continue;
+        }
+        if (b.w != 0.f && element < cloth.mNbVerts)
+        {
+            row.arity = 1;
+            row.vertices[0] = element;
+            row.weights = PxVec3(1.f, 0.f, 0.f);
+        }
+        else if (b.w == 0.f && element < cloth.mNbTriangles)
+        {
+            const uint4 v = cloth.mTriangleVertexIndices[element];
+            row.arity = 3;
+            row.vertices[0] = v.x; row.vertices[1] = v.y; row.vertices[2] = v.z;
+            row.weights = PxVec3(b.x, b.y, b.z);
+            if (PxMax(v.x, PxMax(v.y, v.z)) >= cloth.mNbVerts || !row.weights.isFinite() ||
+                PxAbs(b.x + b.y + b.z - 1.f) > 1.e-4f)
+                row.arity = 0;
+        }
+        if (row.arity == 0)
+        {
+            atomicAdd(totals + 3, 1u);
+            continue;
+        }
+        if(slot!=table.slot){atomicAdd(totals+3,1u);continue;}
+        const PxU32 rigidMaterialId = info.getRigidMaterialIndex();
+        if (rigidMaterialId >= rigidMaterialCount ||
+            (row.arity == 3 && cloth.mMaterialIndices[element] >= clothMaterialCount))
+        {
+            atomicAdd(totals+3,1u);
+            continue;
+        }
+        const auto& material = rigidMaterials[rigidMaterialId];
+        const float clothFriction = row.arity == 1 ? cloth.mDynamicFrictions[element]
+            : clothMaterials[cloth.mMaterialIndices[element]].dynamicFriction;
+        row.friction = combineScalars(material.dynamicFriction, clothFriction, material.fricCombineMode);
+        const auto& body = shared->iterativeData.bodiesCold[row.body];
+        if(body.isDynamic){atomicAdd(totals+3,1u);continue;}
+        row.rigidTravel=PxVec3(0);
+        if(row.body)
+        {
+            // The geometric plane travels with the rigid surface. Slip instead
+            // measures the motion of the cloth witness in that same rigid frame.
+            const auto pose=shared->iterativeData.livePoses[row.body];
+            PxVec3 anchor=table.state[row.vertices[0]].start;
+            for(PxU32 k=1;k<row.arity;++k)
+                anchor+=(table.state[row.vertices[k]].start-table.state[row.vertices[0]].start)*row.weights[k];
+            row.rigidTravel=pose.p+pose.q.rotate(body.startPose.transformInv(anchor))-anchor;
+            row.endPoint=pose.p+pose.q.rotate(body.startPose.transformInv(row.endPoint));
+            row.normal=pose.q.rotate(body.startPose.q.rotateInv(row.normal));
+        }
+        row.restOffset=p.w;
+        if(!seedSurfaceRow(table,row,i,shared->dt))continue;
+        rows[i] = row;
+        atomicAdd(totals + (row.arity == 1 ? 0 : 1), 1u);
+    }
+}
+
+#include "PxgFEMCloth.h"
+#include <cuda_runtime.h>
+#include <cstdio>
+using namespace physx;
+// Broad phase and primitive NP must cover the same possible endpoint. The
+// contact distance is a search radius only; the NP witness keeps its rest gap.
+extern "C" __global__ void writeSurfaceQueryDistance(const PxgFEMCloth* cloths, const PxU32* ids,
+    const PxU32* elements, const float* travel, float* distances,PxU32 n)
+{
+    const PxU32 i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n)
+    {
+        const PxU32 slot=ids[i];
+        distances[elements[slot]]=cloths[slot].mOriginalContactOffset+travel[slot];
+    }
+}

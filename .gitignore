@@ -1,0 +1,46 @@
+# PhysX build trees
+physx/bin/
+physx/compiler/vc*/
+physx/compiler/linux-*/
+physx/include/PxConfig.h
+
+# Local compile probes and traces
+/*.obj
+/*.txt
+/*.csv
+tools/*.csv
+tools/*.exe
+tools/*.obj
+tools/_c01*.log
+tools/_c01*.json
+tools/__pycache__/
+*.pyc
+
+# Local reference checkouts and the independent research project.
+/reference/
+/experiments/
+/tools/contact_patch_experiment/
+tools/jolt_soft_benchmark/build/
+tools/benchmark-results/
+
+
+# Per-machine editor settings, not part of the solver checkpoint.
+.vscode/
+/.cursor/
+/AGENTS.md
+
+# The public architecture contract lives alongside private iteration records.
+/docs/*
+!/docs/AVBD_ARCHITECTURE.md
+!/docs/AVBD_PARALLEL_HARNESS.md
+!/docs/MIGRATION.md
+!/docs/ROADMAP.md
+
+# Keep named regression inputs separate from local captures and archives.
+/tools/fixtures/*
+!/tools/fixtures/avbd_coupled_kkt_stall.h
+!/tools/fixtures/c01_showcase_recovery.json
+/tools/avbd_live_resident_five/
+
+# Compiler symbol files emitted by standalone probes.
+/*.pdb
