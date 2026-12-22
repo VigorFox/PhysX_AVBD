@@ -13,9 +13,7 @@ import avbd_gate
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_BIN_DIR = os.path.join(
-    REPO_ROOT, "physx", "bin", "win.x86_64.vc143.md", "checked"
-)
+DEFAULT_BIN_DIR = avbd_benchmark_host.default_sdk_dir(REPO_ROOT)
 EXECUTABLE = "SnippetArticulationRC_64.exe"
 
 GATED_CASES = (

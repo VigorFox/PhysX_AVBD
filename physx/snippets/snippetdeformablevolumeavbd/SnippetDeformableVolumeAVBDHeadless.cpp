@@ -73,6 +73,18 @@ void traceShowcaseMotion(unsigned frame, double stepMs)
 	std::fflush(stderr);
 }
 
+PxDeformableVolumeMesh* cookFixtureBlock(PxPhysics& physics, const PxVec3& halfExtent)
+{
+	// The cooked tetrahedra define the inverse rest matrices. An anisotropic
+	// scale applied only at placement would start the fixture under load.
+	PxArray<PxVec3> vertices;
+	PxArray<PxU32> triangles;
+	VolumeAvbdSnippet::createSubdividedCubeSurface(vertices, triangles, 2.0f, 3);
+	for(PxU32 i = 0; i < vertices.size(); ++i)
+		vertices[i] = vertices[i].multiply(halfExtent);
+	return VolumeAvbdSnippet::cookVisualMesh(physics, vertices, triangles, 5);
+}
+
 struct Fixture
 {
 	Snippets::TrackingErrorCallback errors;
@@ -107,7 +119,8 @@ struct Fixture
 		PX_RELEASE(physics);
 		PX_RELEASE(foundation);
 	}
-	bool init(const Snippets::HeadlessOptions& options, const char* caseName)
+	bool init(const Snippets::HeadlessOptions& options, const char* caseName,
+		PxDeformableVolumeMaterialModel::Enum model)
 	{
 		foundation = PxCreateFoundation(PX_PHYSICS_VERSION, allocator, errors);
 		if(!foundation) return false;
@@ -142,6 +155,7 @@ struct Fixture
 		const bool rigidOnSoft = Snippets::equalsIgnoreCase(caseName, "rigid-on-soft") || separatedRigid;
 		const bool freeFallTriplet = Snippets::equalsIgnoreCase(caseName, "free-fall-triplet");
 		const bool rollingSphere = Snippets::equalsIgnoreCase(caseName, "rolling-sphere");
+		const PxVec3 jawHalfExtent(1.7f, 0.7f, 0.9f);
 		if(rollingSphere)
 		{
 			PxArray<PxVec3> vertices;
@@ -151,6 +165,7 @@ struct Fixture
 			deformableMaterial = physics->createDeformableVolumeMaterial(
 				1.2e5f, 0.4f, 0.6f, 0.01f);
 			if(!mesh || !deformableMaterial) return false;
+			deformableMaterial->setMaterialModel(model);
 			volume = VolumeAvbdSnippet::createVisualVolume(*physics, *scene, *mesh,
 				*deformableMaterial, PxTransform(PxVec3(0.0f, 1.04f, 0.0f)),
 				PxVec3(1.0f), 130.0f);
@@ -195,6 +210,7 @@ struct Fixture
 				physics->getPhysicsInsertionCallback());
 			deformableMaterial = physics->createDeformableVolumeMaterial(1.2e5f, 0.4f, 0.1f);
 			if(!mesh || !deformableMaterial) return false;
+			deformableMaterial->setMaterialModel(model);
 			volume = VolumeAvbdSnippet::createVisualVolume(*physics, *scene, *mesh,
 				*deformableMaterial, PxTransform(PxVec3(0.0f, 1.0f, 0.0f)), PxVec3(1.0f), 100.0f);
 		}
@@ -206,6 +222,7 @@ struct Fixture
 			mesh = VolumeAvbdSnippet::cookVisualMesh(*physics, vertices, triangles, 8);
 			deformableMaterial = physics->createDeformableVolumeMaterial(1.2e5f, 0.4f, 0.1f);
 			if(!mesh || !deformableMaterial) return false;
+			deformableMaterial->setMaterialModel(model);
 			volume = VolumeAvbdSnippet::createVisualVolume(*physics, *scene, *mesh,
 				*deformableMaterial, PxTransform(PxVec3(0.0f, 4.0f, 0.0f)),
 				PxVec3(1.0f), 100.0f);
@@ -219,9 +236,9 @@ struct Fixture
 				// isolates containment topology from the 840-face showcase mesh and
 				// keeps the gate fast enough to run in every qualification build.
 				volume = VolumeAvbdSnippet::createCube(*physics, *scene, mesh,
-					PxVec3(0.0f, 5.0f, 0.0f), 2.0f);
+					PxVec3(0.0f, 5.0f, 0.0f), 2.0f, model);
 				volumeB = VolumeAvbdSnippet::createCube(*physics, *scene, meshB,
-					PxVec3(0.0f, 5.70f, 0.0f), 0.40f);
+					PxVec3(0.0f, 5.70f, 0.0f), 0.40f, model);
 				if(!volume || !volumeB)
 					return false;
 				volume->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, true);
@@ -229,12 +246,10 @@ struct Fixture
 			}
 			else
 			{
-			PxArray<PxVec3> vertices;
-			PxArray<PxU32> triangles;
-			VolumeAvbdSnippet::createSubdividedCubeSurface(vertices, triangles, 2.0f, 3);
-			mesh = VolumeAvbdSnippet::cookVisualMesh(*physics, vertices, triangles, 5);
+			mesh = cookFixtureBlock(*physics, (rigidSqueeze || freeFallTriplet) ? jawHalfExtent : PxVec3(1.0f));
 			deformableMaterial = physics->createDeformableVolumeMaterial(1.2e5f, 0.4f, 0.1f);
 			if(!mesh || !deformableMaterial) return false;
+			deformableMaterial->setMaterialModel(model);
 			if(softSoft || softSoftRecovery)
 			{
 				const PxReal lowerY = softSoftRecovery ? 5.0f : 1.05f;
@@ -261,10 +276,10 @@ struct Fixture
 				const PxVec3 center(0.0f, freeFallTriplet ? 25.0f : 5.0f, 0.0f);
 				volume = VolumeAvbdSnippet::createVisualVolume(*physics, *scene, *mesh,
 					*deformableMaterial, PxTransform(center + PxVec3(0.0f, 1.10f, 0.0f), orientation),
-					PxVec3(1.7f, 0.7f, 0.9f), 160.0f);
+					PxVec3(1.0f), 160.0f);
 				volumeB = VolumeAvbdSnippet::createVisualVolume(*physics, *scene, *mesh,
 					*deformableMaterial, PxTransform(center - PxVec3(0.0f, 1.10f, 0.0f), orientation),
-					PxVec3(1.7f, 0.7f, 0.9f), 160.0f);
+					PxVec3(1.0f), 160.0f);
 				dynamicBoxHalfExtent = PxVec3(0.5f, 0.35f, 0.7f);
 				dynamicBox = PxCreateDynamic(*physics, PxTransform(center, orientation),
 					PxBoxGeometry(dynamicBoxHalfExtent), *rigidMaterial, 10.0f);
@@ -299,20 +314,16 @@ struct Fixture
 				PxBoxGeometry(0.7f, 0.55f, 2.2f), *rigidMaterial) ||
 				!scene->addActor(*pedestal))
 				return false;
-			PxArray<PxVec3> vertices;
-			PxArray<PxU32> triangles;
-			VolumeAvbdSnippet::createSubdividedCubeSurface(vertices, triangles, 2.0f, 3);
-			mesh = VolumeAvbdSnippet::cookVisualMesh(*physics, vertices, triangles, 5);
+			mesh = cookFixtureBlock(*physics, jawHalfExtent);
 			deformableMaterial = physics->createDeformableVolumeMaterial(
 				1.2e5f, 0.4f, 0.2f, 0.01f);
 			if(!mesh || !deformableMaterial)
 				return false;
-			deformableMaterial->setMaterialModel(
-				PxDeformableVolumeMaterialModel::eNEO_HOOKEAN);
+			deformableMaterial->setMaterialModel(model);
 			const PxQuat orientation(0.36f, PxVec3(0.0f, 1.0f, 0.0f));
 			volume = VolumeAvbdSnippet::createVisualVolume(*physics, *scene, *mesh,
 				*deformableMaterial, PxTransform(PxVec3(0.0f, 1.85f, 0.0f), orientation),
-				PxVec3(1.7f, 0.7f, 0.9f), 160.0f);
+				PxVec3(1.0f), 160.0f);
 			dynamicBoxHalfExtent = PxVec3(0.5f, 0.35f, 0.7f);
 			dynamicBox = physics->createRigidDynamic(
 				PxTransform(PxVec3(0.0f, separatedRigid ? 3.40f : 2.80f, 0.0f), orientation));
@@ -329,10 +340,17 @@ struct Fixture
 		{
 			const PxReal y = staticBox ? 2.2f : (dynamic ? 2.3f : 2.0f);
 			volume = VolumeAvbdSnippet::createCube(*physics, *scene, mesh,
-				PxVec3(0.0f, y, 0.0f), 1.0f);
+				PxVec3(0.0f, y, 0.0f), 1.0f, model);
 		}
 		}
-		return extensions && volume != NULL &&
+		PxDeformableVolumeMaterial* actual = NULL;
+		if(!volume || !volume->getShape() || !volume->getShape()->getDeformableVolumeMaterials(&actual, 1)
+			|| !actual || actual->getMaterialModel() != model)
+			return false;
+		std::printf("[AVBD_VOLUME_MATERIAL] model=%s elasticityDamping=%.9g\n",
+			model == PxDeformableVolumeMaterialModel::eNEO_HOOKEAN ? "neo-hookean" : "corotational",
+			double(actual->getElasticityDamping()));
+		return extensions &&
 			(!(softSoft || softSoftRecovery || softSoftInitialContainment ||
 				rigidSqueeze || freeFallTriplet) ||
 				volumeB != NULL) &&
@@ -340,7 +358,7 @@ struct Fixture
 	}
 };
 
-bool known(const char* name)
+bool materialFixture(const char* name)
 {
 	return Snippets::equalsIgnoreCase(name, "ground") ||
 		Snippets::equalsIgnoreCase(name, "static-box") ||
@@ -355,8 +373,12 @@ bool known(const char* name)
 		Snippets::equalsIgnoreCase(name, "soft-soft-initial-containment") ||
 		Snippets::equalsIgnoreCase(name, "rigid-squeeze") ||
 		Snippets::equalsIgnoreCase(name, "free-fall-triplet") ||
-		Snippets::equalsIgnoreCase(name, "rolling-sphere") ||
-		Snippets::equalsIgnoreCase(name, "resting-sphere") ||
+		Snippets::equalsIgnoreCase(name, "rolling-sphere");
+}
+
+bool known(const char* name)
+{
+	return materialFixture(name) || Snippets::equalsIgnoreCase(name, "resting-sphere") ||
 		Snippets::equalsIgnoreCase(name, "pedestal-tip") ||
 		Snippets::equalsIgnoreCase(name, "pedestal-tip-loaded") ||
 		Snippets::equalsIgnoreCase(name, "resting-cone") ||
@@ -2173,8 +2195,15 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 	defaults.dispatcherThreads = 4;
 	Snippets::HeadlessOptions options;
 	std::string error;
-	if(!Snippets::parseCommonHeadlessOptions(argc, argv, defaults, options, error) ||
-		!known(options.caseName.c_str()))
+	const bool parsed = Snippets::parseCommonHeadlessOptions(argc, argv, defaults, options, error);
+	// Keep the original SDK material inputs executable as rejection controls.
+	const std::string suffix = "-corotational";
+	const std::string& requested = options.caseName;
+	const bool corotational = requested.size() > suffix.size() &&
+		requested.compare(requested.size() - suffix.size(), suffix.size(), suffix) == 0;
+	const std::string fixtureName = corotational ? requested.substr(0, requested.size() - suffix.size()) : requested;
+	const char* sceneCase = fixtureName.c_str();
+	if(!parsed || !(corotational ? materialFixture(sceneCase) : known(sceneCase)))
 	{
 		std::fprintf(stderr, "[AVBD_GATE_CONFIG_ERROR] snippet=SnippetDeformableVolumeAVBD reason=%s\n",
 			error.empty() ? "unsupported_case" : error.c_str());
@@ -2198,26 +2227,25 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 	if(Snippets::equalsIgnoreCase(options.caseName.c_str(), "visual-showcase"))
 		return runVisualShowcaseHeadless(options);
 	Fixture fixture;
-	bool ok = fixture.init(options, options.caseName.c_str());
+	bool ok = fixture.init(options, sceneCase, corotational ?
+		PxDeformableVolumeMaterialModel::eCO_ROTATIONAL : PxDeformableVolumeMaterialModel::eNEO_HOOKEAN);
 	VolumeAvbdBenchmark benchmark;
 	if(ok) ok = benchmark.begin(*fixture.scene, *fixture.volume,
 		options.caseName.c_str(), options.dt);
-	const bool mutation = Snippets::equalsIgnoreCase(options.caseName.c_str(), "buffer-mutation");
-	const bool embedded = Snippets::equalsIgnoreCase(options.caseName.c_str(), "embedded-sync");
-	const bool embeddedSameCount = Snippets::equalsIgnoreCase(options.caseName.c_str(), "embedded-same-count");
-	const bool rigidSqueeze = Snippets::equalsIgnoreCase(options.caseName.c_str(), "rigid-squeeze");
-	const bool rigidOnSoft = Snippets::equalsIgnoreCase(options.caseName.c_str(), "rigid-on-soft") ||
-		Snippets::equalsIgnoreCase(options.caseName.c_str(), "rigid-on-soft-separated");
-	const bool freeFallTriplet = Snippets::equalsIgnoreCase(options.caseName.c_str(), "free-fall-triplet");
-	const bool rollingSphere = Snippets::equalsIgnoreCase(options.caseName.c_str(), "rolling-sphere");
-	const bool softSoftRecovery = Snippets::equalsIgnoreCase(options.caseName.c_str(),
-		"soft-soft-recovery");
-	const bool softSoftInitialContainment = Snippets::equalsIgnoreCase(
-		options.caseName.c_str(), "soft-soft-initial-containment");
-	const bool softSoft = Snippets::equalsIgnoreCase(options.caseName.c_str(), "soft-soft") ||
+	const bool mutation = Snippets::equalsIgnoreCase(sceneCase, "buffer-mutation");
+	const bool embedded = Snippets::equalsIgnoreCase(sceneCase, "embedded-sync");
+	const bool embeddedSameCount = Snippets::equalsIgnoreCase(sceneCase, "embedded-same-count");
+	const bool rigidSqueeze = Snippets::equalsIgnoreCase(sceneCase, "rigid-squeeze");
+	const bool rigidOnSoft = Snippets::equalsIgnoreCase(sceneCase, "rigid-on-soft") ||
+		Snippets::equalsIgnoreCase(sceneCase, "rigid-on-soft-separated");
+	const bool freeFallTriplet = Snippets::equalsIgnoreCase(sceneCase, "free-fall-triplet");
+	const bool rollingSphere = Snippets::equalsIgnoreCase(sceneCase, "rolling-sphere");
+	const bool softSoftRecovery = Snippets::equalsIgnoreCase(sceneCase, "soft-soft-recovery");
+	const bool softSoftInitialContainment = Snippets::equalsIgnoreCase(sceneCase, "soft-soft-initial-containment");
+	const bool softSoft = Snippets::equalsIgnoreCase(sceneCase, "soft-soft") ||
 		softSoftRecovery || softSoftInitialContainment || rigidSqueeze || freeFallTriplet;
-	const bool staticBox = Snippets::equalsIgnoreCase(options.caseName.c_str(), "static-box");
-	const bool dynamic = Snippets::equalsIgnoreCase(options.caseName.c_str(), "dynamic-box") ||
+	const bool staticBox = Snippets::equalsIgnoreCase(sceneCase, "static-box");
+	const bool dynamic = Snippets::equalsIgnoreCase(sceneCase, "dynamic-box") ||
 		rigidSqueeze || freeFallTriplet;
 	bool mutationReadback = !mutation;
 	VolumeEmbeddingCheck embedding, restEmbedding, partitionEmbedding;
@@ -2235,6 +2263,7 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 		}
 	}
 	PxU32 simCount = 0, collisionCount = 0;
+	PxReal lowestCollisionY = PX_MAX_F32;
 	PxReal initialEmbeddingIdentityError = 0.0f;
 	PxArray<PxVec3> simulationRest, simulationRestB;
 	PxVec3 simInitial(0.0f), collisionInitial(0.0f), simFinal(0.0f), collisionFinal(0.0f);
@@ -2282,7 +2311,7 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 			const PxReal x = positions[0].x;
 			positions[0].x = x + 0.01f;
 			mutationReadback = positions[0].x == x + 0.01f;
-			positions[0].x = x;
+			fixture.volume->markDirty(PxDeformableVolumeDataFlag::eSIM_POSITION_INVMASS);
 		}
 	}
 
@@ -2405,7 +2434,8 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 		}
 		const bool activeAtStart = !fixture.volume->isSleeping();
 		PxTime stepTimer;
-		if(!fixture.scene->simulate(options.dt) || !fixture.scene->fetchResults(true))
+		if(!fixture.scene->simulate(options.dt) || !fixture.scene->fetchResults(true) ||
+			fixture.errors.getFatalCount())
 		{
 			ok = false;
 			break;
@@ -2415,6 +2445,13 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 		maximumStepMs = PxMax(maximumStepMs, stepMs);
 		if(!benchmark.frame(stepMs, activeAtStart)) { ok = false; break; }
 		++completed;
+		if(mutation && completed == 1 && mutationReadback)
+		{
+			const PxReal dx = fixture.volume->getSimPositionInvMassBufferD()[0].x - simulationRest[0].x;
+			const PxReal vx = fixture.volume->getSimVelocityBufferD()[0].x;
+			std::printf("[AVBD_VOLUME_EDIT] authoredX=0.01 publishedX=%.9g vx=%.9g\n", double(dx), double(vx));
+			mutationReadback = PxIsFinite(dx) && PxIsFinite(vx) && dx > 0.0f && dx < 0.01f && vx < 0.0f;
+		}
 		embedding.sample(*fixture.volume);
 		if(fixture.volumeB) embedding.sample(*fixture.volumeB);
 		PxVec3 com;
@@ -2423,6 +2460,12 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 		if(!finite) ++nonFinite;
 		minComY = PxMin(minComY, com.y);
 		maxComY = PxMax(maxComY, com.y);
+		// The voxel cage of a sphere can extend well beyond the contact surface.
+		// Sample every published collision vertex against the ground plane.
+		const PxVec4* collision = fixture.volume->getPositionInvMassBufferD();
+		if(!collision || !collisionCount) { ok = false; break; }
+		for(PxU32 i = 0; i < collisionCount; ++i)
+			lowestCollisionY = PxMin(lowestCollisionY, collision[i].y);
 		if(rollingSphere)
 		{
 			PxVec3 omega(0.0f);
@@ -2784,7 +2827,8 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 	const PxReal embeddingError = ((simFinal - simInitial) -
 		(collisionFinal - collisionInitial)).magnitude();
 	PxReal softPairCenterDistanceY = 0.0f;
-	bool physical = minY > -0.15f && maxY < (freeFallTriplet ? 30.0f : 20.0f) &&
+	const bool groundClear = rollingSphere ? PxAbs(lowestCollisionY) < 0.001f : minY > -0.15f;
+	bool physical = groundClear && maxY < (freeFallTriplet ? 30.0f : 20.0f) &&
 		minComY > -0.2f &&
 		minimumDetF >= 0.049f && embeddingOracleValidated && embedding.passed() &&
 		restEmbedding.passed() && partitionEmbedding.passed();
@@ -2805,7 +2849,7 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 		initialEmbeddingIdentityError > 0.1f;
 	if(rollingSphere) physical = physical && PxAbs(simFinal.x - simInitial.x) > 0.1f &&
 		peakRollingAngularSpeed > 0.2f;
-	if(softSoft)
+	if(ok && softSoft)
 	{
 		PxVec3 centerA(0.0f), centerB(0.0f);
 		const bool finiteCenters = centroid(fixture.volume->getPositionInvMassBufferD(),
@@ -2831,16 +2875,18 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 	if(rigidOnSoft) physical = physical && boxFinal > 1.60f && boxFinal < 4.00f &&
 		maximumBoxCoreTriangleHits == 0 && finalSoftPairEdgeStrain < 0.20f &&
 		minimumDetF > 0.20f && minComY > 0.80f;
+	if(Snippets::equalsIgnoreCase(sceneCase, "rigid-on-soft-separated"))
+		physical = physical && boxFinal < boxInitial - 0.02f && maximumBoxEdgeTriangleCrossings == 0;
 	const char* reason = "none";
 	if(!ok) reason = "initialization_or_fetch";
 	else if(nonFinite || fixture.errors.getFatalCount()) reason = "runtime_error";
 	else if(!mutationReadback) reason = "host_buffer_not_mutable";
 	else if(!physical) reason = "physical_contract";
-	const bool pass = ok && !nonFinite && !fixture.errors.getFatalCount() &&
+	const bool pass = ok && completed == options.frames && !nonFinite && !fixture.errors.getFatalCount() &&
 		mutationReadback && physical;
-	std::printf("[AVBD_GATE] schema=1 snippet=SnippetDeformableVolumeAVBD solver=avbd case=%s execution=%s frames=%u completedFrames=%u status=%s reason=%s capability=SUPPORTED validation=GATED minY=%.9g maxY=%.9g minComY=%.9g maxComY=%.9g minDetF=%.9g simVertices=%u collisionVertices=%u simTravel=%.9g collisionTravel=%.9g embeddingError=%.9g initialEmbeddingIdentityError=%.9g initialInsideParticles=%u maxInsideParticles=%u finalInsideParticles=%u firstInsideFrame=%u maxBoxCoreTriangleHits=%u firstBoxCoreHitFrame=%u maxBoxEdgeTriangleCrossings=%u firstBoxEdgeTriangleCrossingFrame=%u maxRigidCentersInsideSoft=%u maxRigidVerticesInsideSoft=%u maxSoftBoundaryCrossings=%u softPairCenterDistanceY=%.9g maxSoftPairEdgeStrain=%.9g finalSoftPairEdgeStrain=%.9g initialSoftContactCount=%u initialSoftContactPotentialEnergy=%.9g initialSoftPairKineticEnergy=%.9g maxSoftPairKineticEnergy=%.9g finalSoftPairKineticEnergy=%.9g maxSoftPairRelativeComSpeed=%.9g boxInitialY=%.9g boxFinalY=%.9g maxTripletRelativeDrift=%.9g maxTripletShapeError=%.9g peakRollingAngularSpeed=%.9g mutationReadback=%u nonFinite=%u fatalErrors=%u embeddingMaxVertexError=%.9g embeddingMaxErrorRatio=%.9g embeddingSamples=%llu embeddingInvalid=%u embeddingOracleValidated=%u embeddingRestError=%.9g embeddingRestErrorRatio=%.9g embeddingPartitionError=%.9g embeddingPartitionErrorRatio=%.9g\n",
+	std::printf("[AVBD_GATE] schema=1 snippet=SnippetDeformableVolumeAVBD solver=avbd case=%s execution=%s frames=%u completedFrames=%u status=%s reason=%s capability=SUPPORTED validation=GATED minY=%.9g maxY=%.9g minCollisionY=%.9g minComY=%.9g maxComY=%.9g minDetF=%.9g simVertices=%u collisionVertices=%u simTravel=%.9g collisionTravel=%.9g embeddingError=%.9g initialEmbeddingIdentityError=%.9g initialInsideParticles=%u maxInsideParticles=%u finalInsideParticles=%u firstInsideFrame=%u maxBoxCoreTriangleHits=%u firstBoxCoreHitFrame=%u maxBoxEdgeTriangleCrossings=%u firstBoxEdgeTriangleCrossingFrame=%u maxRigidCentersInsideSoft=%u maxRigidVerticesInsideSoft=%u maxSoftBoundaryCrossings=%u softPairCenterDistanceY=%.9g maxSoftPairEdgeStrain=%.9g finalSoftPairEdgeStrain=%.9g initialSoftContactCount=%u initialSoftContactPotentialEnergy=%.9g initialSoftPairKineticEnergy=%.9g maxSoftPairKineticEnergy=%.9g finalSoftPairKineticEnergy=%.9g maxSoftPairRelativeComSpeed=%.9g boxInitialY=%.9g boxFinalY=%.9g maxTripletRelativeDrift=%.9g maxTripletShapeError=%.9g peakRollingAngularSpeed=%.9g mutationReadback=%u nonFinite=%u fatalErrors=%u embeddingMaxVertexError=%.9g embeddingMaxErrorRatio=%.9g embeddingSamples=%llu embeddingInvalid=%u embeddingOracleValidated=%u embeddingRestError=%.9g embeddingRestErrorRatio=%.9g embeddingPartitionError=%.9g embeddingPartitionErrorRatio=%.9g\n",
 		options.caseName.c_str(), Snippets::getExecutionName(options.execution), options.frames,
-		completed, pass ? "PASS" : "FAIL", reason, double(minY), double(maxY),
+		completed, pass ? "PASS" : "FAIL", reason, double(minY), double(maxY), double(lowestCollisionY),
 		double(minComY), double(maxComY), double(minimumDetF), simCount, collisionCount, double(simTravel),
 		double(collisionTravel), double(embeddingError), double(initialEmbeddingIdentityError), initialInsideParticles,
 		maximumInsideParticles,
