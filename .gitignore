@@ -35,6 +35,8 @@ tools/benchmark-results/
 !/docs/AVBD_PARALLEL_HARNESS.md
 !/docs/MIGRATION.md
 !/docs/ROADMAP.md
+!/docs/chainmail.svg
+/build/avbd-headless/
 
 # Keep named regression inputs separate from local captures and archives.
 /tools/fixtures/*

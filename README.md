@@ -10,6 +10,10 @@ physx::PxScene* scene = physics->createScene(sceneDesc);
 
 The solver combines contact, joint and material contributions in local blocks. Rigid bodies and links use six degrees of freedom. Particle3 vertices use three. A step predicts motion, solves independent blocks of each color in parallel, updates shared reactions, then reconstructs velocities and publishes the accepted state.
 
+![CPU AVBD Chainmail measured at contact, maximum deflection and rebound, with a ten-second height trace](docs/chainmail.svg)
+
+**Chainmail impact.** A ball of radius 2 m falls into a 30 × 30 net with four fixed corners and 1,740 spherical joints. The lines join measured body centers after each simulation step. This Windows Checked run used CPU AVBD for 600 steps at 60 Hz. [Reproduce the figure and run the loaded scissor lift](#headless-cpu-checks).
+
 **Upgrading from the previous main branch?** This branch starts a new history and changes the public API. Read the [migration guide](docs/MIGRATION.md) before rebuilding. The previous source remains available at [avbd-legacy-20260826](https://github.com/VigorFox/PhysX_AVBD/tree/avbd-legacy-20260826).
 
 ## Which path should I use?
@@ -21,6 +25,27 @@ The solver combines contact, joint and material contributions in local blocks. R
 | Native CUDA | GPU broad phase and dynamics for supported rigid contacts, plus a specialized 40,000-vertex cloth demo | General joints, articulations, volumes and particle systems are unsupported. Device-side island management remains incomplete. |
 
 Start with the CPU build for the widest coverage. The five-body volume can exceed its final strain limit. The rotating-sphere cloth can overstretch on **both** CPU and CUDA. See [open issues and exit criteria](docs/ROADMAP.md) before choosing a backend for an application.
+
+## Headless CPU checks
+
+From the repository root, build seven console examples against the static SDK. Use an x64 compiler (Visual Studio 2022 or GCC 11), CMake 3.22 or later and Python 3.9 or later. The commands use only the Python standard library. Use `python3` if that is your interpreter name. This build runs without a display, Packman or CUDA.
+
+```sh
+cmake -S tools/avbd_headless -B build/avbd-headless -DCMAKE_BUILD_TYPE=checked
+cmake --build build/avbd-headless --config checked --parallel 3
+ctest --test-dir build/avbd-headless -C checked --no-tests=error --output-on-failure
+```
+
+On **WSL 1 only**, add `-DAVBD_HEADLESS_WSL1=ON` to the configure command if worker threads hang. This selects mutexes without priority inheritance in the static test executables. The option defaults to off.
+
+To reproduce the impact figure and inspect one loaded cycle with 18 links, eight loop joints and eight cargo bodies, run the following commands. The plotter requires a successful physical check and all 600 motion samples. Its extra recording work makes it unsuitable for timing.
+
+```sh
+python tools/plot_avbd_chainmail.py --bin-dir build/avbd-headless/bin/checked --output build/avbd-headless/impact.svg
+python tools/run_snippet_articulation_rc_headless.py --bin-dir build/avbd-headless/bin/checked --solver avbd --cases scissor-cycle
+```
+
+The [CPU workflow](.github/workflows/avbd-cpu.yml) checks 48 AVBD cases and 13 controls each for PGS and TGS. It separately checks seven unsupported operations, 13 rejected material inputs and one initially overlapping setup. The supported membrane tests use zero elasticity damping and the volume tests use Neo-Hookean material. The [roadmap](docs/ROADMAP.md#fix-first) lists the stress cases that still fail outside this suite.
 
 ## Build on Windows
 
