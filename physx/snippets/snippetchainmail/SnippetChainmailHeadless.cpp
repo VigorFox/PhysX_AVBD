@@ -58,6 +58,7 @@ struct Fixture {
 	PxFoundation* foundation; PxPhysics* physics; PxDefaultCpuDispatcher* dispatcher;
 	PxScene* scene; PxMaterial* material; PxRigidDynamic* nodes[BODY_COUNT]; PxRigidDynamic* ball;
 	std::vector<PxJoint*> joints; Callback callback; Metrics metrics; bool extensions;
+	const bool captureGrid = Snippets::isEnabledEnvironmentValue(std::getenv("PHYSX_AVBD_CHAINMAIL_GRID"));
 	Fixture():foundation(NULL),physics(NULL),dispatcher(NULL),scene(NULL),material(NULL),ball(NULL),extensions(false){ std::memset(nodes,0,sizeof(nodes)); callback.metrics=&metrics; }
 	~Fixture(){ cleanup(); }
 	void cleanup(){ for(size_t i=0;i<joints.size();++i) if(joints[i]) joints[i]->release(); joints.clear(); PX_RELEASE(scene); PX_RELEASE(material); PX_RELEASE(dispatcher); if(extensions){PxCloseExtensions();extensions=false;} PX_RELEASE(physics); PX_RELEASE(foundation); }
@@ -76,6 +77,17 @@ struct Fixture {
 		for(PxU32 r=0;r<H;++r)for(PxU32 c=0;c<W;++c){const PxU32 i=r*W+c; if(c+1<W)joints.push_back(PxSphericalJointCreate(*physics,nodes[i],PxTransform(hx),nodes[i+1],PxTransform(-hx))); if(r+1<H)joints.push_back(PxSphericalJointCreate(*physics,nodes[i],PxTransform(hz),nodes[i+W],PxTransform(-hz)));}
 		if(withBall){ball=PxCreateDynamic(*physics,PxTransform(PxVec3(0,projectile?NET_Y+15.0f:70.0f,0)),PxSphereGeometry(projectile?1.0f:2.0f),*material,projectile?100.0f:300.0f); ball->setAngularDamping(0.5f); if(projectile)ball->setLinearVelocity(PxVec3(0,-50,0)); ball->userData=&gBallTag; scene->addActor(*ball);}
 		return extensions&&joints.size()==JOINT_COUNT;
+	}
+	// Optional observation after fetchResults. No file or network access in the snippet.
+	void printGrid() const
+	{
+		std::printf("[CHAINMAIL_GRID] %u %u %u", metrics.completed, W, H);
+		for(PxU32 i = 0; i < BODY_COUNT; ++i)
+		{
+			const PxVec3 p = nodes[i]->getGlobalPose().p;
+			std::printf(" %.6f %.6f %.6f", double(p.x), double(p.y), double(p.z));
+		}
+		std::printf("\n");
 	}
 	void sample(){
 		PxReal frameSpeed=0.0f,frameAngularSpeed=0.0f,frameJointError=0.0f;
@@ -104,7 +116,11 @@ struct Fixture {
 		const auto fetched=std::chrono::steady_clock::now();const double elapsed=std::chrono::duration<double,std::milli>(fetched-begin).count();
 		metrics.stepMs+=elapsed;metrics.maxStepMs=PxMax(metrics.maxStepMs,elapsed);
 		if(metrics.contacts>contacts){metrics.contactMs+=elapsed;++metrics.contactFrames;}
-		++metrics.completed;sample();metrics.observerMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-fetched).count();return true;
+		++metrics.completed;
+		sample();
+		if(captureGrid)
+			printGrid();
+		metrics.observerMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-fetched).count();return true;
 	}
 };
 
