@@ -10,7 +10,7 @@ from run_snippet_avbd_migrations import MATRICES
 
 SURFACES = {"stretch-damped": 180, "buffer-mutation-damped": 1}
 VOLUMES = {case + "-corotational": frames for case, frames, _ in MATRICES["volume"][1]
-           if case not in ("visual-showcase", "rigid-on-soft", "rigid-on-soft-separated")}
+           if case not in ("visual-showcase", "rigid-on-soft", "rigid-on-soft-separated", "soft-soft-unloaded")}
 VOLUMES["rigid-on-soft"] = 180
 REJECTION = "[AVBD_PARTICLE3] status=UNSUPPORTED reason=host_np_or_damping_uncompiled"
 VOLUME_REJECTION = "[AVBD_PARTICLE3] status=UNSUPPORTED reason=volume_np_or_material_uncompiled"

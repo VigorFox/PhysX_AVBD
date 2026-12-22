@@ -69,7 +69,9 @@ avbd_test(avbd.chainmail avbd_migrations --snippet chainmail --solver avbd)
 avbd_test(avbd.surface avbd_migrations --snippet surface --solver avbd)
 # The full matrix retains the open stress cases documented in ROADMAP.md.
 avbd_test(avbd.volume avbd_migrations --snippet volume --solver avbd --cases
-    ground,rolling-sphere,static-box,dynamic-box,rigid-on-soft-separated,soft-soft,soft-soft-recovery,embedded-sync,embedded-same-count,buffer-mutation)
+    ground,rolling-sphere,static-box,dynamic-box,rigid-on-soft-separated,soft-soft,soft-soft-unloaded,embedded-sync,embedded-same-count,buffer-mutation)
+# Keep the original 360-step floor impact as an independent, required check.
+avbd_test(avbd.volume.secondary_impact avbd_migrations --snippet volume --solver avbd --cases soft-soft-recovery)
 foreach(kind Surface Volume)
     add_test(NAME "avbd.reject.${kind}" COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_LIST_DIR}/../check_avbd_rejections.py"

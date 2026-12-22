@@ -22,7 +22,8 @@ MATRICES={
  "volume":("SnippetDeformableVolumeAVBD",[
      ("ground",180,0), ("rolling-sphere",120,0), ("static-box",180,0), ("dynamic-box",180,0),
      ("rigid-on-soft",180,0), ("rigid-on-soft-separated",180,0), ("soft-soft",180,0),
-     ("soft-soft-recovery",360,0), ("free-fall-triplet",60,0), ("rigid-squeeze",180,0),
+     ("soft-soft-unloaded",360,0), ("soft-soft-recovery",360,0),
+     ("free-fall-triplet",60,0), ("rigid-squeeze",180,0),
      ("visual-showcase",360,0), ("embedded-sync",180,0), ("embedded-same-count",180,0),
      ("buffer-mutation",1,0)]),
  "surface":("SnippetDeformableSurfaceAVBD",[

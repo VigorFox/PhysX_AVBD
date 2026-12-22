@@ -45,7 +45,9 @@ python tools/plot_avbd_chainmail.py --bin-dir build/avbd-headless/bin/checked --
 python tools/run_snippet_articulation_rc_headless.py --bin-dir build/avbd-headless/bin/checked --solver avbd --cases scissor-cycle
 ```
 
-The [CPU workflow](.github/workflows/avbd-cpu.yml) checks 48 AVBD cases and 13 controls each for PGS and TGS. It separately checks seven unsupported operations, 13 rejected material inputs and one initially overlapping setup. The supported membrane tests use zero elasticity damping and the volume tests use Neo-Hookean material. The [roadmap](docs/ROADMAP.md#fix-first) lists the stress cases that still fail outside this suite.
+The [CPU workflow](.github/workflows/avbd-cpu.yml) runs 49 AVBD cases and 13 controls each for PGS and TGS. It separately checks seven unsupported operations, 13 rejected material inputs and one initially overlapping setup. The supported membrane tests use zero elasticity damping and the volume tests use Neo-Hookean material.
+
+The 360-step soft-body pair test runs with and without a floor. The original floor case can fail the final strain limit after a second impact. It remains a required check named `avbd.volume.secondary_impact`. See the [measurements and other open cases](docs/ROADMAP.md#fix-first).
 
 ## Build on Windows
 

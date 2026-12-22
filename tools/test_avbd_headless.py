@@ -60,6 +60,21 @@ class MigrationTests(unittest.TestCase):
                        output.replace("invalid operation", "internal error"), output + "\n" + output):
             self.assertFalse(probes.rejected(case, 1, change))
 
+    def test_pair_recovery_requires_both_runs(self):
+        cases = [(case, frames, expected) for case, frames, expected in migrations.MATRICES["volume"][1]
+                 if case in ("soft-soft-unloaded", "soft-soft-recovery")]
+        self.assertCountEqual(cases, [("soft-soft-unloaded", 360, 0), ("soft-soft-recovery", 360, 0)])
+        passed = self.gate.replace("SurfaceAVBD", "VolumeAVBD").replace("stretch", "soft-soft-unloaded").replace("180", "360")
+        failed = passed.replace("soft-soft-unloaded", "soft-soft-recovery").replace(
+            "status=PASS reason=none", "status=FAIL reason=physical_contract")
+        with mock.patch.object(migrations.avbd_benchmark_host, "find_snippet", return_value="snippet"), \
+                mock.patch.object(subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=passed, stderr="")
+            self.assertTrue(migrations.run(".", "volume", "avbd", "soft-soft-unloaded", 360, 0, 5))
+            self.assertFalse(migrations.run(".", "volume", "avbd", "soft-soft-recovery", 360, 0, 5))
+            run.return_value = subprocess.CompletedProcess([], 1, stdout=failed, stderr="")
+            self.assertFalse(migrations.run(".", "volume", "avbd", "soft-soft-recovery", 360, 0, 5))
+
     def test_volume_rejections_have_distinct_witnesses(self):
         case = "ground-corotational"
         record = ("sdk.cpp (42) : invalid operation : AVBD could not verify the local "

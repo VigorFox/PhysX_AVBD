@@ -137,16 +137,20 @@ struct Fixture
 		scene = physics->createScene(desc);
 		rigidMaterial = physics->createMaterial(0.5f, 0.5f, 0.0f);
 		if(!scene || !rigidMaterial) return false;
-		PxRigidStatic* ground = PxCreatePlane(*physics,
-			PxPlane(0.0f, 1.0f, 0.0f, 0.0f), *rigidMaterial);
-		if(!ground || !scene->addActor(*ground)) return false;
+		const bool unloadedPair = Snippets::equalsIgnoreCase(caseName, "soft-soft-unloaded");
+		if(!unloadedPair)
+		{
+			PxRigidStatic* ground = PxCreatePlane(*physics,
+				PxPlane(0.0f, 1.0f, 0.0f, 0.0f), *rigidMaterial);
+			if(!ground || !scene->addActor(*ground)) return false;
+		}
 
 		const bool staticBox = Snippets::equalsIgnoreCase(caseName, "static-box");
 		const bool dynamic = Snippets::equalsIgnoreCase(caseName, "dynamic-box");
 		const bool embedded = Snippets::equalsIgnoreCase(caseName, "embedded-sync");
 		const bool embeddedSameCount = Snippets::equalsIgnoreCase(caseName, "embedded-same-count");
 		const bool softSoft = Snippets::equalsIgnoreCase(caseName, "soft-soft");
-		const bool softSoftRecovery = Snippets::equalsIgnoreCase(caseName,
+		const bool softSoftRecovery = unloadedPair || Snippets::equalsIgnoreCase(caseName,
 			"soft-soft-recovery");
 		const bool softSoftInitialContainment = Snippets::equalsIgnoreCase(caseName,
 			"soft-soft-initial-containment");
@@ -252,8 +256,10 @@ struct Fixture
 			deformableMaterial->setMaterialModel(model);
 			if(softSoft || softSoftRecovery)
 			{
-				const PxReal lowerY = softSoftRecovery ? 5.0f : 1.05f;
-				const PxReal upperY = softSoftRecovery ? 8.0f : 4.0f;
+				// Center the free pair in the same 0..20 m observation range.
+				// The legacy composite case retains its original floor and heights.
+				const PxReal lowerY = unloadedPair ? 8.5f : (softSoftRecovery ? 5.0f : 1.05f);
+				const PxReal upperY = unloadedPair ? 11.5f : (softSoftRecovery ? 8.0f : 4.0f);
 				volume = VolumeAvbdSnippet::createVisualVolume(*physics, *scene, *mesh,
 					*deformableMaterial, PxTransform(PxVec3(0.0f, lowerY, 0.0f)),
 					PxVec3(1.0f), 100.0f);
@@ -370,6 +376,7 @@ bool materialFixture(const char* name)
 		Snippets::equalsIgnoreCase(name, "embedded-same-count") ||
 		Snippets::equalsIgnoreCase(name, "soft-soft") ||
 		Snippets::equalsIgnoreCase(name, "soft-soft-recovery") ||
+		Snippets::equalsIgnoreCase(name, "soft-soft-unloaded") ||
 		Snippets::equalsIgnoreCase(name, "soft-soft-initial-containment") ||
 		Snippets::equalsIgnoreCase(name, "rigid-squeeze") ||
 		Snippets::equalsIgnoreCase(name, "free-fall-triplet") ||
@@ -2240,7 +2247,8 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 		Snippets::equalsIgnoreCase(sceneCase, "rigid-on-soft-separated");
 	const bool freeFallTriplet = Snippets::equalsIgnoreCase(sceneCase, "free-fall-triplet");
 	const bool rollingSphere = Snippets::equalsIgnoreCase(sceneCase, "rolling-sphere");
-	const bool softSoftRecovery = Snippets::equalsIgnoreCase(sceneCase, "soft-soft-recovery");
+	const bool unloadedPair = Snippets::equalsIgnoreCase(sceneCase, "soft-soft-unloaded");
+	const bool softSoftRecovery = unloadedPair || Snippets::equalsIgnoreCase(sceneCase, "soft-soft-recovery");
 	const bool softSoftInitialContainment = Snippets::equalsIgnoreCase(sceneCase, "soft-soft-initial-containment");
 	const bool softSoft = Snippets::equalsIgnoreCase(sceneCase, "soft-soft") ||
 		softSoftRecovery || softSoftInitialContainment || rigidSqueeze || freeFallTriplet;
@@ -2264,6 +2272,9 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 	}
 	PxU32 simCount = 0, collisionCount = 0;
 	PxReal lowestCollisionY = PX_MAX_F32;
+	PxU32 firstFloorFrame = 0;
+	PxReal strainBeforeFloor = 0.0f;
+	PxReal minimumPairDistanceY = PX_MAX_F32;
 	PxReal initialEmbeddingIdentityError = 0.0f;
 	PxArray<PxVec3> simulationRest, simulationRestB;
 	PxVec3 simInitial(0.0f), collisionInitial(0.0f), simFinal(0.0f), collisionFinal(0.0f);
@@ -2726,6 +2737,15 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 				fixture.volumeB->getSimPositionInvMassBufferD(), simulationRestB,
 				finiteStrainB);
 			if(!finiteStrainA || !finiteStrainB) ++nonFinite;
+			if(softSoftRecovery)
+			{
+				minimumPairDistanceY = PxMin(minimumPairDistanceY, PxAbs(simCenterB.y - com.y));
+				if(!unloadedPair && !firstFloorFrame && lowestCollisionY <= 0.001f)
+				{
+					firstFloorFrame = completed;
+					strainBeforeFloor = finalSoftPairEdgeStrain;
+				}
+			}
 			finalSoftPairEdgeStrain = PxMax(strainA, strainB);
 			maximumSoftPairEdgeStrain = PxMax(maximumSoftPairEdgeStrain,
 				finalSoftPairEdgeStrain);
@@ -2869,8 +2889,16 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 				finalInsideParticles == 0 && maximumSoftBoundaryCrossings == 0 &&
 				(rigidSqueeze || freeFallTriplet || PxAbs(centerA.y - centerB.y) > 0.70f);
 		if(softSoftRecovery)
+		{
+			std::printf("[AVBD_PAIR_RECOVERY] ground=%u firstFloorFrame=%u strainBeforeFloor=%.9g "
+				"minCenterDistanceY=%.9g finalStrain=%.9g\n", unsigned(!unloadedPair), firstFloorFrame,
+				double(strainBeforeFloor), double(minimumPairDistanceY), double(finalSoftPairEdgeStrain));
 			physical = physical && softPairCenterDistanceY > 2.5f &&
 				finalSoftPairEdgeStrain < 0.08f;
+			if(unloadedPair)
+				physical = physical && minimumPairDistanceY < 2.1f && maximumSoftPairEdgeStrain > 0.01f &&
+					maximumSoftPairKineticEnergy <= 1.005f * initialSoftPairKineticEnergy;
+		}
 	}
 	if(rigidOnSoft) physical = physical && boxFinal > 1.60f && boxFinal < 4.00f &&
 		maximumBoxCoreTriangleHits == 0 && finalSoftPairEdgeStrain < 0.20f &&

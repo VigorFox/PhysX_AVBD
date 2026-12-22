@@ -36,11 +36,13 @@ jobs:
       - name: Configure CPU SDK and headless clients
         run: cmake -S tools/avbd_headless -B build/avbd-headless -DCMAKE_BUILD_TYPE=checked
       - name: Build
+        id: build
         run: cmake --build build/avbd-headless --config checked --parallel 3
       - name: Run the physical checks
         working-directory: build/avbd-headless
         run: ctest -C checked --no-tests=error --output-on-failure --output-junit checked.xml
       - name: Capture the measured impact
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python -B tools/plot_avbd_chainmail.py --bin-dir build/avbd-headless/bin/checked --output build/avbd-headless/impact.svg
       - name: Retain physical results and logs
         if: always()
