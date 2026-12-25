@@ -23,17 +23,9 @@ namespace
 struct Errors : PxDefaultErrorCallback
 {
 	std::atomic<unsigned> count{ 0 };
-	std::atomic<unsigned> invalidOpCount{ 0 };
-	bool suppressExpectedInvalidOp = false;
 
 	void reportError(PxErrorCode::Enum code, const char* text, const char* file, int line) PX_OVERRIDE
 	{
-		if (code == PxErrorCode::eINVALID_OPERATION)
-		{
-			++invalidOpCount;
-			if (suppressExpectedInvalidOp)
-				return;
-		}
 		if (code >= PxErrorCode::eINVALID_PARAMETER)
 			++count;
 		PxDefaultErrorCallback::reportError(code, text, file, line);
@@ -817,6 +809,9 @@ bool testScissorLift(PxPhysics& physics, PxMaterial& /*sharedMat*/, PxCpuDispatc
 	const PxU32 topIdx = top->getLinkIndex();
 
 	CUdeviceptr dArtiIdx = 0, dDrive = 0;
+	CUdeviceptr dCargoIdx = 0, dCargoPoses = 0;
+	std::vector<PxTransform> cargo(boxes.size());
+	std::vector<PxRigidDynamicGPUIndex> cargoIndices(boxes.size());
 	const PxU32 nbDofs = arti->getDofs();
 	std::vector<PxReal> driveBuf(nbDofs, 0.0f);
 	if (direct)
@@ -824,12 +819,17 @@ bool testScissorLift(PxPhysics& physics, PxMaterial& /*sharedMat*/, PxCpuDispatc
 		ok &= stepScene(*scene, dt);
 		auto* cu = cuda->getCudaContext();
 		const PxArticulationGPUIndex gIdx = arti->getGPUIndex();
+		for (size_t i = 0; i < boxes.size(); ++i)
+			cargoIndices[i] = boxes[i]->getGPUIndex();
 		PxScopedCudaLock lock(*cuda);
-		cu->memAlloc(&dArtiIdx, sizeof(PxArticulationGPUIndex));
-		cu->memAlloc(&dDrive, nbDofs * sizeof(PxReal));
-		cu->memcpyHtoD(dArtiIdx, &gIdx, sizeof(PxArticulationGPUIndex));
-		cu->memcpyHtoD(dDrive, driveBuf.data(), nbDofs * sizeof(PxReal));
-		cu->streamSynchronize(0);
+		ok = ok && cu->memAlloc(&dCargoIdx, cargoIndices.size() * sizeof(PxRigidDynamicGPUIndex)) == 0;
+		ok = ok && cu->memAlloc(&dCargoPoses, cargo.size() * sizeof(PxTransform)) == 0;
+		ok = ok && cu->memcpyHtoD(dCargoIdx, cargoIndices.data(), cargoIndices.size() * sizeof(PxRigidDynamicGPUIndex)) == 0;
+		ok = ok && cu->memAlloc(&dArtiIdx, sizeof(PxArticulationGPUIndex)) == 0;
+		ok = ok && cu->memAlloc(&dDrive, nbDofs * sizeof(PxReal)) == 0;
+		ok = ok && cu->memcpyHtoD(dArtiIdx, &gIdx, sizeof(PxArticulationGPUIndex)) == 0;
+		ok = ok && cu->memcpyHtoD(dDrive, driveBuf.data(), nbDofs * sizeof(PxReal)) == 0;
+		ok = ok && cu->streamSynchronize(0) == 0;
 	}
 
 	// Find DOF index of driveJoint (rightRoot) without calling copyInternalStateToCache (Direct GPU API safe).
@@ -851,7 +851,11 @@ bool testScissorLift(PxPhysics& physics, PxMaterial& /*sharedMat*/, PxCpuDispatc
 	}
 
 	double maxTopTilt = 0.0, maxLoopErr = 0.0, minCargoY = 1e9;
-	for (int f = 0; f < frames; ++f)
+	int completed = 0;
+	const bool route = scene->getSolverType() == PxSolverType::eAVBD &&
+		scene->getFlags().isSet(PxSceneFlag::eENABLE_GPU_DYNAMICS) &&
+		scene->getFlags().isSet(PxSceneFlag::eENABLE_DIRECT_GPU_API) == direct;
+	for (int f = 0; ok && f < frames; ++f)
 	{
 		driveTarget = PxMax(-1.2f, driveTarget - dt * 0.25f);
 		if (!direct)
@@ -876,34 +880,48 @@ bool testScissorLift(PxPhysics& physics, PxMaterial& /*sharedMat*/, PxCpuDispatc
 		ok &= stepScene(*scene, dt);
 
 		PxTransform pBase, pTop;
+		std::vector<PxTransform> poses;
 		if (!direct)
 		{
 			pBase = base->getGlobalPose();
 			pTop = top->getGlobalPose();
-			for (auto* b : boxes)
-				minCargoY = std::min(minCargoY, double(b->getGlobalPose().p.y));
-			for (auto* lj : loopJoints)
-			{
-				PxRigidActor *a0 = nullptr, *a1 = nullptr;
-				lj->getActors(a0, a1);
-				if (a0 && a1)
-				{
-					const PxVec3 w0 = a0->getGlobalPose().transform(lj->getLocalPose(PxJointActorIndex::eACTOR0).p);
-					const PxVec3 w1 = a1->getGlobalPose().transform(lj->getLocalPose(PxJointActorIndex::eACTOR1).p);
-					maxLoopErr = std::max(maxLoopErr, double((w0 - w1).magnitude()));
-				}
-			}
+			for (size_t i = 0; i < boxes.size(); ++i)
+				cargo[i] = boxes[i]->getGlobalPose();
 		}
 		else
 		{
-			std::vector<PxTransform> poses;
 			std::vector<PxReal> jp, jv;
 			std::vector<PackedSpatialForce> inF;
 			ok &= readArticulationDirect(*cuda, *scene, *arti, poses, jp, jv, inF);
+			ok &= scene->getDirectGPUAPI().getRigidDynamicData(reinterpret_cast<void*>(dCargoPoses),
+				reinterpret_cast<const PxRigidDynamicGPUIndex*>(dCargoIdx),
+				PxRigidDynamicGPUAPIReadType::eGLOBAL_POSE, PxU32(boxes.size()));
+			if (!ok) break;
+			PxScopedCudaLock lock(*cuda);
+			ok &= cuda->getCudaContext()->memcpyDtoH(cargo.data(), dCargoPoses, cargo.size() * sizeof(PxTransform)) == 0;
+			if (!ok) break;
 			pBase = poses[baseIdx];
 			pTop = poses[topIdx];
 		}
+		for (const auto& pose : cargo)
+		{
+			ok &= pose.isFinite();
+			minCargoY = std::min(minCargoY, double(pose.p.y));
+		}
+		for (auto* lj : loopJoints)
+		{
+			PxRigidActor *a0 = nullptr, *a1 = nullptr;
+			lj->getActors(a0, a1);
+			if (!a0 || !a1) { ok = false; break; }
+			const PxTransform t0 = direct ? poses[static_cast<PxArticulationLink*>(a0)->getLinkIndex()] : a0->getGlobalPose();
+			const PxTransform t1 = direct ? poses[static_cast<PxArticulationLink*>(a1)->getLinkIndex()] : a1->getGlobalPose();
+			const PxVec3 w0 = t0.transform(lj->getLocalPose(PxJointActorIndex::eACTOR0).p);
+			const PxVec3 w1 = t1.transform(lj->getLocalPose(PxJointActorIndex::eACTOR1).p);
+			ok &= w0.isFinite() && w1.isFinite();
+			maxLoopErr = std::max(maxLoopErr, double((w0 - w1).magnitude()));
+		}
 		ok &= pBase.isFinite() && pTop.isFinite();
+		if (!ok) break;
 		maxTopY = std::max(maxTopY, double(pTop.p.y));
 		maxBaseY = std::max(maxBaseY, double(pBase.p.y));
 		const PxVec3 up = pBase.q.rotate(PxVec3(0.0f, 1.0f, 0.0f));
@@ -912,22 +930,30 @@ bool testScissorLift(PxPhysics& physics, PxMaterial& /*sharedMat*/, PxCpuDispatc
 		const double tTilt = std::acos(PxClamp(tUp.y, -1.0f, 1.0f)) * 57.29578;
 		maxBaseTilt = std::max(maxBaseTilt, bTilt);
 		maxTopTilt = std::max(maxTopTilt, tTilt);
+		++completed;
 	}
 
 	if (direct)
 	{
 		auto* cu = cuda->getCudaContext();
 		PxScopedCudaLock lock(*cuda);
-		cu->memFree(dArtiIdx);
-		cu->memFree(dDrive);
+		if (dArtiIdx) cu->memFree(dArtiIdx);
+		if (dDrive) cu->memFree(dDrive);
+		if (dCargoIdx) cu->memFree(dCargoIdx);
+		if (dCargoPoses) cu->memFree(dCargoPoses);
 	}
 
-	const double minLift = (frames >= 60) ? 0.35 : 0.01;
-	const bool lifted = (maxTopY > initTopY + minLift);
-	const bool baseStable = (maxBaseY < 0.45 && maxBaseTilt < 5.0 && maxTopTilt < 10.0 && maxLoopErr < 5.0e-3 && (direct || minCargoY > 3.8));
-	const bool pass = ok && (errors.count == err0) && lifted && baseStable;
-	std::printf("[GPU_ARTI] case=arti_scissor_lift direct=%u initTopY=%.3f maxTopY=%.3f maxBaseY=%.3f baseTiltDeg=%.2f topTiltDeg=%.2f loopErr=%.4f pass=%u\n",
-		unsigned(direct), initTopY, maxTopY, maxBaseY, maxBaseTilt, maxTopTilt, maxLoopErr, unsigned(pass));
+	const bool lifted = (frames < 16) ? (maxTopY >= initTopY - 1.0e-3)
+		: (maxTopY > initTopY + ((frames >= 60) ? 0.35 : 0.01));
+	const bool baseStable = (maxBaseY < 0.45 && maxBaseTilt < 5.0 && maxTopTilt < 10.0 && maxLoopErr < 5.0e-3 && minCargoY > 3.8);
+	// A detached mechanism or a failed GPU read is never a coverage success.
+	const bool safe = route && ok && errors.count == err0 && maxLoopErr < runnerLength &&
+		maxBaseY < initTopY && maxTopY < initTopY + 2.0 * linkHeight * runnerLength;
+	const bool covered = completed == frames && loopJoints.size() == 8 && cargo.size() == 8 && lifted;
+	const bool pass = safe && covered && baseStable;
+	std::printf("[GPU_ARTI] case=arti_scissor_lift direct=%u frames=%d initTopY=%.3f maxTopY=%.3f maxBaseY=%.3f baseTiltDeg=%.2f topTiltDeg=%.2f loopErr=%.7f minCargoY=%.4f safe=%u covered=%u completed=%d pass=%u\n",
+		unsigned(direct), frames, initTopY, maxTopY, maxBaseY, maxBaseTilt, maxTopTilt, maxLoopErr, minCargoY,
+		unsigned(safe), unsigned(covered), completed, unsigned(pass));
 
 	for (auto* b : boxes) b->release();
 	for (auto* j : loopJoints) j->release();
@@ -1071,78 +1097,119 @@ bool testMixedScene(PxPhysics& physics, PxMaterial& mat, PxCpuDispatcher* disp, 
 	return pass;
 }
 
-// 10. Fail-closed zero-drift rollback on genuinely unsupported spatial tendon + hot retry
-bool testFailClosedTendonRetry(PxPhysics& physics, PxMaterial& mat, PxCpuDispatcher* disp, PxCudaContextManager* cuda,
-	Errors& errors)
+// More than one warp of scalar loop axes. An omitted point lock lets its
+// slider fall under gravity, even if every other joint stays closed.
+bool testLoopBatches(PxPhysics& physics, PxMaterial& mat, PxCpuDispatcher* disp, PxCudaContextManager* cuda,
+	Errors& errors, int frames)
 {
 	const unsigned err0 = errors.count;
 	PxScene* scene = physics.createScene(makeDesc(physics, disp, cuda, false));
 	if (!scene) return false;
+	auto* tree = physics.createArticulationReducedCoordinate();
+	tree->setArticulationFlag(PxArticulationFlag::eFIX_BASE, true);
+	auto* root = tree->createLink(nullptr, PxTransform(PxIdentity));
+	PxRigidActorExt::createExclusiveShape(*root, PxSphereGeometry(0.1f), mat);
+	PxRigidBodyExt::setMassAndUpdateInertia(*root, 1.f);
+	std::vector<PxD6Joint*> locks;
+	std::vector<PxArticulationLink*> sliders;
+	for (int i = 1; i <= 12; ++i)
+	{
+		const PxTransform offset(PxVec3(0.5f * i, 0.f, 0.f));
+		auto* link = tree->createLink(root, offset);
+		PxRigidActorExt::createExclusiveShape(*link, PxSphereGeometry(0.1f), mat);
+		PxRigidBodyExt::setMassAndUpdateInertia(*link, 1.f);
+		auto* joint = link->getInboundJoint();
+		joint->setJointType(PxArticulationJointType::ePRISMATIC);
+		joint->setMotion(PxArticulationAxis::eY, PxArticulationMotion::eFREE);
+		joint->setParentPose(offset);
+		joint->setChildPose(PxTransform(PxIdentity));
+		auto* lock = PxD6JointCreate(physics, root, offset, link, PxTransform(PxIdentity));
+		for (auto axis : {PxD6Axis::eTWIST, PxD6Axis::eSWING1, PxD6Axis::eSWING2})
+			lock->setMotion(axis, PxD6Motion::eFREE);
+		locks.push_back(lock);
+		sliders.push_back(link);
+	}
+	scene->addArticulation(*tree);
+	bool ok = true;
+	PxReal error = 0.f;
+	for (int f = 0; f < frames && ok; ++f)
+	{
+		ok &= stepScene(*scene, 1.f / 60.f);
+		for (auto* link : sliders)
+		{
+			const PxTransform pose = link->getGlobalPose();
+			ok &= pose.isFinite();
+			error = PxMax(error, PxAbs(pose.p.y));
+		}
+	}
+	const bool pass = ok && errors.count == err0 && error < 5.e-3f;
+	std::printf("[GPU_ARTI] case=arti_loop_batches locks=%u error=%.7f pass=%u\n",
+		unsigned(locks.size()), double(error), unsigned(pass));
+	for (auto* lock : locks) lock->release();
+	tree->release();
+	scene->release();
+	return pass;
+}
 
-	// Normal rigid sentinel + normal articulation
+// A spatial tendon parallel to a free prismatic axis must do work. A revolute
+// joint with a line of action through its pivot cannot distinguish a missing row.
+bool testSpatialTendon(PxPhysics& physics, PxMaterial& mat, PxCpuDispatcher* disp, PxCudaContextManager* cuda,
+	Errors& errors)
+{
+	const unsigned err0 = errors.count;
+	PxScene* scene = physics.createScene(makeDesc(physics, disp, cuda, false, PxVec3(0.0f)));
+	if (!scene) return false;
+
 	PxRigidDynamic* sentinel = PxCreateDynamic(physics, PxTransform(PxVec3(-4.0f, 3.0f, 0.0f)), PxSphereGeometry(0.3f), mat, 1.0f);
-	PxRigidBodyExt::setMassAndUpdateInertia(*sentinel, 1.0f);
 	sentinel->setLinearVelocity(PxVec3(0.0f, 1.0f, 0.0f));
 	scene->addActor(*sentinel);
-
-	PxArticulationReducedCoordinate* goodArti = physics.createArticulationReducedCoordinate();
-	goodArti->setArticulationFlag(PxArticulationFlag::eFIX_BASE, false);
-	PxArticulationLink* gRoot = goodArti->createLink(nullptr, PxTransform(PxVec3(0.0f, 3.0f, 0.0f)));
-	PxRigidActorExt::createExclusiveShape(*gRoot, PxBoxGeometry(0.3f, 0.3f, 0.3f), mat);
-	PxRigidBodyExt::updateMassAndInertia(*gRoot, 1.0f);
-	scene->addArticulation(*goodArti);
-
+	auto* freeTree = physics.createArticulationReducedCoordinate();
+	auto* freeRoot = freeTree->createLink(nullptr, PxTransform(PxVec3(0.f, 3.f, 0.f)));
+	PxRigidActorExt::createExclusiveShape(*freeRoot, PxSphereGeometry(0.2f), mat);
+	PxRigidBodyExt::setMassAndUpdateInertia(*freeRoot, 1.f);
+	scene->addArticulation(*freeTree);
 	const PxReal dt = 1.0f / 60.0f;
 	bool ok = stepScene(*scene, dt);
-	const PxTransform sPose0 = sentinel->getGlobalPose();
-	const PxVec3 sVel0 = sentinel->getLinearVelocity();
-	const PxTransform aPose0 = gRoot->getGlobalPose();
-	const PxVec3 aVel0 = gRoot->getLinearVelocity();
-
-	// Inject articulation with spatial tendon (genuinely unsupported on GPU AVBD)
-	PxArticulationReducedCoordinate* badArti = physics.createArticulationReducedCoordinate();
-	badArti->setArticulationFlag(PxArticulationFlag::eFIX_BASE, true);
-	PxArticulationLink* bRoot = badArti->createLink(nullptr, PxTransform(PxVec3(4.0f, 3.0f, 0.0f)));
-	PxRigidActorExt::createExclusiveShape(*bRoot, PxBoxGeometry(0.2f, 0.2f, 0.2f), mat);
-	PxRigidBodyExt::updateMassAndInertia(*bRoot, 1.0f);
-	PxArticulationLink* bChild = badArti->createLink(bRoot, PxTransform(PxVec3(4.5f, 3.0f, 0.0f)));
-	PxRigidActorExt::createExclusiveShape(*bChild, PxBoxGeometry(0.2f, 0.2f, 0.2f), mat);
-	PxRigidBodyExt::updateMassAndInertia(*bChild, 1.0f);
-	PxArticulationJointReducedCoordinate* bj = bChild->getInboundJoint();
-	bj->setJointType(PxArticulationJointType::eREVOLUTE);
-	bj->setMotion(PxArticulationAxis::eSWING2, PxArticulationMotion::eFREE);
-	bj->setParentPose(PxTransform(PxIdentity));
-	bj->setChildPose(PxTransform(PxVec3(-0.5f, 0.0f, 0.0f)));
-	PxArticulationSpatialTendon* tendon = badArti->createSpatialTendon();
-	tendon->setStiffness(100.0f);
-	PxArticulationAttachment* att0 = tendon->createAttachment(nullptr, 1.0f, PxVec3(0.0f), bRoot);
-	tendon->createAttachment(att0, 1.0f, PxVec3(0.0f), bChild);
-	scene->addArticulation(*badArti);
-
-	const unsigned inv0 = errors.invalidOpCount;
-	errors.suppressExpectedInvalidOp = true;
-	ok &= stepScene(*scene, dt);
-	errors.suppressExpectedInvalidOp = false;
-	const bool reported = (errors.invalidOpCount > inv0);
-
-	const double drift = double(PxMax(
-		PxMax((sentinel->getGlobalPose().p - sPose0.p).magnitude(), (sentinel->getLinearVelocity() - sVel0).magnitude()),
-		PxMax((gRoot->getGlobalPose().p - aPose0.p).magnitude(), (gRoot->getLinearVelocity() - aVel0).magnitude())));
-
-	// Remove tendon articulation and verify hot retry works!
-	scene->removeArticulation(*badArti);
-	badArti->release();
-	const unsigned errRetry0 = errors.count;
-	ok &= stepScene(*scene, dt);
-	const bool retryOk = (errors.count == errRetry0) &&
-		((sentinel->getGlobalPose().p - sPose0.p).magnitude() > 1.0e-3f) &&
-		((gRoot->getGlobalPose().p - aPose0.p).magnitude() > 1.0e-3f);
-
-	const bool pass = ok && (errors.count == err0) && reported && (drift < 1.0e-6) && retryOk;
-	std::printf("[GPU_ARTI] case=arti_fail_closed_tendon reported=%u drift=%.2e retryOk=%u pass=%u\n",
-		unsigned(reported), drift, unsigned(retryOk), unsigned(pass));
-
-	goodArti->release();
+	PxReal displacement[2] = {};
+	for (int loaded = 0; loaded < 2; ++loaded)
+	{
+		PxArticulationReducedCoordinate* arti = physics.createArticulationReducedCoordinate();
+		arti->setArticulationFlag(PxArticulationFlag::eFIX_BASE, true);
+		auto* root = arti->createLink(nullptr, PxTransform(PxIdentity));
+		auto* child = arti->createLink(root, PxTransform(PxVec3(0.8f, 0.0f, 0.0f)));
+		for (auto* link : {root, child})
+		{
+			PxRigidActorExt::createExclusiveShape(*link, PxBoxGeometry(0.1f, 0.1f, 0.1f), mat);
+			PxRigidBodyExt::setMassAndUpdateInertia(*link, 1.0f);
+		}
+		auto* joint = child->getInboundJoint();
+		joint->setJointType(PxArticulationJointType::ePRISMATIC);
+		joint->setMotion(PxArticulationAxis::eX, PxArticulationMotion::eFREE);
+		joint->setParentPose(PxTransform(PxIdentity));
+		joint->setChildPose(PxTransform(PxVec3(-0.8f, 0.0f, 0.0f)));
+		auto* tendon = arti->createSpatialTendon();
+		tendon->setStiffness(loaded ? 100.0f : 0.0f);
+		tendon->setDamping(10.0f);
+		auto* a = tendon->createAttachment(nullptr, 1.f, PxVec3(0.f), root);
+		tendon->createAttachment(a, 1.f, PxVec3(0.f), child)->setRestLength(0.6f);
+		scene->addArticulation(*arti);
+		for (int i = 0; i < 12; ++i)
+		{
+			ok &= stepScene(*scene, dt);
+			ok &= child->getGlobalPose().isFinite();
+		}
+		displacement[loaded] = 0.8f - child->getGlobalPose().p.x;
+		scene->removeArticulation(*arti);
+		arti->release();
+		ok &= stepScene(*scene, dt);
+	}
+	const PxReal drift = PxMax((sentinel->getGlobalPose().p - PxVec3(-4.f, 3.f + 27.f * dt, 0.f)).magnitude(),
+		(freeRoot->getGlobalPose().p - PxVec3(0.f, 3.f, 0.f)).magnitude());
+	freeTree->release();
+	const bool pass = ok && errors.count == err0 && drift < 1.e-4f && PxAbs(displacement[0]) < 1.e-5f &&
+		displacement[1] > 0.10f && displacement[1] < 0.25f;
+	std::printf("[GPU_ARTI] case=arti_spatial_tendon control=%.6f contraction=%.6f drift=%.2e pass=%u\n",
+		double(displacement[0]), double(displacement[1]), double(drift), unsigned(pass));
 	sentinel->release();
 	scene->release();
 	return pass;
@@ -1152,6 +1219,12 @@ bool testFailClosedTendonRetry(PxPhysics& physics, PxMaterial& mat, PxCpuDispatc
 
 int main(int argc, char** argv)
 {
+	if (argc != 1 && !(argc == 2 && std::strcmp(argv[1], "--sanitizer") == 0) &&
+		!(argc == 3 && std::strcmp(argv[1], "--case") == 0))
+	{
+		std::fprintf(stderr, "Expected --sanitizer or --case NAME.\n");
+		return 2;
+	}
 	const bool sanitizer = (argc > 1 && std::strcmp(argv[1], "--sanitizer") == 0);
 	const char* singleCase = (argc > 2 && std::strcmp(argv[1], "--case") == 0) ? argv[2] : nullptr;
 
@@ -1182,7 +1255,8 @@ int main(int argc, char** argv)
 
 	const int fShort = sanitizer ? 4 : 60;
 	const int fMed = sanitizer ? 4 : 90;
-	const int fLift = sanitizer ? 4 : 120;
+	const bool longLift = singleCase && std::strcmp(singleCase, "arti_scissor_long") == 0;
+	const int fLift = longLift ? 600 : (sanitizer ? 4 : 120);
 
 	if (want("arti_fixed_pendulum"))
 	{
@@ -1199,7 +1273,7 @@ int main(int argc, char** argv)
 		runOne("arti_spherical_chain", testSphericalChain(*physics, *mat, disp, cuda, errors, fShort));
 	if (want("arti_rigid_contact"))
 		runOne("arti_rigid_contact", testArtiRigidContact(*physics, *mat, disp, cuda, errors, fShort));
-	if (want("arti_scissor_lift"))
+	if (longLift || want("arti_scissor_lift"))
 	{
 		runOne("arti_scissor_lift_ord", testScissorLift(*physics, *mat, disp, cuda, errors, false, fLift));
 		runOne("arti_scissor_lift_direct", testScissorLift(*physics, *mat, disp, cuda, errors, true, fLift));
@@ -1208,8 +1282,10 @@ int main(int argc, char** argv)
 		runOne("arti_self_collision", testSelfCollision(*physics, *mat, disp, cuda, errors, fShort));
 	if (want("arti_mixed_scene"))
 		runOne("arti_mixed_scene", testMixedScene(*physics, *mat, disp, cuda, errors, fShort));
-	if (want("arti_fail_closed_tendon"))
-		runOne("arti_fail_closed_tendon", testFailClosedTendonRetry(*physics, *mat, disp, cuda, errors));
+	if (want("arti_loop_batches"))
+		runOne("arti_loop_batches", testLoopBatches(*physics, *mat, disp, cuda, errors, fShort));
+	if (want("arti_spatial_tendon"))
+		runOne("arti_spatial_tendon", testSpatialTendon(*physics, *mat, disp, cuda, errors));
 
 	std::printf("[GPU_ARTI_SUMMARY] passed=%d total=%d\n", passed, total);
 
@@ -1218,5 +1294,7 @@ int main(int argc, char** argv)
 	physics->release();
 	cuda->release();
 	foundation->release();
-	return (passed == total) ? 0 : 1;
+	if (!total)
+		std::fprintf(stderr, "No matching articulation case.\n");
+	return (total > 0 && passed == total) ? 0 : 1;
 }

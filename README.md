@@ -22,7 +22,7 @@ The solver combines contact, joint and material contributions in local blocks. R
 | --- | --- | --- |
 | CPU AVBD | Rigid contacts, general joints and drives, `PxMaximalArticulation` (closed loops, scissors, Chainmail), embedded Featherstone `PxArticulationReducedCoordinate` coupling (enabled by default), substep-embedded `eFORCE_AVBD_SOLVER` in PGS/TGS, Particle3 cloth and Neo-Hookean volumes | Surface elasticity/bending damping, multi-body surface coupling and deformable attachments remain explicitly rejected. |
 | Hybrid CUDA | A CPU scene with a CUDA context (`eENABLE_GPU_DYNAMICS` clear). Eligible rigid contacts run on the GPU. | The host still assembles contacts, handles reports and publishes state. Eligibility depends on the entire program. |
-| Native CUDA | GPU broad phase and dynamics for rigid contacts, general D6/CPU-prepped joints (Modes A/B/C), `PxMaximalArticulation`, substep-embedded `eFORCE_AVBD_SOLVER` in GPU PGS/TGS, embedded Featherstone `PxArticulationReducedCoordinate` coupling, single Neo-Hookean volumes, and Particle3 cloth sheets with two-way soft-rigid and RC coupling | Articulation tendons, PBD particle systems, multi-sheet/multi-volume soft-soft contacts and autonomous device island management remain outside scope (fail-closed rollback). |
+| Native CUDA | GPU broad phase and dynamics for rigid contacts, general D6/CPU-prepped joints (Modes A/B/C), `PxMaximalArticulation`, substep-embedded `eFORCE_AVBD_SOLVER` in GPU PGS/TGS, embedded Featherstone `PxArticulationReducedCoordinate` coupling, single Neo-Hookean volumes, and Particle3 cloth sheets with two-way soft-rigid and RC coupling | Tendon coverage is limited to tested native Featherstone cases. PBD particle systems, multi-sheet/multi-volume soft-soft contacts and autonomous device island management remain outside scope (fail-closed rollback). |
 
 Start with the CPU build for the widest coverage, or use `SnippetArticulationCoupling` to compare all six backends (`GPU/CPU` × `AVBD/TGS/PGS`) side by side. The rotating-sphere cloth matches official drape, bidirectional swirl and zero sphere penetration (`minSphereSdf ~ +10 mm`) while still exceeding the strict `1.80` peak-stretch showcase gate on **both** CPU and CUDA. See [open issues and exit criteria](docs/ROADMAP.md) before choosing a backend for an application.
 
@@ -90,6 +90,8 @@ cmake --build compiler\vc17win64 --config checked --target PhysXGpu SnippetArtic
 Pop-Location
 $bin = ".\physx\bin\win.x86_64.vc143.md\checked"
 python tools/run_avbd_gpu_full_pipeline_probe.py "$bin" --no-bench
+python tools/run_avbd_gpu_full_pipeline_probe.py "$bin" --rc suite
+python tools/run_avbd_gpu_full_pipeline_probe.py "$bin" --rc long
 & "$bin\SnippetArticulationCoupling_64.exe" --verify-all
 & "$bin\SnippetArticulationCoupling_64.exe" --verify-all --no-force-avbd
 & "$bin\SnippetDeformableSurfaceAVBD_64.exe" --headless --case=rotating-sphere --frames=240 --dispatcher-threads=4

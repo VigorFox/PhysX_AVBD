@@ -1,6 +1,30 @@
 # AVBD 并行流水线验收合同
 
-本合同适用于窄相交接、行装配、着色、数据布局、SIMD、派工、归约和设备执行的优化。允许独立改变一个机制做因果实验。每次回迁都须同时交付整步结果、物理结果和整个流水线的资源账。统一四轮 AVBD、共享 dual、原地着色 primal、一次 BDF 和一次发布仍由[架构合同](AVBD_ARCHITECTURE.md#parallel-performance-first)定义。
+本合同适用于窄相交接、行装配、着色、数据布局、SIMD、派工、归约和设备执行的优化。允许独立改变一个机制做因果实验。先验证路径覆盖，再逐步收紧物理与成本要求。生产性能验收仍须同时交付整步结果、物理结果和整个流水线的资源账。登记为四轮的比较继续遵循统一四轮 AVBD、共享 dual、原地着色 primal、一次 BDF 和一次发布等要求，详见[架构合同](AVBD_ARCHITECTURE.md#parallel-performance-first)。
+
+## 开发阶段与生产验收
+
+各层累加。工具保留原始结果，报告中的 `issues[].blocking` 标记该项是否阻塞当前阶段。明确失败返回 1，证据不足返回 2，通过返回 0。开发阶段始终写入 `releaseEligible=false`。
+
+| 阶段 | 要回答的问题 | 阻塞条件 |
+|---|---|---|
+| L0 `safety` | 仿真是否安全运行 | 异常退出、超时、非有限值、错误路径、致命错误或无效证据。剪刀架还检查机构解体与异常抛飞。 |
+| L1 `coverage` | 预期的工作是否发生 | 未跑完目标帧、未命中预期接触、缺少布片、剪刀架未抬升或缺任一 API。未登记的软体采集和 RC 日志评估默认使用此层。 |
+| L2 `quality` | 已覆盖的工作是否达到物理要求 | 叠加原物理门槛。五体两次碰撞都要按既有窗口离开。剪刀架保留 5 mm 闭环误差、平台 10°、底座 5°、货物最低高度 3.8 m 等限制。 |
+| L3 `release` | 有足够证据改变生产性能结论吗 | 按下文锁定双基线、工作量、物理、开销、并行性和采样要求。只有 `check` 检查完整证据后才能判定。 |
+
+开发时按实际配置运行，允许单对采样检查功能。整步 P95、CPU、扩展性和目标是否达成用于定位问题。若物理合同失败但进程完整返回，覆盖层仍记录该失败并继续其余场景。带 `--harness-plan` 强制走发布采集，并复核四轮、单次发布等逐帧计数。未登记的采样不能导出发布证据。
+
+```powershell
+python tools/benchmark_avbd_dense_scaling.py $cpu coverage-run --pairs 1
+python tools/benchmark_avbd_dense_scaling.py $cpu quality-run --stage quality --cases five --pairs 1
+python tools/run_avbd_gpu_full_pipeline_probe.py $gpu --rc suite
+python tools/run_avbd_gpu_full_pipeline_probe.py $gpu --rc lift > lift.log
+python tools/run_avbd_gpu_full_pipeline_probe.py $gpu --rc long > long.log
+python tools/avbd_pipeline_harness.py rc lift.log long.log --stage quality
+```
+
+`$cpu` 和 `$gpu` 指向各自的 Checked 二进制目录。RC 探针本身始终严格判定。单独运行的 `lift` 和 `long` 分别测 120 和 600 帧，普通接口和 Direct GPU API 都逐帧读出闭环与货物。保留探针退出码，只有完整的双接口日志才能分层解读。RC 使用现有的 Featherstone 耦合预算，不能把它填成四轮发布证据。
 
 ## 三个实现如何组织工作
 
@@ -29,7 +53,7 @@ TGS 展示了推迟最终打包的价值。求解顺序和 lane 伙伴确定后�
 4. **区分有用计算、串行跨度和空等。** 记录进入颜色、tile 就绪、首次开工、最后一个叶片结束、归约完成、下一颜色首次开工。worker·ms 只在确有依赖已满足且待领取任务的区间累计空闲。单个最慢块还需记录行数、候选次数、几何和能量拒绝次数。CPU 的线程时间总和与 wall 的关键路径分别报告，跨 worker 重叠的时间段不能直接相加。
 5. **CUDA 按端到端边界对照。** 同时报 Host 捕获、上传准备、H2D/D2H 字节、提交次数、设备事件、同步返回与发布。多个 kernel 重叠取关键路径，设备事件与 Host 返回延迟分别解释。记录真实 device route 和活跃规模，预热、持续接触、拓扑变动与稀疏路径分别验证。4→8 反映 Host workers 的扩展性；设备并行另看批宽、活跃 lane、访存事务与设备跨度。切换默认设备前另附同期 CPU 与 CUDA 对照。
 
-## 必须锁定的验收
+## 生产性能验收必须锁定的项目
 
 | 栏目 | 采集和判定 |
 |---|---|

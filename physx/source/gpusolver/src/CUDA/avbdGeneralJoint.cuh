@@ -770,6 +770,8 @@ __device__ __forceinline__ PxReal evalGeneralBodyScalarEnergy(const Program& p, 
 	{
 		const PxU32 rowIdx = iter.bodyRowIndices[slot];
 		const AvbdGpuRowPrimal& row = iter.rowsPrimal[rowIdx];
+		if (row.flags & eAVBD_GPU_ROW_FS_SELF)
+			continue;
 		const AvbdGpuDual& dual = iter.duals[rowIdx];
 		PxVec3 p0, p1;
 		const PxU32 b0 = row.bodyA;
@@ -1538,6 +1540,8 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 	{
 		const PxU32 rowIdx = iter.bodyRowIndices[slot];
 		const AvbdGpuRowPrimal& row = iter.rowsPrimal[rowIdx];
+		if (row.flags & eAVBD_GPU_ROW_FS_SELF)
+			continue;
 		const AvbdGpuDual& dual = iter.duals[rowIdx];
 		const PxVec3 t1 = row.n.cross(row.t0);
 		bool stick = false;

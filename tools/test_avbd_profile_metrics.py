@@ -3,6 +3,35 @@ import unittest
 import benchmark_avbd_dense_scaling as b
 
 
+class DevelopmentStages(unittest.TestCase):
+    def fixture(self, code=0, status='PASS reason=none'):
+        lines = ['[AVBD_VOLUME_ROUTE] model=particle3 iterations=8',
+                 '[AVBD_GATE] solver=avbd snippet=SnippetDeformableVolumeAVBD case=visual-showcase '
+                 'capability=SUPPORTED nonFinite=0 fatalErrors=0 completedFrames=360 status=' + status,
+                 '[FIVE_REBOUND] pair=cone-ground contactFrame=1 departureFrame=2',
+                 '[FIVE_REBOUND] pair=prism-sphere contactFrame=45 departureFrame=0']
+        return b.observe('five', lines, code, 'fixture')
+
+    def test_collect_with_known_defect_without_promoting(self):
+        row = self.fixture()
+        result = b.development_decision('coverage', [row])
+        self.assertEqual(result['status'], 'PASS')
+        self.assertFalse(result['releaseEligible'])
+        self.assertEqual(result['issues'][0]['check'], 'prism-sphere.departure')
+        self.assertEqual(b.development_decision('quality', [row])['status'], 'FAIL')
+        with self.assertRaises(ValueError):
+            b.development_decision('release', [row])
+
+    def test_only_completed_quality_failure_is_nonblocking(self):
+        row = self.fixture(1, 'FAIL reason=physical_contract')
+        self.assertEqual(b.development_decision('coverage', [row])['status'], 'PASS')
+        row['coverage']['completed'] = False
+        self.assertEqual(b.development_decision('coverage', [row])['status'], 'FAIL')
+        for sample in (self.fixture(1, 'FAIL reason=runtime_error'), self.fixture(3),
+                       b.observe('five', [], 0, 'empty')):
+            self.assertEqual(b.development_decision('safety', [sample])['status'], 'FAIL')
+
+
 class ProfileCounters(unittest.TestCase):
     def fixture(self, span=0, waves=0):
         rows=[]

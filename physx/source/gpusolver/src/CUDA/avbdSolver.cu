@@ -2789,6 +2789,19 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuJointSetupCoopLaunch
 							w.solver[1] = bEnd[1];
 							if (needsGeneral)
 								atomicExch(&p.state->anyGeneral, 1u);
+							if (!disabled && isArtiExt && iter.useFeatherstoneCoupling && j.locked == 7u &&
+								!j.limited && !j.driving && !hasMassScale && bEnd[0] >= iter.numRigidBodies &&
+								bEnd[1] >= iter.numRigidBodies && cp.mNodeIndexA.index() == cp.mNodeIndexB.index())
+							{
+								// Mode C owns bodyGroupId exclusively here. Link the rows once per tree
+								// and leave them out of the independent proxy incidence counts.
+								const PxU32 a = iter.artiLinkOwner[bEnd[0] - iter.numRigidBodies] >> 16;
+								const PxU32 root = iter.numRigidBodies + iter.artiActiveLinkOffsets[a];
+								w.flags |= nativeJoint::eWORK_FS_LOOP;
+								p.genRows[id].nextFsLoop = atomicExch(&p.bodyGroupId[root], id);
+								atomicAdd(&iter.artiProxies[root - iter.numRigidBodies].loopCount, 1u);
+								continue;
+							}
 							if (!disabled)
 							{
 								for (int e = 0; e < 2; ++e)

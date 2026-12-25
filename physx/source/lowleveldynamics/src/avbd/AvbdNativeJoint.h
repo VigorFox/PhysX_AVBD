@@ -57,7 +57,8 @@ enum WorkFlags : PxU32
 	eWORK_CPU_PREPPED = 1u << 10,
 	eWORK_ARTIC_EXTERNAL = 1u << 11,
 	eWORK_ARTIC_INTERNAL = 1u << 12,
-	eWORK_HYBRID_SKIP = 1u << 13
+	eWORK_HYBRID_SKIP = 1u << 13,
+	eWORK_FS_LOOP = 1u << 14 // Same-tree point lock owned by the reduced-coordinate solve.
 };
 
 enum GenRowFlags : PxU8
@@ -231,7 +232,7 @@ struct GeneralJointRows
 	PxVec3 pointLocalA;
 	PxU32 jointFlags;
 	PxVec3 pointLocalB;
-	PxU32 pad3;
+	PxU32 nextFsLoop;
 	PxU8 rowFlags[kMaxGenRowsPerJoint];
 	PxU8 articAxis[kMaxGenRowsPerJoint];
 };

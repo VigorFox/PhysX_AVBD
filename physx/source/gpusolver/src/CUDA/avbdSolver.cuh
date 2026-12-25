@@ -66,7 +66,8 @@ namespace physx
 		eAVBD_GPU_ROW_SAME_ARMS = 1u << 0,
 		eAVBD_GPU_ROW_DYNAMIC_PAIR = 1u << 1,
 		eAVBD_GPU_ROW_ZERO_NORMAL_ARMS = 1u << 2,
-		eAVBD_GPU_ROW_COUPLED_JOINT = 1u << 3
+		eAVBD_GPU_ROW_COUPLED_JOINT = 1u << 3,
+		eAVBD_GPU_ROW_FS_SELF = 1u << 4
 	};
 
 	enum AvbdGpuVelFlags
@@ -151,7 +152,8 @@ namespace physx
 		PxReal pad0;
 		PxVec3 tangentArmB;
 		PxReal pad1;
-		PxU32 pad2[4];
+		PxVec3 fsSelfMass;       // self-contact diagonal preconditioner on looped trees
+		PxU32 pad2;
 	}
 	PX_ALIGN_SUFFIX(16);
 
@@ -340,9 +342,9 @@ namespace physx
 		PxVec3 reqDth;
 		PxU32 pad2;
 		PxVec3 dJLin;
-		PxU32 pad3;
+		PxU32 loopCount;       // tree root only
 		PxVec3 dJAng;
-		PxU32 pad4;
+		PxU32 selfContactCount;
 	}
 	PX_ALIGN_SUFFIX(16);
 

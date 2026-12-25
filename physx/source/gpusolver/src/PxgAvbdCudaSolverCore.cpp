@@ -1620,6 +1620,9 @@ void PxgAvbdCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isl
 			const PxU32 artiBlocks = PxMax(1u, (mNbActiveArticulations + 63u) / 64u);
 			PxgArticulationCore* artiCore = mGpuContext->getArticulationCore();
 
+			// The existing host partition count identifies same-tree joints without
+			// a device readback. Cross-tree and rigid attachments need no projection.
+			const bool hasSelfJoints = mPrePrepDesc->numTotalSelfArtiConstraints != 0u;
 			auto emitFeatherstoneOuterLoop = [&]() -> bool
 			{
 				for (PxU32 it = 0u; it < outerIters; ++it)
@@ -1644,6 +1647,15 @@ void PxgAvbdCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isl
 					}
 
 					artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 1u, true, false);
+
+					if (hasSelfJoints)
+					{
+						PxU32 loopOnly = 0;
+						void* loopParams[] = { &mSolverCoreDescd, &mSharedDescd, &stepPairs, &loopOnly };
+						if (!launchCoop1D(fsStepFn, 128u, generalBlocks, mFsStepResidentBlocks, loopParams, "avbdGpuFeatherstoneStepCoopLaunch"))
+							return false;
+						artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 0u, true, false);
+					}
 
 					{
 						PxU32 allowSnap = (it + 1u < outerIters) ? 1u : 0u;
@@ -1671,6 +1683,7 @@ void PxgAvbdCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isl
 			graphKey.nbActiveArticulations = artiCore->getNbActiveArticulations();
 			graphKey.outerIters = outerIters;
 			graphKey.innerSweeps = innerSweeps;
+			graphKey.hasSelfJoints = hasSelfJoints;
 			graphKey.dt = dt;
 			graphKey.invDt = invDt;
 			graphKey.artiBias = artiBias;
