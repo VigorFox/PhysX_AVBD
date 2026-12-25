@@ -37,26 +37,51 @@
 #include "foundation/switch/PxSwitchAbort.h"
 #endif
 
+namespace
+{
+class DefaultAssertHandler : public physx::PxAssertHandler
+{
+  public:
+	virtual void operator()(const char* expr, const char* file, int line, bool& ignore) PX_OVERRIDE
+	{
+		PX_UNUSED(ignore); // is used only in debug windows config
+		char buffer[1024];
+		physx::Pxsnprintf(buffer, sizeof(buffer), "%s(%d) : Assertion failed: %s\n", file, line, expr);
+		physx::PxPrintString(buffer);
+#if PX_WINDOWS_FAMILY && PX_DEBUG && PX_DEBUG_CRT
+		// _CrtDbgReport returns -1 on error, 1 on 'retry', 0 otherwise including 'ignore'.
+		// Hitting 'abort' will terminate the process immediately.
+		int result = _CrtDbgReport(_CRT_ASSERT, file, line, NULL, "%s", buffer);
+		int mode = _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_REPORT_MODE);
+		ignore = _CRTDBG_MODE_WNDW == mode && result == 0;
+		if(ignore)
+			return;
+		__debugbreak();
+#elif PX_WINDOWS_FAMILY && PX_CHECKED
+		__debugbreak();
+#elif PX_SWITCH
+		abort(buffer);
+#else
+		abort();
+#endif
+	}
+};
+
+DefaultAssertHandler gDefaultAssertHandler;
+physx::PxAssertHandler* gAssertHandler = &gDefaultAssertHandler;
+} // namespace
+
+physx::PxAssertHandler& physx::PxGetAssertHandler()
+{
+	return *gAssertHandler;
+}
+
+void physx::PxSetAssertHandler(physx::PxAssertHandler& handler)
+{
+	gAssertHandler = &handler;
+}
+
 void physx::PxAssert(const char* expr, const char* file, int line, bool& ignore)
 {
-	PX_UNUSED(ignore); // is used only in debug windows config
-	char buffer[1024];
-	Pxsnprintf(buffer, sizeof(buffer), "%s(%d) : Assertion failed: %s\n", file, line, expr);
-	physx::PxPrintString(buffer);
-#if PX_WINDOWS_FAMILY&& PX_DEBUG && PX_DEBUG_CRT
-	// _CrtDbgReport returns -1 on error, 1 on 'retry', 0 otherwise including 'ignore'.
-	// Hitting 'abort' will terminate the process immediately.
-	int result = _CrtDbgReport(_CRT_ASSERT, file, line, NULL, "%s", buffer);
-	int mode = _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_REPORT_MODE);
-	ignore = _CRTDBG_MODE_WNDW == mode && result == 0;
-	if(ignore)
-		return;
-	__debugbreak();
-#elif PX_WINDOWS_FAMILY&& PX_CHECKED
-	__debugbreak();
-#elif PX_SWITCH
-	abort(buffer);
-#else
-	abort();
-#endif
+	(*gAssertHandler)(expr, file, line, ignore);
 }

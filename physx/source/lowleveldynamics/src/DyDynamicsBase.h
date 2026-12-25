@@ -51,6 +51,7 @@ namespace IG
 
 namespace Dy
 {
+class AvbdEmbeddedHistoryCache;
 struct ConstraintLess
 {
 	bool operator()(const PxSolverConstraintDesc& left, const PxSolverConstraintDesc& right) const
@@ -77,6 +78,10 @@ public:
 						PxSceneFlags sceneFlags);
 
 	virtual	~DynamicsContextBase();
+
+	virtual	void						invalidateConstraint(const Constraint* constraint)	PX_OVERRIDE;
+
+	PX_FORCE_INLINE AvbdEmbeddedHistoryCache* getAvbdEmbeddedHistory()	{ return mAvbdEmbeddedHistory; }
 
 	/**
 	\brief Allocates and returns a thread context object.
@@ -117,6 +122,7 @@ public:
 	PxU32	mKinematicCount;		// The total number of kinematic bodies in the scene
 	PxI32	mThresholdStreamOut;	// Atomic counter for the number of threshold stream elements.
 	PxU32	mCurrentIndex;			// this is the index point to the current exceeded force threshold stream
+	AvbdEmbeddedHistoryCache* mAvbdEmbeddedHistory;
 
 protected:
 	PxU32	reserveSharedSolverConstraintsArrays(const IG::IslandSim& islandSim, PxU32 maxArticulationLinks);

@@ -183,7 +183,7 @@ template<> struct AvbdHingeBatch8Kernel<float> : AvbdFourLane
             };
             out.energy+=sum(energy);
             float areaRatio;FStore(V4ExtractMin(V4Min(r0,r1)),&areaRatio);
-            out.areaRatio=PxMin(out.areaRatio,areaRatio);
+            out.areaRatio=PxMin(out.areaRatio,AvbdNodalReal(areaRatio));
             out.valid=out.valid && areaRatio>0;
             if(a.energyOnly)continue;
             const auto edge=V4Sub(V4LoadU(w[3]),V4LoadU(w[2]));

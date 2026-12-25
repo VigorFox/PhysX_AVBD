@@ -30,6 +30,8 @@
 #include "avbd/DyAvbdColorTasks.h"
 #include "DyFeatherstoneArticulation.h"
 #include "DySleep.h"
+#include "PxsSimpleIslandManager.h"
+#include "PxsIslandSim.h"
 
 using namespace physx;
 using namespace Dy;
@@ -170,7 +172,7 @@ PxVec3 AvbdDynamicsContext::warmParticleTarget(const AvbdBlock& block,PxU32 inde
         const PxReal delta=PxUnionCast<PxF32>(PxU32(PxU64(vote)>>32));
         return p.pHat+mNodalContacts[contactSide>>1].feature->normal*((contactSide&1)?-delta:delta);
     }
-    if(!mStep.localBudget || p.supportedGravityTravel.isZero())return p.pHat;
+    if(!mStep.localBudget || p.supportTravel.isZero())return p.pHat;
     bool hasContact=false;
     if(block.particleKernel==eAVBD_PARTICLE_KERNEL_TRIANGLE)
     {
@@ -190,10 +192,12 @@ PxVec3 AvbdDynamicsContext::warmParticleTarget(const AvbdBlock& block,PxU32 inde
         }
     }
     else
-        hasContact=mIslandSoftCache[block.objectIndex].hasContact;
-    // Previous support can balance up to the external gravity displacement.
+    {
+        const auto& volume=mIslandSoftCache[block.objectIndex];
+        hasContact=volume.unforced ? volume.carryPlaneResponse : volume.hasContact;
+    }
     // Only the initial iterate uses this estimate. The objective retains pHat.
-    return hasContact?p.pHat-p.supportedGravityTravel:p.pHat;
+    return hasContact?p.pHat-p.supportTravel:p.pHat;
 }
 
 template<class Point>
@@ -441,8 +445,11 @@ bool AvbdDynamicsContext::admitWarmstartCandidate(const AvbdProgramSubset* subse
         const bool staticProjection=domain.projection==(soft?AvbdNodalContact::StaticSide1:AvbdNodalContact::StaticSide0);
         const bool fixedSphere=shape.kind==PxsContactShapeGeometry::eSPHERE && staticProjection;
         if(onlyFixedSphere && !fixedSphere)return;
+        const bool volumeStaticBox=!onlyFixedSphere && shape.kind==PxsContactShapeGeometry::eBOX &&
+            staticProjection && domain.geometry->deformable[soft]->simulation.arity==4;
         bool witnessClear=false;
-        if(!onlyFixedSphere && shape.kind==PxsContactShapeGeometry::eBOX && !domain.feature->vertexMask && staticProjection)
+        if(!onlyFixedSphere && !volumeStaticBox && shape.kind==PxsContactShapeGeometry::eBOX &&
+            !domain.feature->vertexMask && staticProjection)
         {
             // A witness can stay outside the hard boundary even while an
             // unloaded corner of its finite feature would cross. Reconcile
@@ -456,8 +463,8 @@ bool AvbdDynamicsContext::admitWarmstartCandidate(const AvbdProgramSubset* subse
             }
             witnessClear=witness>=0;
         }
-        if(fixedSphere || (!onlyFixedSphere && rigid==PX_MAX_U32 && (witnessClear ||
-            shape.kind==PxsContactShapeGeometry::ePLANE)))
+        if(fixedSphere || (!onlyFixedSphere && rigid==PX_MAX_U32 &&
+            (volumeStaticBox || witnessClear || shape.kind==PxsContactShapeGeometry::ePLANE)))
         {
             const auto n=soft?-domain.feature->normal:domain.feature->normal;
             const auto& mesh=domain.geometry->deformable[soft]->state->mesh;
@@ -954,14 +961,14 @@ static PxReal avbdDrivePenalty(const AvbdRowConstRef& row,
 
 static PxReal avbdHardJointPenalty(const AvbdRowConstRef& row,
 	const PxArray<AvbdSolverBody>& bodies, PxReal invH2,
-	PxReal* dualStep = NULL)
+	PxReal* dualStep = NULL, bool fixedPointLockPolicy = true)
 {
 	if(dualStep)
 		*dualStep = row.scalar().rho;
 	if(row.header().flags & (eAVBD_ROW_CONTACT | eAVBD_ROW_DRIVE |
 		eAVBD_ROW_INACTIVE | eAVBD_ROW_SOFT_PAIR))
 		return row.scalar().rho;
-	if(row.header().flags & eAVBD_ROW_POINT_LOCK)
+	if((row.header().flags & eAVBD_ROW_POINT_LOCK) && fixedPointLockPolicy)
 	{
 		// AVBD_2 LocalJointSolve + JointDualPhase form a matched pair:
 		// a stiff primal anchor with an inertial-scale, relaxed dual step.
@@ -1006,8 +1013,47 @@ static PxReal avbdHardJointPenalty(const AvbdRowConstRef& row,
 	return penalty;
 }
 
+static PX_FORCE_INLINE double avbdRigidInertialEnergy(const AvbdSolverBody& b, const PxVec3& p, const PxQuat& q)
+{
+	if(b.hasArticEffMass)
+	{
+		const PxVec3 dp = p - b.pHat;
+		const PxVec3 dth = avbdQuatLogWorld(b.qHat, q);
+		const double x[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+		double e = 0.0;
+		for(PxU32 r = 0; r < 6; ++r)
+		{
+			double rowSum = 0.0;
+			for(PxU32 c = 0; c < 6; ++c)
+				rowSum += double(b.articEffMassInvH2[r][c]) * x[c];
+			e += 0.5 * x[r] * rowSum + x[r] * double(b.articForceBias[r]);
+		}
+		return e;
+	}
+	const PxVec3 dp = p - b.pHat;
+	return 0.5 * double(b.massInvH2) * double(dp.magnitudeSquared()) +
+		avbdRotationInertialPotential(b.qHat, q, b.inertiaWorldInvH2).energy;
+}
+
 static void initializeRigidMaterial(const AvbdSolverBody& b,PxReal H[6][6],PxReal g[6],const AvbdBodyPose* candidate=NULL)
 {
+	if(b.hasArticEffMass)
+	{
+		const PxVec3 dp = (candidate ? candidate->p : b.p) - b.pHat;
+		const PxVec3 dth = avbdQuatLogWorld(b.qHat, candidate ? candidate->q : b.q);
+		const double x[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+		for(PxU32 rr = 0; rr < 6; ++rr)
+		{
+			double gr = double(b.articForceBias[rr]);
+			for(PxU32 cc = 0; cc < 6; ++cc)
+			{
+				H[rr][cc] = b.articEffMassInvH2[rr][cc];
+				gr += double(b.articEffMassInvH2[rr][cc]) * x[cc];
+			}
+			g[rr] = PxReal(gr);
+		}
+		return;
+	}
 	for(PxU32 rr = 0; rr < 6; ++rr)
 	{
 		g[rr] = 0.0f;
@@ -2124,7 +2170,7 @@ template<class Assembly> void AvbdDynamicsContext::accumulateRigidConstraintRow(
 
 		PxReal penalty = (row.header().flags & eAVBD_ROW_DRIVE) ?
 			avbdDrivePenalty(row, mBodies) :
-			avbdHardJointPenalty(row, mBodies, invH2);
+			avbdHardJointPenalty(row, mBodies, invH2, NULL, !mStep.featherstoneCoupling);
 		if((row.header().flags & eAVBD_ROW_CONTACT) && !mJoints.empty() &&
 			b.invMass > 1.0e-12f)
 		{
@@ -2176,6 +2222,22 @@ template<class Assembly> void AvbdDynamicsContext::accumulateRigidConstraintRow(
         if(assembly) assembly->record(ri,jLin,jAng,ogcContact && !row.header().supportCount?row.scalar().rho:hessianCoeff);
 		AvbdRankOneArgs rank={H,jLin,jAng,hessianCoeff};
 		mKernels.launch(AVBD_RIGID_RANK_ONE,&rank);
+		if(mStep.featherstoneCoupling && (row.header().flags & eAVBD_ROW_POINT_LOCK))
+		{
+			// Exact additive PSD tension geometric stiffness: sum_k (-s * coeff_k * r_wk) * (I - u u^T)
+			// matches d^2(F . R(q) r)/dq^2 for any 3D rod orientation u and prevents rotational Newton overshoot.
+			const PxVec3 rWorld = b.q.rotate(isA ? row.scalar().rA : row.scalar().rB);
+			const PxReal rSq = rWorld.magnitudeSquared();
+			const PxReal gStiff = -(isA ? 1.0f : -1.0f) * coeff * row.scalar().n.dot(rWorld);
+			if(gStiff > 0.0f && rSq > 1.0e-12f)
+			{
+				const PxReal invRSq = 1.0f / rSq;
+				const PxReal u[3] = { rWorld.x, rWorld.y, rWorld.z };
+				for(PxU32 a = 0; a < 3; ++a)
+					for(PxU32 c = 0; c < 3; ++c)
+						H[3 + a][3 + c] += gStiff * ((a == c ? 1.0f : 0.0f) - u[a] * u[c] * invRSq);
+			}
+		}
 		g[0] += jLin.x * coeff;
 		g[1] += jLin.y * coeff;
 		g[2] += jLin.z * coeff;
@@ -2236,9 +2298,7 @@ template<class Assembly> void AvbdDynamicsContext::accumulateRigidConstraintRow(
 
 double AvbdDynamicsContext::localBlockInertialEnergy(PxU32 i,const PxTransform& pose) const
 {
-    const auto& b=mBodies[i];const auto dp=pose.p-b.pHat;
-    return .5f*b.massInvH2*dp.magnitudeSquared()+
-        avbdRotationInertialPotential(b.qHat,pose.q,b.inertiaWorldInvH2).energy;
+    return avbdRigidInertialEnergy(mBodies[i], pose.p, pose.q);
 }
 
 bool AvbdDynamicsContext::localRowDomainAdmissible(const AvbdRowConstRef& row,const AvbdRigidPoseView& poses)
@@ -2320,15 +2380,35 @@ void AvbdDynamicsContext::directLocalBlock(AvbdLocalBlockState& state,const Avbd
     const auto& b=mBodies[state.body];AvbdNonlinearBlock block=partial.model;
     block.locked=b.core?PxU32(b.core->lockFlags):0;
     if(state.body<mLocalTranslationClosed.size() && mLocalTranslationClosed[state.body])block.locked |= 7;
-    const PxMat33d inertia(avbdOgcDouble(b.inertiaWorldInvH2.column0),avbdOgcDouble(b.inertiaWorldInvH2.column1),avbdOgcDouble(b.inertiaWorldInvH2.column2));
-    const auto rotation=avbdRotationInertialPotential<double>(avbdNpRotation(b.qHat),avbdNpRotation(b.q),inertia);
-    const auto displacement=avbdOgcDouble(b.p)-avbdOgcDouble(b.pHat);
-    for(PxU32 d=0;d<3;++d)
+    if(b.hasArticEffMass)
     {
-        block.K[7*d]+=b.massInvH2;block.M[7*d]+=b.massInvH2;
-        block.gradient[d]+=double(b.massInvH2)*displacement[d];block.gradient[d+3]+=rotation.gradient[d];
-        for(PxU32 k=0;k<3;++k)
-        {block.K[6*(d+3)+k+3]+=rotation.gaussNewton[d][k];block.M[6*(d+3)+k+3]+=rotation.gaussNewton[d][k];}
+        const PxVec3 dp = b.p - b.pHat;
+        const PxVec3 dth = avbdQuatLogWorld(b.qHat, b.q);
+        const double x[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+        for(PxU32 d = 0; d < 6; ++d)
+        {
+            block.gradient[d] += double(b.articForceBias[d]);
+            for(PxU32 k = 0; k < 6; ++k)
+            {
+                const double h = double(b.articEffMassInvH2[d][k]);
+                block.K[6 * d + k] += h;
+                block.M[6 * d + k] += h;
+                block.gradient[d] += h * x[k];
+            }
+        }
+    }
+    else
+    {
+        const PxMat33d inertia(avbdOgcDouble(b.inertiaWorldInvH2.column0),avbdOgcDouble(b.inertiaWorldInvH2.column1),avbdOgcDouble(b.inertiaWorldInvH2.column2));
+        const auto rotation=avbdRotationInertialPotential<double>(avbdNpRotation(b.qHat),avbdNpRotation(b.q),inertia);
+        const auto displacement=avbdOgcDouble(b.p)-avbdOgcDouble(b.pHat);
+        for(PxU32 d=0;d<3;++d)
+        {
+            block.K[7*d]+=b.massInvH2;block.M[7*d]+=b.massInvH2;
+            block.gradient[d]+=double(b.massInvH2)*displacement[d];block.gradient[d+3]+=rotation.gradient[d];
+            for(PxU32 k=0;k<3;++k)
+            {block.K[6*(d+3)+k+3]+=rotation.gaussNewton[d][k];block.M[6*(d+3)+k+3]+=rotation.gaussNewton[d][k];}
+        }
     }
     AvbdNonlinearBlockArgs args={&block};mKernels.launch(AVBD_NONLINEAR_BLOCK,&args);
     if(!block.solved){PxAtomicExchange(&mLocalDomainFailed,1);state.done=true;return;}
@@ -2404,10 +2484,169 @@ PxReal AvbdDynamicsContext::finishRigidAssembly(AvbdLocalBlockState& state,AvbdL
 {
     const PxU32 begin=mRowProgram.blockOffsets[state.body],end=mRowProgram.blockOffsets[state.body+1];
     directLocalBlock(state,partial);
+    const PxU32 i=state.body;
+    const auto& body=mBodies[i];
+    PxU32 locked=body.core?PxU32(body.core->lockFlags):0u;
+    if(i<mLocalTranslationClosed.size() && mLocalTranslationClosed[i])locked|=7u;
+    double activeJ[4][6]={};
+    PxU32 activeCount=0,projAttempts=0;
+    bool hasBaseSolve=false;
+    double mEff[36]={},gVec[6]={},delta0[6]={};
     for(PxU32 search=0;search<AvbdLocalWork::SearchLimit && !state.done && !mLocalDomainFailed;++search)
     {
         const AvbdRigidTrialStep trial(state);
         if(trial.admissible)sampleLocalBlock(state,begin,end,partial,true);
+        // When a tight contact blocks even a quarter of the Newton step,
+        // project the 6-DOF direction onto the active contact half-space(s)
+        // in the assembled SPD metric so a pinched rigid body can slide/tip.
+        if(state.initialFeasible && trial.admissible && !partial.valid && state.search==5u && projAttempts<4u)
+        {
+            const AvbdRigidPoseView poses={mBodies,&i,&state.candidate,1};
+            PxU32 failRow=PX_MAX_U32;
+            for(PxU32 slot=begin;slot<end;++slot)
+            {
+                const PxU32 r=mRowProgram.blockRows[slot];
+                if(!localRowDomainAdmissible(mRows[r],poses)){failRow=r;break;}
+            }
+            if(failRow!=PX_MAX_U32)
+            {
+                const auto row=mRows[failRow];
+                const auto& h=row.header();
+                PxVec3 jLin(0),jAng(0);
+                if(h.kernelId==eAVBD_ROW_KERNEL_NODAL_CONTACT)
+                {
+                    avbdNodalContactJacobian(row,i,row.scalar().n,mRowSupports,mBlocks,mBodies,contactGeometry(),jLin,jAng);
+                    const auto& d=mNodalContacts[h.geometryIndex-1];
+                    const PxU32 rigidSide=d.first[0]==i?0u:1u;
+                    const auto& shape=d.geometry->shapes[rigidSide];
+                    if(shape.kind==PxsContactShapeGeometry::eBOX && jLin.magnitudeSquared()>1.e-12f)
+                    {
+                        const PxTransform boxPose=PxTransform(body.p,body.q)*shape.shapeToBody;
+                        const PxVec3 localDir=boxPose.q.rotateInv(-jLin);
+                        const PxVec3 localCorner(
+                            localDir.x>=0.f?shape.halfExtents.x:-shape.halfExtents.x,
+                            localDir.y>=0.f?shape.halfExtents.y:-shape.halfExtents.y,
+                            localDir.z>=0.f?shape.halfExtents.z:-shape.halfExtents.z);
+                        const PxVec3 rCorner=boxPose.transform(localCorner)-body.p;
+                        const PxVec3 jAngCorner=rCorner.cross(jLin);
+                        if(jLin.dot(state.dp)+jAngCorner.dot(state.dth)<jLin.dot(state.dp)+jAng.dot(state.dth))
+                            jAng=jAngCorner;
+                    }
+                }
+                else if(h.kernelId==eAVBD_ROW_KERNEL_NP_CONTACT)
+                {
+                    const bool isA=h.bodyA==i;
+                    const PxReal sign=isA?1.f:-1.f;
+                    jLin=row.scalar().n*sign;
+                    const PxVec3 rWorld=body.q.rotate(isA?row.scalar().ogcRA:row.scalar().ogcRB);
+                    jAng=rWorld.cross(jLin);
+                }
+                double jRow[6]={double(jLin.x),double(jLin.y),double(jLin.z),double(jAng.x),double(jAng.y),double(jAng.z)};
+                double norm2=0.0,jDotCur=0.0;
+                const double curDelta[6]={double(state.dp.x),double(state.dp.y),double(state.dp.z),
+                    double(state.dth.x),double(state.dth.y),double(state.dth.z)};
+                for(PxU32 dIdx=0;dIdx<6;++dIdx)
+                {
+                    if(locked&(1u<<dIdx))jRow[dIdx]=0.0;
+                    norm2+=jRow[dIdx]*jRow[dIdx];
+                    jDotCur+=jRow[dIdx]*curDelta[dIdx];
+                }
+                if(norm2>1.e-12 && jDotCur<0.0)
+                {
+                    const double invNorm=1.0/std::sqrt(norm2);
+                    for(PxU32 dIdx=0;dIdx<6;++dIdx)jRow[dIdx]*=invNorm;
+                    bool independent=true;
+                    for(PxU32 a=0;a<activeCount && independent;++a)
+                    {
+                        double dot=0.0;
+                        for(PxU32 dIdx=0;dIdx<6;++dIdx)dot+=activeJ[a][dIdx]*jRow[dIdx];
+                        if(std::abs(dot)>0.999)independent=false;
+                    }
+                    if(independent && activeCount<4u)
+                    {
+                        if(!hasBaseSolve)
+                        {
+                            gVec[0]=double(state.gradientLinear.x);gVec[1]=double(state.gradientLinear.y);gVec[2]=double(state.gradientLinear.z);
+                            gVec[3]=double(state.gradientAngular.x);gVec[4]=double(state.gradientAngular.y);gVec[5]=double(state.gradientAngular.z);
+                            double rhs0[6]={};
+                            for(PxU32 rIdx=0;rIdx<6;++rIdx)
+                            {
+                                rhs0[rIdx]=(locked&(1u<<rIdx))?0.0:-gVec[rIdx];
+                                for(PxU32 cIdx=0;cIdx<6;++cIdx)
+                                {
+                                    const bool fixed=(locked&((1u<<rIdx)|(1u<<cIdx)))!=0;
+                                    mEff[6*rIdx+cIdx]=fixed?(rIdx==cIdx?1.0:0.0):double(state.metric[rIdx][cIdx]);
+                                }
+                            }
+                            hasBaseSolve=avbdSolveSmallBlock(mEff,rhs0,delta0,6);
+                        }
+                        if(hasBaseSolve)
+                        {
+                            for(PxU32 dIdx=0;dIdx<6;++dIdx)activeJ[activeCount][dIdx]=jRow[dIdx];
+                            ++activeCount;
+                            double R[4][6]={};
+                            bool ok=true;
+                            for(PxU32 a=0;a<activeCount && ok;++a)
+                                ok=avbdSolveSmallBlock(mEff,activeJ[a],R[a],6);
+                            while(ok && activeCount>0)
+                            {
+                                double S[36]={},sRhs[6]={},mu[6]={};
+                                for(PxU32 a=0;a<activeCount;++a)
+                                {
+                                    double jd=0.0;
+                                    for(PxU32 dIdx=0;dIdx<6;++dIdx)jd+=activeJ[a][dIdx]*delta0[dIdx];
+                                    sRhs[a]=-jd;
+                                    for(PxU32 b=0;b<activeCount;++b)
+                                    {
+                                        double sab=0.0;
+                                        for(PxU32 dIdx=0;dIdx<6;++dIdx)sab+=activeJ[a][dIdx]*R[b][dIdx];
+                                        S[6*a+b]=sab;
+                                    }
+                                }
+                                if(!avbdSolveSmallBlock(S,sRhs,mu,activeCount)){ok=false;break;}
+                                PxU32 worst=PX_MAX_U32;double minMu=0.0;
+                                for(PxU32 a=0;a<activeCount;++a)
+                                    if(mu[a]<minMu){minMu=mu[a];worst=a;}
+                                if(worst!=PX_MAX_U32)
+                                {
+                                    --activeCount;
+                                    for(PxU32 a=worst;a<activeCount;++a)
+                                        for(PxU32 dIdx=0;dIdx<6;++dIdx){activeJ[a][dIdx]=activeJ[a+1][dIdx];R[a][dIdx]=R[a+1][dIdx];}
+                                    continue;
+                                }
+                                double proj[6];
+                                for(PxU32 dIdx=0;dIdx<6;++dIdx)
+                                {
+                                    proj[dIdx]=delta0[dIdx];
+                                    for(PxU32 a=0;a<activeCount;++a)proj[dIdx]+=mu[a]*R[a][dIdx];
+                                }
+                                double slope=0.0,quad=0.0;
+                                bool finite=true;
+                                for(PxU32 rIdx=0;rIdx<6;++rIdx)
+                                {
+                                    finite&=std::isfinite(proj[rIdx]);
+                                    slope+=gVec[rIdx]*proj[rIdx];
+                                    for(PxU32 cIdx=0;cIdx<6;++cIdx)quad+=proj[rIdx]*double(state.metric[rIdx][cIdx])*proj[cIdx];
+                                }
+                                if(finite && slope<0.0 && slope+0.5*quad<=0.0)
+                                {
+                                    state.dp=PxVec3(PxReal(proj[0]),PxReal(proj[1]),PxReal(proj[2]));
+                                    state.dth=PxVec3(PxReal(proj[3]),PxReal(proj[4]),PxReal(proj[5]));
+                                    state.fraction=1.0f;
+                                    state.search=0;
+                                    state.candidate=state.original;
+                                    avbdApplyDelta(state.candidate,state.dp,state.dth);
+                                    ++projAttempts;
+                                    search=PX_MAX_U32;
+                                }
+                                break;
+                            }
+                            if(search==PX_MAX_U32)continue;
+                        }
+                    }
+                }
+            }
+        }
         finishLocalBlockTrial(state,partial,trial);
     }
     return state.result;
@@ -2499,7 +2738,7 @@ void AvbdDynamicsContext::solvePrimalBody(PxU32 i, PxReal invH2,
 	{
 		const PxU32 ri = mRowProgram.blockRows[slot];
 		AvbdRowRef row = mRows[ri];
-		if((row.header().flags & eAVBD_ROW_INACTIVE))
+		if((row.header().flags & eAVBD_ROW_INACTIVE) || pointRowRetired(row.header().bodyA, row.header().bodyB))
 			continue;
         if(accumulateRigidMaterialRow(ri,&i,1,&output))
         { if(mLocalDomainFailed)return;continue; }
@@ -2574,7 +2813,7 @@ void AvbdDynamicsContext::compileHeterogeneousBlocks()
 	{
 		AvbdIslandSurfaceCache& cache = mIslandSurfaceCache[cacheIndex];
 		cache.blockStart = mBlocks.size();
-		if(cache.liveStamp != mIslandSurfaceLiveStamp || !cache.particles)
+		if(cache.liveStamp != mIslandSurfaceLiveStamp || !cache.particles || cache.sheetAdmitted)
 			continue;
 		mBlocks.reserve(mBlocks.size() + cache.nbParticles);
 		for(PxU32 particleIndex = 0; particleIndex < cache.nbParticles;
@@ -2593,6 +2832,37 @@ void AvbdDynamicsContext::compileHeterogeneousBlocks()
 
 void AvbdDynamicsContext::compileRowProgram()
 {
+    if(mSurfacePrefix.empty() && mRowSupports.empty() && !mStep.hasParticleBlocks && mBlocks.size() == mBodies.size())
+    {
+        const bool allDual = mTetrahedronMaterials.empty() && mElasticFrameMaterials.empty();
+        const bool fastValid = mRowProgram.compileBinary(mRows.size(), mBlocks.size(),
+            [&](PxU32 index, PxU32& a, PxU32& b)
+        {
+            const AvbdRow& h = mRows[index].header();
+            if((h.bodyA != PX_MAX_U32 && h.bodyA >= mBodies.size()) ||
+               (h.bodyB != PX_MAX_U32 && h.bodyB >= mBodies.size()) ||
+               h.supportStart || h.supportCount) return false;
+            if(!allDual)
+            {
+                const auto kernel = h.kernelId;
+                if(kernel != eAVBD_ROW_KERNEL_TETRAHEDRON && kernel != eAVBD_ROW_KERNEL_ELASTIC_FRAME &&
+                   !avbdIsNodalMaterial(kernel))
+                    mRowProgram.dualRows.append(index);
+            }
+            a = h.bodyA; b = h.bodyB;
+            return true;
+        }, allDual);
+        if(!fastValid)
+        {
+            PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+                "AVBD row contains an undeclared block or invalid support range; step not published.");
+            PxAtomicExchange(&mLocalDomainFailed, 1);
+            return;
+        }
+        mLocalTetScratch.resize(0);
+        return;
+    }
+    mTopologyCache.valid = false;
     const bool valid = mRowProgram.compile(mRows.size(), mBlocks.size(),
         [&](PxU32 index, const auto& emit)
     {
@@ -2827,7 +3097,7 @@ double AvbdDynamicsContext::rigidRowEnergy(PxU32 index,PxU32 block,
         return c*(row.scalar().lambda+.5f*row.scalar().rho*c);
     }
     const PxReal C=avbdPrimalC(row,poses,getLengthScale());
-    PxReal penalty=(row.header().flags&eAVBD_ROW_DRIVE) ? avbdDrivePenalty(row,mBodies) : avbdHardJointPenalty(row,mBodies,invH2);
+    PxReal penalty=(row.header().flags&eAVBD_ROW_DRIVE) ? avbdDrivePenalty(row,mBodies) : avbdHardJointPenalty(row,mBodies,invH2,NULL,!mStep.featherstoneCoupling);
     PX_UNUSED(block);
     return (row.header().flags&(eAVBD_ROW_CONTACT|eAVBD_ROW_UNILATERAL))==(eAVBD_ROW_CONTACT|eAVBD_ROW_UNILATERAL) ?
         avbdNpContactPotential(row,C).energy :
@@ -2839,9 +3109,7 @@ double AvbdDynamicsContext::rigidBlockEnergy(PxU32 i,
 {
     const AvbdSolverBody& original=mBodies[i];
     const AvbdRigidPoseView poses={mBodies,&i,&candidate,1};
-    const PxVec3 dp=candidate.p-original.pHat;
-    double energy=0.5f*original.massInvH2*dp.magnitudeSquared()+
-        avbdRotationInertialPotential(original.qHat,candidate.q,original.inertiaWorldInvH2).energy;
+    double energy = avbdRigidInertialEnergy(original, candidate.p, candidate.q);
     if(!mStep.localBudget)energy=PxReal(energy);
     for(PxU32 slot=mRowProgram.blockOffsets[i];slot<mRowProgram.blockOffsets[i+1];++slot)
         // The four-point potential is evaluated in double. Round the sum,
@@ -2888,15 +3156,38 @@ template<PxU32 Capacity> void AvbdDynamicsContext::solveLocalRigidGroupKernel(Px
         const auto& b=mBodies[group.blocks[s]];original[s]=PxTransform(b.p,b.q);
         block.locked[s]=b.core?PxU32(b.core->lockFlags):0;
         if(group.blocks[s]<mLocalTranslationClosed.size() && mLocalTranslationClosed[group.blocks[s]])block.translationMass[s]=1.0/double(b.invMass);
-        const PxMat33d inertia(avbdOgcDouble(b.inertiaWorldInvH2.column0),avbdOgcDouble(b.inertiaWorldInvH2.column1),avbdOgcDouble(b.inertiaWorldInvH2.column2));
-        const auto rotation=avbdRotationInertialPotential<double>(avbdNpRotation(b.qHat),avbdNpRotation(b.q),inertia);
-        const auto dp=avbdOgcDouble(b.p)-avbdOgcDouble(b.pHat);
-        initialEnergy+=.5*double(b.massInvH2)*dp.magnitudeSquared()+rotation.energy;
-        for(PxU32 d=0;d<3;++d)
+        if(b.hasArticEffMass)
         {
-            block.K[s][s][7*d]=block.M[s][s][7*d]=b.massInvH2;
-            block.gradient[s][d]=double(b.massInvH2)*dp[d];block.gradient[s][d+3]=rotation.gradient[d];
-            for(PxU32 k=0;k<3;++k)block.K[s][s][6*(d+3)+k+3]=block.M[s][s][6*(d+3)+k+3]=rotation.gaussNewton[d][k];
+            const PxVec3 dp = b.p - b.pHat;
+            const PxVec3 dth = avbdQuatLogWorld(b.qHat, b.q);
+            const double x[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+            double e = 0.0;
+            for(PxU32 d = 0; d < 6; ++d)
+            {
+                double qSum = 0.0;
+                for(PxU32 k = 0; k < 6; ++k)
+                {
+                    const double h = double(b.articEffMassInvH2[d][k]);
+                    block.K[s][s][6 * d + k] = block.M[s][s][6 * d + k] = h;
+                    qSum += h * x[k];
+                }
+                block.gradient[s][d] = qSum + double(b.articForceBias[d]);
+                e += 0.5 * x[d] * qSum + x[d] * double(b.articForceBias[d]);
+            }
+            initialEnergy += e;
+        }
+        else
+        {
+            const PxMat33d inertia(avbdOgcDouble(b.inertiaWorldInvH2.column0),avbdOgcDouble(b.inertiaWorldInvH2.column1),avbdOgcDouble(b.inertiaWorldInvH2.column2));
+            const auto rotation=avbdRotationInertialPotential<double>(avbdNpRotation(b.qHat),avbdNpRotation(b.q),inertia);
+            const auto dp=avbdOgcDouble(b.p)-avbdOgcDouble(b.pHat);
+            initialEnergy+=.5*double(b.massInvH2)*dp.magnitudeSquared()+rotation.energy;
+            for(PxU32 d=0;d<3;++d)
+            {
+                block.K[s][s][7*d]=block.M[s][s][7*d]=b.massInvH2;
+                block.gradient[s][d]=double(b.massInvH2)*dp[d];block.gradient[s][d+3]=rotation.gradient[d];
+                for(PxU32 k=0;k<3;++k)block.K[s][s][6*(d+3)+k+3]=block.M[s][s][6*(d+3)+k+3]=rotation.gaussNewton[d][k];
+            }
         }
     }
     if(mStep.profile){group.assemblyPartTicks[0]+=PxTime::getCurrentCounterValue()-profileStart;group.assemblyPartRows[0]+=group.count;}
@@ -2970,9 +3261,15 @@ template<PxU32 Capacity> void AvbdDynamicsContext::solveLocalRigidGroupKernel(Px
         const AvbdRigidPoseView poses={mBodies,group.blocks,states,group.count};double value=0;
         for(PxU32 s=0;s<group.count;++s)
         {
-            const auto& b=mBodies[group.blocks[s]];const auto dp=avbdOgcDouble(states[s].p)-avbdOgcDouble(b.pHat);
-            const PxMat33d inertia(avbdOgcDouble(b.inertiaWorldInvH2.column0),avbdOgcDouble(b.inertiaWorldInvH2.column1),avbdOgcDouble(b.inertiaWorldInvH2.column2));
-            value+=.5*double(b.massInvH2)*dp.magnitudeSquared()+avbdRotationInertialPotential<double>(avbdNpRotation(b.qHat),avbdNpRotation(states[s].q),inertia).energy;
+            const auto& b=mBodies[group.blocks[s]];
+            if(b.hasArticEffMass)
+                value += avbdRigidInertialEnergy(b, states[s].p, states[s].q);
+            else
+            {
+                const auto dp=avbdOgcDouble(states[s].p)-avbdOgcDouble(b.pHat);
+                const PxMat33d inertia(avbdOgcDouble(b.inertiaWorldInvH2.column0),avbdOgcDouble(b.inertiaWorldInvH2.column1),avbdOgcDouble(b.inertiaWorldInvH2.column2));
+                value+=.5*double(b.massInvH2)*dp.magnitudeSquared()+avbdRotationInertialPotential<double>(avbdNpRotation(b.qHat),avbdNpRotation(states[s].q),inertia).energy;
+            }
         }
         for(PxU32 s=0;s<group.rowCount;++s)
         {const auto& e=mRigidGroupRows[group.rowStart+s];value+=rigidRowEnergy(e.row,e.representative,poses,invH2);}
@@ -3103,9 +3400,7 @@ bool AvbdDynamicsContext::solvePrimalRigidGroup(PxU32 root,PxReal invH2)
         for(PxU32 s=0;s<group.count;++s)
         {
             const AvbdSolverBody& body=mBodies[group.blocks[s]];
-            const PxVec3 dp=states[s].p-body.pHat;
-            value+=.5*double(body.massInvH2)*double(dp.magnitudeSquared())+
-                avbdRotationInertialPotential(body.qHat,states[s].q,body.inertiaWorldInvH2).energy;
+            value += avbdRigidInertialEnergy(body, states[s].p, states[s].q);
         }
         for(PxU32 r=0;r<group.rowCount;++r)
         {
@@ -3258,7 +3553,80 @@ PxReal AvbdDynamicsContext::solvePrimalRigidBlock(PxU32 i, PxReal invH2)
 
 void AvbdDynamicsContext::applyDual()
 {
-    applyDualRange(0,mRows.size());writeJointDualState();
+    const bool skipSmall = mStep.smallIslandsActive;
+    if(mStep.pointNetworkRetired)
+    {
+        for(PxU32 i=0;i<mActiveContactRows.size();++i)
+            applyDualRange(mActiveContactRows[i],mActiveContactRows[i]+1,skipSmall);
+        applyDualRange(mStep.retiredRowEnd,mRows.size(),skipSmall);
+        writeJointDualState();
+        return;
+    }
+    applyDualRange(0,mRows.size(),skipSmall);writeJointDualState();
+}
+
+void AvbdDynamicsContext::applyDualJointRange(PxU32 begin,PxU32 end)
+{
+	for(PxU32 j = begin; j < end; ++j)
+	{
+		if(mStep.smallIslandsActive && j < mSmallIslandJointMask.size() && mSmallIslandJointMask[j]) continue;
+		const AvbdJointSrc& src = mJoints[j];
+		const PxU32 rowStart = mJointRowOffsets[j];
+		const PxU32 nbRows = src.nbRows;
+		if(!nbRows) continue;
+		applyDualRange(rowStart, rowStart + nbRows);
+		if(src.constraint->multiBody || src.constraint->elasticFramePrep)
+			continue;
+		AvbdJointState& state = mJointStates[src.payloadIndex];
+		for(PxU32 r = 0; r < nbRows; ++r)
+		{
+			const AvbdRowConstRef row = mRows[rowStart + r];
+			state.lambda[r] = row.scalar().lambda;
+			state.rho[r] = row.scalar().rho;
+		}
+	}
+}
+
+void AvbdDynamicsContext::finalizeRigidBodyRange(PxU32 begin, PxU32 end, PxReal dt)
+{
+	const bool sleepEnabled = !isSleepingDisabled();
+	const IG::IslandSim& islandSim = mIslandManager.getAccurateIslandSim();
+	for(PxU32 i = begin; i < end; ++i)
+	{
+		AvbdSolverBody& b = mBodies[i];
+		if(!b.core)
+			continue;
+		if(!b.invMass && !b.isKinematic && b.core->inverseMass > 0)
+		{
+			b.invMass = b.core->inverseMass;
+			b.invInertia = b.core->inverseInertia;
+		}
+		if(b.invMass == 0.0f || b.isKinematic)
+		{
+			if(b.core->fixedBaseLink)
+			{
+				b.core->linearVelocity = PxVec3(0.0f);
+				b.core->angularVelocity = PxVec3(0.0f);
+			}
+			continue;
+		}
+		if(b.rigid)
+			b.rigid->mLastTransform = b.core->body2World;
+		b.core->body2World.p = b.p;
+		b.core->body2World.q = b.q;
+		b.core->linearVelocity = b.outputLinVel;
+		b.core->angularVelocity = b.outputAngVel;
+		avbdLockCoreVel(*b.core);
+		if(b.rigid && sleepEnabled)
+		{
+			const Cm::SpatialVector motion(b.core->linearVelocity, b.core->angularVelocity);
+			const PxU32 nodeIdx = i < mNodeIndexArray.size() ? mNodeIndexArray[i] : PX_INVALID_NODE;
+			const PxU32 hasStaticTouch = (nodeIdx < islandSim.getNbNodes() && islandSim.getIslandIds()[nodeIdx] != IG_INVALID_ISLAND) ?
+				islandSim.getIslandStaticTouchCount(PxNodeIndex(nodeIdx)) :
+				PxU32(b.hasStaticTouch);
+			sleepCheck(b.rigid, dt, mEnableStabilization, motion, hasStaticTouch);
+		}
+	}
 }
 
 bool AvbdDynamicsContext::localNpCandidateAdmissible(const AvbdRowConstRef& row,
@@ -3347,14 +3715,20 @@ void AvbdDynamicsContext::validateLocalRow(PxU32 index)
     }
 }
 
-void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end)
+void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end,bool skipSmallIslands)
 {
 	const PxReal invH2 = mDt > 0.0f ? 1.0f / (mDt * mDt) : 0.0f;
 	const PxReal beta = AVBD_BETA / PxMax(getLengthScale(), 1.0e-6f);
 	for(PxU32 ri = begin; ri < end; ++ri)
 	{
 		AvbdRowRef row = mRows[ri];
-		if((row.header().flags & eAVBD_ROW_INACTIVE))
+		if((row.header().flags & eAVBD_ROW_INACTIVE) || pointRowRetired(row.header().bodyA, row.header().bodyB) ||
+		   (mStep.particlesRetired &&
+		    ((row.header().bodyA < mRetiredBodyMask.size() && mRetiredBodyMask[row.header().bodyA]) ||
+		     (row.header().bodyB < mRetiredBodyMask.size() && mRetiredBodyMask[row.header().bodyB]))) ||
+		   (skipSmallIslands && ((ri < mSmallIslandContactMask.size() && mSmallIslandContactMask[ri]) ||
+		    (row.header().bodyA < mSmallIslandBodyMask.size() && mSmallIslandBodyMask[row.header().bodyA]) ||
+		    (row.header().bodyB < mSmallIslandBodyMask.size() && mSmallIslandBodyMask[row.header().bodyB]))))
 			continue;
         if(mStep.incidencePrimal && row.header().kernelId==eAVBD_ROW_KERNEL_NODAL_SHELL)
         {
@@ -3392,7 +3766,7 @@ void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end)
 		{
 			const PxReal oldFn = row.scalar().lambda;
 			PxReal Fn;
-			if(mStep.localBudget)
+			if(mStep.localBudget && (row.header().kernelId==eAVBD_ROW_KERNEL_NODAL_CONTACT || mNpDomainMode==2))
             {
                 // Same normal envelope and Coulomb disk, inertial-response
                 // preconditioned dual ascent after the colored primal joins.
@@ -3451,6 +3825,7 @@ void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end)
                     if(slot!=PX_MAX_U32)
                     {
                         auto& next=mNodalFriction[slot];const auto& law=row.scalar();
+                        next.normalLambda=Fn;
                         next.traction=law.t0*f0+law.t1*f1;
                         const auto& c=mNodalContacts[row.header().geometryIndex-1];
                         if(c.rigidFrame!=PX_MAX_U32)
@@ -3461,7 +3836,8 @@ void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end)
                         }
                         const PxU32 soft=c.geometry->deformable[0]?0u:1u;
                         const bool anchored=c.geometry->shapes[1-soft].kind==PxsContactShapeGeometry::ePLANE &&
-                            c.geometry->deformable[soft]->simulation.arity==4 && mIslandSoftCache[mBlocks[c.first[soft]].objectIndex].planarSupport;
+                            ((c.geometry->deformable[soft]->simulation.arity==4 && mIslandSoftCache[mBlocks[c.first[soft]].objectIndex].planarSupport) ||
+                             (c.geometry->deformable[soft]->simulation.arity==3 && !c.geometry->deformable[1-soft]));
                         next.stickSlip=anchored && stick && Fn<0?law.t0*(law.tangentC0+law.t0.dot(rel))+
                             law.t1*(law.tangentC1+law.t1.dot(rel)):PxVec3(0);
                     }
@@ -3519,7 +3895,16 @@ void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end)
 			// dimensionless stiffness as its normal without turning separated
 			// speculative contacts into a tangential glue network.
 			if(Fn < 0.0f && oldFn >= 0.0f && row.scalar().positionTangent)
-				avbdFloorLoadedContactTangentRho(row, mBodies, mDt);
+				{
+					const PxU32 bodyA = row.header().bodyA, bodyB = row.header().bodyB;
+					const bool pointContact = mStep.hasPointNetwork && ri < mNpContactRowCount &&
+						((bodyA < mPointBodyMask.size() && mPointBodyMask[bodyA] != 0) ||
+						 (bodyB < mPointBodyMask.size() && mPointBodyMask[bodyB] != 0));
+					if(pointContact)
+						conditionPointInterface(ri);
+					else
+						avbdFloorLoadedContactTangentRho(row, mBodies, mDt);
+				}
 			if(ri < mContactWarm.size())
 			{
 				mContactWarm[ri].lambda = row.scalar().lambda;
@@ -3544,25 +3929,36 @@ void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end)
 			PxReal dualStep = row.scalar().rho;
 			if((row.header().flags & eAVBD_ROW_DRIVE) == 0)
 				{
-                const PxReal penalty=avbdHardJointPenalty(row,mBodies,invH2,&dualStep);
-                if(mStep.localBudget)
+                const PxReal penalty=avbdHardJointPenalty(row,mBodies,invH2,&dualStep,!mStep.featherstoneCoupling);
+                if(mStep.localBudget && mNpDomainMode==2)
                 {
                     double mobility=0;
                     if(row.header().bodyA<mBodies.size())mobility+=avbdJointEndpointMobility(mBodies[row.header().bodyA],row.scalar().jLinA,row.scalar().jAngA);
                     if(row.header().bodyB<mBodies.size())mobility+=avbdJointEndpointMobility(mBodies[row.header().bodyB],row.scalar().jLinB,row.scalar().jAngB);
                     dualStep=PxReal(avbdInertialDualStep(penalty,mobility,mDt));
                 }
+                else if(mStep.featherstoneCoupling && (row.header().flags & eAVBD_ROW_POINT_LOCK))
+                {
+                    double linMob = 0.0;
+                    if(row.header().bodyA < mBodies.size() && avbdBodyResponds(mBodies[row.header().bodyA]))
+                        linMob += double(mBodies[row.header().bodyA].invMass);
+                    if(row.header().bodyB < mBodies.size() && avbdBodyResponds(mBodies[row.header().bodyB]))
+                        linMob += double(mBodies[row.header().bodyB].invMass);
+                    if(linMob > 1.0e-12)
+                        dualStep = PxReal(avbdInertialDualStep(double(penalty), linMob, double(mDt)));
+                }
             }
 			const bool pointLock = (row.header().flags & eAVBD_ROW_POINT_LOCK) != 0;
 			// Point locks use AVBD_2's in-sweep relaxation with the bounded
 			// dual step above. Other hard 1D rows retain demo3d lambda += K*C.
-			const PxReal retention = pointLock && !mStep.localBudget ? AVBD_POINT_LOCK_DUAL_DECAY : 1.0f;
+			const bool fixedPointLock = pointLock && !mStep.featherstoneCoupling;
+			const PxReal retention = fixedPointLock && !(mStep.localBudget && mNpDomainMode==2) ? AVBD_POINT_LOCK_DUAL_DECAY : 1.0f;
 			PxReal next = row.scalar().lambda * retention + dualStep * C;
 			next = PxMin(row.scalar().maxLambda, PxMax(row.scalar().minLambda, next));
 			row.scalar().lambda = next;
 			// Point-lock rho is fixed. Other hard rows grow it inside the
 			// force bounds; angular rows use demo3d's smaller betaAng.
-			if(!pointLock && next > row.scalar().minLambda && next < row.scalar().maxLambda)
+			if(!fixedPointLock && next > row.scalar().minLambda && next < row.scalar().maxLambda)
 			{
 				const bool angularRow = row.scalar().articJoint ?
 					row.scalar().articAxis < PxArticulationAxis::eX :
@@ -3656,6 +4052,10 @@ void AvbdDynamicsContext::prepareImpactMaterial(PxReal dt,const PxArray<PxU8>& m
         const AvbdRowConstRef& row=mRows[ri];
         if((row.header().flags&eAVBD_ROW_CONTACT)==0 ||
             (row.header().flags&(eAVBD_ROW_INACTIVE|eAVBD_ROW_SOFT_PAIR)))
+            continue;
+        if(mStep.featherstoneCoupling &&
+            ((row.header().bodyA < mBodies.size() && mBodies[row.header().bodyA].artic) ||
+             (row.header().bodyB < mBodies.size() && mBodies[row.header().bodyB].artic)))
             continue;
         mMaterialRowsScratch[count++].rowIndex=ri;
     }
@@ -4158,6 +4558,45 @@ void AvbdDynamicsContext::prepareRigidVelocities(PxReal dt)
 	PxArray<PxU8>& materialBody = mMaterialBodyScratch;
 	PxArray<PxU8>& incidence = mMaterialIncidentScratch;
 	PxArray<PxU32>& epochParent = mMaterialComponentParentScratch;
+	if(!mContactRowCount && mReleasedRigidBodies.empty() && !mStep.hasParticleBlocks)
+	{
+		for(PxU32 i = 0; i < mBodies.size(); ++i)
+		{
+			AvbdSolverBody& b = mBodies[i];
+			if(!b.core) continue;
+			if(mStep.featherstoneCoupling && b.artic)
+				continue;
+			if(b.invMass == 0.0f || b.isKinematic)
+			{
+				if(b.core->fixedBaseLink)
+				{
+					b.outputLinVel = PxVec3(0.0f);
+					b.outputAngVel = PxVec3(0.0f);
+				}
+				continue;
+			}
+			PxVec3 lin, ang;
+			avbdPoseDeltaVel(b, invH, lin, ang);
+			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_X) lin.x = 0.0f;
+			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_Y) lin.y = 0.0f;
+			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_Z) lin.z = 0.0f;
+			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_X) ang.x = 0.0f;
+			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_Y) ang.y = 0.0f;
+			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_Z) ang.z = 0.0f;
+			if(b.core->linearDamping > 0.0f) lin *= 1.0f / (1.0f + b.core->linearDamping * dt);
+			if(b.core->angularDamping > 0.0f) ang *= 1.0f / (1.0f + b.core->angularDamping * dt);
+			const PxReal linSq = lin.magnitudeSquared();
+			if(linSq > b.core->maxLinearVelocitySq && linSq > 1.0e-12f)
+				lin *= PxSqrt(b.core->maxLinearVelocitySq / linSq);
+			const PxReal angSq = ang.magnitudeSquared();
+			if(angSq > b.core->maxAngularVelocitySq && angSq > 1.0e-12f)
+				ang *= PxSqrt(b.core->maxAngularVelocitySq / angSq);
+			b.outputLinVel = lin;
+			b.outputAngVel = ang;
+		}
+		if(!mStep.commonProgram) prepareImpactMaterial(dt, materialBody, 0);
+		return;
+	}
 	compileVelocityComponents(epochParent);
 	PxU32 materialEnd = 0;
 	materialBody.resize(mBlocks.size());
@@ -4189,6 +4628,8 @@ void AvbdDynamicsContext::prepareRigidVelocities(PxReal dt)
 			if(!(row.header().flags & eAVBD_ROW_CONTACT))
 				incidence[epochParent[block]] |= eCOMPONENT_HAS_JOINT;
 			if(block >= mBodies.size()) return;
+			if(mStep.featherstoneCoupling && mBodies[block].artic)
+				incidence[epochParent[block]] |= eCOMPONENT_HAS_JOINT;
 			incidence[block] |= eHAS_INCIDENT_ROW;
 			if((row.header().flags & (eAVBD_ROW_CONTACT | eAVBD_ROW_SOFT_PAIR)) != eAVBD_ROW_CONTACT)
 				materialBody[block] = 0;
@@ -4212,6 +4653,8 @@ void AvbdDynamicsContext::prepareRigidVelocities(PxReal dt)
 	{
 		AvbdSolverBody& b = mBodies[i];
 		if(!b.core)
+			continue;
+		if(mStep.featherstoneCoupling && b.artic)
 			continue;
 		if(b.invMass == 0.0f || b.isKinematic)
 		{
@@ -4249,7 +4692,7 @@ void AvbdDynamicsContext::prepareRigidVelocities(PxReal dt)
 	for(PxU32 i = 0; i < mBodies.size(); ++i)
 	{
 		AvbdSolverBody& b = mBodies[i];
-		if(!b.core || b.invMass == 0.0f || b.isKinematic)
+		if(!b.core || b.invMass == 0.0f || b.isKinematic || (mStep.featherstoneCoupling && b.artic))
 			continue;
 		// Pose reconstruction includes constraint-generated velocity modes that
 		// did not exist when the inertial target was integrated.  Authored body
@@ -4286,10 +4729,14 @@ void AvbdDynamicsContext::finalizeRigidBodies(PxReal dt)
 	// This is the only Host publication boundary for Rigid6. Both the rigid-only
 	// and heterogeneous material programs have already updated output* in the
 	// backend, so no intermediate pose/velocity is visible to PxsBodyCore.
+	AvbdBodyIndex articParentIndex;
+	bool articParentIndexBuilt = false;
 	for(PxU32 i = 0; i < mBodies.size(); ++i)
 	{
 		AvbdSolverBody& b = mBodies[i];
 		if(!b.core)
+			continue;
+		if(mStep.featherstoneCoupling && b.artic)
 			continue;
 		if(!b.invMass && !b.isKinematic && b.core->inverseMass > 0)
         {
@@ -4329,14 +4776,15 @@ void AvbdDynamicsContext::finalizeRigidBodies(PxReal dt)
 		AvbdSolverBody& b = mBodies[i];
 		if(!b.core)
 			continue;
-		if(b.artic && b.linkIndex > 0)
+		if(b.artic && b.linkIndex > 0 && !mStep.featherstoneCoupling)
 		{
 			ArticulationData& artData = b.artic->getArticulationData();
 			const ArticulationLink& link = artData.getLink(b.linkIndex);
 			if(link.inboundJoint && link.parent != DY_ARTICULATION_LINK_NONE)
 			{
 				ArticulationJointCoreData& jd = artData.getJointData(b.linkIndex);
-				const PxU32 parentIdx = findBody(artData.getLink(link.parent).bodyCore);
+				if(!articParentIndexBuilt) { articParentIndex.build(mBodies); articParentIndexBuilt = true; }
+				const PxU32 parentIdx = articParentIndex.find(artData.getLink(link.parent).bodyCore);
 				if(jd.nbDof == 1 && jd.jointOffset != PX_MAX_U32 &&
 					artData.getJointPositions() && parentIdx < mBodies.size())
 				{
@@ -4365,9 +4813,43 @@ void AvbdDynamicsContext::finalizeRigidBodies(PxReal dt)
 		}
 		else if(b.rigid && b.invMass > 0.0f && !b.isKinematic)
 		{
-			const Cm::SpatialVector motion(b.core->linearVelocity,
-				b.core->angularVelocity);
-			sleepCheck(b.rigid, dt, mEnableStabilization, motion, b.hasStaticTouch);
+			PxReal softPartnerEnergy = 0.0f;
+			if(mStep.hasParticleBlocks && mStep.rowProgramValid && i + 1 < mRowProgram.blockOffsets.size())
+			{
+				const PxU32 lo = mRowProgram.blockOffsets[i], hi = mRowProgram.blockOffsets[i + 1];
+				for(PxU32 j = lo; j < hi; ++j)
+				{
+					const AvbdRowConstRef row = mRows[mRowProgram.blockRows[j]];
+					const auto& h = row.header();
+					if(h.kernelId != eAVBD_ROW_KERNEL_NODAL_CONTACT || !(row.scalar().lambda < 0.0f))
+						continue;
+					for(PxU32 k = h.supportStart; k < h.supportStart + h.supportCount; ++k)
+					{
+						const AvbdBlock& blk = mBlocks[mRowSupports[k].block];
+						if(blk.particle && blk.particle->invMass > 0.0f)
+							softPartnerEnergy = PxMax(softPartnerEnergy, 0.5f * blk.particle->vel.magnitudeSquared());
+					}
+				}
+			}
+			if(softPartnerEnergy >= b.core->sleepThreshold)
+			{
+				b.core->wakeCounter = PxMax(b.core->wakeCounter, AVBD_SOFT_RIGID_WAKE_COUNTER);
+				b.rigid->mInternalFlags &= ~PxsRigidBody::eSLEEPING_FLAGS;
+			}
+			else
+			{
+				const Cm::SpatialVector motion(b.core->linearVelocity,
+					b.core->angularVelocity);
+				if(!isSleepingDisabled())
+				{
+					const IG::IslandSim& islandSim = mIslandManager.getAccurateIslandSim();
+					const PxU32 nodeIdx = i < mNodeIndexArray.size() ? mNodeIndexArray[i] : PX_INVALID_NODE;
+					const PxU32 hasStaticTouch = (nodeIdx < islandSim.getNbNodes() && islandSim.getIslandIds()[nodeIdx] != IG_INVALID_ISLAND) ?
+						islandSim.getIslandStaticTouchCount(PxNodeIndex(nodeIdx)) :
+						PxU32(b.hasStaticTouch);
+					sleepCheck(b.rigid, dt, mEnableStabilization, motion, hasStaticTouch);
+				}
+			}
 		}
 	}
 }

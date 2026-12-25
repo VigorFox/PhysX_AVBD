@@ -8,6 +8,7 @@ struct SurfaceCook
 {
     PxArray<SurfaceElement> elements;
     PxArray<PxU32> offsets, refs, order, colorEnds, colors;
+    float minEdge = PX_MAX_F32;
     struct Edge { PxU32 a,b,wing,face; };
     template<class Material>
     bool build(const PxTriangleMesh& mesh, const Material& mat)
@@ -26,6 +27,7 @@ struct SurfaceCook
             const PxVec3 a=p[e.node[1]]-p[e.node[0]], b=p[e.node[2]]-p[e.node[0]];
             const float len=a.magnitude(), twiceArea=a.cross(b).magnitude();
             if(!(len>0 && twiceArea>0)) return false;
+            minEdge=PxMin(minEdge,PxMin(len,PxMin(b.magnitude(),(p[e.node[2]]-p[e.node[1]]).magnitude())));
             e.rest.area=twiceArea*.5f;
             e.rest.shape[1]=PxVec3(1/len,-a.dot(b)/(len*twiceArea),0);
             e.rest.shape[2]=PxVec3(0,len/twiceArea,0);

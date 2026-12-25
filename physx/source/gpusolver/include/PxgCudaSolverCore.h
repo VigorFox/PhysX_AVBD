@@ -116,6 +116,9 @@ namespace physx
 		virtual void acquireContext() PX_OVERRIDE;
 		virtual void releaseContext() PX_OVERRIDE;
 
+		virtual CUdeviceptr getIslandIdsDevicePtr() const PX_OVERRIDE { return mIslandIds.getDevicePtr(); }
+		virtual CUdeviceptr getIslandStaticTouchCountDevicePtr() const PX_OVERRIDE { return mIslandStaticTouchCount.getDevicePtr(); }
+
 		virtual PxU32 getDescriptorsAllocationSize()	PX_OVERRIDE;
 		virtual	void allocatePinnedDescriptors(PxgPinnedHostLinearMemoryAllocator& hostAllocator)	PX_OVERRIDE;
 

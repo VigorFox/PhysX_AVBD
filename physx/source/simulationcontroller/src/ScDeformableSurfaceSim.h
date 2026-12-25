@@ -33,9 +33,7 @@
 #include "DyDeformableSurface.h"
 #include "ScDeformableSurfaceCore.h" 
 #include "ScGpuActorSim.h"
-#if !PX_SUPPORT_GPU_PHYSX
 #include "PxsDeformableContact.h"
-#endif
 
 namespace physx
 {
@@ -65,13 +63,12 @@ public:
 	void							attachShapeCore(ShapeCore* core);
 	PxBounds3						getWorldBounds(PxReal* maximumSpeed=NULL) const;
 
+    PxsDeformableNpState* getCpuNpState() const { return mCpuNp; }
 private:
-#if !PX_SUPPORT_GPU_PHYSX
-    PxsDeformableNpState mCpuNp;
-#endif
 	Dy::DeformableSurface*			mLLDeformableSurface;
 
 	PxU32							mIslandNodeIndex;
+    PxsDeformableNpState* mCpuNp = NULL;
 
 					void			activate();
 					void			deactivate();

@@ -58,6 +58,7 @@
 #include "PxgFEMClothCore.h"
 #include "PxgArticulationCoreDesc.h"
 #include "PxgSimulationController.h"
+#include "PxgAvbdCudaSolverCore.h"
 #include "DyConstraintPrep.h"
 #include "PxgIslandContext.h"
 
@@ -1321,6 +1322,13 @@ void PxgTGSCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isla
 		const PxReal femClothParticleBiasCoefficient = context.mBiasCoefficients.femClothParticle;
 		const PxReal deformableRigidAttachmentBiasCoefficient = context.mBiasCoefficients.deformableRigidAttachment;
 
+		PxgAvbdCudaSolverCore* embeddedAvbd = mGpuContext->getEmbeddedAvbdSolverCore();
+		if (embeddedAvbd)
+		{
+			embeddedAvbd->prepareEmbeddedFrame(*this, true, context.mBodyStartIndex,
+				context.mBodyStartIndex + context.mBodyCount, stepDt, mSharedDesc->dt, mSharedDesc->lengthScale);
+		}
+
 		for (PxI32 b = 0; b < context.mNumPositionIterations; ++b)
 		{
 			PX_PROFILE_ZONE("GpuDynamics.Solve.PosIteration", 0);
@@ -1463,6 +1471,11 @@ void PxgTGSCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isla
 					if (result != CUDA_SUCCESS)
 						PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU solveStaticBlock fail to launch kernel!!\n");
 				}
+			}
+
+			if (embeddedAvbd)
+			{
+				embeddedAvbd->solveEmbeddedStep(*this, mSolverBodyPool.getDevicePtr(), true, PxU32(b), PxU32(context.mNumPositionIterations));
 			}
 
 			{
@@ -1659,6 +1672,11 @@ void PxgTGSCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isla
 				}
 			}
 
+			if (embeddedAvbd)
+			{
+				embeddedAvbd->solveEmbeddedVelIter(*this, mSolverBodyPool.getDevicePtr(), true);
+			}
+
 			{
 				const PxU32 nbThreadsRequired = 32 * ((context.mBodyCount + 9) / 10);
 				const PxU32 nbBlocksRequired = (nbThreadsRequired + PxgKernelBlockDim::COMPUTE_BODIES_AVERAGE_VELOCITY - 1) / PxgKernelBlockDim::COMPUTE_BODIES_AVERAGE_VELOCITY;
@@ -1688,6 +1706,11 @@ void PxgTGSCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isla
 		}//end of mNumVelocityIterations
 
 		writeBackBlock(a, context);
+
+		if (embeddedAvbd)
+		{
+			embeddedAvbd->writebackEmbeddedAndSaveHistory(*this);
+		}
 
 		if (softbodyCore)
 		{

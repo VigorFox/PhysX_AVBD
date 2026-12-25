@@ -487,9 +487,8 @@ public:
 			return mode && (mode[0]=='1' || mode[0]=='2');
 		}();
 		bool publishGeometry=geometryRequested;
-#if !PX_SUPPORT_GPU_PHYSX
-        publishGeometry |= !mContext->mCpuDeformables.empty();
-#endif
+        const bool hostDeformables = !mContext->mCpuDeformables.empty();
+        publishGeometry |= hostDeformables;
         const PxU64 contextID = mContext->getContextId();
 		//PX_PROFILE_ZONE("processCms", mContext->getContextId());
 
@@ -532,12 +531,10 @@ public:
 
 				Gu::Cache& cache = mCaches[i];
 
-				NarrowPhase(*threadContext, unit, cache, output, contextID);
-
-				output.geometry=NULL;
-#if !PX_SUPPORT_GPU_PHYSX
-                if(unit.mDeformable[0] || unit.mDeformable[1])
+                output.geometry=NULL;
+                if(hostDeformables && (unit.mFlags & PxcNpWorkUnitFlag::eSOFT_BODY))
                 {
+                    // The shared feature batch already handled this CM.
                     output.geometry=cm->mContactGeometry;
                     const auto* features=output.geometry?output.geometry->deformableOutput:NULL;
                     output.nbContacts=0;output.nbPatches=0;
@@ -545,7 +542,8 @@ public:
                     output.statusFlag |= features && features->valid && features->count?
                         PxsContactManagerStatusFlag::eHAS_TOUCH:PxsContactManagerStatusFlag::eHAS_NO_TOUCH;
                 }
-#endif
+                else
+                    NarrowPhase(*threadContext, unit, cache, output, contextID);
 				// A sphere's normal support rotates about its shape center. Publish
 				// the mass-frame center even when full separation queries are off.
 				const bool spherePair = unit.getGeomType0()==PxGeometryType::eSPHERE || unit.getGeomType1()==PxGeometryType::eSPHERE;
@@ -727,12 +725,11 @@ static void dispatchContactManagers(PxsContext& context, PxsContactManagers& nar
 static void processContactManagers(PxsContext& context,PxsContactManagers& pairs,PxArray<PxsCMDiscreteUpdateTask*>* gpuTasks,
     PxReal dt,PxsContactManagerOutput* outputs,PxBaseTask* continuation,PxContactModifyCallback* callback)
 {
-#if !PX_SUPPORT_GPU_PHYSX
     bool work=false;
     if(!gpuTasks && !context.mCpuDeformables.empty())
     {
         for(auto* cm:pairs.mContactManagerMapping)
-            work|=cm->getWorkUnit().mDeformable[0] || cm->getWorkUnit().mDeformable[1];
+            if(cm->getWorkUnit().mFlags & PxcNpWorkUnitFlag::eSOFT_BODY){work=true;break;}
         for(auto* view:context.mCpuDeformables)
             work|=view->state && view->selfCollision() && (!view->wakeCounter || *view->wakeCounter>0) &&
                 view->state->selfEpoch!=context.mCpuDeformableEpoch;
@@ -742,7 +739,6 @@ static void processContactManagers(PxsContext& context,PxsContactManagers& pairs
         auto* batch=PX_NEW(PxsDeformableNpBatch)(context,pairs,dt,outputs,continuation,callback,dispatchContactManagers);
         batch->advance();return;
     }
-#endif
     dispatchContactManagers(context,pairs,gpuTasks,dt,outputs,continuation,callback);
 }
 

@@ -46,6 +46,21 @@ namespace physx
  */
 PX_FOUNDATION_API void PxAssert(const char* exp, const char* file, int line, bool& ignore);
 
+#if !PX_CUDA_COMPILER
+/**
+ * \brief  Optional callback for intercepting PxAssert failures (e.g. in automated tests).
+ */
+class PxAssertHandler
+{
+  public:
+	virtual ~PxAssertHandler() {}
+	virtual void operator()(const char* exp, const char* file, int line, bool& ignore) = 0;
+};
+
+PX_FOUNDATION_API PxAssertHandler& PxGetAssertHandler();
+PX_FOUNDATION_API void PxSetAssertHandler(PxAssertHandler& handler);
+#endif
+
 #if !PX_ENABLE_ASSERTS
 	#define PX_ASSERT(exp) ((void)0)
 	#define PX_ALWAYS_ASSERT_MESSAGE(exp) ((void)0)

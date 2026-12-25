@@ -50,6 +50,7 @@ class PxsRigidBody;
 
 namespace Dy
 {
+class AvbdEmbeddedIslandBlock;
 
 /*!
 Cache information specific to the software implementation(non common).
@@ -87,8 +88,10 @@ public:
 
 	//TODO: tune cache size based on number of active objects.
 	ThreadContext(PxcNpMemBlockPool* memBlockPool);
+	~ThreadContext();
 	void reset();
 	void resizeArrays(PxU32 articulationCount);
+	AvbdEmbeddedIslandBlock* getOrCreateAvbdEmbedded();
 
 #if PX_ENABLE_SIM_STATS
 	PX_FORCE_INLINE ThreadSimStats& getSimStats()
@@ -166,6 +169,7 @@ public:
 	PxU32										mMaxArticulationLinks;
 	
 	PxSolverConstraintDesc*						mContactDescPtr;
+	AvbdEmbeddedIslandBlock*					mAvbdEmbedded;
 private:
 
 #if PX_ENABLE_SIM_STATS

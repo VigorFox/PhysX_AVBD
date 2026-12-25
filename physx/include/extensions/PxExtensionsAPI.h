@@ -38,6 +38,7 @@
 #include "extensions/PxRevoluteJoint.h"
 #include "extensions/PxSphericalJoint.h"
 #include "extensions/PxD6Joint.h"
+#include "extensions/PxMaximalArticulation.h"
 #include "extensions/PxGearJoint.h"
 #include "extensions/PxRackAndPinionJoint.h"
 #include "extensions/PxDefaultSimulationFilterShader.h"

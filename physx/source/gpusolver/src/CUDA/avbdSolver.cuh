@@ -34,6 +34,7 @@
 namespace physx
 {
 	struct PxgBlockConstraintBatch;
+	struct PxgArticulationCoreDesc;
 	struct PxgContactManagerInput;
 	struct PxgShape;
 	struct PxsCachedTransform;
@@ -64,7 +65,8 @@ namespace physx
 	{
 		eAVBD_GPU_ROW_SAME_ARMS = 1u << 0,
 		eAVBD_GPU_ROW_DYNAMIC_PAIR = 1u << 1,
-		eAVBD_GPU_ROW_ZERO_NORMAL_ARMS = 1u << 2
+		eAVBD_GPU_ROW_ZERO_NORMAL_ARMS = 1u << 2,
+		eAVBD_GPU_ROW_COUPLED_JOINT = 1u << 3
 	};
 
 	enum AvbdGpuVelFlags
@@ -122,7 +124,8 @@ namespace physx
 		PxU32 nodeIndex;
 		PxU32 isDynamic;
 		PxU32 hasContact;
-		PxU32 pad[2];
+		PxU32 pairLane;
+		PxU32 reserved;
 	}
 	PX_ALIGN_SUFFIX(16);
 
@@ -310,6 +313,64 @@ namespace physx
 		PxU32 invalid;
 	};
 
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuArtiProxy
+	{
+		PxReal respExact[6][6];
+		PxReal baseEffMass[6][6];
+		PxReal movEffMass[6][6];
+		PxReal effMassInvH2[6][6];
+		PxReal forceBias[6];
+		PxReal effScale;
+		PxReal baseInvMass;
+		PxVec3 baseInvInertia;
+		PxU32 hasEffMass;
+		PxVec3 fsPos;
+		PxU32 applied;
+		PxQuat fsRot;
+		PxVec3 impLin;
+		PxU32 artiIndex;
+		PxVec3 impAng;
+		PxU32 linkIndex;
+		PxVec3 prevFsPos;
+		PxReal treeOmega;
+		PxQuat prevFsRot;
+		PxVec3 reqDp;
+		PxU32 pad1;
+		PxVec3 reqDth;
+		PxU32 pad2;
+		PxVec3 dJLin;
+		PxU32 pad3;
+		PxVec3 dJAng;
+		PxU32 pad4;
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	PX_CUDA_CALLABLE PX_FORCE_INLINE PxVec3 avbdGpuQuatLogWorld(const PxQuat& q0, const PxQuat& q1)
+	{
+		PxQuat qerr = q1 * q0.getConjugate();
+		if (qerr.w < 0.0f)
+			qerr = -qerr;
+		const PxReal w = PxClamp(qerr.w, -1.0f, 1.0f);
+		const PxReal s = PxSqrt(PxMax(0.0f, 1.0f - w * w));
+		if (s <= 1.0e-6f)
+			return PxVec3(0.0f);
+		return PxVec3(qerr.x, qerr.y, qerr.z) * (2.0f * PxAtan2(s, w) / s);
+	}
+
+	PX_CUDA_CALLABLE PX_FORCE_INLINE PxQuat avbdGpuExpWorldQuat(const PxVec3& dth)
+	{
+		const PxReal angle = dth.magnitude();
+		if (angle <= 1.0e-8f)
+		{
+			PxQuat q(0.5f * dth.x, 0.5f * dth.y, 0.5f * dth.z, 1.0f);
+			return q.getNormalized();
+		}
+		const PxReal half = 0.5f * angle;
+		const PxReal s = PxSin(half) / angle;
+		return PxQuat(dth.x * s, dth.y * s, dth.z * s, PxCos(half)).getNormalized();
+	}
+
 	struct IterativeSolveDataAvbd
 	{
 		PxgBlockConstraintBatch* blockConstraintBatch;
@@ -371,6 +432,22 @@ namespace physx
 		AvbdGpuWarmEntry* edgeWarmCurr;
 		AvbdGpuCounters* counters;
 
+		// Native GPU articulation unified body-table descriptors.
+		PxgArticulationCoreDesc* artiCoreDesc;
+		PxU32* artiLinkBase;
+		PxU32* artiActiveLinkOffsets;
+		PxU32* artiLinkOwner; // packed (activeArtiIdx << 16) | linkId
+		AvbdGpuArtiProxy* artiProxies;
+		PxU32* artiAnyScaleBoosted;
+		PxU32 useFeatherstoneCoupling;
+
+		PxU32 numRigidBodies;
+		PxU32 totalBodies;
+		PxU32 nbActiveArticulations;
+		PxU32 totalArtiLinks;
+		PxU32 totalArticulationCapacity;
+		PxU32 totalRigidContactBatches;
+		PxU32 totalArtiContactBatches;
 		PxU32 maxRows;
 		PxU32 numGpuCmInputs;
 		PxU32 maxEdgeWarm;
@@ -379,6 +456,7 @@ namespace physx
 		PxU32 bodyOffset;
 		PxU32 nbTruePartitions;
 		PxU32 totalContactBatches;
+		PxU32 maxPositionIterations;
 		PxReal beta;
 		PxReal bounceThreshold;
 		PxReal lengthScale;

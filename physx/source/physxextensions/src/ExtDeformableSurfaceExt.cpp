@@ -41,30 +41,44 @@ void PxDeformableSurfaceExt::copyToDevice(PxDeformableSurface& fm, PxDeformableS
 										  CUstream stream)
 {
 #if PX_SUPPORT_GPU_PHYSX
-	PxScopedCudaLock _lock(*fm.getCudaContextManager());
-	PxCudaContext* ctx = fm.getCudaContextManager()->getCudaContext();
+	if(PxCudaContextManager* manager = fm.getCudaContextManager())
+	{
+		PxScopedCudaLock _lock(*manager);
+		PxCudaContext* ctx = manager->getCudaContext();
 
-	if(flags & PxDeformableSurfaceDataFlag::ePOSITION_INVMASS && positionInvMassPinned)
-		ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(fm.getPositionInvMassBufferD()), positionInvMassPinned,
-		                     nbVertices * sizeof(PxVec4), stream);
+		if(flags & PxDeformableSurfaceDataFlag::ePOSITION_INVMASS && positionInvMassPinned)
+			ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(fm.getPositionInvMassBufferD()), positionInvMassPinned,
+			                     nbVertices * sizeof(PxVec4), stream);
 
-	if(flags & PxDeformableSurfaceDataFlag::eVELOCITY && velocityPinned)
-		ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(fm.getVelocityBufferD()), velocityPinned,
-		                     nbVertices * sizeof(PxVec4), stream);
+		if(flags & PxDeformableSurfaceDataFlag::eVELOCITY && velocityPinned)
+			ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(fm.getVelocityBufferD()), velocityPinned,
+			                     nbVertices * sizeof(PxVec4), stream);
 
-	if(flags & PxDeformableSurfaceDataFlag::eREST_POSITION && restPositionPinned)
-		ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(fm.getRestPositionBufferD()), restPositionPinned,
-		                     nbVertices * sizeof(PxVec4), stream);
+		if(flags & PxDeformableSurfaceDataFlag::eREST_POSITION && restPositionPinned)
+			ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(fm.getRestPositionBufferD()), restPositionPinned,
+			                     nbVertices * sizeof(PxVec4), stream);
 
-	if(stream == 0)
-		ctx->streamSynchronize(stream);
-#else
-	PX_UNUSED(nbVertices);
-	PX_UNUSED(positionInvMassPinned);
-	PX_UNUSED(velocityPinned);
-	PX_UNUSED(restPositionPinned);
-	PX_UNUSED(stream);
+		if(stream == 0)
+			ctx->streamSynchronize(stream);
+	}
+	else
 #endif
+	{
+		PX_UNUSED(stream);
+		PxShape* shape = fm.getShape();
+		if(!shape || nbVertices > static_cast<const PxTriangleMeshGeometry&>(shape->getGeometry()).triangleMesh->getNbVertices())
+		{
+			PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL, "Surface copy exceeds the attached mesh.");
+			return;
+		}
+
+		if(flags & PxDeformableSurfaceDataFlag::ePOSITION_INVMASS && positionInvMassPinned)
+			PxMemCopy(fm.getPositionInvMassBufferH(), positionInvMassPinned, nbVertices * sizeof(PxVec4));
+		if(flags & PxDeformableSurfaceDataFlag::eVELOCITY && velocityPinned)
+			PxMemCopy(fm.getVelocityBufferH(), velocityPinned, nbVertices * sizeof(PxVec4));
+		if(flags & PxDeformableSurfaceDataFlag::eREST_POSITION && restPositionPinned)
+			PxMemCopy(fm.getRestPositionBufferH(), restPositionPinned, nbVertices * sizeof(PxVec4));
+	}
 	fm.markDirty(flags);
 }
 
@@ -75,8 +89,6 @@ PxU32 PxDeformableSurfaceExt::allocateAndInitializeHostMirror(PxDeformableSurfac
 															  PxVec4*& positionInvMassPinned, PxVec4*& velocityPinned,
 															  PxVec4*& restPositionPinned)
 {
-	PX_ASSERT(cudaContextManager != NULL);
-
 	PxShape* shape = deformableSurface.getShape();
 	if(shape == NULL)
 		return 0;
@@ -104,12 +116,20 @@ PxU32 PxDeformableSurfaceExt::allocateAndInitializeHostMirror(const PxVec3* posi
 															  PxVec4*& restPositionPinned)
 {
 #if PX_SUPPORT_GPU_PHYSX
-	positionInvMassPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbVertices);
-	velocityPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbVertices);
-	restPositionPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbVertices);
-#else
-	PX_UNUSED(cudaContextManager);
+	if(cudaContextManager)
+	{
+		positionInvMassPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbVertices);
+		velocityPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbVertices);
+		restPositionPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbVertices);
+	}
+	else
 #endif
+	{
+		PX_UNUSED(cudaContextManager);
+		positionInvMassPinned = reinterpret_cast<PxVec4*>(PX_ALLOC(sizeof(PxVec4) * nbVertices, "PxDeformableSurfaceExt::positionInvMass"));
+		velocityPinned = reinterpret_cast<PxVec4*>(PX_ALLOC(sizeof(PxVec4) * nbVertices, "PxDeformableSurfaceExt::velocity"));
+		restPositionPinned = reinterpret_cast<PxVec4*>(PX_ALLOC(sizeof(PxVec4) * nbVertices, "PxDeformableSurfaceExt::restPosition"));
+	}
 
 	float invMass = static_cast<float>(nbVertices) / clothMass;
 

@@ -29,6 +29,7 @@
 
 #include "PxgSolverCore.h"
 #include "CUDA/avbdSolver.cuh"
+#include "avbd/AvbdNativeJoint.h"
 
 namespace physx
 {
@@ -49,13 +50,39 @@ namespace physx
 		PxU32 mNbTruePartitions;
 		PxU32 mTotalManagers;
 		PxU32 mTotalContactBatches;
+		PxU32 mTotalRigidContactBatches;
+		PxU32 mTotalArtiContactBatches;
+		PxU32 mMaxPositionIterations;
+		PxU32 mNumRigidBodies;
+		PxU32 mTotalBodies;
+		PxU32 mNbActiveArticulations;
+		PxU32 mTotalArtiLinks;
+		PxU32 mTotalArticulationCapacity;
+		PxU32 mArtiHistorySlots;
+		PxU32 mArtiHistoryMaxLinks;
 		PxU32 mGraphResidentBlocks;
 		PxU32 mPrimalResidentBlocks;
 		PxU32 mVelResidentBlocks;
+		PxU32 mJointSetupResidentBlocks;
+		PxU32 mPairResidentBlocks;
+		PxU32 mCoupledJointResidentBlocks;
+		PxU32 mGeneralJointResidentBlocks;
+		PxU32 mEmbedPrepareResidentBlocks;
+		PxU32 mEmbedStepResidentBlocks;
+		PxU32 mEmbedVelResidentBlocks;
+		PxU32 mFsInitResidentBlocks;
+		PxU32 mFsStepResidentBlocks;
 		PxU32 mVelMaxDynamicSharedBytes;
 		bool mUnsupportedFeaturesErrorReported;
+		bool mArtiPreIntegrated;
+		bool mUseFeatherstoneCoupling;
+		bool mIsEmbedded;
+		bool mEmbeddedActive;
 
 		PxArray<PxU32> mTruePartitionContactBatchOffsets;
+		PxArray<PxU32> mHostArtiActiveLinkOffsets;
+		PxArray<PxU32> mHostArtiLinkOwner;
+		PxArray<PxU32> mHostArtiJointOwner;
 
 		PxgTypedCudaBuffer<Dy::ThresholdStreamElement> mForceThresholdStream;
 		PxgTypedCudaBuffer<Dy::ThresholdStreamElement> mTmpForceThresholdStream;
@@ -127,14 +154,87 @@ namespace physx
 		PxgTypedCudaBuffer<PxU32> mAvbdPartitionBatchOffsets;
 		PxgTypedCudaBuffer<AvbdGpuCounters> mAvbdCounters;
 
+		// Native GPU joint buffers (Mode A disjoint pairs + Mode B coupled Schur networks).
+		PxgTypedCudaBuffer<nativeJoint::Work> mPairWork;
+		PxgTypedCudaBuffer<nativeJoint::History> mPairHistory;
+		PxgTypedCudaBuffer<nativeJoint::DeviceState> mPairState;
+		PxgTypedCudaBuffer<PxU32> mPairBodyJointCount;
+		PxgTypedCudaBuffer<PxU32> mPairBodyJointIds;
+		PxgTypedCudaBuffer<PxU32> mPairBodyGroupId;
+		PxgTypedCudaBuffer<nativeJoint::CoupledGroup> mPairGroups;
+		PxgTypedCudaBuffer<nativeJoint::CoupledJointRows> mPairJointRows;
+		PxgTypedCudaBuffer<Dy::jointLane::PortResponse<4>> mPairPorts;
+		PxgTypedCudaBuffer<nativeJoint::CoupledNet<32>> mPairNets32;
+		PxgTypedCudaBuffer<nativeJoint::CoupledNet<128>> mPairNets128;
+		// Mode C general colored joint + contact buffers.
+		PxgTypedCudaBuffer<nativeJoint::GeneralJointRows> mGenJointRows;
+		PxgTypedCudaBuffer<Px1DConstraint> mGenScratch1d;
+		PxgTypedCudaBuffer<PxU32> mGenBodyJointOffsets;
+		PxgTypedCudaBuffer<PxU32> mGenBodyJointCursors;
+		PxgTypedCudaBuffer<PxU32> mGenBodyJointIds;
+		PxgTypedCudaBuffer<PxU32> mGenActiveBodies;
+		PxgTypedCudaBuffer<PxU32> mGenBodyColors;
+		PxgTypedCudaBuffer<PxU32> mGenColorCounts;
+		PxgTypedCudaBuffer<PxU32> mGenColorRoundCounts;
+		PxgTypedCudaBuffer<PxU32> mGenColorOffsets;
+		PxgTypedCudaBuffer<PxU32> mGenColorCursors;
+		PxgTypedCudaBuffer<PxU32> mGenColorBodies;
+		PxgTypedCudaBuffer<PxU32> mGenOverflowBodies;
+		PxgTypedCudaBuffer<PxVec3> mGenChebyPrevP;
+		PxgTypedCudaBuffer<PxVec3> mGenChebyPrevPrevP;
+		PxgTypedCudaBuffer<PxQuat> mGenChebyPrevQ;
+		PxgTypedCudaBuffer<PxQuat> mGenChebyPrevPrevQ;
+		// Native GPU articulation unified body-table & warm-start history buffers.
+		PxgTypedCudaBuffer<PxU32> mArtiLinkBase;
+		PxgTypedCudaBuffer<PxU32> mArtiActiveLinkOffsets;
+		PxgTypedCudaBuffer<PxU32> mArtiLinkOwner;
+		PxgTypedCudaBuffer<PxU32> mArtiJointOwner;
+		PxgTypedCudaBuffer<nativeJoint::ArtiHistory> mArtiJointHistory;
+		PxgTypedCudaBuffer<AvbdGpuArtiProxy> mArtiProxies;
+		PxgTypedCudaBuffer<PxU32> mArtiAnyScaleBoosted;
+		nativeJoint::Program mPairs = {};
+		PxU32 mHistorySlots;
+		PxU32 mPublishedSlots;
+
 		PxgTypedCudaBuffer<PxU32> mEdgeWarmCount[2];
 		PxgTypedCudaBuffer<PxU32> mEdgeWarmClaimed;
 		PxgTypedCudaBuffer<AvbdGpuWarmEntry> mEdgeWarmData[2];
+
+		PxgTypedCudaBuffer<nativeJoint::EmbeddedBody> mEmbedBodies;
+		PxgTypedCudaBuffer<nativeJoint::EmbeddedJointExtra> mEmbedJointExtra;
+		PxgTypedCudaBuffer<PxgSolverSharedDesc<IterativeSolveDataAvbd>> mEmbeddedSharedDescDev;
+		PxgSolverSharedDesc<IterativeSolveDataAvbd>* mEmbeddedSharedDescHost;
+
+		// Fixed-address device descriptor buffers so CUDA Graph captures stay valid across contact-count changes.
+		PxgTypedCudaBuffer<PxgSolverCoreDesc> mFixedSolverCoreDescDev;
+		PxgTypedCudaBuffer<PxgSolverSharedDesc<IterativeSolveDataAvbd>> mFixedSharedDescDev;
+		PxgTypedCudaBuffer<PxgPrePrepDesc> mFixedPrePrepDescDev;
+
+		struct FsLoopGraphKey
+		{
+			CUdeviceptr solverCoreDescd;
+			CUdeviceptr sharedDescd;
+			CUdeviceptr artiCoreDescd;
+			nativeJoint::Program stepPairs;
+			PxU32 generalBlocks;
+			PxU32 artiBlocks;
+			PxU32 nbActiveArticulations;
+			PxU32 outerIters;
+			PxU32 innerSweeps;
+			PxReal dt;
+			PxReal invDt;
+			PxReal artiBias;
+		};
+		FsLoopGraphKey mFsLoopGraphKey;
+		void* mFsLoopGraphExec;
+		bool mFsLoopGraphValid;
 
 		PxgSolverSharedDesc<IterativeSolveDataAvbd>* mSharedDesc;
 
 		void radixSort(const PxU32 nbPasses);
 		void ensureEdgeWarmCapacity(PxU32 totalEdges);
+		void preIntegrateArticulationsIfNeeded();
+		void releaseFsLoopGraph();
 		bool launchCoop1D(CUfunction fn, PxU32 blockDim, PxU32 wantedBlocks, PxU32& cachedResidentBlocks, void** args, const char* name, PxU32 sharedMemBytes = 0u);
 		void constructSolverSharedDesc(PxgSolverSharedDesc<IterativeSolveDataAvbd>& desc, const PxgConstantData& cData,
 			const PxReal lengthScale, Cm::UnAlignedSpatialVector* deferredZ, PxU32* articulationDirty,
@@ -151,10 +251,23 @@ namespace physx
 
 	public:
 		PxgAvbdCudaSolverCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, PxCudaContextManager* cudaContextManager,
-			PxgGpuContext* dynamicContext, PxgAllocatorDesc& allocDesc, const PxGpuDynamicsMemoryConfig& init);
+			PxgGpuContext* dynamicContext, PxgAllocatorDesc& allocDesc, const PxGpuDynamicsMemoryConfig& init,
+			bool isEmbedded = false);
 		~PxgAvbdCudaSolverCore();
 
+		virtual CUdeviceptr getIslandIdsDevicePtr() const PX_OVERRIDE { return mIslandIds.getDevicePtr(); }
+		virtual CUdeviceptr getIslandStaticTouchCountDevicePtr() const PX_OVERRIDE { return mIslandStaticTouchCount.getDevicePtr(); }
+
+		void prepareEmbeddedFrame(PxgSolverCore& primaryCore, bool isTGS, PxU32 bodyOffset, PxU32 nbSolverBodies,
+			PxReal stepDt, PxReal totalDt, PxReal lengthScale);
+		void solveEmbeddedStep(PxgSolverCore& primaryCore, CUdeviceptr primaryVelPool, bool isTGS, PxU32 iterIdx, PxU32 posIters);
+		void solveEmbeddedVelIter(PxgSolverCore& primaryCore, CUdeviceptr primaryVelPool, bool isTGS);
+		void writebackEmbeddedAndSaveHistory(PxgSolverCore& primaryCore);
+
 		virtual CUdeviceptr surfaceContactDistances(CUdeviceptr distances, size_t bytes, CUstream stream) PX_OVERRIDE;
+		virtual bool usesSweptStartPoseSurfaceStep() const PX_OVERRIDE { return true; }
+		virtual bool usesNodalVolumeStep() const PX_OVERRIDE { return true; }
+		virtual bool usesNativeArticulationSolver() const PX_OVERRIDE { return !mUseFeatherstoneCoupling; }
 		virtual void syncSimulationController() PX_OVERRIDE;
 		virtual void createStreams() PX_OVERRIDE;
 		virtual void releaseStreams() PX_OVERRIDE;
@@ -194,6 +307,7 @@ namespace physx
 			Cm::PinnableArray<PxNodeIndex>& islandNodeIndices,
 			const PxU32 numActiveActiculations, const PxU32 maxArticulationLinks) PX_OVERRIDE;
 
+		virtual bool usesLegacyFrictionPatchStreams() const PX_OVERRIDE { return false; }
 		virtual PxU32 getDescriptorsAllocationSize() PX_OVERRIDE;
 		virtual void allocatePinnedDescriptors(PxgPinnedHostLinearMemoryAllocator& hostAllocator) PX_OVERRIDE;
 
@@ -225,6 +339,7 @@ namespace physx
 
 		virtual void resetVelocities(bool isTGS) PX_OVERRIDE;
 		virtual void preIntegration(const PxU32 offset, const PxU32 nbSolverBodies, const PxReal dt, const PxVec3& gravity) PX_OVERRIDE;
+		virtual void constraintPrePrepParallel(PxU32 nbConstraintBatches, PxU32 nbD6Joints, PxU32 numBodies) PX_OVERRIDE;
 		virtual void jointConstraintBlockPrePrepParallel(PxU32 nbConstraintBatches) PX_OVERRIDE;
 		virtual void jointConstraintPrepareParallel(PxU32 nbJointBatches) PX_OVERRIDE;
 		virtual void contactConstraintPrepareParallel(PxU32 nbContactBatches) PX_OVERRIDE;

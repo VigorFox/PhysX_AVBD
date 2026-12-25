@@ -538,6 +538,7 @@ namespace physx
 
 		PX_FORCE_INLINE PxU32* getActiveSoftBodies() { return mBodySimManager.mActiveSoftbodies.begin(); }
 		PX_FORCE_INLINE PxU32 getNbActiveSoftBodies() { return mBodySimManager.mActiveSoftbodies.size(); }
+		PX_FORCE_INLINE PxU32 getNbNewSoftBodies() const { return mNewSoftBodyPool.size(); }
 
 		PX_FORCE_INLINE PxU32* getSoftBodyNodeIndex() { return mSoftBodyNodeIndexPool.begin(); }
 

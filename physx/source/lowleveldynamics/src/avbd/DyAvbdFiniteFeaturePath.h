@@ -138,13 +138,17 @@ template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFi
     const R denominator[4]={D[0],D[0]+D[1]/3,D[0]+2*D[1]/3+D[2]/3,D[0]+D[1]+D[2]};
     // The DCD roundoff interval admits a touching input; it is not a
     // reusable inward displacement for every new pose or DCD epoch.
-    const R admittedDepth=PxMin(R(0),lower[0]/denominator[0]-radius);
+    // Retain a positive float-roundoff floor when strictly separated at DCD
+    // so 32-bit cancellation cannot certify a sub-micron crossing.
+    const R startGap=lower[0]/denominator[0]-radius;
+    const R endGuard=16*std::numeric_limits<R>::epsilon()*(scale[3]+PxAbs(radius*denominator[3]));
+    const R endFloor=startGap>R(0) ? PxMin(R(0.5)*startGap*denominator[3],endGuard) : startGap*denominator[3];
     for(PxU32 k=0;k<4;k+=rigid==2?3u:1u)
     {
         const R gap=lower[k]-radius*denominator[k];
         const R tolerance=64*std::numeric_limits<R>::epsilon()*(scale[k]+PxAbs(radius*denominator[k]));
         if(!PxIsFinite(gap))return false;
-        if(gap < -tolerance || (k==3 && gap<admittedDepth*denominator[k]))
+        if(gap < -tolerance || (k==3 && gap<endFloor))
         {
             const PxU32 obstacle=f.soft(0)?1u:0u;
             if(f.soft(obstacle))return alternative();
@@ -157,7 +161,7 @@ template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFi
             const V rigidEnd=moving?convert(f.endPose(obstacle).p):convert(start.p);
             // The NP separating plane can travel with the rigid feature.
             // In that frame its support value is constant and every affine
-            // particle path dotted with the rotating normal is cubic / |q|².
+            // particle path dotted with the rotating normal is cubic / |q|^2.
             const auto& orientation=shape.shapeToBody.q;
             const Q toBody(orientation.x,orientation.y,orientation.z,orientation.w);
             const V initial=a.rotateInv(obstacle==1?n:-n).getNormalized();
@@ -177,6 +181,7 @@ template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFi
                 if(visits)*visits+=shape.kind==PxsContactShapeGeometry::eBOX?3:(shape.kind==PxsContactShapeGeometry::eSPHERE?1:shape.count);
                 extent+=local.dot(convert(shape.shapeToBody.p))+radius*local.magnitude();
                 const V n0=rotation(a,local),n2=rotation(dq,local),n1=rotation(b,local)-n0-n2;
+                const V nb=rotation(b,local);
                 const auto side=1-obstacle;
                 for(PxU32 i=0;i<f.count(side);++i)
                 {
@@ -185,10 +190,15 @@ template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFi
                     const V v=y-x;
                     const R p0=x.dot(n0)-extent*D[0],p1=v.dot(n0)+x.dot(n1)-extent*D[1];
                     const R p2=v.dot(n1)+x.dot(n2)-extent*D[2];
-                    const R bounds[]={p0,p0+p1/3,p0+(2*p1+p2)/3,y.dot(rotation(b,local))-extent*b.dot(b)};
-                    // Equality is sufficient. A failed alternative simply leaves
-                    // the original candidate unproven; never spend roundoff as clearance.
-                    for(R bound:bounds)if(!(bound>=0) || !PxIsFinite(bound))return false;
+                    const R p3=y.dot(nb)-extent*b.dot(b);
+                    const R bounds[]={p0,p0+p1/3,p0+(2*p1+p2)/3,p3};
+                    const R sepScale=x.abs().dot(n0.abs())+y.abs().dot(nb.abs())+PxAbs(extent)*(D[0]+b.dot(b));
+                    const R sepGuard=16*std::numeric_limits<R>::epsilon()*sepScale;
+                    const R floor3=p0>R(0) ? PxMin(R(0.5)*p0,sepGuard) : R(0);
+                    // A failed alternative simply leaves the original candidate
+                    // unproven; never spend float roundoff as clearance.
+                    for(PxU32 bi=0;bi<4;++bi)
+                        if(!(bounds[bi]>=(bi==3?floor3:R(0))) || !PxIsFinite(bounds[bi]))return false;
                     if(visits)++*visits;
                 }
                 return true;

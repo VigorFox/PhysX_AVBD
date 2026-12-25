@@ -2273,6 +2273,8 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 	PxU32 simCount = 0, collisionCount = 0;
 	PxReal lowestCollisionY = PX_MAX_F32;
 	PxU32 firstFloorFrame = 0;
+	PxU32 lastFloorFrame = 0, floorEpisodes = 0;
+	PxReal peakFloorStrain = 0.0f;
 	PxReal strainBeforeFloor = 0.0f;
 	PxReal minimumPairDistanceY = PX_MAX_F32;
 	PxReal initialEmbeddingIdentityError = 0.0f;
@@ -2475,8 +2477,10 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 		// Sample every published collision vertex against the ground plane.
 		const PxVec4* collision = fixture.volume->getPositionInvMassBufferD();
 		if(!collision || !collisionCount) { ok = false; break; }
+		PxReal frameMinCollisionY = PX_MAX_F32;
 		for(PxU32 i = 0; i < collisionCount; ++i)
-			lowestCollisionY = PxMin(lowestCollisionY, collision[i].y);
+			frameMinCollisionY = PxMin(frameMinCollisionY, collision[i].y);
+		lowestCollisionY = PxMin(lowestCollisionY, frameMinCollisionY);
 		if(rollingSphere)
 		{
 			PxVec3 omega(0.0f);
@@ -2740,10 +2744,17 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 			if(softSoftRecovery)
 			{
 				minimumPairDistanceY = PxMin(minimumPairDistanceY, PxAbs(simCenterB.y - com.y));
-				if(!unloadedPair && !firstFloorFrame && lowestCollisionY <= 0.001f)
+				if(!unloadedPair && frameMinCollisionY <= 0.001f)
 				{
-					firstFloorFrame = completed;
-					strainBeforeFloor = finalSoftPairEdgeStrain;
+					if(!firstFloorFrame)
+					{
+						firstFloorFrame = completed;
+						strainBeforeFloor = finalSoftPairEdgeStrain;
+					}
+					if(!lastFloorFrame || completed != lastFloorFrame + 1)
+						++floorEpisodes;
+					lastFloorFrame = completed;
+					peakFloorStrain = PxMax(peakFloorStrain, strainA);
 				}
 			}
 			finalSoftPairEdgeStrain = PxMax(strainA, strainB);
@@ -2891,12 +2902,17 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 		if(softSoftRecovery)
 		{
 			std::printf("[AVBD_PAIR_RECOVERY] ground=%u firstFloorFrame=%u strainBeforeFloor=%.9g "
-				"minCenterDistanceY=%.9g finalStrain=%.9g\n", unsigned(!unloadedPair), firstFloorFrame,
-				double(strainBeforeFloor), double(minimumPairDistanceY), double(finalSoftPairEdgeStrain));
+				"minCenterDistanceY=%.9g finalStrain=%.9g lastFloorFrame=%u floorEpisodes=%u peakFloorStrain=%.9g\n",
+				unsigned(!unloadedPair), firstFloorFrame, double(strainBeforeFloor), double(minimumPairDistanceY),
+				double(finalSoftPairEdgeStrain), lastFloorFrame, floorEpisodes, double(peakFloorStrain));
 			physical = physical && softPairCenterDistanceY > 2.5f &&
 				finalSoftPairEdgeStrain < 0.08f;
 			if(unloadedPair)
 				physical = physical && minimumPairDistanceY < 2.1f && maximumSoftPairEdgeStrain > 0.01f &&
+					maximumSoftPairKineticEnergy <= 1.005f * initialSoftPairKineticEnergy;
+			else if(options.frames >= 360)
+				// A dissipative predictor can appear to recover by never reaching the plane.
+				physical = physical && firstFloorFrame > 1 && minimumPairDistanceY < 2.1f &&
 					maximumSoftPairKineticEnergy <= 1.005f * initialSoftPairKineticEnergy;
 		}
 	}

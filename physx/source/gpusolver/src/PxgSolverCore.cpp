@@ -196,13 +196,13 @@ void PxgSolverCore::allocateFrictionPatchStream(PxI32 numContactBatches, PxI32 n
 
 void PxgSolverCore::allocateFrictionCounts(PxU32 totalEdges)
 {
-	mFrictionPatchCounts[1 - mCurrentIndex].allocateCopyOldDataAsync(totalEdges * sizeof(PxU32), mCudaContext, mStream, PX_FL);
-	mFrictionPatchCounts[mCurrentIndex].allocate(totalEdges * sizeof(PxU32), PX_FL);
+	mFrictionPatchCounts[1 - mCurrentIndex].allocateCopyOldDataZeroNewAsync(totalEdges * sizeof(PxU32), mCudaContext, mStream, PX_FL);
+	mFrictionPatchCounts[mCurrentIndex].allocateCopyOldDataZeroNewAsync(totalEdges * sizeof(PxU32), mCudaContext, mStream, PX_FL);
 }
 
 PxgBlockFrictionIndex* PxgSolverCore::allocateFrictionPatchIndexStream(PxU32 totalFrictionPatchCount)
 {
-	mFrictionIndexStream[mCurrentIndex].allocateCopyOldDataAsync(sizeof(PxgBlockFrictionIndex) * totalFrictionPatchCount, mCudaContext, mStream, PX_FL);
+	mFrictionIndexStream[mCurrentIndex].allocateCopyOldDataZeroNewAsync(sizeof(PxgBlockFrictionIndex) * totalFrictionPatchCount, mCudaContext, mStream, PX_FL);
 	return reinterpret_cast<PxgBlockFrictionIndex*>(mFrictionIndexStream[mCurrentIndex].getDevicePtr());
 }
 
@@ -223,7 +223,9 @@ void PxgSolverCore::gpuMemDMAbackSolverBodies(float4* solverBodyPool, PxU32 nbSo
 {
 	PX_PROFILE_ZONE("GpuDynamics.DMABackBodies", 0);
 
-	if (!enableDirectGPUAPI)
+	// Slot zero belongs to the host world body. A deformable-only step
+	// has no rigid outputs to publish, but must still signal completion.
+	if (!enableDirectGPUAPI && nbSolverBodies > 1)
 	{
 		mCudaContext->memcpyDtoHAsync(solverBodyPool, mOutVelocityPool.getDevicePtr(), sizeof(PxgSolverBody) * nbSolverBodies, mStream);
 		mCudaContext->memcpyDtoHAsync(body2WorldPool.begin(), mOutBody2WorldPool.getDevicePtr(), sizeof(PxAlignedTransform) * nbSolverBodies, mStream);
@@ -254,7 +256,7 @@ void PxgSolverCore::allocateSolverBodyBuffersCommon(PxU32 numSolverBodies, Cm::P
 	//allocate enough solver body data space(static + kinematic + dynamic), but we just need to dma static and kinematic solver body and preIntegration kernel will
 	//fill in dynamic solver body data
 	mSolverBodyDataPool.allocate(sizeof(PxgSolverBodyData) * numSolverBodies, PX_FL);
-	mSolverBodySleepDataPool.allocate(sizeof(PxgSolverBodySleepData) * numSolverBodies, PX_FL);
+	mSolverBodySleepDataPool.allocateCopyOldDataZeroNewAsync(sizeof(PxgSolverBodySleepData) * numSolverBodies, mCudaContext, mStream, PX_FL);
 	mSolverTxIDataPool.allocate(sizeof(PxgSolverTxIData) * numSolverBodies, PX_FL);
 	mOutVelocityPool.allocate(sizeof(float4)*numSolverBodies * 2, PX_FL); //Output buffer to read back solver body velocities
 	mOutBody2WorldPool.allocate(sizeof(PxAlignedTransform)*numSolverBodies, PX_FL); //output buffer to read back solver body transform

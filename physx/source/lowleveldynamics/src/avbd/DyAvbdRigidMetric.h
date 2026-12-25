@@ -149,7 +149,7 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdRotationPotential avbdRotationInertialPoten
 // Relative angular coordinates (0=twist, 1=swing Y, 2=swing Z) and their
 // world derivative for the child frame. The parent derivative is its negative.
 // The swing/twist chart is singular at a 180-degree swing; report that domain.
-PX_FORCE_INLINE bool avbdJointAngularCoordinate(const PxQuat& frameA,
+PX_CUDA_CALLABLE PX_FORCE_INLINE bool avbdJointAngularCoordinate(const PxQuat& frameA,
 	const PxQuat& frameB, PxU32 component, PxReal& C, PxVec3& gradient)
 {
 	// Differentiate the relative swing/twist coordinates in the same

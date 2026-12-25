@@ -124,7 +124,7 @@ public:
     \param[in] restPositions The rest positions of the surface deformable vertices.
     \param[in] mass The mass of the deformable surface, will be distributed equally among vertices.
     \param[in] transform The world-space transform of the deformable surface.
-    \param[in] cudaContextManager The PxCudaContextManager of the scene this deformable surface will be simulated in.
+    \param[in] cudaContextManager Use the CUDA context for pinned mirrors, or NULL for CPU mirrors. Release CPU mirrors with PX_FREE.
     \param[in] positionInvMassPinned A reference to a pointer for the return value of the positionInvMassPinned buffer, will be set by this function.
     \param[in] velocityPinned A reference to a pointer for the return value of the velocityPinned buffer, will be set by this function.
     \param[in] restPositionPinned A reference to a pointer for the return value of the restPositionPinned buffer, will be set by this function.
@@ -154,7 +154,7 @@ public:
     \param[in] nbVertices The number of vertices in the surface deformable mesh.
     \param[in] mass The mass of the deformable surface, will be distributed equally among vertices.
     \param[in] transform The world-space transform of the deformable surface.
-    \param[in] cudaContextManager The PxCudaContextManager of the scene this deformable surface will be simulated in.
+    \param[in] cudaContextManager Use the CUDA context for pinned mirrors, or NULL for CPU mirrors. Release CPU mirrors with PX_FREE.
     \param[in] positionInvMassPinned A reference to a pointer for the return value of the positionInvMassPinned buffer, will be set by this function.
     \param[in] velocityPinned A reference to a pointer for the return value of the velocityPinned buffer, will be set by this function.
     \param[in] restPositionPinned A reference to a pointer for the return value of the restPositionPinned buffer, will be set by this function.

@@ -167,9 +167,9 @@ static __device__ void markActiveSlab_rigidBodyPGS(
 
 			if (batch.constraintType == PxgSolverConstraintDesc::eCONSTRAINT_1D)
 			{
-				// For joint constraints, simply mark slabs as active for efficiency.
-				// This does not significantly affect or increase the reference count in practice.
-				isActiveSlab = true;
+				// Skip slabs whose 1D constraints were delegated to iteration-embedded GPU AVBD (rowCount == 0).
+				const PxgBlockSolverConstraint1DHeader* header = &iterativeData.blockJointConstraintHeaders[batch.mConstraintBatchIndex];
+				isActiveSlab = (header->rowCounts[threadIndexInWarp] > 0);
 			}
 			else
 			{

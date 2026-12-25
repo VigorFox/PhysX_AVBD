@@ -95,6 +95,7 @@ SET(PHYSX_EXTENSIONS_JOINTS_SOURCE
 	${LL_SOURCE_DIR}/ExtRackAndPinionJoint.h
 	${LL_SOURCE_DIR}/ExtD6Joint.cpp
 	${LL_SOURCE_DIR}/ExtD6JointCreate.cpp
+	${LL_SOURCE_DIR}/ExtMaximalArticulation.cpp
 	${LL_SOURCE_DIR}/ExtDistanceJoint.cpp
 	${LL_SOURCE_DIR}/ExtFixedJoint.cpp
 	${LL_SOURCE_DIR}/ExtJoint.cpp
@@ -220,6 +221,7 @@ SET(PHYSX_JOINT_HEADERS
 	${PHYSX_ROOT_DIR}/include/extensions/PxConstraintExt.h
 	${PHYSX_ROOT_DIR}/include/extensions/PxD6Joint.h
 	${PHYSX_ROOT_DIR}/include/extensions/PxD6JointCreate.h
+	${PHYSX_ROOT_DIR}/include/extensions/PxMaximalArticulation.h
 	${PHYSX_ROOT_DIR}/include/extensions/PxDistanceJoint.h
 	${PHYSX_ROOT_DIR}/include/extensions/PxFixedJoint.h
 	${PHYSX_ROOT_DIR}/include/extensions/PxGearJoint.h

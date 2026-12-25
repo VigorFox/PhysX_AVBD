@@ -401,6 +401,24 @@ namespace physx
 		}
 	}
 
+	void PxgArticulationCore::prepareArticulationDesc(const PxU32 offset, const PxU32 nbArticulations, PxReal dt, const PxVec3& gravity, const PxReal invLengthScale, const bool isExternalForcesEveryTgsIterationEnabled, const bool isSleepingDisabled)
+	{
+		mNbActiveArticulation = nbArticulations;
+		if (nbArticulations > 0u)
+		{
+			gpuMemDmaUpArticulationDesc(offset, nbArticulations, dt, gravity, invLengthScale, isExternalForcesEveryTgsIterationEnabled, isSleepingDisabled);
+			PxgSimulationCore* simulationCore = mGpuContext->getSimulationCore();
+			const PxU32 nbBatches = (nbArticulations + 31u) / 32u;
+			const PxU32 maxLinks = simulationCore->getMaxArticulationLinks();
+			if (nbBatches > 0u && maxLinks > 0u)
+			{
+				const size_t linkBytes = size_t(nbBatches) * maxLinks * sizeof(PxgArticulationBlockLinkData);
+				mCudaContext->memsetD32Async(simulationCore->getArticulationBatchLinkData().getDevicePtr(), 0u,
+					PxU32(linkBytes / sizeof(PxU32)), mStream);
+			}
+		}
+	}
+
 	PxU32 PxgArticulationCore::computeUnconstrainedVelocities(const PxU32 offset, const PxU32 nbArticulations, PxReal dt, const PxVec3& gravity, const PxReal invLengthScale, const bool isExternalForcesEveryTgsIterationEnabled, bool recomputeBlockFormat, const bool isSleepingDisabled)
 	{
 		mNbActiveArticulation = nbArticulations;
@@ -786,6 +804,40 @@ namespace physx
 
 				gpuDebugStreamSync(mCudaContext, solverStream, "GPU artiPushImpulse kernel fail!\n");
 			}
+		}
+	}
+
+	void PxgArticulationCore::solveAvbdInternalAndFlush(const PxReal dt, const PxReal invDt,
+		const PxReal articulationBiasCoefficient, CUdeviceptr sharedDesc,
+		const PxU32 numSweeps, const bool onlyIfDirty, const bool velocityIteration)
+	{
+		const PxU32 numThreadsPerWarp = WARP_SIZE;
+		const PxU32 numWarpsPerBlock = 1;
+		const PxU32 numArticsPerBlock = PxgArticulationCoreKernelBlockDim::SOLVE_INTERNAL_CONSTRAINTS;
+		const PxU32 numBlocks = (mNbActiveArticulation + numArticsPerBlock - 1) / numArticsPerBlock;
+
+		if (numBlocks)
+		{
+			const CUfunction fn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::ARTI_AVBD_SOLVE_INTERNAL_AND_FLUSH);
+			CUdeviceptr descptr = mArticulationCoreDescd.getDevicePtr();
+			const PxU32 onlyIfDirtyU32 = onlyIfDirty ? 1u : 0u;
+			KERNEL_PARAM_TYPE kernelParams[] =
+			{
+				CUDA_KERNEL_PARAM(descptr),
+				CUDA_KERNEL_PARAM(sharedDesc),
+				CUDA_KERNEL_PARAM(dt),
+				CUDA_KERNEL_PARAM(invDt),
+				CUDA_KERNEL_PARAM(articulationBiasCoefficient),
+				CUDA_KERNEL_PARAM(numSweeps),
+				CUDA_KERNEL_PARAM(onlyIfDirtyU32),
+				CUDA_KERNEL_PARAM(velocityIteration)
+			};
+
+			const CUresult result = mCudaContext->launchKernel(fn, numBlocks, 1, 1, numThreadsPerWarp, numWarpsPerBlock, 1, 0, *mSolverStream, EPILOG);
+			if (result != CUDA_SUCCESS)
+				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU artiAvbdSolveInternalAndFlush fail to launch kernel!!\n");
+
+			gpuDebugStreamSync(mCudaContext, *mSolverStream, "GPU artiAvbdSolveInternalAndFlush kernel fail!\n");
 		}
 	}
 

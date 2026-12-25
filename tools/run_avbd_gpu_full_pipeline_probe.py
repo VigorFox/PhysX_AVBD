@@ -24,7 +24,7 @@ def main():
             "PhysX_64.lib",
             "PhysXCommon_64.lib",
         ]
-        status = build_probe(work, sdk, ROOT / "tools/avbd_gpu_full_pipeline_probe.cpp", libraries=libraries)
+        status = build_probe(work, sdk, ROOT / "tools/avbd_gpu_full_pipeline_probe.cpp", defines=("PX_CHECKED=1",), libraries=libraries)
         if status:
             return status
 

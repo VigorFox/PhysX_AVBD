@@ -155,9 +155,12 @@ namespace physx
 			PxgSimulationCore* core = mSimController->getSimulationCore();
 			const PxU32 nbCollisionPairUpdatesPerTimestep = mIsTGS ? core->getMaxNbCollisionPairUpdatesPerTimestep() : 1;
 
+			const bool sweptStartPoseSurface =
+				mGpuContext->getGpuSolverCore() && mGpuContext->getGpuSolverCore()->usesSweptStartPoseSurfaceStep();
+
 			// If nbCollisionPairUpdatesPerTimestep is zero, update collision pairs adaptively and automatically. 
 			// Otherwise, update the contact pairs "nbCollisionPairUpdatesPerTimestep" times per time step.
-			const bool adaptiveCollisionPairUpdate = nbCollisionPairUpdatesPerTimestep == 0 || mGpuContext->getSolverType()==PxSolverType::eAVBD;
+			const bool adaptiveCollisionPairUpdate = nbCollisionPairUpdatesPerTimestep == 0 || sweptStartPoseSurface;
 
 			PxgDevicePointer<PxU8> updateClothContactPairsd = mUpdateClothContactPairs.getTypedDevicePtr();
 			
@@ -172,7 +175,7 @@ namespace physx
 			const PxU32 numBlocks = (maxVertices + PxgFEMClothKernelBlockDim::CLOTH_PREINTEGRATION - 1) /
 									PxgFEMClothKernelBlockDim::CLOTH_PREINTEGRATION;
 
-			const bool keepStepStartPose=mIsTGS || mGpuContext->getSolverType()==PxSolverType::eAVBD;
+			const bool keepStepStartPose = mIsTGS || sweptStartPoseSurface;
 			PxCudaKernelParam kernelParams[] =
 			{ 
 				PX_CUDA_KERNEL_PARAM(femClothsd), 
@@ -194,8 +197,8 @@ namespace physx
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
 
-			// AVBD uses the swept search radius with one DCD refresh per step.
-			if (mGpuContext->getSolverType() == PxSolverType::eAVBD &&
+			// Swept start-pose surface steps use one DCD refresh per step.
+			if (sweptStartPoseSurface &&
 				cuMemsetD8Async(updateClothContactPairsd.mPtr, 1, 1, bpStream) != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "CUDA surface bound refresh failed.");
 	#if CLOTH_GPU_DEBUG

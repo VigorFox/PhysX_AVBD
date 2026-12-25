@@ -3875,7 +3875,7 @@ void Sc::Scene::destroyLLDeformableSurface(Dy::DeformableSurface& surface)
 }
 #endif
 
-#if PX_SUPPORT_DEFORMABLE_SURFACE && !PX_SUPPORT_GPU_PHYSX
+#if PX_SUPPORT_DEFORMABLE_SURFACE
 void Sc::Scene::updateDeformableSurfaceBounds()
 {
 	PinnableBitMap& changedMap = mAABBManager->getChangedAABBMgActorHandleMap();
@@ -3883,7 +3883,7 @@ void Sc::Scene::updateDeformableSurfaceBounds()
 	for(PxU32 i = 0; i < mDeformableSurfaces.size(); ++i)
 	{
 		DeformableSurfaceSim* sim = surfaces[i]->getSim();
-		if(!sim)
+		if(!sim || !sim->getCpuNpState())
 			continue;
 		ShapeSimBase& shapeSim = sim->getShapeSim();
         PxReal maximumSpeed=0;
@@ -3892,8 +3892,7 @@ void Sc::Scene::updateDeformableSurfaceBounds()
         // candidates only; contact force thickness remains the authored value.
         const PxReal gravityReach = mDt * mDt * mGravity.magnitude();
         const PxReal distance = shapeSim.getContactOffset() + mDt * maximumSpeed + gravityReach;
-        if(Dy::DeformableSurface* ll = sim->getLowLevelDeformableSurface())
-            ll->getCore().cpuGeometry.inertialGravityReach = gravityReach;
+        sim->getCpuNpState()->view.inertialGravityReach = gravityReach;
         updateContactDistance(shapeSim.getElementID(), distance);
 		mBoundsArray->setBounds(bounds, shapeSim.getElementID());
 		changedMap.growAndSet(shapeSim.getElementID());
@@ -3902,17 +3901,16 @@ void Sc::Scene::updateDeformableSurfaceBounds()
 
 void Sc::Scene::prepareDeformableSurfaceHostOverlaps()
 {
-#if !PX_SUPPORT_GPU_PHYSX
 	DeformableSurfaceCore* const* surfaces = mDeformableSurfaces.getEntries();
 	for(PxU32 i = 0; i < mDeformableSurfaces.size(); ++i)
 	{
 		DeformableSurfaceSim* surfaceSim = surfaces[i]->getSim();
 		if(!surfaceSim)
 			continue;
-		Dy::DeformableSurface* ll = surfaceSim->getLowLevelDeformableSurface();
-		if(!ll)
-			continue;
-		ll->getCore().cpuContactManagers.clear();
+        PxsDeformableNpState* state = surfaceSim->getCpuNpState();
+        if(!state)
+            continue;
+        state->managers.clear();
 
 		Interaction** interactions = surfaceSim->getActorInteractions();
 		const PxU32 nbInteractions = surfaceSim->getActorInteractionCount();
@@ -3922,10 +3920,9 @@ void Sc::Scene::prepareDeformableSurfaceHostOverlaps()
 			if(it->getType() != InteractionType::eOVERLAP)
 				continue;
 			ShapeInteraction* si = static_cast<ShapeInteraction*>(it);
-			ll->getCore().cpuContactManagers.pushBack(si->getContactManager());
+			state->managers.pushBack(si->getContactManager());
 		}
 	}
-#endif
 }
 #endif
 
@@ -3993,7 +3990,7 @@ void Sc::Scene::updateDeformableVolumeBounds()
 	for (PxU32 i = 0; i < size; ++i)
 	{
 		DeformableVolumeSim* volumeSim = deformableVolumes[i]->getSim();
-		if (!volumeSim)
+		if(!volumeSim || !volumeSim->getCpuNpState())
 			continue;
 		ShapeSimBase& shapeSim = volumeSim->getShapeSim();
         // Bounds and speed are reduced in the same Host buffer traversal.
@@ -4001,10 +3998,7 @@ void Sc::Scene::updateDeformableVolumeBounds()
         PxBounds3 worldBounds=volumeSim->getWorldBounds(&maximumSpeed);
         const PxReal gravityReach = mDt * mDt * mGravity.magnitude();
         const PxReal inertialQueryDistance = mDt * maximumSpeed + gravityReach;
-#if !PX_SUPPORT_GPU_PHYSX
-        if(Dy::DeformableVolume* ll = volumeSim->getLowLevelDeformableVolume())
-            ll->getCore().cpuGeometry.inertialGravityReach = gravityReach;
-#endif
+        volumeSim->getCpuNpState()->view.inertialGravityReach = gravityReach;
         updateContactDistance(shapeSim.getElementID(), shapeSim.getContactOffset() + inertialQueryDistance);
 		mBoundsArray->setBounds(worldBounds, shapeSim.getElementID());
 		changedMap.growAndSet(shapeSim.getElementID());
@@ -4013,7 +4007,6 @@ void Sc::Scene::updateDeformableVolumeBounds()
 
 void Sc::Scene::prepareDeformableVolumeHostOverlaps()
 {
-#if !PX_SUPPORT_GPU_PHYSX
 	DeformableVolumeCore* const* deformableVolumes = mDeformableVolumes.getEntries();
 	const PxU32 size = mDeformableVolumes.size();
 	for(PxU32 i = 0; i < size; ++i)
@@ -4021,10 +4014,10 @@ void Sc::Scene::prepareDeformableVolumeHostOverlaps()
 		DeformableVolumeSim* volumeSim = deformableVolumes[i]->getSim();
 		if(!volumeSim)
 			continue;
-		Dy::DeformableVolume* ll = volumeSim->getLowLevelDeformableVolume();
-		if(!ll)
-			continue;
-		ll->getCore().cpuContactManagers.clear();
+        PxsDeformableNpState* state = volumeSim->getCpuNpState();
+        if(!state)
+            continue;
+        state->managers.clear();
 
 		Interaction** interactions = volumeSim->getActorInteractions();
 		const PxU32 nbInteractions = volumeSim->getActorInteractionCount();
@@ -4034,10 +4027,9 @@ void Sc::Scene::prepareDeformableVolumeHostOverlaps()
 			if(it->getType() != InteractionType::eOVERLAP)
 				continue;
 			ShapeInteraction* si = static_cast<ShapeInteraction*>(it);
-			ll->getCore().cpuContactManagers.pushBack(si->getContactManager());
+			state->managers.pushBack(si->getContactManager());
 		}
 	}
-#endif
 }
 #endif // PX_SUPPORT_DEFORMABLE_VOLUME
 

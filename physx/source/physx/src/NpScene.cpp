@@ -37,12 +37,15 @@
 #include "PxDirectGPUAPI.h"
 #include "ScScene.h"
 #include "foundation/PxErrors.h"
+#include "foundation/PxAssert.h"
 #include "foundation/PxFoundation.h"
 #include "NpDeformableSurface.h"
 #include "NpDeformableSurfaceMaterial.h"
 #if PX_SUPPORT_GPU_PHYSX
 	#include "NpPBDParticleSystem.h"
 	#include "NpDeformableElementFilter.h"
+	#include "GuTetrahedronMesh.h"
+	#include "GuTriangleMesh.h"
 	#include "cudamanager/PxCudaContextManager.h"
 	#include "cudamanager/PxCudaContext.h"
 #endif
@@ -1033,10 +1036,23 @@ void NpScene::removeRigidDynamic(NpRigidDynamic& body, bool wakeOnLostTouch, boo
 
 ///////////////////////////////////////////////////////////////////////////////
 
+bool NpScene::rejectUnsupportedReducedCoordinateArticulation(const char* file, int line, const char* message) const
+{
+	PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, file, line, "%s", message);
+#if PX_DEBUG || PX_CHECKED
+	bool ignore = false;
+	physx::PxAssert(message, file, line, ignore);
+#endif
+	return false;
+}
+
 bool NpScene::addArticulation(PxArticulationReducedCoordinate& articulation)
 {
 	PX_PROFILE_ZONE("API.addArticulation", getContextId());
 	NP_WRITE_CHECK(this);
+	if(!mScene.supportsReducedCoordinateArticulations())
+		return rejectUnsupportedReducedCoordinateArticulation(__FILE__, __LINE__,
+			"PxScene::addArticulation(): PxArticulationReducedCoordinate is not supported in AVBD solver scenes; use PxMaximalArticulation or a PGS/TGS scene.");
 	PX_CHECK_AND_RETURN_VAL(articulation.getNbLinks()>0, "PxScene::addArticulation: Empty articulations may not be added to a scene.", false);
 
 	NpArticulationReducedCoordinate& npa = static_cast<NpArticulationReducedCoordinate&>(articulation);
@@ -1287,6 +1303,7 @@ bool NpScene::addArticulationInternal(PxArticulationReducedCoordinate& npa)
 	const PxU32 nbLinks = npa.getNbLinks();
 	PX_ASSERT(nbLinks > 0);
 	NpArticulationReducedCoordinate& npaRC = static_cast<NpArticulationReducedCoordinate&>(npa);
+	PX_ASSERT(mScene.supportsReducedCoordinateArticulations());
 	NpArticulationLink* rootLink = static_cast<NpArticulationLink*>(npaRC.getRoot());
 
 	checkArticulationLink(this, rootLink);
@@ -1560,13 +1577,13 @@ bool NpScene::addDeformableSurface(PxDeformableSurface& deformableSurface)
 	const bool cpuAvbd = deformableSurface.getDeformableSurfaceBackend() == PxDeformableSurfaceBackend::eCPU_AVBD;
 	if(cpuAvbd)
 	{
-		if(getSolverType() != PxSolverType::eAVBD)
+		if(mScene.isUsingGpuDynamics() || getSolverType() != PxSolverType::eAVBD)
 			return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__,
-				"PxScene::addActor(): CPU deformable surfaces require PxSolverType::eAVBD.");
+				"PxScene::addActor(): Host deformable surfaces require CPU AVBD dynamics.");
 	}
-	else if(!(getFlags() & PxSceneFlag::eENABLE_GPU_DYNAMICS))
+	else if(!mScene.isUsingGpuDynamics() || deformableSurface.getCudaContextManager() != getCudaContextManager())
 		return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__,
-			"PxScene::addActor(): GPU deformable surfaces require GPU dynamics.");
+			"PxScene::addActor(): Device surfaces require GPU dynamics with the same CUDA context manager.");
 
 	if (mDeformableSurfaces.size() == PX_MAX_NB_DEFORMABLE_SURFACE)
 		return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__,
@@ -1579,6 +1596,17 @@ bool NpScene::addDeformableSurface(PxDeformableSurface& deformableSurface)
 	if (!npShape)
 		return outputError<PxErrorCode::eINVALID_PARAMETER>(__LINE__,
 			"PxScene::addActor(): Deformable surface does not have a shape attached, will not be added to scene!");
+
+#if PX_SUPPORT_GPU_PHYSX
+	if(!cpuAvbd)
+	{
+		const PxTriangleMeshGeometry& geom = static_cast<const PxTriangleMeshGeometry&>(npShape->getGeometry());
+		const Gu::TriangleMesh* mesh = static_cast<const Gu::TriangleMesh*>(geom.triangleMesh);
+		if(!mesh->mGRB_BV32Tree || !mesh->getNbTriangleReferences())
+			return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__,
+				"PxScene::addActor(): Cook device surface meshes with buildGPUData and eENABLE_VERT_MAPPING.");
+	}
+#endif
 
 	scAddDeformableSurface(this, npSurface);
 
@@ -1624,11 +1652,16 @@ bool NpScene::addDeformableVolume(PxDeformableVolume& deformableVolume)
 {
 #if PX_SUPPORT_DEFORMABLE_VOLUME
 	NpDeformableVolume& npVolume = static_cast<NpDeformableVolume&>(deformableVolume);
-	const bool gpuDynamics = (getFlags() & PxSceneFlag::eENABLE_GPU_DYNAMICS);
-	const bool cpuAvbdHost = (getSolverType() == PxSolverType::eAVBD) && (npVolume.getCudaContextManager() == NULL);
-	if (!gpuDynamics && !cpuAvbdHost)
+	const bool gpuDynamics = mScene.isUsingGpuDynamics();
+	if(!npVolume.getCudaContextManager())
+	{
+		if(gpuDynamics || getSolverType() != PxSolverType::eAVBD)
+			return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__,
+				"PxScene::addActor(): Host deformable volumes require CPU AVBD dynamics.");
+	}
+	else if(!gpuDynamics || npVolume.getCudaContextManager() != getCudaContextManager())
 		return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__,
-			"PxScene::addActor(): Deformable volumes require GPU dynamics, or an AVBD CPU Host volume (null CUDA)!");
+			"PxScene::addActor(): Device volumes require GPU dynamics with the same CUDA context manager.");
 
 	if (!deformableVolume.getSimulationMesh())
 		return outputError<PxErrorCode::eINVALID_PARAMETER>(__LINE__,
@@ -1642,6 +1675,13 @@ bool NpScene::addDeformableVolume(PxDeformableVolume& deformableVolume)
 	if (!npShape)
 		return outputError<PxErrorCode::eINVALID_PARAMETER>(__LINE__,
 			"PxScene::addActor(): Deformable volume does not have a shape attached, will not be added to scene!");
+
+#if PX_SUPPORT_GPU_PHYSX
+	// The device controller consumes the BV32 tree on first upload, before any contact.
+	if(gpuDynamics && !static_cast<const Gu::BVTetrahedronMesh*>(npVolume.getCollisionMesh())->isTetMeshGPUCompatible())
+		return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__,
+			"PxScene::addActor(): Cook device volume collision meshes with buildGPUData.");
+#endif
 
 	scAddDeformableVolume(npVolume);
 
@@ -2016,6 +2056,17 @@ bool NpScene::addAggregate(PxAggregate& aggregate)
 	}
 #endif
 
+	if(!mScene.supportsReducedCoordinateArticulations())
+	{
+		const PxU32 nb = np.getCurrentSizeFast();
+		for(PxU32 i = 0; i < nb; i++)
+		{
+			if(np.getActorFast(i)->getType() == PxActorType::eARTICULATION_LINK)
+				return rejectUnsupportedReducedCoordinateArticulation(__FILE__, __LINE__,
+					"PxScene::addAggregate(): Aggregates containing PxArticulationReducedCoordinate are not supported in AVBD solver scenes; use PxMaximalArticulation or a PGS/TGS scene.");
+		}
+	}
+
 	if(mScene.isUsingGpuDynamicsOrBp() && np.getMaxNbShapesFast() == PX_MAX_U32)
 		return outputError<PxErrorCode::eINVALID_OPERATION>(__LINE__, "PxScene::addAggregate(): Aggregates cannot be added to GPU scene unless you provide a maxNbShapes!");
 
@@ -2172,6 +2223,31 @@ bool NpScene::addCollection(const PxCollection& collection)
 	const Cm::Collection& col = static_cast<const Cm::Collection&>(collection);
 
 	PxU32 nb = col.internalGetNbObjects();
+	if(!mScene.supportsReducedCoordinateArticulations())
+	{
+		for(PxU32 i = 0; i < nb; i++)
+		{
+			PxBase* s = col.internalGetObject(i);
+			const PxType serialType = s->getConcreteType();
+			if(serialType == PxConcreteType::eARTICULATION_REDUCED_COORDINATE ||
+				serialType == PxConcreteType::eARTICULATION_LINK)
+			{
+				return rejectUnsupportedReducedCoordinateArticulation(__FILE__, __LINE__,
+					"PxScene::addCollection(): Collections containing PxArticulationReducedCoordinate are not supported in AVBD solver scenes; use PxMaximalArticulation or a PGS/TGS scene.");
+			}
+			if(serialType == PxConcreteType::eAGGREGATE)
+			{
+				const NpAggregate& agg = *static_cast<const NpAggregate*>(s);
+				const PxU32 aggNb = agg.getCurrentSizeFast();
+				for(PxU32 j = 0; j < aggNb; j++)
+				{
+					if(agg.getActorFast(j)->getType() == PxActorType::eARTICULATION_LINK)
+						return rejectUnsupportedReducedCoordinateArticulation(__FILE__, __LINE__,
+							"PxScene::addCollection(): Collections containing aggregates with PxArticulationReducedCoordinate are not supported in AVBD solver scenes; use PxMaximalArticulation or a PGS/TGS scene.");
+				}
+			}
+		}
+	}
 #if PX_CHECKED
 	for(PxU32 i=0;i<nb;i++)
 	{

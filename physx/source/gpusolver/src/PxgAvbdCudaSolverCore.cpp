@@ -53,6 +53,8 @@
 #include "PxgSolverConstraint1D.h"
 #include "PxgIslandContext.h"
 #include "DyConstraintPrep.h"
+#include "DyIslandManager.h"
+#include "DyFeatherstoneArticulation.h"
 #include "cudamanager/PxCudaContext.h"
 #include "PxgNarrowphaseCore.h"
 #include "PxgBucket.h"
@@ -66,9 +68,10 @@
 using namespace physx;
 
 PxgAvbdCudaSolverCore::PxgAvbdCudaSolverCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, PxCudaContextManager* cudaContextManager,
-	PxgGpuContext* dynamicContext, PxgAllocatorDesc& allocDesc, const PxGpuDynamicsMemoryConfig& init) :
+	PxgGpuContext* dynamicContext, PxgAllocatorDesc& allocDesc, const PxGpuDynamicsMemoryConfig& init,
+	bool isEmbedded) :
 	PxgSolverCore(gpuKernelWrangler, cudaContextManager, dynamicContext, allocDesc),
-	mSurface(PX_NEW(SurfaceProgram)(*this, allocDesc)),
+	mSurface(isEmbedded ? NULL : PX_NEW(SurfaceProgram)(*this, allocDesc)),
 	mMaxRigidContactCount(init.maxRigidContactCount),
 	mMaxForceBufferElems(init.maxRigidContactCount * 2u),
 	mMaxAvbdRows(0),
@@ -77,11 +80,34 @@ PxgAvbdCudaSolverCore::PxgAvbdCudaSolverCore(PxgCudaKernelWranglerManager* gpuKe
 	mNbTruePartitions(0),
 	mTotalManagers(0),
 	mTotalContactBatches(0),
+	mTotalRigidContactBatches(0),
+	mTotalArtiContactBatches(0),
+	mMaxPositionIterations(4u),
+	mNumRigidBodies(0),
+	mTotalBodies(0),
+	mNbActiveArticulations(0),
+	mTotalArtiLinks(0),
+	mTotalArticulationCapacity(0),
+	mArtiHistorySlots(0),
+	mArtiHistoryMaxLinks(0),
 	mGraphResidentBlocks(PX_MAX_U32),
 	mPrimalResidentBlocks(PX_MAX_U32),
 	mVelResidentBlocks(PX_MAX_U32),
+	mJointSetupResidentBlocks(PX_MAX_U32),
+	mPairResidentBlocks(PX_MAX_U32),
+	mCoupledJointResidentBlocks(PX_MAX_U32),
+	mGeneralJointResidentBlocks(PX_MAX_U32),
+	mEmbedPrepareResidentBlocks(PX_MAX_U32),
+	mEmbedStepResidentBlocks(PX_MAX_U32),
+	mEmbedVelResidentBlocks(PX_MAX_U32),
+	mFsInitResidentBlocks(PX_MAX_U32),
+	mFsStepResidentBlocks(PX_MAX_U32),
 	mVelMaxDynamicSharedBytes(0u),
 	mUnsupportedFeaturesErrorReported(false),
+	mArtiPreIntegrated(false),
+	mUseFeatherstoneCoupling(!isEmbedded && dynamicContext && dynamicContext->supportsReducedCoordinateArticulations()),
+	mIsEmbedded(isEmbedded),
+	mEmbeddedActive(false),
 	mForceThresholdStream(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mTmpForceThresholdStream(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mConstraint1DBatchIndices(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
@@ -142,19 +168,77 @@ PxgAvbdCudaSolverCore::PxgAvbdCudaSolverCore(PxgCudaKernelWranglerManager* gpuKe
 	mAvbdVelPackedPatchSpans(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mAvbdPartitionBatchOffsets(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mAvbdCounters(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mPairWork(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mPairHistory(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mPairState(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mPairBodyJointCount(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mPairBodyJointIds(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mPairBodyGroupId(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mPairGroups(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mPairJointRows(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mPairPorts(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mPairNets32(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mPairNets128(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenJointRows(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenScratch1d(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenBodyJointOffsets(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenBodyJointCursors(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenBodyJointIds(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenActiveBodies(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenBodyColors(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenColorCounts(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenColorRoundCounts(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenColorOffsets(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenColorCursors(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenColorBodies(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenOverflowBodies(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenChebyPrevP(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenChebyPrevPrevP(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenChebyPrevQ(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mGenChebyPrevPrevQ(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mArtiLinkBase(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mArtiActiveLinkOffsets(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mArtiLinkOwner(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mArtiJointOwner(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mArtiJointHistory(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mArtiProxies(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mArtiAnyScaleBoosted(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mHistorySlots(0u),
+	mPublishedSlots(0u),
 	mEdgeWarmCount{ PxgTypedCudaBuffer<PxU32>(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 		PxgTypedCudaBuffer<PxU32>(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER) },
 	mEdgeWarmClaimed(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mEdgeWarmData{ PxgTypedCudaBuffer<AvbdGpuWarmEntry>(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 		PxgTypedCudaBuffer<AvbdGpuWarmEntry>(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER) },
+	mEmbedBodies(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mEmbedJointExtra(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mEmbeddedSharedDescDev(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mEmbeddedSharedDescHost(NULL),
+	mFixedSolverCoreDescDev(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mFixedSharedDescDev(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mFixedPrePrepDescDev(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mFsLoopGraphExec(NULL),
+	mFsLoopGraphValid(false),
 	mSharedDesc(NULL)
 {
+	PxMemZero(&mFsLoopGraphKey, sizeof(mFsLoopGraphKey));
 	mCudaContextManager->acquireContext();
 
-	mCompressedContacts.allocate(init.maxRigidContactCount * sizeof(PxContact), PX_FL);
-	mCompressedPatches.allocate(init.maxRigidPatchCount * sizeof(PxContactPatch), PX_FL);
-	mForceBuffer.allocate(mMaxForceBufferElems * sizeof(PxReal), PX_FL);
-	mFrictionPatches.allocate(init.maxRigidPatchCount * sizeof(PxFrictionPatch), PX_FL);
+	if (!mIsEmbedded)
+	{
+		mCompressedContacts.allocate(init.maxRigidContactCount * sizeof(PxContact), PX_FL);
+		mCompressedPatches.allocate(init.maxRigidPatchCount * sizeof(PxContactPatch), PX_FL);
+		mForceBuffer.allocate(mMaxForceBufferElems * sizeof(PxReal), PX_FL);
+		mFixedSolverCoreDescDev.allocate(sizeof(PxgSolverCoreDesc), PX_FL);
+		mFixedSharedDescDev.allocate(sizeof(PxgSolverSharedDesc<IterativeSolveDataAvbd>), PX_FL);
+		mFixedPrePrepDescDev.allocate(sizeof(PxgPrePrepDesc), PX_FL);
+		// AVBD correlates material history via mEdgeWarmData; skip legacy mFrictionPatches allocation.
+	}
+	else
+	{
+		mEmbeddedSharedDescDev.allocate(sizeof(PxgSolverSharedDesc<IterativeSolveDataAvbd>), PX_FL);
+		mEmbeddedSharedDescHost = PX_PINNED_MEMORY_ALLOC(PxgSolverSharedDesc<IterativeSolveDataAvbd>, *mCudaContextManager, 1);
+	}
 
 	// Fixed-size cooperative scratch buffers.
 	mAvbdBlockSums.allocate(sizeof(PxU32) * AVBD_GPU_MAX_COOP_BLOCKS, PX_FL);
@@ -164,12 +248,23 @@ PxgAvbdCudaSolverCore::PxgAvbdCudaSolverCore(PxgCudaKernelWranglerManager* gpuKe
 	mAvbdColorOffsets.allocate(sizeof(PxU32) * (AVBD_GPU_MAX_COLORS + 1u), PX_FL);
 	mAvbdColorCursors.allocate(sizeof(PxU32) * AVBD_GPU_MAX_COLORS, PX_FL);
 	mAvbdCounters.allocate(sizeof(AvbdGpuCounters), PX_FL);
+	mPairState.allocate(sizeof(nativeJoint::DeviceState), PX_FL);
 
 	mCudaContextManager->releaseContext();
 }
 
 PxgAvbdCudaSolverCore::~PxgAvbdCudaSolverCore()
 {
+	if (mIsEmbedded)
+	{
+		mCudaContextManager->acquireContext();
+		if (mEmbeddedSharedDescHost)
+		{
+			PX_PINNED_MEMORY_FREE(*mCudaContextManager, mEmbeddedSharedDescHost);
+			mEmbeddedSharedDescHost = NULL;
+		}
+		mCudaContextManager->releaseContext();
+	}
 }
 
 void PxgAvbdCudaSolverCore::createStreams()
@@ -187,16 +282,37 @@ void PxgAvbdCudaSolverCore::createStreams()
 
 	mGpuContext->getArticulationCore()->setSolverStream(mStream);
 
-	mEventMapped = PX_PINNED_MEMORY_ALLOC_FLAGS(PxU32, *mCudaContextManager, 1, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP);
-	if (!mEventMapped)
+	// The ordinary API reads back the padded force ranges; keep them initialized.
+	mCudaContext->memsetD32Async(mForceBuffer.getDevicePtr(), 0, mMaxForceBufferElems, mStream);
+
+	mEventMapped = PX_PINNED_MEMORY_ALLOC_FLAGS(PxU32, *mCudaContextManager, 2, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP);
+	CUdeviceptr report = 0;
+	if (mEventMapped && mCudaContext->memHostGetDevicePointer(&report, mEventMapped, 0) == CUDA_SUCCESS)
+	{
+		mEventMapped[0] = 0u;
+		mEventMapped[1] = 0u;
+		mPairs.status = reinterpret_cast<volatile PxU32*>(report) + 1;
+	}
+	else
 	{
 		PxGetFoundation().error(PxErrorCode::eOUT_OF_MEMORY, PX_FL, "PxgAvbdCudaSolverCore: failed to allocate pinned event");
 		mCudaContext->setAbortMode(true);
 	}
 }
 
+void PxgAvbdCudaSolverCore::releaseFsLoopGraph()
+{
+	if (mFsLoopGraphExec)
+	{
+		cuGraphExecDestroy(reinterpret_cast<CUgraphExec>(mFsLoopGraphExec));
+		mFsLoopGraphExec = NULL;
+	}
+	mFsLoopGraphValid = false;
+}
+
 void PxgAvbdCudaSolverCore::releaseStreams()
 {
+	releaseFsLoopGraph();
 	mSurface->release();
 	PX_DELETE(mSurface);
 	mCudaContext->streamDestroy(mStream);
@@ -220,18 +336,12 @@ void PxgAvbdCudaSolverCore::ensureEdgeWarmCapacity(PxU32 totalEdges)
 
 	const PxU32 oldCap = mEdgeWarmCapacity;
 	const PxU32 newCap = PxMax(needed, oldCap * 2u);
-	mEdgeWarmCount[0].allocateCopyOldDataAsync(newCap * sizeof(PxU32), mCudaContext, mStream, PX_FL);
-	mEdgeWarmCount[1].allocateCopyOldDataAsync(newCap * sizeof(PxU32), mCudaContext, mStream, PX_FL);
-	mEdgeWarmData[0].allocateCopyOldDataAsync(size_t(newCap) * AVBD_GPU_MAX_WARM_PER_EDGE * sizeof(AvbdGpuWarmEntry), mCudaContext, mStream, PX_FL);
-	mEdgeWarmData[1].allocateCopyOldDataAsync(size_t(newCap) * AVBD_GPU_MAX_WARM_PER_EDGE * sizeof(AvbdGpuWarmEntry), mCudaContext, mStream, PX_FL);
+	mEdgeWarmCount[0].allocateCopyOldDataZeroNewAsync(newCap * sizeof(PxU32), mCudaContext, mStream, PX_FL);
+	mEdgeWarmCount[1].allocateCopyOldDataZeroNewAsync(newCap * sizeof(PxU32), mCudaContext, mStream, PX_FL);
+	mEdgeWarmData[0].allocateCopyOldDataZeroNewAsync(size_t(newCap) * AVBD_GPU_MAX_WARM_PER_EDGE * sizeof(AvbdGpuWarmEntry), mCudaContext, mStream, PX_FL);
+	mEdgeWarmData[1].allocateCopyOldDataZeroNewAsync(size_t(newCap) * AVBD_GPU_MAX_WARM_PER_EDGE * sizeof(AvbdGpuWarmEntry), mCudaContext, mStream, PX_FL);
 	mEdgeWarmClaimed.allocate(newCap * sizeof(PxU32), PX_FL);
 
-	const PxU32 tail = newCap - oldCap;
-	if (tail > 0)
-	{
-		mCudaContext->memsetD32Async(mEdgeWarmCount[0].getDevicePtr() + oldCap * sizeof(PxU32), 0, tail, mStream);
-		mCudaContext->memsetD32Async(mEdgeWarmCount[1].getDevicePtr() + oldCap * sizeof(PxU32), 0, tail, mStream);
-	}
 	mEdgeWarmCapacity = newCap;
 }
 
@@ -335,6 +445,23 @@ void PxgAvbdCudaSolverCore::constructSolverSharedDesc(PxgSolverSharedDesc<Iterat
 	iterativeData.edgeWarmCurr = reinterpret_cast<AvbdGpuWarmEntry*>(mEdgeWarmData[mCurrentIndex].getDevicePtr());
 	iterativeData.counters = reinterpret_cast<AvbdGpuCounters*>(mAvbdCounters.getDevicePtr());
 
+	iterativeData.artiCoreDesc = mGpuContext->getArticulationCore()
+		? reinterpret_cast<PxgArticulationCoreDesc*>(mGpuContext->getArticulationCore()->getArticulationCoreDescd())
+		: NULL;
+	iterativeData.artiLinkBase = mTotalArticulationCapacity ? reinterpret_cast<PxU32*>(mArtiLinkBase.getDevicePtr()) : NULL;
+	iterativeData.artiActiveLinkOffsets = mNbActiveArticulations ? reinterpret_cast<PxU32*>(mArtiActiveLinkOffsets.getDevicePtr()) : NULL;
+	iterativeData.artiLinkOwner = mTotalArtiLinks ? reinterpret_cast<PxU32*>(mArtiLinkOwner.getDevicePtr()) : NULL;
+	iterativeData.artiProxies = (mUseFeatherstoneCoupling && mTotalArtiLinks) ? reinterpret_cast<AvbdGpuArtiProxy*>(mArtiProxies.getDevicePtr()) : NULL;
+	iterativeData.artiAnyScaleBoosted = mUseFeatherstoneCoupling ? reinterpret_cast<PxU32*>(mArtiAnyScaleBoosted.getDevicePtr()) : NULL;
+	iterativeData.useFeatherstoneCoupling = mUseFeatherstoneCoupling ? 1u : 0u;
+	iterativeData.numRigidBodies = mNumRigidBodies;
+	iterativeData.totalBodies = mTotalBodies;
+	iterativeData.nbActiveArticulations = mNbActiveArticulations;
+	iterativeData.totalArtiLinks = mTotalArtiLinks;
+	iterativeData.totalArticulationCapacity = mTotalArticulationCapacity;
+	iterativeData.totalRigidContactBatches = mTotalRigidContactBatches;
+	iterativeData.totalArtiContactBatches = mTotalArtiContactBatches;
+
 	iterativeData.maxRows = mMaxAvbdRows;
 	iterativeData.maxEdgeWarm = mEdgeWarmCapacity;
 	iterativeData.maxForceBufferElems = mMaxForceBufferElems;
@@ -342,6 +469,7 @@ void PxgAvbdCudaSolverCore::constructSolverSharedDesc(PxgSolverSharedDesc<Iterat
 	iterativeData.bodyOffset = 1u + mGpuContext->mKinematicCount;
 	iterativeData.nbTruePartitions = mNbTruePartitions;
 	iterativeData.totalContactBatches = mTotalContactBatches;
+	iterativeData.maxPositionIterations = mMaxPositionIterations;
 	const PxReal safeLengthScale = PxMax(lengthScale, 1.0e-6f);
 	iterativeData.beta = AVBD_GPU_BETA / safeLengthScale;
 	iterativeData.bounceThreshold = cData.bounceThresholdF32;
@@ -471,26 +599,39 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUpContactData(PxgPinnedHostLinearMemoryAllo
 	CUdeviceptr compressedPatchesd = mCompressedPatches.getDevicePtr();
 
 	mDestroyedEdgeIndices.allocate(sizeof(PxU32) * nbDestroyedEdges, PX_FL);
-	mConstraintWriteBackBuffer.allocate(sizeof(PxgConstraintWriteback) * totalNumJoints, PX_FL);
+	mPairs.dense = (mGpuContext->mJointInput == PxgGpuContext::eDENSE_SLOTS) ? 1u : 0u;
+	if (mGpuContext->mRigidJointDataChanged)
+		++mPairs.revision;
+	mPairs.nodes = nbNodes;
+	mPairs.edges = PxMin(PxMin(constantDataCount, npIndexArraySize), partitionIndexDataCount);
+	mPairs.writebacks = totalNumJoints;
+	if (totalNumJoints > mPublishedSlots)
+	{
+		mConstraintWriteBackBuffer.allocateCopyOldDataZeroNewAsync(sizeof(PxgConstraintWriteback) * totalNumJoints, mCudaContext, mStream, PX_FL);
+		mPublishedSlots = totalNumJoints;
+	}
 
 	mForceThresholdStream.allocate(sizeof(Dy::ThresholdStreamElement) * totalContactManagers, PX_FL);
 	mTmpForceThresholdStream.allocate(sizeof(Dy::ThresholdStreamElement) * totalContactManagers, PX_FL);
 
-	mPartitionIndexData.allocate(sizeof(PartitionIndexData) * partitionIndexDataCount, PX_FL);
-	mPartitionNodeData.allocate(sizeof(PartitionNodeData) * partitionIndexDataCount, PX_FL);
-	mSolverConstantData.allocate(sizeof(PxgSolverConstraintManagerConstants) * constantDataCount, PX_FL);
-	mPartitionStartBatchIndices.allocate(sizeof(PxU32) * nbPartitions, PX_FL);
-	mPartitionArticulationStartBatchIndices.allocate(sizeof(PxU32) * nbPartitions, PX_FL);
-	mPartitionJointBatchCounts.allocate(sizeof(PxU32) * nbPartitions, PX_FL);
-	mPartitionArtiJointBatchCounts.allocate(sizeof(PxU32) * nbPartitions, PX_FL);
+	if (!mPairs.dense)
+	{
+		mPartitionIndexData.allocate(sizeof(PartitionIndexData) * partitionIndexDataCount, PX_FL);
+		mPartitionNodeData.allocate(sizeof(PartitionNodeData) * partitionIndexDataCount, PX_FL);
+		mSolverConstantData.allocate(sizeof(PxgSolverConstraintManagerConstants) * constantDataCount, PX_FL);
+		mPartitionStartBatchIndices.allocate(sizeof(PxU32) * nbPartitions, PX_FL);
+		mPartitionArticulationStartBatchIndices.allocate(sizeof(PxU32) * nbPartitions, PX_FL);
+		mPartitionJointBatchCounts.allocate(sizeof(PxU32) * nbPartitions, PX_FL);
+		mPartitionArtiJointBatchCounts.allocate(sizeof(PxU32) * nbPartitions, PX_FL);
 
-	mNpIndexArray.allocate(sizeof(PxU32) * npIndexArraySize, PX_FL);
+		mNpIndexArray.allocate(sizeof(PxU32) * npIndexArraySize, PX_FL);
+	}
 
 	mIslandIds.allocate(nbNodes * sizeof(PxU32), PX_FL);
 	mIslandStaticTouchCount.allocate(nbIslands * sizeof(PxU32), PX_FL);
 	allocateNodeInteractionCounts(nbNodes);
 
-	ensureEdgeWarmCapacity(mGpuContext->mTotalEdges);
+	ensureEdgeWarmCapacity(mPairs.dense ? 1u : mGpuContext->mTotalEdges);
 
 	mTotalContactManagers = totalContactManagers;
 
@@ -510,14 +651,17 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUpContactData(PxgPinnedHostLinearMemoryAllo
 		- (size_t)compressedPatchStreamUpperPartSize,
 		(size_t)compressedPatchStreamUpperPartSize, mStream);
 
-	mCudaContext->memcpyHtoDAsync(mPartitionIndexData.getDevicePtr(), partitionIndexData, sizeof(PartitionIndexData) * partitionIndexDataCount, mStream);
-	mCudaContext->memcpyHtoDAsync(mPartitionNodeData.getDevicePtr(), partitionNodeData, sizeof(PartitionNodeData) * partitionIndexDataCount, mStream);
-	mCudaContext->memcpyHtoDAsync(mSolverConstantData.getDevicePtr(), constantData, sizeof(PxgSolverConstraintManagerConstants) * constantDataCount, mStream);
-	mCudaContext->memcpyHtoDAsync(mPartitionStartBatchIndices.getDevicePtr(), partitionConstraintBatchStartIndices, sizeof(PxU32) * nbPartitions, mStream);
-	mCudaContext->memcpyHtoDAsync(mPartitionArticulationStartBatchIndices.getDevicePtr(), partitionArticConstraintBatchStartIndices, sizeof(PxU32) * nbPartitions, mStream);
-	mCudaContext->memcpyHtoDAsync(mPartitionJointBatchCounts.getDevicePtr(), partitionJointBatchCounts, sizeof(PxU32) * nbPartitions, mStream);
-	mCudaContext->memcpyHtoDAsync(mPartitionArtiJointBatchCounts.getDevicePtr(), partitionArtiJointBatchCounts, sizeof(PxU32) * nbPartitions, mStream);
-	mCudaContext->memcpyHtoDAsync(mNpIndexArray.getDevicePtr(), npIndexArray, npIndexArraySize * sizeof(PxU32), mStream);
+	if (!mPairs.dense)
+	{
+		mCudaContext->memcpyHtoDAsync(mPartitionIndexData.getDevicePtr(), partitionIndexData, sizeof(PartitionIndexData) * partitionIndexDataCount, mStream);
+		mCudaContext->memcpyHtoDAsync(mPartitionNodeData.getDevicePtr(), partitionNodeData, sizeof(PartitionNodeData) * partitionIndexDataCount, mStream);
+		mCudaContext->memcpyHtoDAsync(mSolverConstantData.getDevicePtr(), constantData, sizeof(PxgSolverConstraintManagerConstants) * constantDataCount, mStream);
+		mCudaContext->memcpyHtoDAsync(mPartitionStartBatchIndices.getDevicePtr(), partitionConstraintBatchStartIndices, sizeof(PxU32) * nbPartitions, mStream);
+		mCudaContext->memcpyHtoDAsync(mPartitionArticulationStartBatchIndices.getDevicePtr(), partitionArticConstraintBatchStartIndices, sizeof(PxU32) * nbPartitions, mStream);
+		mCudaContext->memcpyHtoDAsync(mPartitionJointBatchCounts.getDevicePtr(), partitionJointBatchCounts, sizeof(PxU32) * nbPartitions, mStream);
+		mCudaContext->memcpyHtoDAsync(mPartitionArtiJointBatchCounts.getDevicePtr(), partitionArtiJointBatchCounts, sizeof(PxU32) * nbPartitions, mStream);
+		mCudaContext->memcpyHtoDAsync(mNpIndexArray.getDevicePtr(), npIndexArray, npIndexArraySize * sizeof(PxU32), mStream);
+	}
 	mCudaContext->memcpyHtoDAsync(mIslandIds.getDevicePtr(), islandIds, nbNodes * sizeof(PxU32), mStream);
 	mCudaContext->memcpyHtoDAsync(mIslandStaticTouchCount.getDevicePtr(), islandStaticTouchCount, sizeof(PxU32) * nbIslands, mStream);
 	uploadNodeInteractionCounts(nodeInteractionCounts, nbNodes);
@@ -562,11 +706,16 @@ void PxgAvbdCudaSolverCore::gpuMemDmaUpBodyData(Cm::PinnableArray<PxgSolverBodyD
 
 void PxgAvbdCudaSolverCore::allocateSolverBodyBuffers(const PxU32 numSolverBodies,
 	Cm::PinnableArray<PxNodeIndex>& islandNodeIndices,
-	const PxU32 /*numActiveActiculations*/, const PxU32 /*maxArticulationLinks*/)
+	const PxU32 numActiveActiculations, const PxU32 maxArticulationLinks)
 {
 	allocateSolverBodyBuffersCommon(numSolverBodies, islandNodeIndices);
 
-	const PxU32 solverBodies = PxMax(1u, PxMax(numSolverBodies, mGpuContext->mSolverBodyPool.size()));
+	if (mUseFeatherstoneCoupling && numActiveActiculations > 0u && maxArticulationLinks > 0u)
+		mOutArtiVelocityPool.allocate(sizeof(float4) * numActiveActiculations * maxArticulationLinks * 2u, PX_FL);
+
+	const PxU32 rigidBodies = PxMax(1u, PxMax(numSolverBodies, mGpuContext->mSolverBodyPool.size()));
+	const PxU32 artiLinksUpper = numActiveActiculations * maxArticulationLinks;
+	const PxU32 solverBodies = rigidBodies + artiLinksUpper;
 	mAvbdLivePoses.allocate(sizeof(AvbdGpuLivePose) * solverBodies, PX_FL);
 	mAvbdBodiesPrimal.allocate(sizeof(AvbdGpuBodyPrimal) * solverBodies, PX_FL);
 	mAvbdBodiesCold.allocate(sizeof(AvbdGpuBodyCold) * solverBodies, PX_FL);
@@ -612,7 +761,7 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 	const PxU32 numArticConstraintBatchHeader,
 	const PxU32 numArtiStaticConstraintBatchHeader, const PxU32 numArtiSelfConstraintBatchHeader, const PxgConstantData& cData,
 	const PxU32 numContactBlockes, const PxU32 /*numFrictionBlockes*/,
-	const PxU32 /*numArtiContactBlocks*/, const PxU32 /*numArtiFrictionBlocks*/,
+	const PxU32 numArtiContactBlocks, const PxU32 /*numArtiFrictionBlocks*/,
 	const PxU32 totalCurrentEdges, const PxU32 totalPreviousEdges, const PxU32 numSlabs, const PxU32 maxNbPartitions,
 	const bool enableStabilization, PxU8* cpuContactPatchStreamBase, PxU8* cpuContactStreamBase, PxU8* cpuForceStreamBase, PxsContactManagerOutputIterator& outputIterator,
 	const PxU32 totalActiveBodyCount, const PxU32 activeBodyStartIndex, const PxU32 nbArticulations, Cm::UnAlignedSpatialVector* deferredZ,
@@ -627,24 +776,238 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 {
 	PX_PROFILE_ZONE("AvbdGpu.DMAUp", 0);
 
-	// Surface eligibility is checked when the native NP stream is bound.
+	// Nodal eligibility is checked when the native NP stream is bound.
 	PxgBodySimManager& bodySimManager = mGpuContext->getSimulationController()->getBodySimManager();
 	const bool hasNonRigid =
-		bodySimManager.mActivePBDParticleSystems.size() > 0 ||
-		bodySimManager.mActiveSoftbodies.size() > 0;
-	const bool hasUnsupportedConstraints =
-		data.nbTotalRigidJoints > 0 || data.num1dConstraintBatches > 0 || data.numStatic1dConstraintBatches > 0 ||
-		pData.numTotalConstraints > 0 || pData.numTotalStaticConstraints > 0 ||
-		nbArticulations > 0 || data.numArtiContactsBatches > 0 || data.numArti1dConstraintBatches > 0 ||
-		data.numArtiStaticContactsBatches > 0 || data.numArtiStatic1dConstraintBatches > 0 ||
-		data.numArtiSelfContactsBatches > 0 || data.numArtiSelf1dConstraintBatches > 0 || hasNonRigid;
+		bodySimManager.mActivePBDParticleSystems.size() > 0;
+	const bool hasUnsupportedConstraints = hasNonRigid;
+
+	// Build exact compacted active articulation link/joint maps for the unified AVBD body table.
+	mArtiPreIntegrated = false;
+	mNumRigidBodies = numSolverBodies;
+	mNbActiveArticulations = nbArticulations;
+	mTotalArticulationCapacity = bodySimManager.mTotalNumArticulations;
+	mHostArtiActiveLinkOffsets.forceSize_Unsafe(0);
+	mHostArtiLinkOwner.forceSize_Unsafe(0);
+	mHostArtiJointOwner.forceSize_Unsafe(0);
+	PxU32 maxActiveLinks = 0u;
+	if (nbArticulations > 0u)
+	{
+		const IG::IslandSim& sim = mGpuContext->getIslandManager().getAccurateIslandSim();
+		const PxU32 artiStart = mGpuContext->mArticulationStartIndex;
+		mHostArtiActiveLinkOffsets.reserve(nbArticulations + 1u);
+		PxU32 linkCursor = 0u;
+		for (PxU32 a = 0u; a < nbArticulations; ++a)
+		{
+			mHostArtiActiveLinkOffsets.pushBack(linkCursor);
+			const PxNodeIndex nodeIdx = mGpuContext->mActiveNodeIndex[artiStart + a];
+			const Dy::FeatherstoneArticulation* artic = getArticulationFromIG(sim, nodeIdx);
+			const PxU32 nLinks = artic ? artic->getArticulationData().getLinkCount() : 0u;
+			maxActiveLinks = PxMax(maxActiveLinks, nLinks);
+			for (PxU32 l = 0u; l < nLinks; ++l)
+			{
+				const PxU32 packed = (a << 16) | (l & 0xFFFFu);
+				mHostArtiLinkOwner.pushBack(packed);
+				if (l > 0u && !mUseFeatherstoneCoupling)
+					mHostArtiJointOwner.pushBack(packed);
+			}
+			linkCursor += nLinks;
+		}
+		mHostArtiActiveLinkOffsets.pushBack(linkCursor);
+	}
+	mTotalArtiLinks = mHostArtiLinkOwner.size();
+	mTotalBodies = numSolverBodies + mTotalArtiLinks;
+	const PxU32 totalArtiIntJoints = mHostArtiJointOwner.size();
+
+	if (mTotalArticulationCapacity > 0u)
+	{
+		mArtiLinkBase.allocate(mTotalArticulationCapacity * sizeof(PxU32), PX_FL);
+		mCudaContext->memsetD32Async(mArtiLinkBase.getDevicePtr(), 0xFFFFFFFFu, mTotalArticulationCapacity, mStream);
+	}
+	if (nbArticulations > 0u)
+	{
+		mArtiActiveLinkOffsets.allocate((nbArticulations + 1u) * sizeof(PxU32), PX_FL);
+		mCudaContext->memcpyHtoDAsync(mArtiActiveLinkOffsets.getDevicePtr(), mHostArtiActiveLinkOffsets.begin(),
+			(nbArticulations + 1u) * sizeof(PxU32), mStream);
+	}
+	if (mTotalArtiLinks > 0u)
+	{
+		mArtiLinkOwner.allocate(mTotalArtiLinks * sizeof(PxU32), PX_FL);
+		mCudaContext->memcpyHtoDAsync(mArtiLinkOwner.getDevicePtr(), mHostArtiLinkOwner.begin(),
+			mTotalArtiLinks * sizeof(PxU32), mStream);
+		if (mUseFeatherstoneCoupling)
+		{
+			mArtiProxies.allocate(mTotalArtiLinks * sizeof(AvbdGpuArtiProxy), PX_FL);
+			mArtiAnyScaleBoosted.allocate(sizeof(PxU32), PX_FL);
+		}
+	}
+	if (totalArtiIntJoints > 0u)
+	{
+		mArtiJointOwner.allocate(totalArtiIntJoints * sizeof(PxU32), PX_FL);
+		mCudaContext->memcpyHtoDAsync(mArtiJointOwner.getDevicePtr(), mHostArtiJointOwner.begin(),
+			totalArtiIntJoints * sizeof(PxU32), mStream);
+		const PxU32 maxLinks = PxMax(maxActiveLinks, mGpuContext->getSimulationCore()->getMaxArticulationLinks());
+		const PxU32 neededHist = PxMax(1u, mTotalArticulationCapacity * PxMax(1u, maxLinks));
+		if (maxLinks > mArtiHistoryMaxLinks)
+		{
+			mArtiJointHistory.allocate(neededHist * sizeof(nativeJoint::ArtiHistory), PX_FL);
+			mCudaContext->memsetD32Async(mArtiJointHistory.getDevicePtr(), 0u,
+				PxU32((size_t(neededHist) * sizeof(nativeJoint::ArtiHistory)) / sizeof(PxU32)), mStream);
+			mArtiHistoryMaxLinks = maxLinks;
+			mArtiHistorySlots = neededHist;
+		}
+		else if (neededHist > mArtiHistorySlots)
+		{
+			mArtiJointHistory.allocateCopyOldDataZeroNewAsync(neededHist * sizeof(nativeJoint::ArtiHistory), mCudaContext, mStream, PX_FL);
+			mArtiHistorySlots = neededHist;
+		}
+	}
+
+	const PxU32 rigidJointCount = pData.numTotalConstraints + pData.numTotalStaticConstraints;
+	const PxU32 artiExtJointCount = pData.numTotalArtiConstraints + pData.numTotalArtiStaticConstraints + pData.numTotalArtiSelfConstraints;
+	mPairs.rigidJointCount = rigidJointCount;
+	mPairs.staticCount = pData.numTotalStaticConstraints;
+	mPairs.artiExtJointCount = artiExtJointCount;
+	mPairs.artiIntJointCount = totalArtiIntJoints;
+	mPairs.count = rigidJointCount + artiExtJointCount + totalArtiIntJoints;
+	mPairs.totalRigidJoints = data.nbTotalRigidJoints;
+	mPairs.totalArtiJoints = data.nbTotalArtiJoints;
+	mPairs.maxArtiLinks = PxMax(1u, mArtiHistoryMaxLinks);
+	mPairs.totalArtiHistorySlots = mArtiHistorySlots;
+	mPairs.artiHistory = mArtiHistorySlots ? reinterpret_cast<nativeJoint::ArtiHistory*>(mArtiJointHistory.getDevicePtr()) : NULL;
+	mPairs.artiJointOwner = totalArtiIntJoints ? reinterpret_cast<const PxU32*>(mArtiJointOwner.getDevicePtr()) : NULL;
+	mPairs.unsupported = PxU32(hasUnsupportedConstraints);
+	const PxU32 totalD6History = data.nbGpuRigidJoints + data.nbGpuArtiJoints;
+	if (totalD6History > mHistorySlots)
+	{
+		mPairHistory.allocateCopyOldDataZeroNewAsync(totalD6History * sizeof(nativeJoint::History), mCudaContext, mStream, PX_FL);
+		mHistorySlots = totalD6History;
+	}
+	const PxU32 totalManagersPreview = pData.numTotalContacts + pData.numTotalStaticContacts +
+		pData.numTotalArtiContacts + pData.numTotalArtiStaticContacts + pData.numTotalArtiSelfContacts;
+	mPairs.state = reinterpret_cast<nativeJoint::DeviceState*>(mPairState.getDevicePtr());
+	if (mPairs.count > 0u || nbArticulations > 0u)
+	{
+		const PxU32 safeCount = PxMax(1u, mPairs.count);
+		const PxU32 safeBodies = PxMax(1u, mTotalBodies);
+		const PxU32 maxGroups = PxMax(1u, PxMin(safeBodies, safeCount * 2u + totalManagersPreview * 2u));
+		const PxU32 maxGenRefs = PxMax(1u, safeCount * 2u);
+		mPairWork.allocate(safeCount * sizeof(nativeJoint::Work), PX_FL);
+		mPairBodyJointCount.allocate(safeBodies * sizeof(PxU32), PX_FL);
+		mPairBodyJointIds.allocate(safeBodies * nativeJoint::kMaxJointsPerGroup * sizeof(PxU32), PX_FL);
+		mPairBodyGroupId.allocate(safeBodies * sizeof(PxU32), PX_FL);
+		mPairGroups.allocate(maxGroups * sizeof(nativeJoint::CoupledGroup), PX_FL);
+		mPairJointRows.allocate(safeCount * sizeof(nativeJoint::CoupledJointRows), PX_FL);
+		mGenJointRows.allocate(safeCount * sizeof(nativeJoint::GeneralJointRows), PX_FL);
+		mGenScratch1d.allocate(safeCount * nativeJoint::kMaxGenRowsPerJoint * sizeof(Px1DConstraint), PX_FL);
+		mGenBodyJointOffsets.allocate((safeBodies + 1u) * sizeof(PxU32), PX_FL);
+		mGenBodyJointCursors.allocate(safeBodies * sizeof(PxU32), PX_FL);
+		mGenBodyJointIds.allocate(maxGenRefs * sizeof(PxU32), PX_FL);
+		mGenActiveBodies.allocate(safeBodies * sizeof(PxU32), PX_FL);
+		mGenBodyColors.allocate(safeBodies * sizeof(PxU32), PX_FL);
+		mGenColorCounts.allocate(nativeJoint::kMaxGenColors * sizeof(PxU32), PX_FL);
+		mGenColorRoundCounts.allocate(nativeJoint::kMaxGenColorRounds * sizeof(PxU32), PX_FL);
+		mGenColorOffsets.allocate((nativeJoint::kMaxGenColors + 1u) * sizeof(PxU32), PX_FL);
+		mGenColorCursors.allocate(nativeJoint::kMaxGenColors * sizeof(PxU32), PX_FL);
+		mGenColorBodies.allocate(safeBodies * sizeof(PxU32), PX_FL);
+		mGenOverflowBodies.allocate(safeBodies * sizeof(PxU32), PX_FL);
+		mGenChebyPrevP.allocate(safeBodies * sizeof(PxVec3), PX_FL);
+		mGenChebyPrevPrevP.allocate(safeBodies * sizeof(PxVec3), PX_FL);
+		mGenChebyPrevQ.allocate(safeBodies * sizeof(PxQuat), PX_FL);
+		mGenChebyPrevPrevQ.allocate(safeBodies * sizeof(PxQuat), PX_FL);
+		mPairs.work = reinterpret_cast<nativeJoint::Work*>(mPairWork.getDevicePtr());
+		mPairs.history = reinterpret_cast<nativeJoint::History*>(mPairHistory.getDevicePtr());
+		mPairs.bodyJointCount = reinterpret_cast<PxU32*>(mPairBodyJointCount.getDevicePtr());
+		mPairs.bodyJointIds = reinterpret_cast<PxU32*>(mPairBodyJointIds.getDevicePtr());
+		mPairs.bodyGroupId = reinterpret_cast<PxU32*>(mPairBodyGroupId.getDevicePtr());
+		mPairs.groups = reinterpret_cast<nativeJoint::CoupledGroup*>(mPairGroups.getDevicePtr());
+		mPairs.jointRows = reinterpret_cast<nativeJoint::CoupledJointRows*>(mPairJointRows.getDevicePtr());
+		mPairs.genRows = reinterpret_cast<nativeJoint::GeneralJointRows*>(mGenJointRows.getDevicePtr());
+		mPairs.genScratch1d = reinterpret_cast<Px1DConstraint*>(mGenScratch1d.getDevicePtr());
+		mPairs.genBodyJointOffsets = reinterpret_cast<PxU32*>(mGenBodyJointOffsets.getDevicePtr());
+		mPairs.genBodyJointCursors = reinterpret_cast<PxU32*>(mGenBodyJointCursors.getDevicePtr());
+		mPairs.genBodyJointIds = reinterpret_cast<PxU32*>(mGenBodyJointIds.getDevicePtr());
+		mPairs.genActiveBodies = reinterpret_cast<PxU32*>(mGenActiveBodies.getDevicePtr());
+		mPairs.genBodyColors = reinterpret_cast<PxU32*>(mGenBodyColors.getDevicePtr());
+		mPairs.genColorCounts = reinterpret_cast<PxU32*>(mGenColorCounts.getDevicePtr());
+		mPairs.genColorRoundCounts = reinterpret_cast<PxU32*>(mGenColorRoundCounts.getDevicePtr());
+		mPairs.genColorOffsets = reinterpret_cast<PxU32*>(mGenColorOffsets.getDevicePtr());
+		mPairs.genColorCursors = reinterpret_cast<PxU32*>(mGenColorCursors.getDevicePtr());
+		mPairs.genColorBodies = reinterpret_cast<PxU32*>(mGenColorBodies.getDevicePtr());
+		mPairs.genOverflowBodies = reinterpret_cast<PxU32*>(mGenOverflowBodies.getDevicePtr());
+		mPairs.genChebyPrevP = reinterpret_cast<PxVec3*>(mGenChebyPrevP.getDevicePtr());
+		mPairs.genChebyPrevPrevP = reinterpret_cast<PxVec3*>(mGenChebyPrevPrevP.getDevicePtr());
+		mPairs.genChebyPrevQ = reinterpret_cast<PxQuat*>(mGenChebyPrevQ.getDevicePtr());
+		mPairs.genChebyPrevPrevQ = reinterpret_cast<PxQuat*>(mGenChebyPrevPrevQ.getDevicePtr());
+		mPairs.maxGroups = maxGroups;
+		mPairs.maxGenJointRefs = maxGenRefs;
+		if (totalManagersPreview > 0u)
+		{
+			const PxU32 maxPorts = maxGroups;
+			const PxU32 maxNets32 = PxMax(1u, PxMin(mPairs.count, totalManagersPreview));
+			const PxU32 maxNets128 = PxMax(1u, (totalManagersPreview + 31u) / 32u);
+			mPairPorts.allocate(maxPorts * sizeof(Dy::jointLane::PortResponse<4>), PX_FL);
+			mPairNets32.allocate(maxNets32 * sizeof(nativeJoint::CoupledNet<32>), PX_FL);
+			mPairNets128.allocate(maxNets128 * sizeof(nativeJoint::CoupledNet<128>), PX_FL);
+			mPairs.ports = reinterpret_cast<Dy::jointLane::PortResponse<4>*>(mPairPorts.getDevicePtr());
+			mPairs.nets32 = reinterpret_cast<nativeJoint::CoupledNet<32>*>(mPairNets32.getDevicePtr());
+			mPairs.nets128 = reinterpret_cast<nativeJoint::CoupledNet<128>*>(mPairNets128.getDevicePtr());
+			mPairs.maxPorts = maxPorts;
+			mPairs.maxNets32 = maxNets32;
+			mPairs.maxNets128 = maxNets128;
+		}
+		else
+		{
+			mPairs.ports = NULL;
+			mPairs.nets32 = NULL;
+			mPairs.nets128 = NULL;
+			mPairs.maxPorts = 0u;
+			mPairs.maxNets32 = 0u;
+			mPairs.maxNets128 = 0u;
+		}
+	}
+	else
+	{
+		mPairs.work = NULL;
+		mPairs.bodyJointCount = NULL;
+		mPairs.bodyJointIds = NULL;
+		mPairs.bodyGroupId = NULL;
+		mPairs.groups = NULL;
+		mPairs.jointRows = NULL;
+		mPairs.genRows = NULL;
+		mPairs.genScratch1d = NULL;
+		mPairs.genBodyJointOffsets = NULL;
+		mPairs.genBodyJointCursors = NULL;
+		mPairs.genBodyJointIds = NULL;
+		mPairs.genActiveBodies = NULL;
+		mPairs.genBodyColors = NULL;
+		mPairs.genColorCounts = NULL;
+		mPairs.genColorRoundCounts = NULL;
+		mPairs.genColorOffsets = NULL;
+		mPairs.genColorCursors = NULL;
+		mPairs.genColorBodies = NULL;
+		mPairs.genOverflowBodies = NULL;
+		mPairs.genChebyPrevP = NULL;
+		mPairs.genChebyPrevPrevP = NULL;
+		mPairs.genChebyPrevQ = NULL;
+		mPairs.genChebyPrevPrevQ = NULL;
+		mPairs.ports = NULL;
+		mPairs.nets32 = NULL;
+		mPairs.nets128 = NULL;
+		mPairs.maxGroups = 0u;
+		mPairs.maxPorts = 0u;
+		mPairs.maxNets32 = 0u;
+		mPairs.maxNets128 = 0u;
+		mPairs.maxGenJointRefs = 0u;
+	}
 
 	if (hasUnsupportedConstraints)
 	{
+		if (bodySimManager.mActiveSoftbodies.size()) mSurface->failed = true;
 		if (!mUnsupportedFeaturesErrorReported)
 		{
 			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
-				"GPU AVBD does not support joints, articulations, deformable volumes or particle systems on eENABLE_GPU_DYNAMICS.");
+				"GPU AVBD does not support PBD particle systems on eENABLE_GPU_DYNAMICS.");
 			mUnsupportedFeaturesErrorReported = true;
 		}
 	}
@@ -672,7 +1035,13 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 	const PxU32 numArti1dConstraintBatches = data.numArti1dConstraintBatches + data.numArtiStatic1dConstraintBatches + data.numArtiSelf1dConstraintBatches;
 	const PxU32 totalNum1DConstraintBatches = numTotalRigid1DConstraintBatches + numArti1dConstraintBatches;
 	const PxU32 totalContactBatches = numTotalRigidContactBatches + numArtiContactBatches;
-	mTotalContactBatches = numTotalRigidContactBatches;
+	mTotalRigidContactBatches = numTotalRigidContactBatches;
+	mTotalArtiContactBatches = numArtiContactBatches;
+	mTotalContactBatches = totalContactBatches;
+	PxU32 maxPosIters = 4u;
+	for (PxU32 i = 0u; i < numIslands; ++i)
+		maxPosIters = PxMax(maxPosIters, PxU32(PxMax(1, islandContextPool[i].mNumPositionIterations)));
+	mMaxPositionIterations = maxPosIters;
 
 	// Build exact non-empty body-disjoint contact batch offsets per true partition and upload once for device loops.
 	const PxU32 nbRawPartitions = mGpuContext->mIncrementalPartition.getNbPartitions();
@@ -704,10 +1073,10 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 	mBlockConstraintBatches.allocate(sizeof(PxgBlockConstraintBatch) * (totalContactBatches + totalNum1DConstraintBatches), PX_FL);
 
 	mIslandContextPool = dataBufferd + (reinterpret_cast<PxU8*>(islandContextPool) - hostAllocator.mStart);
-	mSolverCoreDescd = dataBufferd + (reinterpret_cast<PxU8*>(mSolverCoreDesc) - hostAllocator.mStart);
-	mSharedDescd = dataBufferd + (reinterpret_cast<PxU8*>(mSharedDesc) - hostAllocator.mStart);
+	mSolverCoreDescd = mFixedSolverCoreDescDev.getDevicePtr();
+	mSharedDescd = mFixedSharedDescDev.getDevicePtr();
 	mPrepareDescd = dataBufferd + (reinterpret_cast<PxU8*>(mPrepareDesc) - hostAllocator.mStart);
-	mPrePrepDescd = dataBufferd + (reinterpret_cast<PxU8*>(mPrePrepDesc) - hostAllocator.mStart);
+	mPrePrepDescd = mFixedPrePrepDescDev.getDevicePtr();
 	mRadixSortDescd[0] = dataBufferd + (reinterpret_cast<PxU8*>(&mRsDesc[0]) - hostAllocator.mStart);
 	mRadixSortDescd[1] = dataBufferd + (reinterpret_cast<PxU8*>(&mRsDesc[1]) - hostAllocator.mStart);
 
@@ -727,12 +1096,15 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 	mConstraint1DPrepBlockPoolVel.allocate(Dy::MAX_CONSTRAINT_ROWS * totalNum1DConstraintBatches * sizeof(PxgBlockConstraint1DVelocities), PX_FL);
 	mConstraint1DPrepBlockPoolPar.allocate(Dy::MAX_CONSTRAINT_ROWS * totalNum1DConstraintBatches * sizeof(PxgBlockConstraint1DParameters), PX_FL);
 
-	mConstraintDataPool.allocate(data.nbTotalRigidJoints * sizeof(PxgConstraintData), PX_FL);
-	mConstraintRowPool.allocate(data.nbTotalRigidJoints * sizeof(Px1DConstraint) * Dy::MAX_CONSTRAINT_ROWS, PX_FL);
+	if (!mPairs.dense)
+	{
+		mConstraintDataPool.allocate(data.nbTotalRigidJoints * sizeof(PxgConstraintData), PX_FL);
+		mConstraintRowPool.allocate(data.nbTotalRigidJoints * sizeof(Px1DConstraint) * Dy::MAX_CONSTRAINT_ROWS, PX_FL);
+	}
 	mArtiConstraintDataPool.allocate(data.nbTotalArtiJoints * sizeof(PxgConstraintData), PX_FL);
 	mArtiConstraintRowPool.allocate(data.nbTotalArtiJoints * sizeof(Px1DConstraint) * Dy::MAX_CONSTRAINT_ROWS, PX_FL);
 
-	mGpuContactBlockBuffer.allocate(numContactBlockes * sizeof(PxgBlockContactPoint), PX_FL);
+	mGpuContactBlockBuffer.allocate((numContactBlockes + numArtiContactBlocks) * sizeof(PxgBlockContactPoint), PX_FL);
 
 	if (hasForceThresholds)
 	{
@@ -785,9 +1157,10 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 	mCudaContext->memcpyHtoDAsync(mArtiSelfContactCounts.getDevicePtr(), artiSelfContactCounts, sizeof(PxU32) * nbArticulations, mStream);
 	mCudaContext->memcpyHtoDAsync(mArtiSelfJointCounts.getDevicePtr(), artiSelfJointCounts, sizeof(PxU32) * nbArticulations, mStream);
 
-	const PxU32 totalManagers = pData.numTotalContacts + pData.numTotalStaticContacts;
+	const PxU32 totalManagers = pData.numTotalContacts + pData.numTotalStaticContacts +
+		pData.numTotalArtiContacts + pData.numTotalArtiStaticContacts + pData.numTotalArtiSelfContacts;
 	mTotalManagers = totalManagers;
-	const PxU32 patchUpper = numTotalRigidContactBatches * 32u;
+	const PxU32 patchUpper = totalContactBatches * 32u;
 	mMaxPatchMeta = PxMax(1u, patchUpper);
 	mMaxAvbdRows = PxMax(1024u, PxMin(mMaxRigidContactCount, PxMax(totalManagers * 16u, patchUpper * 4u)));
 
@@ -806,7 +1179,7 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 	mAvbdPatchMeta.allocate(sizeof(AvbdGpuPatchMeta) * mMaxPatchMeta, PX_FL);
 	mAvbdVelPackedPatchSpans.allocate(sizeof(AvbdGpuSpan) * mMaxPatchMeta, PX_FL);
 
-	ensureEdgeWarmCapacity(mGpuContext->mTotalEdges);
+	ensureEdgeWarmCapacity(mPairs.dense ? 1u : mGpuContext->mTotalEdges);
 
 	constructConstraintPrePrepDesc(*mPrePrepDesc, numConstraintBatchHeader, numStaticConstraintBatchHeader, numArticConstraintBatchHeader, numArtiStaticConstraintBatchHeader,
 		numArtiSelfConstraintBatchHeader, pData, reinterpret_cast<PxContact*>(cpuContactStreamBase), reinterpret_cast<PxContactPatch*>(cpuContactPatchStreamBase),
@@ -825,15 +1198,22 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 
 	mRadixSort.constructRadixSortDesc(mRsDesc);
 
-	mCudaContext->memcpyHtoDAsync(mConstraintsPerPartition.getDevicePtr(), pData.constraintsPerPartition, sizeof(PxU32) * pData.numConstraintsPerPartition, mStream);
-	mCudaContext->memcpyHtoDAsync(mArtiConstraintsPerPartition.getDevicePtr(), pData.artiConstraintsPerPartition, sizeof(PxU32) * pData.numArtiConstraintsPerPartition, mStream);
-	mCudaContext->memcpyHtoDAsync(mConstraint1DBatchIndices.getDevicePtr(), data.constraint1DBatchIndices, sizeof(PxU32) * numDynamic1DConstraintBatches, mStream);
-	mCudaContext->memcpyHtoDAsync(mContactBatchIndices.getDevicePtr(), data.constraintContactBatchIndices, sizeof(PxU32) * numDynamicContactBatches, mStream);
-	mCudaContext->memcpyHtoDAsync(mArtiContactBatchIndices.getDevicePtr(), data.artiConstraintContactBatchIndices, sizeof(PxU32) * numArtiContactBatches, mStream);
-	mCudaContext->memcpyHtoDAsync(mArtiConstraint1dBatchIndices.getDevicePtr(), data.artiConstraint1dBatchindices, sizeof(PxU32) * numArti1dConstraintBatches, mStream);
+	if (!mPairs.dense)
+	{
+		mCudaContext->memcpyHtoDAsync(mConstraintsPerPartition.getDevicePtr(), pData.constraintsPerPartition, sizeof(PxU32) * pData.numConstraintsPerPartition, mStream);
+		mCudaContext->memcpyHtoDAsync(mArtiConstraintsPerPartition.getDevicePtr(), pData.artiConstraintsPerPartition, sizeof(PxU32) * pData.numArtiConstraintsPerPartition, mStream);
+		mCudaContext->memcpyHtoDAsync(mConstraint1DBatchIndices.getDevicePtr(), data.constraint1DBatchIndices, sizeof(PxU32) * numDynamic1DConstraintBatches, mStream);
+		mCudaContext->memcpyHtoDAsync(mContactBatchIndices.getDevicePtr(), data.constraintContactBatchIndices, sizeof(PxU32) * numDynamicContactBatches, mStream);
+		mCudaContext->memcpyHtoDAsync(mArtiContactBatchIndices.getDevicePtr(), data.artiConstraintContactBatchIndices, sizeof(PxU32) * numArtiContactBatches, mStream);
+		mCudaContext->memcpyHtoDAsync(mArtiConstraint1dBatchIndices.getDevicePtr(), data.artiConstraint1dBatchindices, sizeof(PxU32) * numArti1dConstraintBatches, mStream);
+	}
 
 	mCudaContext->memcpyHtoDAsync(dataBufferd, hostAllocator.mStart, (size_t)hostAllocator.mCurrentSize, mStream);
-	mCudaContext->memsetD32Async(mSolverBodyReferences.getDevicePtr(), 0xFFFFFFFF, totalActiveBodyCount * numSlabs, mStream);
+	mCudaContext->memcpyHtoDAsync(mSolverCoreDescd, mSolverCoreDesc, sizeof(PxgSolverCoreDesc), mStream);
+	mCudaContext->memcpyHtoDAsync(mSharedDescd, mSharedDesc, sizeof(PxgSolverSharedDesc<IterativeSolveDataAvbd>), mStream);
+	mCudaContext->memcpyHtoDAsync(mPrePrepDescd, mPrePrepDesc, sizeof(PxgPrePrepDesc), mStream);
+	if (!mPairs.dense)
+		mCudaContext->memsetD32Async(mSolverBodyReferences.getDevicePtr(), 0xFFFFFFFF, totalActiveBodyCount * numSlabs, mStream);
 }
 
 void PxgAvbdCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 forceBufferOffset, PxU32 forceBufferUpperPartSize,
@@ -886,6 +1266,14 @@ void PxgAvbdCudaSolverCore::syncDmaBack(PxU32& nbChangedThresholdElements)
 	volatile PxU32* pEvent = mEventMapped;
 	if (!spinWait(*pEvent, 0.1f))
 		mCudaContext->streamSynchronize(mStream);
+	mSurface->checkVolumeResult();
+
+	if (mEventMapped && mEventMapped[1])
+	{
+		PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+			"AVBD GPU step rejected before publication (domain %u).", mEventMapped[1]);
+		mEventMapped[1] = 0u;
+	}
 
 	PX_ASSERT(PxU32(mSolverCoreDesc->sharedThresholdStreamIndex) >= mSolverCoreDesc->nbExceededThresholdElements);
 
@@ -1000,17 +1388,75 @@ CUdeviceptr PxgAvbdCudaSolverCore::surfaceContactDistances(CUdeviceptr distances
 	return mSurface->queryRange(distances, bytes, stream);
 }
 
+void PxgAvbdCudaSolverCore::preIntegrateArticulationsIfNeeded()
+{
+	if (mArtiPreIntegrated || mNbActiveArticulations == 0u || mTotalArtiLinks == 0u)
+		return;
+	mArtiPreIntegrated = true;
+
+	if (mUseFeatherstoneCoupling)
+	{
+		PX_PROFILE_ZONE("AvbdGpu.FeatherstonePrepare", 0);
+		const PxReal dt = mSharedDesc->dt;
+		const PxReal invDt = mSharedDesc->invDtF32;
+		const PxReal artiBias = (mGpuContext->mIslandContextPool && mGpuContext->mNumIslandContextPool > 0)
+			? mGpuContext->mIslandContextPool[0].mBiasCoefficients.articulation : 0.8f;
+
+		// Pre-solve internal constraints (drives, limits, tendons, mimic joints) in one fused launch
+		// so AVBD iteration 0 sees the exact post-drive animated velocity target.
+		PxgArticulationCore* artiCore = mGpuContext->getArticulationCore();
+		if (artiCore)
+			artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 4u, false, false);
+
+		const CUfunction fsPrepFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_PREPARE);
+		const PxU32 nbBlocks = PxMax(1u, (mTotalArtiLinks + 127u) / 128u);
+		PxCudaKernelParam params[] =
+		{
+			PX_CUDA_KERNEL_PARAM(mSolverCoreDescd),
+			PX_CUDA_KERNEL_PARAM(mSharedDescd)
+		};
+		CUresult result = mCudaContext->launchKernel(fsPrepFn, nbBlocks, 1, 1, 128u, 1, 1, 0, mStream, params, sizeof(params), 0, PX_FL);
+		if (result != CUDA_SUCCESS)
+			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU avbdGpuFeatherstonePrepareLaunch fail!!\n");
+		return;
+	}
+
+	PX_PROFILE_ZONE("AvbdGpu.PreIntegrateArticulations", 0);
+	const CUfunction preIntArtiFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_PRE_INTEGRATE_ARTICULATIONS);
+	const PxU32 work = PxMax(mNbActiveArticulations, mTotalArtiLinks);
+	const PxU32 nbBlocks = PxMax(1u, (work + AVBD_GPU_BLOCK_DIM - 1u) / AVBD_GPU_BLOCK_DIM);
+	PxCudaKernelParam params[] =
+	{
+		PX_CUDA_KERNEL_PARAM(mSolverCoreDescd),
+		PX_CUDA_KERNEL_PARAM(mSharedDescd)
+	};
+	CUresult result = mCudaContext->launchKernel(preIntArtiFn, nbBlocks, 1, 1, AVBD_GPU_BLOCK_DIM, 1, 1, 0, mStream, params, sizeof(params), 0, PX_FL);
+	if (result != CUDA_SUCCESS)
+		PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU avbdGpuPreIntegrateArticulationsLaunch fail!!\n");
+}
+
+void PxgAvbdCudaSolverCore::constraintPrePrepParallel(PxU32 nbConstraintBatches, PxU32 nbD6Joints, PxU32 numBodies)
+{
+	preIntegrateArticulationsIfNeeded();
+	PxgSolverCore::constraintPrePrepParallel(nbConstraintBatches, nbD6Joints, numBodies);
+}
+
 void PxgAvbdCudaSolverCore::nonRigidConstraintPrepare(PxU32 /*nbArticulations*/)
 {
+	preIntegrateArticulationsIfNeeded();
 	mSurface->prepare();
 }
 
-void PxgAvbdCudaSolverCore::contactConstraintPrepareParallel(PxU32 nbContactBatches)
+void PxgAvbdCudaSolverCore::contactConstraintPrepareParallel(PxU32 /*nbContactBatches*/)
 {
 	PX_PROFILE_ZONE("AvbdGpu.ContactPrepare", 0);
 
-	// 1) Build hot/cold AVBD contact rows directly from unpacked GPU NP contact batches (4 warps per block).
-	if (nbContactBatches > 0)
+	if (mPairs.dense)
+		return; // predictor initialized an empty contact CSR
+
+	// 1) Build hot/cold AVBD contact rows directly from unpacked GPU NP rigid + articulation contact batches (4 warps per block).
+	const PxU32 allContactBatches = mTotalContactBatches;
+	if (allContactBatches > 0)
 	{
 		const CUfunction buildFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_BUILD_CONTACTS);
 		PxCudaKernelParam buildParams[] =
@@ -1021,7 +1467,7 @@ void PxgAvbdCudaSolverCore::contactConstraintPrepareParallel(PxU32 nbContactBatc
 			PX_CUDA_KERNEL_PARAM(mSharedDescd)
 		};
 		const PxU32 warpsPerBlock = PxgKernelBlockDim::CONSTRAINT_PREPREP_BLOCK / 32u;
-		const PxU32 nbBlocks = (nbContactBatches + warpsPerBlock - 1u) / warpsPerBlock;
+		const PxU32 nbBlocks = (allContactBatches + warpsPerBlock - 1u) / warpsPerBlock;
 		CUresult result = mCudaContext->launchKernel(buildFn, nbBlocks, 1, 1, PxgKernelBlockDim::CONSTRAINT_PREPREP_BLOCK, 1, 1, 0, mStream, buildParams, sizeof(buildParams), 0, PX_FL);
 		if (result != CUDA_SUCCESS)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU avbdGpuBuildContactsLaunch fail!!\n");
@@ -1034,8 +1480,8 @@ void PxgAvbdCudaSolverCore::contactConstraintPrepareParallel(PxU32 nbContactBatc
 	// 2) Single cooperative kernel: prefix-sum CSR offsets + CSR scatter + first-fit coloring + dense color bucket compaction.
 	{
 		const CUfunction graphFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_GRAPH_AND_COLOR_COOP);
-		const bool smallGraph = (mGpuContext->mBodyCount <= 512u && mTotalManagers <= 1536u);
-		const PxU32 work = PxMax(mSolverCoreDesc->numSolverBodies, mTotalManagers);
+		const bool smallGraph = ((mGpuContext->mBodyCount + mTotalArtiLinks) <= 512u && mTotalManagers <= 1536u);
+		const PxU32 work = PxMax(mTotalBodies, mTotalManagers);
 		const PxU32 wantedBlocks = smallGraph ? 1u : PxClamp((work + AVBD_GPU_BLOCK_DIM - 1u) / AVBD_GPU_BLOCK_DIM, 1u, 64u);
 		void* args[] = { &mSolverCoreDescd, &mSharedDescd };
 		launchCoop1D(graphFn, AVBD_GPU_BLOCK_DIM, wantedBlocks, mGraphResidentBlocks, args, "avbdGpuGraphAndColorCoopLaunch");
@@ -1047,23 +1493,54 @@ void PxgAvbdCudaSolverCore::contactConstraintPrepareParallel(PxU32 nbContactBatc
 }
 
 void PxgAvbdCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandContexts, const PxU32 numIslands, const PxU32 /*maxPartitions*/,
-	Cm::PinnableArray<PxU32>& /*constraintsPerPartition*/, Cm::PinnableArray<PxU32>& /*artiConstraintsPerPartition*/, const PxVec3& /*gravity*/,
+	Cm::PinnableArray<PxU32>& /*constraintsPerPartition*/, Cm::PinnableArray<PxU32>& /*artiConstraintsPerPartition*/, const PxVec3& gravity,
 	const bool /*solveArticulationContactLast*/)
 {
 	PX_PROFILE_ZONE("AvbdGpu.Solve", 0);
 	PX_UNUSED(islandContexts);
 	PX_UNUSED(numIslands);
 
-	// The sheet specialization currently accepts prescribed supports only.
-	// Its cooperative kernel includes the same four-round rigid loop.
+	// Nodal kernels instantiate the same four-round primal/dual program.
 	if (mSurface->failed) return;
 	if (mSurface->prepared)
 	{
-		mSurface->launch();
-		return;
+		if (mPairs.unsupported)
+		{
+			mSurface->failed = true;
+			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+				"Unsupported constraints with native deformable surface or volume.");
+			return;
+		}
+		mSurface->launch(gravity);
+		if (mUseFeatherstoneCoupling && mNbActiveArticulations > 0u)
+		{
+			// Transfer bidirectional cloth/volume contact reaction wrenches from livePoses into PxgArticulationCore
+			// before the rigid/joint ADMM sweeps run.
+			const CUfunction fsHarvestFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_HARVEST);
+			const CUfunction fsAdaptFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_ADAPT);
+			const CUfunction fsSyncFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_SYNC);
+			const PxReal dt = mSharedDesc->dt;
+			const PxReal invDt = mSharedDesc->invDtF32;
+			const PxReal artiBias = (islandContexts && numIslands > 0u)
+				? islandContexts[0].mBiasCoefficients.articulation : 0.8f;
+			const PxU32 artiBlocks = PxMax(1u, (mNbActiveArticulations + 63u) / 64u);
+			PxgArticulationCore* artiCore = mGpuContext->getArticulationCore();
+
+			PxCudaKernelParam harvestParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd) };
+			mCudaContext->launchKernel(fsHarvestFn, artiBlocks, 1, 1, 64u, 1, 1, 0, mStream, harvestParams, sizeof(harvestParams), 0, PX_FL);
+			artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 2u, true, false);
+
+			PxCudaKernelParam adaptParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd) };
+			mCudaContext->launchKernel(fsAdaptFn, artiBlocks, 1, 1, 64u, 1, 1, 0, mStream, adaptParams, sizeof(adaptParams), 0, PX_FL);
+			artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 2u, true, false);
+
+			PxU32 allowSnap = 2u;
+			PxCudaKernelParam syncParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd), PX_CUDA_KERNEL_PARAM(allowSnap) };
+			mCudaContext->launchKernel(fsSyncFn, artiBlocks, 1, 1, 64u, 1, 1, 0, mStream, syncParams, sizeof(syncParams), 0, PX_FL);
+		}
 	}
 
-	const PxU32 nbDynamicBodies = mGpuContext->mBodyCount;
+	const PxU32 nbDynamicBodies = mGpuContext->mBodyCount + mTotalArtiLinks;
 	if (nbDynamicBodies == 0)
 		return;
 
@@ -1071,7 +1548,7 @@ void PxgAvbdCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isl
 	{
 		const CUfunction primalDualFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_PRIMAL_DUAL_COOP);
 		const bool smallPrimal = (nbDynamicBodies <= 512u && mTotalManagers <= 1536u);
-		const PxU32 numSolverBodies = mSolverCoreDesc->numSolverBodies;
+		const PxU32 numSolverBodies = mTotalBodies;
 		const PxU32 useSharedPose = (smallPrimal && numSolverBodies <= AVBD_GPU_SHARED_VEL_MAX_BODIES) ? 1u : 0u;
 		const PxU32 primalBlockDim = smallPrimal ? AVBD_GPU_BLOCK_DIM : AVBD_GPU_PRIMAL_BLOCK_DIM;
 		const PxU32 sharedPoseBytes = useSharedPose ? (numSolverBodies * sizeof(AvbdGpuLivePose)) : 0u;
@@ -1081,7 +1558,232 @@ void PxgAvbdCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isl
 		const PxU32 wantedBlocks = smallPrimal ? 1u : PxClamp((work + primalBlockDim - 1u) / primalBlockDim, minBlocks, maxBlocks);
 		PxU32 shPoseFlag = useSharedPose;
 		void* args[] = { &mSolverCoreDescd, &mSharedDescd, &shPoseFlag };
-		launchCoop1D(primalDualFn, primalBlockDim, wantedBlocks, mPrimalResidentBlocks, args, "avbdGpuPrimalDualCoopLaunch", sharedPoseBytes);
+		if (mUseFeatherstoneCoupling && mNbActiveArticulations > 0u)
+		{
+			mPairs.pre = reinterpret_cast<const PxgPrePrepDesc*>(mPrePrepDescd);
+			void* pairParams[] = { &mSolverCoreDescd, &mSharedDescd, &mPairs };
+
+			const CUfunction setupFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_JOINT_SETUP_COOP);
+			const bool smallSetup = (mPairs.count <= 1024u && numSolverBodies <= 4096u && mTotalManagers <= 1024u);
+			const PxU32 setupBlocks = smallSetup ? 1u : PxClamp((PxMax(mPairs.count, numSolverBodies) + 127u) / 128u, 1u, 32u);
+			if (!launchCoop1D(setupFn, 128u, setupBlocks, mJointSetupResidentBlocks, pairParams, "avbdGpuJointSetupCoopLaunch"))
+			{
+				mCudaContext->setAbortMode(true);
+				return;
+			}
+
+			const CUfunction fsInitFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_INIT_COOP);
+			const PxU32 genWork = PxMax(numSolverBodies, PxMax(mPairs.count, mTotalManagers));
+			const PxU32 generalBlocks = (genWork <= 256u) ? 1u : PxClamp((genWork + 127u) / 128u, 1u, 48u);
+			if (!launchCoop1D(fsInitFn, 128u, generalBlocks, mFsInitResidentBlocks, pairParams, "avbdGpuFeatherstoneInitCoopLaunch"))
+			{
+				mCudaContext->setAbortMode(true);
+				return;
+			}
+
+			const CUfunction fsStepFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_STEP_COOP);
+			const CUfunction fsHarvestFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_HARVEST);
+			const CUfunction fsAdaptFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_ADAPT);
+			const CUfunction fsSyncFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_SYNC);
+			const CUfunction fsCommitFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_COMMIT);
+
+			const PxReal dt = mSharedDesc->dt;
+			const PxReal invDt = mSharedDesc->invDtF32;
+			const PxReal artiBias = (islandContexts && numIslands > 0u)
+				? islandContexts[0].mBiasCoefficients.articulation : 0.8f;
+			const PxU32 outerIters = (mPairs.count > 0u)
+				? PxClamp(mMaxPositionIterations + 12u, 20u, 24u)
+				: PxClamp(mMaxPositionIterations + 8u, 16u, 20u);
+			PxU32 innerSweeps = (mPairs.count > 0u) ? 2u : 1u;
+			nativeJoint::Program stepPairs = mPairs;
+			// Zero Setup/Init/Commit-only scalar fields not read by avbdGpuFeatherstoneStepCoopLaunch
+			// (including revision, which increments whenever a D6 drive target is animated each frame)
+			// so the CUDA Graph signature stays invariant across frames.
+			stepPairs.revision = 0u;
+			stepPairs.dense = 0u;
+			stepPairs.nodes = 0u;
+			stepPairs.edges = 0u;
+			stepPairs.writebacks = 0u;
+			stepPairs.rigidJointCount = 0u;
+			stepPairs.staticCount = 0u;
+			stepPairs.artiExtJointCount = 0u;
+			stepPairs.artiIntJointCount = 0u;
+			stepPairs.totalRigidJoints = 0u;
+			stepPairs.totalArtiJoints = 0u;
+			stepPairs.maxGroups = 0u;
+			stepPairs.maxPorts = 0u;
+			stepPairs.maxNets32 = 0u;
+			stepPairs.maxNets128 = 0u;
+			stepPairs.maxGenJointRefs = 0u;
+			stepPairs.unsupported = 0u;
+			void* stepParams[] = { &mSolverCoreDescd, &mSharedDescd, &stepPairs, &innerSweeps };
+			const PxU32 artiBlocks = PxMax(1u, (mNbActiveArticulations + 63u) / 64u);
+			PxgArticulationCore* artiCore = mGpuContext->getArticulationCore();
+
+			auto emitFeatherstoneOuterLoop = [&]() -> bool
+			{
+				for (PxU32 it = 0u; it < outerIters; ++it)
+				{
+					if (!launchCoop1D(fsStepFn, 128u, generalBlocks, mFsStepResidentBlocks, stepParams, "avbdGpuFeatherstoneStepCoopLaunch"))
+						return false;
+
+					{
+						PxCudaKernelParam harvestParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd) };
+						CUresult res = mCudaContext->launchKernel(fsHarvestFn, artiBlocks, 1, 1, 64u, 1, 1, 0, mStream, harvestParams, sizeof(harvestParams), 0, PX_FL);
+						if (res != CUDA_SUCCESS)
+							return false;
+					}
+
+					artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 1u, false, false);
+
+					{
+						PxCudaKernelParam adaptParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd) };
+						CUresult res = mCudaContext->launchKernel(fsAdaptFn, artiBlocks, 1, 1, 64u, 1, 1, 0, mStream, adaptParams, sizeof(adaptParams), 0, PX_FL);
+						if (res != CUDA_SUCCESS)
+							return false;
+					}
+
+					artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 1u, true, false);
+
+					{
+						PxU32 allowSnap = (it + 1u < outerIters) ? 1u : 0u;
+						PxCudaKernelParam syncParams[] =
+						{
+							PX_CUDA_KERNEL_PARAM(mSharedDescd),
+							PX_CUDA_KERNEL_PARAM(allowSnap)
+						};
+						CUresult res = mCudaContext->launchKernel(fsSyncFn, artiBlocks, 1, 1, 64u, 1, 1, 0, mStream, syncParams, sizeof(syncParams), 0, PX_FL);
+						if (res != CUDA_SUCCESS)
+							return false;
+					}
+				}
+				return true;
+			};
+
+			FsLoopGraphKey graphKey;
+			PxMemZero(&graphKey, sizeof(graphKey));
+			graphKey.solverCoreDescd = mSolverCoreDescd;
+			graphKey.sharedDescd = mSharedDescd;
+			graphKey.artiCoreDescd = artiCore->getArticulationCoreDescd();
+			graphKey.stepPairs = stepPairs;
+			graphKey.generalBlocks = generalBlocks;
+			graphKey.artiBlocks = artiBlocks;
+			graphKey.nbActiveArticulations = artiCore->getNbActiveArticulations();
+			graphKey.outerIters = outerIters;
+			graphKey.innerSweeps = innerSweeps;
+			graphKey.dt = dt;
+			graphKey.invDt = invDt;
+			graphKey.artiBias = artiBias;
+
+			bool launchedViaGraph = false;
+			if (!mFsLoopGraphValid || ::memcmp(&mFsLoopGraphKey, &graphKey, sizeof(FsLoopGraphKey)) != 0)
+			{
+				releaseFsLoopGraph();
+				if (generalBlocks == 1u &&
+					cuStreamBeginCapture(mStream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) == CUDA_SUCCESS)
+				{
+					const bool recOk = emitFeatherstoneOuterLoop();
+					CUgraph capturedGraph = NULL;
+					const CUresult endRes = cuStreamEndCapture(mStream, &capturedGraph);
+					if (recOk && endRes == CUDA_SUCCESS && capturedGraph != NULL)
+					{
+						CUgraphExec exec = NULL;
+						if (cuGraphInstantiate(&exec, capturedGraph, 0ull) == CUDA_SUCCESS && exec != NULL)
+						{
+							mFsLoopGraphExec = exec;
+							mFsLoopGraphKey = graphKey;
+							mFsLoopGraphValid = true;
+						}
+					}
+					if (capturedGraph != NULL)
+						cuGraphDestroy(capturedGraph);
+				}
+			}
+
+			if (mFsLoopGraphValid && mFsLoopGraphExec != NULL)
+			{
+				if (cuGraphLaunch(reinterpret_cast<CUgraphExec>(mFsLoopGraphExec), mStream) == CUDA_SUCCESS)
+					launchedViaGraph = true;
+				else
+					releaseFsLoopGraph();
+			}
+
+			if (!launchedViaGraph)
+			{
+				if (!emitFeatherstoneOuterLoop())
+				{
+					mCudaContext->setAbortMode(true);
+					return;
+				}
+			}
+
+			{
+				const PxU32 commitBlocks = PxClamp((PxMax(numSolverBodies, mPairs.count) + 127u) / 128u, 1u, 64u);
+				PxCudaKernelParam commitParams[] =
+				{
+					PX_CUDA_KERNEL_PARAM(mSolverCoreDescd),
+					PX_CUDA_KERNEL_PARAM(mSharedDescd),
+					PX_CUDA_KERNEL_PARAM(mPairs)
+				};
+				CUresult res = mCudaContext->launchKernel(fsCommitFn, commitBlocks, 1, 1, 128u, 1, 1, 0, mStream, commitParams, sizeof(commitParams), 0, PX_FL);
+				if (res != CUDA_SUCCESS)
+					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU avbdGpuFeatherstoneCommitLaunch fail!!\n");
+			}
+
+			artiCore->saveVelocities();
+			artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 2u, false, true);
+		}
+		else if (mPairs.count || mPairs.unsupported || mNbActiveArticulations > 0u)
+		{
+			mPairs.pre = reinterpret_cast<const PxgPrePrepDesc*>(mPrePrepDescd);
+			void* pairParams[] = { &mSolverCoreDescd, &mSharedDescd, &mPairs };
+
+			const CUfunction setupFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_JOINT_SETUP_COOP);
+			const bool smallSetup = (mPairs.count <= 1024u && numSolverBodies <= 4096u && mTotalManagers <= 1024u);
+			const PxU32 setupBlocks = smallSetup ? 1u : PxClamp((PxMax(mPairs.count, numSolverBodies) + 127u) / 128u, 1u, 32u);
+			if (!launchCoop1D(setupFn, 128u, setupBlocks, mJointSetupResidentBlocks, pairParams, "avbdGpuJointSetupCoopLaunch"))
+			{
+				mCudaContext->setAbortMode(true);
+				return;
+			}
+
+			if (mPairs.count > 0u || mNbActiveArticulations > 0u)
+			{
+				if (mPairs.count > 0u)
+				{
+					const CUfunction pairFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_ACTIVE_PAIRS);
+					const PxU32 pairBlocks = (mPairs.count <= 128u && mTotalManagers <= 512u) ? 1u
+						: PxClamp((PxMax(mPairs.count, mTotalManagers) + 127u) / 128u, 1u, 96u);
+					if (!launchCoop1D(pairFn, 128u, pairBlocks, mPairResidentBlocks, pairParams, "avbdGpuActivePairs"))
+					{
+						mCudaContext->setAbortMode(true);
+						return;
+					}
+
+					const CUfunction coupledFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_COUPLED_JOINT_COOP);
+					const PxU32 coupledBlocks = (mPairs.count <= 4u && mTotalManagers <= 32u) ? 1u
+						: PxClamp(PxMax(mPairs.count, (mTotalManagers + 31u) / 32u), 1u, 48u);
+					if (!launchCoop1D(coupledFn, 128u, coupledBlocks, mCoupledJointResidentBlocks, pairParams, "avbdGpuCoupledJointCoopLaunch"))
+					{
+						mCudaContext->setAbortMode(true);
+						return;
+					}
+				}
+
+				const CUfunction generalFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_GENERAL_JOINT_COOP);
+				const PxU32 genWork = PxMax(numSolverBodies, PxMax(mPairs.count, mTotalManagers));
+				const PxU32 generalBlocks = (genWork <= 256u) ? 1u : PxClamp((genWork + 127u) / 128u, 1u, 48u);
+				if (!launchCoop1D(generalFn, 128u, generalBlocks, mGeneralJointResidentBlocks, pairParams, "avbdGpuGeneralJointCoopLaunch"))
+				{
+					mCudaContext->setAbortMode(true);
+					return;
+				}
+			}
+		}
+		else
+		{
+			launchCoop1D(primalDualFn, primalBlockDim, wantedBlocks, mPrimalResidentBlocks, args, "avbdGpuPrimalDualCoopLaunch", sharedPoseBytes);
+		}
 #if AVBD_GPU_DEBUG
 		if (mCudaContext->streamSynchronize(mStream) != CUDA_SUCCESS)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU sync fail after avbdGpuPrimalDualCoopLaunch!\n");
@@ -1091,7 +1793,7 @@ void PxgAvbdCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isl
 	// Ordinary Launch 2: Velocity Start -> Split Velocity Prepare -> Active Row Counting.
 	{
 		const CUfunction velPrepFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_VELOCITY_PREPARE);
-		const PxU32 work = PxMax(mSolverCoreDesc->numSolverBodies, mTotalManagers * 4u);
+		const PxU32 work = PxMax(mTotalBodies, mTotalManagers * 4u);
 		const PxU32 nbBlocks = PxClamp((work + AVBD_GPU_BLOCK_DIM - 1u) / AVBD_GPU_BLOCK_DIM, 1u, AVBD_GPU_MAX_COOP_BLOCKS);
 		PxCudaKernelParam velPrepParams[] =
 		{
@@ -1106,6 +1808,9 @@ void PxgAvbdCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isl
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU sync fail after avbdGpuVelocityPrepareLaunch!\n");
 #endif
 	}
+
+	if (mPairs.dense)
+		return; // no active contact velocity rows
 
 	// Cooperative Launch 3: Coalesced Active-Only Partitioned Velocity Solve -> Writeback.
 	{
@@ -1129,7 +1834,7 @@ void PxgAvbdCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isl
 				mVelMaxDynamicSharedBytes = AVBD_GPU_SHARED_VEL_MAX_BODIES * PxU32(sizeof(Dy::AvbdVelocityPair));
 			}
 		}
-		const PxU32 numSolverBodies = mSolverCoreDesc->numSolverBodies;
+		const PxU32 numSolverBodies = mTotalBodies;
 		const PxU32 sharedBytesNeeded = numSolverBodies * PxU32(sizeof(Dy::AvbdVelocityPair));
 		const bool singleBlockVel = (nbDynamicBodies <= 768u && mTotalManagers <= 3072u && sharedBytesNeeded <= mVelMaxDynamicSharedBytes);
 		const PxU32 useSharedVel = singleBlockVel ? 1u : 0u;
@@ -1269,6 +1974,8 @@ void PxgAvbdCudaSolverCore::accumulatedForceThresholdStream(PxU32 maxNodes)
 void PxgAvbdCudaSolverCore::integrateCoreParallel(const PxU32 offset, const PxU32 nbSolverBodies)
 {
 	PX_PROFILE_ZONE("AvbdGpu.Integrate", 0);
+	if (mSurface->failed)
+		return;
 
 	const CUfunction kernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_INTEGRATE_CORE_PARALLEL);
 	CUdeviceptr islandIds = mIslandIds.getDevicePtr();
@@ -1285,7 +1992,9 @@ void PxgAvbdCudaSolverCore::integrateCoreParallel(const PxU32 offset, const PxU3
 		PX_CUDA_KERNEL_PARAM(nodeInteractionCounts)
 	};
 
-	const PxU32 nbBlocks = (nbSolverBodies - offset + PxgKernelBlockDim::INTEGRATE_CORE_PARALLEL - 1u) / PxgKernelBlockDim::INTEGRATE_CORE_PARALLEL;
+	const PxU32 nbBlocks = (nbSolverBodies > offset)
+		? ((nbSolverBodies - offset + PxgKernelBlockDim::INTEGRATE_CORE_PARALLEL - 1u) / PxgKernelBlockDim::INTEGRATE_CORE_PARALLEL)
+		: 0u;
 	if (nbBlocks)
 	{
 		CUresult result = mCudaContext->launchKernel(kernelFunction, nbBlocks, 1, 1, PxgKernelBlockDim::INTEGRATE_CORE_PARALLEL, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
@@ -1296,6 +2005,215 @@ void PxgAvbdCudaSolverCore::integrateCoreParallel(const PxU32 offset, const PxU3
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU sync fail after integrateCoreParallel!\n");
 #endif
 	}
+
+	if (!mUseFeatherstoneCoupling && mNbActiveArticulations > 0u && mTotalArtiLinks > 0u)
+	{
+		const CUfunction artiIntFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_INTEGRATE_ARTICULATIONS);
+		const PxU32 artiBlocks = PxMax(1u, (mNbActiveArticulations + 63u) / 64u);
+		PxCudaKernelParam artiParams[] =
+		{
+			PX_CUDA_KERNEL_PARAM(mSolverCoreDescd),
+			PX_CUDA_KERNEL_PARAM(mSharedDescd),
+			PX_CUDA_KERNEL_PARAM(mPairs)
+		};
+		CUresult result = mCudaContext->launchKernel(artiIntFn, artiBlocks, 1, 1, 64u, 1, 1, 0, mStream, artiParams, sizeof(artiParams), 0, PX_FL);
+		if (result != CUDA_SUCCESS)
+			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU avbdGpuIntegrateArticulationsLaunch fail!!\n");
+	}
+}
+
+void PxgAvbdCudaSolverCore::prepareEmbeddedFrame(PxgSolverCore& primaryCore, bool isTGS, PxU32 bodyOffset, PxU32 nbSolverBodies,
+	PxReal stepDt, PxReal totalDt, PxReal lengthScale)
+{
+	PX_PROFILE_ZONE("AvbdGpu.EmbeddedPrepareFrame", 0);
+	mEmbeddedActive = false;
+	if (!mIsEmbedded || !mEmbeddedSharedDescHost || nbSolverBodies == 0u || totalDt <= 0.0f || stepDt <= 0.0f)
+		return;
+
+	mStream = primaryCore.getStream();
+
+	PxgSimulationController* simController = mGpuContext->getSimulationController();
+	PxgBodySimManager& bodySimManager = simController->getBodySimManager();
+	PxgJointManager& jointManager = simController->getJointManager();
+
+	const PxU32 rigidJointCount = mGpuContext->mIncrementalPartition.getTotalConstraints() + bodySimManager.mTotalStaticRBJoints;
+	if (rigidJointCount == 0u)
+		return;
+
+	if (mGpuContext->mRigidJointDataChanged)
+		++mPairs.revision;
+
+	const PxU32 gpuRigidJoints = jointManager.getGpuNbRigidConstraints();
+	const PxU32 cpuRigidJoints = jointManager.getCpuNbRigidConstraints();
+	const PxU32 writeBackCount = mGpuContext->getConstraintWriteBackPool().size();
+	const PxU32 constantDataCount = mGpuContext->mIncrementalPartition.getSolverConstants().size();
+	const PxU32 npIndexArraySize = mGpuContext->mIncrementalPartition.getNpIndexArray().size();
+	const PxU32 partitionIndexDataCount = mGpuContext->mIncrementalPartition.getPartitionIndexArray().size();
+	const PxU32 nbNodes = mGpuContext->mIslandIds.size();
+
+	const PxU32 safeBodies = PxMax(1u, nbSolverBodies);
+	const PxU32 safeJoints = PxMax(1u, rigidJointCount);
+	const PxU32 maxGenRefs = PxMax(1u, safeJoints * 2u);
+
+	mNumRigidBodies = nbSolverBodies;
+	mTotalBodies = nbSolverBodies;
+
+	mAvbdLivePoses.allocate(sizeof(AvbdGpuLivePose) * safeBodies, PX_FL);
+	mAvbdBodiesPrimal.allocate(sizeof(AvbdGpuBodyPrimal) * safeBodies, PX_FL);
+	mAvbdBodiesCold.allocate(sizeof(AvbdGpuBodyCold) * safeBodies, PX_FL);
+	mEmbedBodies.allocate(sizeof(nativeJoint::EmbeddedBody) * safeBodies, PX_FL);
+
+	const PxU32 neededHist = PxMax(writeBackCount, gpuRigidJoints);
+	if (neededHist > mHistorySlots)
+	{
+		mPairHistory.allocateCopyOldDataZeroNewAsync(neededHist * sizeof(nativeJoint::History), mCudaContext, mStream, PX_FL);
+		mHistorySlots = neededHist;
+	}
+
+	mPairWork.allocate(safeJoints * sizeof(nativeJoint::Work), PX_FL);
+	mPairBodyJointCount.allocate(safeBodies * sizeof(PxU32), PX_FL);
+	mGenJointRows.allocate(safeJoints * sizeof(nativeJoint::GeneralJointRows), PX_FL);
+	mGenScratch1d.allocate(safeJoints * nativeJoint::kMaxGenRowsPerJoint * sizeof(Px1DConstraint), PX_FL);
+	mEmbedJointExtra.allocate(safeJoints * sizeof(nativeJoint::EmbeddedJointExtra), PX_FL);
+	mGenBodyJointOffsets.allocate((safeBodies + 1u) * sizeof(PxU32), PX_FL);
+	mGenBodyJointCursors.allocate(safeBodies * sizeof(PxU32), PX_FL);
+	mGenBodyJointIds.allocate(maxGenRefs * sizeof(PxU32), PX_FL);
+	mGenActiveBodies.allocate(safeBodies * sizeof(PxU32), PX_FL);
+	mGenBodyColors.allocate(safeBodies * sizeof(PxU32), PX_FL);
+	mGenColorCounts.allocate(nativeJoint::kMaxGenColors * sizeof(PxU32), PX_FL);
+	mGenColorRoundCounts.allocate(nativeJoint::kMaxGenColorRounds * sizeof(PxU32), PX_FL);
+	mGenColorOffsets.allocate((nativeJoint::kMaxGenColors + 1u) * sizeof(PxU32), PX_FL);
+	mGenColorCursors.allocate(nativeJoint::kMaxGenColors * sizeof(PxU32), PX_FL);
+	mGenColorBodies.allocate(safeBodies * sizeof(PxU32), PX_FL);
+	mGenOverflowBodies.allocate(safeBodies * sizeof(PxU32), PX_FL);
+
+	mPairs.pre = reinterpret_cast<const PxgPrePrepDesc*>(primaryCore.getPrePrepDescDeviceptr());
+	mPairs.work = reinterpret_cast<nativeJoint::Work*>(mPairWork.getDevicePtr());
+	mPairs.history = reinterpret_cast<nativeJoint::History*>(mPairHistory.getDevicePtr());
+	mPairs.state = reinterpret_cast<nativeJoint::DeviceState*>(mPairState.getDevicePtr());
+	mPairs.bodyJointCount = reinterpret_cast<PxU32*>(mPairBodyJointCount.getDevicePtr());
+	mPairs.genRows = reinterpret_cast<nativeJoint::GeneralJointRows*>(mGenJointRows.getDevicePtr());
+	mPairs.genScratch1d = reinterpret_cast<Px1DConstraint*>(mGenScratch1d.getDevicePtr());
+	mPairs.genBodyJointOffsets = reinterpret_cast<PxU32*>(mGenBodyJointOffsets.getDevicePtr());
+	mPairs.genBodyJointCursors = reinterpret_cast<PxU32*>(mGenBodyJointCursors.getDevicePtr());
+	mPairs.genBodyJointIds = reinterpret_cast<PxU32*>(mGenBodyJointIds.getDevicePtr());
+	mPairs.genActiveBodies = reinterpret_cast<PxU32*>(mGenActiveBodies.getDevicePtr());
+	mPairs.genBodyColors = reinterpret_cast<PxU32*>(mGenBodyColors.getDevicePtr());
+	mPairs.genColorCounts = reinterpret_cast<PxU32*>(mGenColorCounts.getDevicePtr());
+	mPairs.genColorRoundCounts = reinterpret_cast<PxU32*>(mGenColorRoundCounts.getDevicePtr());
+	mPairs.genColorOffsets = reinterpret_cast<PxU32*>(mGenColorOffsets.getDevicePtr());
+	mPairs.genColorCursors = reinterpret_cast<PxU32*>(mGenColorCursors.getDevicePtr());
+	mPairs.genColorBodies = reinterpret_cast<PxU32*>(mGenColorBodies.getDevicePtr());
+	mPairs.genOverflowBodies = reinterpret_cast<PxU32*>(mGenOverflowBodies.getDevicePtr());
+	mPairs.embedBodies = reinterpret_cast<nativeJoint::EmbeddedBody*>(mEmbedBodies.getDevicePtr());
+	mPairs.embedExtra = reinterpret_cast<nativeJoint::EmbeddedJointExtra*>(mEmbedJointExtra.getDevicePtr());
+	mPairs.historySlots = mHistorySlots;
+	mPairs.dense = 0u;
+	mPairs.nodes = nbNodes;
+	mPairs.edges = PxMin(PxMin(constantDataCount, npIndexArraySize), partitionIndexDataCount);
+	mPairs.writebacks = writeBackCount;
+	mPairs.rigidJointCount = rigidJointCount;
+	mPairs.staticCount = bodySimManager.mTotalStaticRBJoints;
+	mPairs.artiExtJointCount = 0u;
+	mPairs.artiIntJointCount = 0u;
+	mPairs.count = rigidJointCount;
+	mPairs.totalRigidJoints = gpuRigidJoints + cpuRigidJoints;
+	mPairs.totalArtiJoints = 0u;
+	mPairs.maxGenJointRefs = maxGenRefs;
+	mPairs.unsupported = 0u;
+
+	PxgConstantData cData = {};
+	cData.dt = totalDt;
+	cData.invDtF32 = 1.0f / totalDt;
+
+	PxMemZero(mEmbeddedSharedDescHost, sizeof(PxgSolverSharedDesc<IterativeSolveDataAvbd>));
+	constructSolverSharedDesc(*mEmbeddedSharedDescHost, cData, lengthScale, NULL, NULL, NULL);
+	mEmbeddedSharedDescHost->dt = totalDt;
+	mEmbeddedSharedDescHost->invDtF32 = 1.0f / totalDt;
+	mEmbeddedSharedDescHost->stepDt = stepDt;
+	mEmbeddedSharedDescHost->stepInvDtF32 = 1.0f / stepDt;
+	mEmbeddedSharedDescHost->iterativeData.bodyOffset = bodyOffset;
+	mEmbeddedSharedDescHost->iterativeData.numRigidBodies = nbSolverBodies;
+	mEmbeddedSharedDescHost->iterativeData.totalBodies = nbSolverBodies;
+
+	mCudaContext->memcpyHtoDAsync(mEmbeddedSharedDescDev.getDevicePtr(), mEmbeddedSharedDescHost,
+		sizeof(PxgSolverSharedDesc<IterativeSolveDataAvbd>), mStream);
+
+	CUdeviceptr solverCoreDescd = primaryCore.getSolverCoreDescDeviceptr();
+	CUdeviceptr embeddedSharedDescd = mEmbeddedSharedDescDev.getDevicePtr();
+	PxU32 isTgsU32 = isTGS ? 1u : 0u;
+	PxU32 bodyOffsetArg = bodyOffset;
+	PxU32 nbBodiesArg = nbSolverBodies;
+
+	const CUfunction prepFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_EMBEDDED_PREPARE_COOP);
+	const PxU32 work = PxMax(nbSolverBodies, rigidJointCount);
+	const PxU32 nbBlocks = (work <= 256u) ? 1u : PxClamp((work + 127u) / 128u, 1u, 32u);
+	void* args[] = { &solverCoreDescd, &embeddedSharedDescd, &mPairs, &isTgsU32, &bodyOffsetArg, &nbBodiesArg };
+	if (launchCoop1D(prepFn, 128u, nbBlocks, mEmbedPrepareResidentBlocks, args, "avbdGpuEmbeddedPrepareCoop"))
+		mEmbeddedActive = true;
+}
+
+void PxgAvbdCudaSolverCore::solveEmbeddedStep(PxgSolverCore& primaryCore, CUdeviceptr primaryVelPool,
+	bool isTGS, PxU32 iterIdx, PxU32 posIters)
+{
+	PX_PROFILE_ZONE("AvbdGpu.EmbeddedStep", 0);
+	if (!mEmbeddedActive)
+		return;
+
+	mStream = primaryCore.getStream();
+	CUdeviceptr solverCoreDescd = primaryCore.getSolverCoreDescDeviceptr();
+	CUdeviceptr embeddedSharedDescd = mEmbeddedSharedDescDev.getDevicePtr();
+	PxU32 isTgsU32 = isTGS ? 1u : 0u;
+	PxU32 iterIdxArg = iterIdx;
+	PxU32 posItersArg = posIters;
+
+	const CUfunction stepFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_EMBEDDED_STEP_COOP);
+	const PxU32 work = PxMax(mTotalBodies, mPairs.rigidJointCount);
+	const PxU32 nbBlocks = (work <= 256u) ? 1u : PxClamp((work + 127u) / 128u, 1u, 32u);
+	void* args[] = { &solverCoreDescd, &primaryVelPool, &embeddedSharedDescd, &mPairs, &isTgsU32, &iterIdxArg, &posItersArg };
+	launchCoop1D(stepFn, 128u, nbBlocks, mEmbedStepResidentBlocks, args, "avbdGpuEmbeddedStepCoop");
+}
+
+void PxgAvbdCudaSolverCore::solveEmbeddedVelIter(PxgSolverCore& primaryCore, CUdeviceptr primaryVelPool, bool isTGS)
+{
+	PX_PROFILE_ZONE("AvbdGpu.EmbeddedVelIter", 0);
+	if (!mEmbeddedActive)
+		return;
+
+	mStream = primaryCore.getStream();
+	CUdeviceptr solverCoreDescd = primaryCore.getSolverCoreDescDeviceptr();
+	CUdeviceptr embeddedSharedDescd = mEmbeddedSharedDescDev.getDevicePtr();
+	PxU32 isTgsU32 = isTGS ? 1u : 0u;
+
+	const CUfunction velFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_EMBEDDED_VEL_ITER_COOP);
+	const PxU32 work = PxMax(mTotalBodies, mPairs.rigidJointCount);
+	const PxU32 nbBlocks = (work <= 256u) ? 1u : PxClamp((work + 127u) / 128u, 1u, 32u);
+	void* args[] = { &solverCoreDescd, &primaryVelPool, &embeddedSharedDescd, &mPairs, &isTgsU32 };
+	launchCoop1D(velFn, 128u, nbBlocks, mEmbedVelResidentBlocks, args, "avbdGpuEmbeddedVelIterCoop");
+}
+
+void PxgAvbdCudaSolverCore::writebackEmbeddedAndSaveHistory(PxgSolverCore& primaryCore)
+{
+	PX_PROFILE_ZONE("AvbdGpu.EmbeddedWriteback", 0);
+	if (!mEmbeddedActive || mPairs.rigidJointCount == 0u)
+		return;
+
+	mStream = primaryCore.getStream();
+	CUdeviceptr solverCoreDescd = primaryCore.getSolverCoreDescDeviceptr();
+	CUdeviceptr embeddedSharedDescd = mEmbeddedSharedDescDev.getDevicePtr();
+
+	const CUfunction wbFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_EMBEDDED_WRITEBACK);
+	const PxU32 nbBlocks = (mPairs.rigidJointCount + 127u) / 128u;
+	PxCudaKernelParam wbParams[] =
+	{
+		PX_CUDA_KERNEL_PARAM(solverCoreDescd),
+		PX_CUDA_KERNEL_PARAM(embeddedSharedDescd),
+		PX_CUDA_KERNEL_PARAM(mPairs)
+	};
+	CUresult res = mCudaContext->launchKernel(wbFn, nbBlocks, 1, 1, 128u, 1, 1, 0, mStream, wbParams, sizeof(wbParams), 0, PX_FL);
+	if (res != CUDA_SUCCESS)
+		PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU avbdGpuEmbeddedWritebackLaunch fail!!\n");
+	mEmbeddedActive = false;
 }
 
 void PxgAvbdCudaSolverCore::getDataStreamBase(void*& contactStreamBase, void*& patchStreamBase, void*& forceAndIndexStreamBase)

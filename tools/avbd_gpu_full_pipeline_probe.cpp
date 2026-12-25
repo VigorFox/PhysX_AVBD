@@ -100,6 +100,26 @@ struct Errors : PxDefaultErrorCallback
 	}
 };
 
+struct ScopedAssertCapture : PxAssertHandler
+{
+	PxAssertHandler& prev;
+	unsigned count;
+
+	ScopedAssertCapture() : prev(PxGetAssertHandler()), count(0u)
+	{
+		PxSetAssertHandler(*this);
+	}
+	~ScopedAssertCapture()
+	{
+		PxSetAssertHandler(prev);
+	}
+	void operator()(const char* /*exp*/, const char* /*file*/, int /*line*/, bool& ignore) PX_OVERRIDE
+	{
+		++count;
+		ignore = true;
+	}
+};
+
 struct ContactReport : PxSimulationEventCallback
 {
 	PxRigidActor* watched = NULL;
@@ -596,18 +616,57 @@ bool testFailClosedJoint(PxPhysics& physics, PxMaterial& mat, PxCpuDispatcher* d
 	PxRigidDynamic* b = PxCreateDynamic(physics, PxTransform(PxVec3(0, 1, 0)), PxSphereGeometry(0.4f), mat, 1.0f);
 	scene->addActor(*a);
 	scene->addActor(*b);
-	PxD6Joint* joint = PxD6JointCreate(physics, a, PxTransform(PxIdentity), b, PxTransform(PxVec3(0, 1, 0)));
+	// 1) Verify PxArticulationReducedCoordinate insertion is accepted by default via embedded GPU Featherstone ADMM.
+	PxArticulationReducedCoordinate* arti = physics.createArticulationReducedCoordinate();
+	PxArticulationLink* root = arti->createLink(NULL, PxTransform(PxVec3(5, 2, 0)));
+	PxRigidActorExt::createExclusiveShape(*root, PxBoxGeometry(0.5f, 0.5f, 0.5f), mat);
+	PxRigidBodyExt::updateMassAndInertia(*root, 1.0f);
+	PxArticulationLink* child = arti->createLink(root, PxTransform(PxVec3(5.5f, 2, 0)));
+	PxRigidActorExt::createExclusiveShape(*child, PxBoxGeometry(0.2f, 0.2f, 0.2f), mat);
+	PxRigidBodyExt::updateMassAndInertia(*child, 1.0f);
+	PxArticulationJointReducedCoordinate* aj = child->getInboundJoint();
+	aj->setJointType(PxArticulationJointType::eREVOLUTE);
+	aj->setMotion(PxArticulationAxis::eSWING2, PxArticulationMotion::eFREE);
+	aj->setParentPose(PxTransform(PxIdentity));
+	aj->setChildPose(PxTransform(PxVec3(-0.5f, 0, 0)));
+	bool rcAccepted = false;
+	{
+		ScopedAssertCapture assertCap;
+		const unsigned invRc0 = errors.invalidOpCount;
+		const bool added = scene->addArticulation(*arti);
+		rcAccepted = added && (assertCap.count == 0u) && (errors.invalidOpCount == invRc0) && (scene->getNbArticulations() == 1u);
+		if (added)
+			scene->removeArticulation(*arti);
+	}
+	arti->release();
+
+	// 2) Inject a genuinely unsupported GPU AVBD step-time feature (PBD particle system) and verify zero-drift rollback.
+	PxPBDParticleSystem* ps = physics.createPBDParticleSystem(*cuda);
+	if (!ps)
+	{
+		b->release();
+		a->release();
+		scene->release();
+		return false;
+	}
+	scene->addActor(*ps);
+	const PxTransform poseA0 = a->getGlobalPose();
+	const PxTransform poseB0 = b->getGlobalPose();
 
 	const unsigned inv0 = errors.invalidOpCount;
 	errors.suppressExpectedInvalidOp = true;
 	const bool stepped = stepScene(*scene, 1.0f / 60.0f);
 	errors.suppressExpectedInvalidOp = false;
 	const bool reported = errors.invalidOpCount > inv0;
-	const bool pass = stepped && reported;
-	std::printf("[GPU_FULL_TEST] case=fail_closed_joint stepped=%u reported=%u pass=%u\n",
-		unsigned(stepped), unsigned(reported), unsigned(pass));
+	const bool rolledBack = (a->getGlobalPose().p - poseA0.p).magnitude() < 1.0e-6f &&
+		(b->getGlobalPose().p - poseB0.p).magnitude() < 1.0e-6f &&
+		a->getLinearVelocity().magnitude() < 1.0e-6f && b->getLinearVelocity().magnitude() < 1.0e-6f;
+	const bool pass = rcAccepted && stepped && reported && rolledBack;
+	std::printf("[GPU_FULL_TEST] case=fail_closed_joint rcAccepted=%u stepped=%u reported=%u rolledBack=%u pass=%u\n",
+		unsigned(rcAccepted), unsigned(stepped), unsigned(reported), unsigned(rolledBack), unsigned(pass));
 
-	joint->release();
+	scene->removeActor(*ps);
+	ps->release();
 	b->release();
 	a->release();
 	scene->release();

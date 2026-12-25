@@ -37,6 +37,11 @@
 using namespace physx;
 using namespace Dy;
 
+const PxsDeformableNpState* PxsDeformableNpState::get(const Sc::DeformableVolumeSim* sim)
+{
+    return sim ? sim->getCpuNpState() : NULL;
+}
+
 Sc::DeformableVolumeSim::DeformableVolumeSim(DeformableVolumeCore& core, Scene& scene) :
 	GPUActorSim(scene, core, NULL)
 {
@@ -47,12 +52,17 @@ Sc::DeformableVolumeSim::DeformableVolumeSim(DeformableVolumeCore& core, Scene& 
 	scene.getSimpleIslandManager()->activateNode(mNodeIndex);
 
 	mLLDeformableVolume->setElementId(mShapeSim.getElementID());
-#if !PX_SUPPORT_GPU_PHYSX
-    auto& llCore=mLLDeformableVolume->getCore();auto& view=llCore.cpuGeometry;
-    view.state=&mCpuNp;view.flags=&llCore.bodyFlags;view.wakeCounter=&llCore.wakeCounter;
-    view.friction=&llCore.cpuDynamicFriction;view.selfFilterDistance=&llCore.selfCollisionFilterDistance;
-    mScene.getLowLevelContext()->mCpuDeformables.pushBack(&view);
-#endif
+    if(!scene.isUsingGpuDynamics())
+    {
+        mCpuNp=PX_NEW(PxsDeformableNpState)();
+        auto& llCore=mLLDeformableVolume->getCore();
+        auto& view=mCpuNp->view;
+        view.flags=&llCore.bodyFlags;
+        view.wakeCounter=&llCore.wakeCounter;
+        view.friction=&llCore.cpuDynamicFriction;
+        view.selfFilterDistance=&llCore.selfCollisionFilterDistance;
+        mScene.getLowLevelContext()->mCpuDeformables.pushBack(&view);
+    }
 }
 
 Sc::DeformableVolumeSim::~DeformableVolumeSim()
@@ -60,11 +70,11 @@ Sc::DeformableVolumeSim::~DeformableVolumeSim()
 	if (!mLLDeformableVolume)
 		return;
 
-#if !PX_SUPPORT_GPU_PHYSX
-    auto& views=mScene.getLowLevelContext()->mCpuDeformables;
-    views.findAndReplaceWithLast(&mLLDeformableVolume->getCore().cpuGeometry);
-    mLLDeformableVolume->getCore().cpuGeometry.state=NULL;
-#endif
+    if(mCpuNp)
+    {
+        mScene.getLowLevelContext()->mCpuDeformables.findAndReplaceWithLast(&mCpuNp->view);
+        PX_DELETE(mCpuNp);
+    }
 	mScene.destroyLLDeformableVolume(*mLLDeformableVolume);
 
 	mScene.getSimpleIslandManager()->removeNode(mNodeIndex);
@@ -101,20 +111,19 @@ void Sc::DeformableVolumeSim::attachShapeCore(ShapeCore* core)
 	}
 
 	mLLDeformableVolume->setShapeCore(core);
-#if !PX_SUPPORT_GPU_PHYSX
-    auto& view=mLLDeformableVolume->getCore().cpuGeometry;
+    if(!mCpuNp)return;
+    auto& view=mCpuNp->view;
     view.transformCache=mShapeSim.getTransformCacheID();view.contactOffset=mShapeSim.getContactOffset();
     const PxTetrahedronMesh* mesh=mLLDeformableVolume->getCollisionMesh();
     view.collision={mesh->getTetrahedrons(),mesh->getNbTetrahedrons(),mesh->getNbVertices(),4,
         PxU8(mesh->getTetrahedronMeshFlags()&PxTetrahedronMeshFlag::e16_BIT_INDICES?2:4)};
     if(view.state && view.simulation.valid())view.state->mesh.bake(view);
-#endif
 }
 
 PxBounds3 Sc::DeformableVolumeSim::getWorldBounds(PxReal* maximumSpeed) const
 {
     if(maximumSpeed)*maximumSpeed=0;
-	if(mLLDeformableVolume)
+	if(mCpuNp && mLLDeformableVolume)
 	{
 		const Dy::DeformableVolumeCore& core = mLLDeformableVolume->getCore();
 		const PxTetrahedronMesh* simMesh = mLLDeformableVolume->getSimulationMesh();
@@ -142,8 +151,8 @@ PxBounds3 Sc::DeformableVolumeSim::getWorldBounds(PxReal* maximumSpeed) const
 void Sc::DeformableVolumeSim::attachSimulationMesh(PxTetrahedronMesh* simulationMesh, PxDeformableVolumeAuxData* simulationState)
 {
 	mLLDeformableVolume->setSimShapeCore(simulationMesh, simulationState);
-#if !PX_SUPPORT_GPU_PHYSX
-    auto& llCore=mLLDeformableVolume->getCore();auto& view=llCore.cpuGeometry;
+    if(!mCpuNp)return;
+    auto& llCore=mLLDeformableVolume->getCore();auto& view=mCpuNp->view;
     view.positions=&llCore.simPositionInvMass;view.velocities=&llCore.simVelocity;view.restPositions=&llCore.restPosition;
     view.simulation=simulationMesh?PxsDeformableTopology{simulationMesh->getTetrahedrons(),
         simulationMesh->getNbTetrahedrons(),simulationMesh->getNbVertices(),4,
@@ -152,7 +161,6 @@ void Sc::DeformableVolumeSim::attachSimulationMesh(PxTetrahedronMesh* simulation
     view.embeddingElements=aux?aux->mVertsRemapInGridModel:NULL;
     view.embeddingWeights=aux?aux->mVertsBarycentricInGridModel:NULL;
     if(view.state && view.collision.valid())view.state->mesh.bake(view);
-#endif
 }
 
 PxTetrahedronMesh* Sc::DeformableVolumeSim::getSimulationMesh()

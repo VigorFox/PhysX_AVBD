@@ -34,6 +34,8 @@
 #include "foundation/PxThread.h"
 #include "foundation/PxUserAllocated.h"
 #include "CmSpatialVector.h"
+#include "CmPinnableArray.h"
+#include "DyConstraintWriteBack.h"
 #include "DySolverConstraintDesc.h"
 // PT: it is not wrong to include DyPGS.h here because the SolverCore class is actually only used by PGS.
 // (for patch friction). TGS doesn't use the same architecture / class hierarchy.
@@ -51,6 +53,9 @@ struct PxsBodyCore;
 namespace Dy
 {
 struct ThresholdStreamElement;
+struct ConstraintWriteback;
+class AvbdEmbeddedIslandBlock;
+class AvbdEmbeddedHistoryCache;
 
 #define PX_PROFILE_SOLVE_STALLS 0
 #if PX_PROFILE_SOLVE_STALLS
@@ -182,6 +187,15 @@ struct SolverIslandParams
 
 	PxU32 mMaxArticulationLinks;	// PT: not really needed by the solvers themselves
 	Cm::SpatialVectorF* deltaV;		// PT: only used by the single-threaded solver for temporarily storing velocities during propagation
+
+	// Embedded AVBD Block-GS state (NULL when island has no eFORCE_AVBD_SOLVER constraints)
+	AvbdEmbeddedIslandBlock* avbdEmbedded;
+	PxSolverBody* solverBodyPoolBase;
+	Cm::PinnableArray<ConstraintWriteback>* writebackPool;
+	AvbdEmbeddedHistoryCache* avbdHistoryCache;
+	PxReal lengthScale;
+	PxI32 avbdSolveClaim;
+	PxI32 avbdSolveDone;
 };
 
 void solveNoContactsCase(	PxU32 bodyListSize, const PxSolverBody* PX_RESTRICT bodyListStart, Cm::SpatialVector* PX_RESTRICT motionVelocityArray,

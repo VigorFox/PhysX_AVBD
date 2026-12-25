@@ -174,6 +174,7 @@ struct AvbdNodalFriction
     PxU8 vertexMask;
     PxVec3 normal,traction;
     PxVec3 stickSlip=PxVec3(0);
+    PxReal normalLambda=0.f;
 };
 
 // Read the last accepted physical step. Sampling an iterate neither ages nor

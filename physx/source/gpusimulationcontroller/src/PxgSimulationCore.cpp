@@ -2123,8 +2123,15 @@ void PxgSimulationCore::gpuMemDmaUp(const PxU32 nbTotalBodies, const PxU32 nbTot
 	// these are only needed for SQ tree updates.
 	if (!enableDirectGPUAPI)
 	{
+		const PxU64 frozenBefore = mFrozenBlockAndResBuffer.getSize();
 		mFrozenBlockAndResBuffer.allocate(PxMax(32u, nbTotalShapes)*sizeof(PxU32), PX_FL);
+		if (mFrozenBlockAndResBuffer.getSize() > frozenBefore)
+			mCudaContext->memsetD32Async(mFrozenBlockAndResBuffer.getDevicePtr(), 0, mFrozenBlockAndResBuffer.getSize() / sizeof(PxU32), mStream);
+
+		const PxU64 unfrozenBefore = mUnfrozenBlockAndResBuffer.getSize();
 		mUnfrozenBlockAndResBuffer.allocate(PxMax(32u, nbTotalShapes)*sizeof(PxU32), PX_FL);
+		if (mUnfrozenBlockAndResBuffer.getSize() > unfrozenBefore)
+			mCudaContext->memsetD32Async(mUnfrozenBlockAndResBuffer.getDevicePtr(), 0, mUnfrozenBlockAndResBuffer.getSize() / sizeof(PxU32), mStream);
 	}
 
 	//these two buffers are based on bodies count

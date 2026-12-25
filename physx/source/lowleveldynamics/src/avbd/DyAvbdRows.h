@@ -175,13 +175,46 @@ class AvbdRows
 public:
     PxU32 size() const {return mHeaders.size();}
     bool empty() const {return mHeaders.empty();}
-    void reserve(PxU32 count) {mHeaders.reserve(count);}
+    void reserve(PxU32 count) {mHeaders.reserve(count);mScalars.reserve(count);}
+    bool reuseScalarSlots(PxU32 base, PxU32 count, bool exactEnd = true) const
+    {
+        if(exactEnd ? (base + count != mHeaders.size()) : (base + count > mHeaders.size())) return false;
+        if(!count) return true;
+        const PxU32 first = mHeaders[base].scalarIndex;
+        const PxU32 last = mHeaders[base + count - 1].scalarIndex;
+        return first > 0 && (!exactEnd || last == mScalars.size()) && (last - first + 1) == count;
+    }
+    bool appendScalarSlots(PxU32 count)
+    {
+        const PxU32 hBase=mHeaders.size(), sBase=mScalars.size();
+        if(!mHeaders.resizeUninitialized(hBase+count) || !mScalars.resizeUninitialized(sBase+count))
+            return false;
+        for(PxU32 i=0;i<count;++i) mHeaders[hBase+i].scalarIndex=sBase+i+1;
+        return true;
+    }
+    void writeScalar(PxU32 index,const AvbdRowBuilder& source)
+    {
+        const PxU32 sIdx=mHeaders[index].scalarIndex;
+        PX_ASSERT(sIdx>0);
+        AvbdRow h=source;
+        h.scalarIndex=sIdx;
+        mHeaders[index]=h;
+        mScalars[sIdx-1]=source.scalar();
+    }
     bool appendMaterialSlots(PxU32 count) {return mHeaders.resize(size()+count);}
     void clear() {mHeaders.clear();mScalars.clear();}
     void truncate(PxU32 count)
     {
         PX_ASSERT(count<=size());
         if(!count){clear();return;}
+        if(count < mHeaders.size() && mHeaders[count].scalarIndex > 0 &&
+           mHeaders.back().scalarIndex == mScalars.size() &&
+           (mHeaders.back().scalarIndex - mHeaders[count].scalarIndex + 1) == (mHeaders.size() - count))
+        {
+            mScalars.forceSize_Unsafe(mHeaders[count].scalarIndex - 1);
+            mHeaders.forceSize_Unsafe(count);
+            return;
+        }
         // Payloads are appended in row order. Truncation reclaims their suffix;
         // row identities and history matching are unchanged by the split.
         for(PxU32 i=size();i>count;--i)if(mHeaders[i-1].scalarIndex)

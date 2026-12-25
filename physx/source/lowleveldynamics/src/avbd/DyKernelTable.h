@@ -135,7 +135,8 @@ struct AvbdPointPatch;
 struct AvbdPointResponseArgs
 {
     const AvbdPointPatch* patch;
-    PxReal jacobian[6], response;
+    PxReal jacobian[3][6], response[3];
+    PxU32 directions;
     bool solved;
 };
 

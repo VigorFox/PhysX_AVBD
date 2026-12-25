@@ -35,11 +35,15 @@
 #include "PxgCudaMemoryAllocator.h"
 #include "PxgConstraintPrep.h"
 #include "PxvNphaseImplementationContext.h"
+#include "PxgAllocatorDesc.h"
 
 namespace physx
 {
 	class PxgCudaBroadPhaseSap;
 	class PxgSolverCore;
+	class PxgAvbdCudaSolverCore;
+	class PxsKernelWranglerManager;
+	class PxCudaContextManager;
 	class PxgGpuNarrowphaseCore;
 	class PxgArticulationCore;
 	class PxgSimulationCore;
@@ -352,6 +356,7 @@ namespace physx
 		PX_FORCE_INLINE PxU32 getCurrentContactStreamIndex() { return mCurrentContactStream; }
 
 		PX_FORCE_INLINE Cm::FlushPool&	getFlushPool() { return mFlushPool; }
+		PX_FORCE_INLINE const IG::SimpleIslandManager& getIslandManager() const { return mIslandManager; }
 
 		PX_FORCE_INLINE PxU8* getPatchStream(const PxU32 index) { return mPatchStreamAllocators[index]->mStart; }
 		PX_FORCE_INLINE PxU8* getContactStream(const PxU32 index) { return mContactStreamAllocators[index]->mStart; }
@@ -560,6 +565,10 @@ namespace physx
 		const bool								mIsTGS;
 		bool									mIsExternalForcesEveryTgsIterationEnabled;
 
+		// Input layout chosen by the solver backend. Eligibility is recomputed after island updates.
+		enum JointInput : PxU8 { eBATCHES, eDEVICE_SLOTS, eDENSE_SLOTS };
+		JointInput								mJointInput = eBATCHES;
+
 		PxgCudaBroadPhaseSap*					mGpuBp;
 		PxgGpuNarrowphaseCore*					mGpuNpCore;
 		PxgArticulationCore*					mGpuArticulationCore;
@@ -570,6 +579,14 @@ namespace physx
 		PxgParticleSystemCore*					mGpuPBDParticleSystemCore;
 		
 		PxgSolverCore*							mGpuSolverCore;
+		PxgAvbdCudaSolverCore*					mEmbeddedAvbdSolverCore;
+		PxsKernelWranglerManager*				mHybridKernelWrangler;
+		PxCudaContextManager*					mHybridCudaContextManager;
+		PxgAllocatorDesc						mHybridAllocDesc;
+		PxGpuDynamicsMemoryConfig				mHybridGpuConfig;
+		bool									mHasEmbeddedAvbdJoints;
+
+		PX_FORCE_INLINE PxgAvbdCudaSolverCore*	getEmbeddedAvbdSolverCore() const { return mHasEmbeddedAvbdJoints ? mEmbeddedAvbdSolverCore : NULL; }
 
 		PxU32									mMaxNumStaticPartitions;
 
@@ -579,6 +596,7 @@ namespace physx
 		// when Direct GPU API is enabled, the constraint writeback data might have to be copied to host to
 		// support breakable D6 joints
 		bool									mEnforceConstraintWriteBackToHostCopy;
+		bool									mRigidJointDataChanged = false;
 
 		PxgCpuPreIntegrationTask				mPreIntegrationTask;
 		PxgCpuPrepTask							mPrepTask;

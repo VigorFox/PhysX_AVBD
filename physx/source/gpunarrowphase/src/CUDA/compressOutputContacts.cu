@@ -262,11 +262,17 @@ extern "C" __global__ void compressContactStage2(
 				contact.nodeIndex0 = shapeToRigidRemapTable[transformCacheRef0];
 				contact.nodeIndex1 = shapeToRigidRemapTable[transformCacheRef1];
 				contact.contactForces = gpuForceBufferBase + forceIndex;
-				contact.frictionPatches = gpuFrictionPatchesBase + patchStartIndex / sizeof(PxContactPatch) * sizeof(PxFrictionPatch);
+				contact.frictionPatches = gpuFrictionPatchesBase
+					? (gpuFrictionPatchesBase + patchStartIndex / sizeof(PxContactPatch) * sizeof(PxFrictionPatch))
+					: NULL;
 				contact.contactPatches = gpuCompressedPatchesBase + patchStartIndex;
 				contact.contactPoints = gpuCompressedContactsBase + contactIndex;
 				contact.nbPatches = cmOutput.nbPatches;
 				contact.nbContacts = cmOutput.nbContacts;
+				// Define trailing ABI padding bytes in the Direct GPU contact descriptor.
+				const size_t usedBytes = offsetof(PxGpuContactPair, nbPatches) + sizeof(contact.nbPatches);
+				for (size_t byte = usedBytes; byte < sizeof(PxGpuContactPair); ++byte)
+					reinterpret_cast<unsigned char*>(&contact)[byte] = 0;
 				contact.actor0 = transformCacheIdToActorTable[transformCacheRef0];
 				contact.actor1 = transformCacheIdToActorTable[transformCacheRef1];
 			}

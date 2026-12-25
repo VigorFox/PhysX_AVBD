@@ -4306,6 +4306,7 @@ void PxgGpuNarrowphaseCore::testSDKSoftbody(PxgGpuContactManagers& gpuManagers, 
 
 		PxgFEMContactWriter writer = softBodyCore->createContactWriter();
 
+		const bool vertexManifold = softBodyCore->usesNodalContacts();
 		CUfunction sbCollisionKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::SB_PRIMITIVES_CG);
 
 		PxCudaKernelParam kernelParams[] =
@@ -4324,6 +4325,7 @@ void PxgGpuNarrowphaseCore::testSDKSoftbody(PxgGpuContactManagers& gpuManagers, 
 			PX_CUDA_KERNEL_PARAM(pairs),
 			PX_CUDA_KERNEL_PARAM(nbPairs),
 			PX_CUDA_KERNEL_PARAM(stackSizeNeededOnDevice),
+			PX_CUDA_KERNEL_PARAM(vertexManifold),
 			PX_CUDA_KERNEL_PARAM(writer)		
 		};
 
@@ -9000,6 +9002,16 @@ bool PxgGpuNarrowphaseCore::copyContactData(void* PX_RESTRICT data, PxU32* PX_RE
 	PxScopedCudaLock lock(*mCudaContextManager);
 	
 	bool success = true;
+
+	if (!mTotalNumPairs)
+	{
+		if (startEvent && mCudaContext->streamWaitEvent(mStream, startEvent) != CUDA_SUCCESS)
+			return false;
+		if (mCudaContext->memsetD32Async(reinterpret_cast<CUdeviceptr>(numContactPairs), 0, 1, mStream) != CUDA_SUCCESS)
+			return false;
+		return (finishEvent ? mCudaContext->eventRecord(finishEvent, mStream)
+			: mCudaContext->streamSynchronize(mStream)) == CUDA_SUCCESS;
+	}
 
 	if (mTotalNumPairs)
 	{

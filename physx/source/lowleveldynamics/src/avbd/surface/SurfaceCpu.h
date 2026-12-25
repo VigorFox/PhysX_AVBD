@@ -23,9 +23,9 @@ struct AvbdSurfaceProgram : PxUserAllocated
     };
     enum Operation
     {
-        Elastic, RigidRows, Predict, Faces, Leaves, Merge, Query, Certify,
+        Elastic, RigidRows, ElasticBasis, RowSlip, Slip, SlipBasis, Predict, Faces, Leaves, Merge, Query, Certify,
         Pack, Seed, Recenter, Reseed, Snapshot, Color, Residual, Restrict,
-        Prolong, Dual, Accept
+        Prolong, ProlongWrite, Dual, Accept
     };
     struct Range { Operation op; PxU32 size, offset; };
     SurfaceCook cook;
@@ -60,6 +60,7 @@ struct AvbdSurfaceProgram : PxUserAllocated
         t.faces=mesh.getNbTriangles();
         if(t.count>PX_MAX_U32/192 || t.faces>PX_MAX_U32/8)return false;
         t.radius=mat.thickness;
+        t.ogcSep=0.5f*mat.thickness;
         t.elements=cook.elements.begin();
         t.offsets=cook.offsets.begin();
         t.refs=cook.refs.begin();
@@ -77,6 +78,7 @@ struct AvbdSurfaceProgram : PxUserAllocated
             l.terms=b.cook.terms.begin();
             l.offsets=b.cook.offsets.begin();
             l.stiffness=b.cook.stiffness.begin();
+            l.diagonal=b.cook.diagonal.begin();
             if(!b.delta.resizeUninitialized(l.count) || !b.centers.resizeUninitialized(l.count) ||
                !b.rotations.resizeUninitialized(l.count))return false;
             l.delta=b.delta.begin(); l.centers=b.centers.begin(); l.rotations=b.rotations.begin();
@@ -121,7 +123,7 @@ struct AvbdSurfaceProgram : PxUserAllocated
         {
             const auto& p=points[v];
             positions[v]=PxVec4(p.pStart,p.invMass);
-            states[v]={p.pStart,p.pHat,p.invMass};
+            states[v]={p.pStart,p.pHat,p.pStart,p.invMass};
             heads[v]=selfHeads[v]=PX_MAX_U32;
         }
     }
@@ -138,6 +140,13 @@ struct AvbdSurfaceProgram : PxUserAllocated
             table.rows=contacts.begin();
             work.pushBack({Elastic,t.count,0});
             work.pushBack({RigidRows,rowCount,0});
+            if(rowCount)
+            {
+                work.pushBack({ElasticBasis,t.levels[2].count,0});
+                work.pushBack({RowSlip,rowCount,0});
+                work.pushBack({Slip,t.count,0});
+                work.pushBack({SlipBasis,t.levels[0].count,0});
+            }
             work.pushBack({Predict,t.count,0});
             work.pushBack({Faces,t.faces,0});
             work.pushBack({Leaves,t.leaves,0});
@@ -146,18 +155,40 @@ struct AvbdSurfaceProgram : PxUserAllocated
             work.pushBack({Certify,0,0});
             work.pushBack({Pack,t.count,0});
             work.pushBack({Seed,t.count,0});
-            work.pushBack({Recenter,0,0});
-            work.pushBack({Reseed,t.count,0});
+            for(PxU32 sweep=0;sweep<2;++sweep)
+            {
+                work.pushBack({Recenter,0,0});
+                work.pushBack({Reseed,t.count,0});
+            }
         }
-        work.pushBack({Recenter,0,0});
-        work.pushBack({Snapshot,t.count,0});
-        for(PxU32 c=0;c<t.colors;++c)
-            work.pushBack({Color,t.colorEnds[c+1]-t.colorEnds[c],t.colorEnds[c]});
-        work.pushBack({Residual,t.count,0});
-        work.pushBack({Restrict,t.levels[level].count,0});
-        work.pushBack({Prolong,t.count,0});
-        work.pushBack({Dual,0,0});
-        if(iteration+1==iterations)work.pushBack({Accept,t.count,0});
+        if(iteration+1==iterations)
+        {
+            work.pushBack({Recenter,0,0});
+            work.pushBack({Residual,t.count,0});
+            work.pushBack({Restrict,t.levels[level].count,0});
+            work.pushBack({Recenter,0,0});
+            work.pushBack({Prolong,t.count,0});
+            work.pushBack({ProlongWrite,t.count,0});
+            work.pushBack({Recenter,0,0});
+            work.pushBack({Snapshot,t.count,0});
+            for(PxU32 c=0;c<t.colors;++c)
+                work.pushBack({Color,t.colorEnds[c+1]-t.colorEnds[c],t.colorEnds[c]});
+            work.pushBack({Dual,0,0});
+            work.pushBack({Accept,t.count,0});
+        }
+        else
+        {
+            work.pushBack({Recenter,0,0});
+            work.pushBack({Snapshot,t.count,0});
+            for(PxU32 c=0;c<t.colors;++c)
+                work.pushBack({Color,t.colorEnds[c+1]-t.colorEnds[c],t.colorEnds[c]});
+            work.pushBack({Residual,t.count,0});
+            work.pushBack({Restrict,t.levels[level].count,0});
+            work.pushBack({Recenter,0,0});
+            work.pushBack({Prolong,t.count,0});
+            work.pushBack({ProlongWrite,t.count,0});
+            work.pushBack({Dual,0,0});
+        }
     }
 
     void execute(PxU32 first,PxU32 end,float dt)
@@ -167,15 +198,27 @@ struct AvbdSurfaceProgram : PxUserAllocated
         switch(active.op)
         {
         case Elastic:
-            for(PxU32 v=first;v<end;++v)surfaceElasticSeed(t,view,v,dt);
+            for(PxU32 v=first;v<end;++v)surfaceElasticSeed(t,view,v);
             break;
         case RigidRows:
             for(PxU32 i=first;i<end;++i)
                 if(!seedSurfaceRow(t,contacts[i],i,dt))contacts[i].arity=0;
             break;
+        case ElasticBasis:
+            for(PxU32 i=first;i<end;++i)restrictSurfaceElastic(t,dt,i);
+            break;
+        case RowSlip:
+            for(PxU32 i=first;i<end;++i)seedSurfaceRowSlip(t,contacts[i]);
+            break;
+        case Slip:
+            for(PxU32 v=first;v<end;++v)t.residual[v]=surfaceSlipSeed(t,v);
+            break;
+        case SlipBasis:
+            for(PxU32 i=first;i<end;++i)restrictSurfaceSlip(t,i);
+            break;
         case Predict:
             for(PxU32 v=first;v<end;++v)
-                seeds[v]=states[v].invMass>0 ? predictOnSupport(t,v) : states[v].start;
+                seeds[v]=states[v].invMass>0 ? predictOnSupport(t,view,v) : states[v].start;
             break;
         case Faces:
             for(PxU32 f=first;f<end;++f)boundSurfaceFace(t,f,view,dt);
@@ -203,7 +246,7 @@ struct AvbdSurfaceProgram : PxUserAllocated
         case Reseed:
             for(PxU32 v=first;v<end;++v)
                 if(states[v].invMass>0)
-                    positions[v]=PxVec4(projectSurfaceOgc(t,v,seeds[v],positions[v].getXYZ()),states[v].invMass);
+                    positions[v]=PxVec4(projectSurfaceOgc<true>(t,view,v,seeds[v],positions[v].getXYZ()),states[v].invMass);
             break;
         case Recenter:
             recenterSurfaceEndPlanes(t,view,first,1,end);
@@ -221,7 +264,11 @@ struct AvbdSurfaceProgram : PxUserAllocated
             for(PxU32 i=first;i<end;++i)restrictSurfaceBasis(t,view,dt,basis,i,0,1);
             break;
         case Prolong:
-            for(PxU32 v=first;v<end;++v)prolongSurfaceBasis(t,view,basis,v);
+            for(PxU32 v=first;v<end;++v)t.residual[v]=prolongSurfaceBasisPos(t,view,basis,v);
+            break;
+        case ProlongWrite:
+            for(PxU32 v=first;v<end;++v)
+                if(states[v].invMass>0)positions[v]=PxVec4(t.residual[v],states[v].invMass);
             break;
         case Dual:
             surfaceDual(t,view,first,1,end);

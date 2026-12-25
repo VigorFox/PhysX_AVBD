@@ -152,7 +152,8 @@ double kineticGravityEnergy(const PxVec4* p, const PxVec4* v, PxU32 count)
 bool isRotatingSheetCase(const char* name)
 {
 	return Snippets::equalsIgnoreCase(name, "rotating-sphere") ||
-		Snippets::equalsIgnoreCase(name, "rotating-sphere-reference");
+		Snippets::equalsIgnoreCase(name, "rotating-sphere-reference") ||
+		Snippets::equalsIgnoreCase(name, "rotating-sphere-coexist");
 }
 
 struct Fixture
@@ -505,6 +506,8 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 	}
 #endif
 	const bool fourSheets = Snippets::equalsIgnoreCase(sceneCase, "static-box-four-sheets");
+	const bool coexistRigids = Snippets::equalsIgnoreCase(sceneCase, "rotating-sphere-coexist");
+	if(coexistRigids) sceneCase = "rotating-sphere";
 	SurfaceAvbdSnippet::DrapeGrid grid = SurfaceAvbdSnippet::kDrapeGrid;
 	if(Snippets::equalsIgnoreCase(sceneCase, "static-box-25"))
 	{
@@ -545,6 +548,21 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 	DrapeReplica replicas[3];
 	for(PxU32 i = 0; ok && fourSheets && i < 3; ++i)
 		ok = replicas[i].init(fixture, grid, PxVec3((i+1)%2 * 8.f, 0.f, (i+1)/2 * 8.f));
+	PxRigidDynamic *coFixA = NULL, *coFixB = NULL;
+	PxFixedJoint* coJoint = NULL;
+	if(ok && coexistRigids)
+	{
+		coFixA = PxCreateDynamic(*fixture.physics, PxTransform(PxVec3(25.0f, 3.0f, 0.0f)), PxBoxGeometry(0.5f, 0.5f, 0.5f), *fixture.rigidMaterial, 1.0f);
+		coFixB = PxCreateDynamic(*fixture.physics, PxTransform(PxVec3(26.2f, 3.0f, 0.0f)), PxBoxGeometry(0.5f, 0.5f, 0.5f), *fixture.rigidMaterial, 1.0f);
+		if(!coFixA || !coFixB) ok = false;
+		else
+		{
+			fixture.scene->addActor(*coFixA);
+			fixture.scene->addActor(*coFixB);
+			coJoint = PxFixedJointCreate(*fixture.physics, coFixA, PxTransform(PxVec3(0.6f, 0, 0)), coFixB, PxTransform(PxVec3(-0.6f, 0, 0)));
+			if(!coJoint) ok = false;
+		}
+	}
 	if(ok && Snippets::equalsIgnoreCase(sceneCase, "static-box"))
 		std::printf("[DRAPE_GRID] width=%u height=%u spacing=%.8g vertices=%u triangles=%u\n",
 			grid.width, grid.height, double(grid.spacing), fixture.mesh->getNbVertices(), fixture.mesh->getNbTriangles());
@@ -902,6 +920,17 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 				i+1, double(r.centerY), double(r.peakStretch), double(r.finalStretch), r.coreHits,
 				r.peakEnergy / r.initialEnergy, r.passed() ? "PASS" : "FAIL");
 		}
+	if(coexistRigids && ok && coFixA && coFixB)
+	{
+		const PxVec3 fa = coFixA->getGlobalPose().transform(PxVec3(0.6f, 0, 0));
+		const PxVec3 fb = coFixB->getGlobalPose().transform(PxVec3(-0.6f, 0, 0));
+		const PxReal fixErr = (fa - fb).magnitude();
+		const PxReal fixY = coFixA->getGlobalPose().p.y;
+		const bool coOk = fa.isFinite() && fb.isFinite() && fixErr < 0.02f && fixY < 2.95f && fixY > 0.35f;
+		physical &= coOk;
+		std::printf("[SURFACE_RIGID_COEXIST] fixY=%.8g fixErr=%.8g status=%s\n", double(fixY), double(fixErr), coOk ? "PASS" : "FAIL");
+	}
+	if(coJoint) coJoint->release();
     const bool pass = ok && nonFinite == 0 && fixture.errors.getFatalCount() == 0 &&
 		mutationReadback && physical;
 	const char* reason = !ok ? "initialization_or_fetch" : nonFinite ? "non_finite" :

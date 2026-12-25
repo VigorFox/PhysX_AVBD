@@ -38,9 +38,6 @@ PxsContactManager::PxsContactManager(PxU32 index) : mContactGeometry(NULL), mFla
 	// we filtered out. Maybe properly initializing everything "for no reason" in that case is costly.
 	// Still, it is unclear why we initialize *some* of the members there then.
 	mNpUnit.mRigidCore0			= NULL;
-#if !PX_SUPPORT_GPU_PHYSX
-    mNpUnit.mDeformable[0]=mNpUnit.mDeformable[1]=NULL;
-#endif
 	mNpUnit.mRigidCore1			= NULL;
 	mNpUnit.mRestDistance		= 0;
 	mNpUnit.mFrictionDataPtr	= NULL;

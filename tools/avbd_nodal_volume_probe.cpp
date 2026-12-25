@@ -71,6 +71,139 @@ template<class T> unsigned verify()
             failures+=(hd-relative.metric[axis]).magnitude()/(1+hd.magnitude())>tolerance;
         }
         failures+=net.magnitude()>tolerance || torque.magnitude()>tolerance;
+        // Check all twelve scalar equations independently. The off-diagonal
+        // block g_i g_j^T is generally not symmetric. Compute the determinant
+        // gradients directly from the current face normals.
+        const V a=x[1]-x[0],b=x[2]-x[0],c=x[3]-x[0];
+        const T invDet=T(1)/M(reference[1]-reference[0],reference[2]-reference[0],reference[3]-reference[0]).getDeterminant();
+        V gJ[4]={V(0),b.cross(c)*invDet,c.cross(a)*invDet,a.cross(b)*invDet};
+        gJ[0]=-gJ[1]-gJ[2]-gJ[3];
+        const M previous(V(T(.4),T(-.1),0),V(0,T(.2),T(.3)),V(T(-.2),0,T(-.1)));
+        const T w[4]={T(.01),T(.025),T(.03),T(.005)};
+        M change;
+        if(!avbdVolumeStressStep(rest,x,w,mu,lambda,previous,change)){++failures;continue;}
+        M diagonal[4];V dx[4],balance(0);
+        for(PxU32 i=0;i<4;++i)
+        {
+            diagonal[i]=avbdSampleNodalVolume(rest,x,mu,lambda,i).metric;
+            dx[i]=-(change*rest.shape[i])*w[i];
+            balance+=dx[i]/w[i];
+        }
+        const T blockTolerance=sizeof(T)==4?T(2.e-5):T(1.e-12);
+        failures+=!(balance.magnitude()<blockTolerance);
+        for(PxU32 i=0;i<4;++i)
+        {
+            const V force=avbdSampleNodalVolume(rest,x,mu,lambda,i).gradient;
+            V residual=force+(dx[i]/w[i]-previous*rest.shape[i])*rest.volume;
+            for(PxU32 j=0;j<4;++j)
+            {
+                if(i==j) residual+=diagonal[i]*dx[j];
+                else residual+=(dx[j]*(mu*rest.shape[i].dot(rest.shape[j]))+
+                    gJ[i]*((mu+lambda)*gJ[j].dot(dx[j])))*rest.volume;
+            }
+            failures+=!(residual.magnitude()<blockTolerance);
+        }
+        // Check every active corner subset in a non-axis-aligned plane.
+        // Form the full four-point response directly, independently of the
+        // two 3x3 inverses used by the condensed material update.
+        const V normal=V(2,-3,1).getNormalized();
+        for(PxU32 mask=1;mask<16;++mask)
+        {
+            if(!avbdVolumeStressStep(rest,x,w,mu,lambda,previous,change,mask,normal))
+            {
+                ++failures;
+                continue;
+            }
+            V projected[4];
+            for(PxU32 j=0;j<4;++j)
+            {
+                projected[j]=-(change*rest.shape[j])*w[j];
+                if(mask & (1u<<j))projected[j]-=normal*normal.dot(projected[j]);
+            }
+            for(PxU32 i=0;i<4;++i)
+            {
+                V residual=avbdSampleNodalVolume(rest,x,mu,lambda,i).gradient-
+                    ((previous+change)*rest.shape[i])*rest.volume;
+                for(PxU32 j=0;j<4;++j)
+                    residual+=(projected[j]*(mu*rest.shape[i].dot(rest.shape[j]))+
+                        gJ[i]*((mu+lambda)*gJ[j].dot(projected[j])))*rest.volume;
+                failures+=!(residual.magnitude()<blockTolerance);
+            }
+        }
+        // Check full-sticking and mixed slide+stick masks in a non-axis-aligned plane.
+        for(PxU32 mask=1;mask<16;++mask)
+        {
+            for(PxU32 stick=mask;;stick=(stick-1)&mask)
+            {
+                if(!avbdVolumeStressStep(rest,x,w,mu,lambda,previous,change,mask,normal,stick))
+                {
+                    ++failures;
+                    if(!stick)break;
+                    continue;
+                }
+                V projected[4];
+                for(PxU32 j=0;j<4;++j)
+                {
+                    if(stick & (1u<<j)) projected[j]=V(0);
+                    else
+                    {
+                        projected[j]=-(change*rest.shape[j])*w[j];
+                        if(mask & (1u<<j)) projected[j]-=normal*normal.dot(projected[j]);
+                    }
+                }
+                for(PxU32 i=0;i<4;++i)
+                {
+                    V residual=avbdSampleNodalVolume(rest,x,mu,lambda,i).gradient-
+                        ((previous+change)*rest.shape[i])*rest.volume;
+                    for(PxU32 j=0;j<4;++j)
+                        residual+=(projected[j]*(mu*rest.shape[i].dot(rest.shape[j]))+
+                            gJ[i]*((mu+lambda)*gJ[j].dot(projected[j])))*rest.volume;
+                    failures+=!(residual.magnitude()<blockTolerance);
+                }
+                if(!stick)break;
+            }
+        }
+        // Check rank-1 and rank-2 barycentric embedded normal elimination in W-metric.
+        {
+            const T b[4]={T(.4), T(.3), T(.2), T(.1)};
+            T mc=0;
+            V q(0);
+            AvbdSym3T<T> At, An;
+            for(PxU32 j=0;j<4;++j)
+            {
+                At.addOuter(rest.shape[j], w[j]);
+                An.addOuter(rest.shape[j], w[j]);
+                mc+=w[j]*b[j]*b[j];
+                q+=rest.shape[j]*(w[j]*b[j]);
+            }
+            An.addOuter(q, -T(1)/mc);
+            if(!avbdVolumeStressStepMetrics(rest,x,mu,lambda,previous,change,At,true,An,normal))
+                ++failures;
+            else
+            {
+                V dxE[4];
+                T bDotN=0;
+                for(PxU32 j=0;j<4;++j)
+                {
+                    dxE[j]=-(change*rest.shape[j])*w[j];
+                    bDotN+=b[j]*normal.dot(dxE[j]);
+                }
+                for(PxU32 j=0;j<4;++j)
+                    dxE[j]-=normal*((bDotN/mc)*w[j]*b[j]);
+                T checkConstraint=0;
+                for(PxU32 j=0;j<4;++j) checkConstraint+=b[j]*normal.dot(dxE[j]);
+                failures+=!(PxAbs(checkConstraint)<blockTolerance);
+                for(PxU32 i=0;i<4;++i)
+                {
+                    V residual=avbdSampleNodalVolume(rest,x,mu,lambda,i).gradient-
+                        ((previous+change)*rest.shape[i])*rest.volume;
+                    for(PxU32 j=0;j<4;++j)
+                        residual+=(dxE[j]*(mu*rest.shape[i].dot(rest.shape[j]))+
+                            gJ[i]*((mu+lambda)*gJ[j].dot(dxE[j])))*rest.volume;
+                    failures+=!(residual.magnitude()<blockTolerance);
+                }
+            }
+        }
         // A rotated/translated rest pose has zero strain-rate work. For a
         // deformed pose test the exact, finite one-node line-search work.
         const M startMetric(PxIdentity);

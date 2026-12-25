@@ -571,18 +571,33 @@ PxU32 NpPhysics::getNbArticulations() const
 	return NpFactory::getInstance().getNbArticulations();
 }
 
+#if PX_SUPPORT_GPU_PHYSX
+// Attachment creation can precede scene insertion. Storage is already fixed
+// by the actor factory, even when neither endpoint belongs to a scene yet.
+static bool isHostDeformable(PxActor* actor)
+{
+    if(!actor)return false;
+    if(const auto* volume=actor->is<PxDeformableVolume>())
+        return !volume->getCudaContextManager();
+    if(const auto* surface=actor->is<PxDeformableSurface>())
+        return surface->getDeformableSurfaceBackend()==PxDeformableSurfaceBackend::eCPU_AVBD;
+    return false;
+}
+#endif
+
 PxDeformableAttachment* NpPhysics::createDeformableAttachment(const PxDeformableAttachmentData& data)
 {
 #if PX_SUPPORT_GPU_PHYSX
-    return NpFactory::getInstance().createDeformableAttachment(data);
-#else
+    if(!isHostDeformable(data.actor[0]) && !isHostDeformable(data.actor[1]))
+        return NpFactory::getInstance().createDeformableAttachment(data);
+#endif
 #if PX_SUPPORT_DEFORMABLE_VOLUME
     for(PxU32 soft=0;soft<2;++soft)
     {
         const PxU32 rigid=1-soft;
         auto* volume=data.actor[soft] ? data.actor[soft]->is<PxDeformableVolume>() : NULL;
         auto* body=data.actor[rigid] ? data.actor[rigid]->is<PxRigidDynamic>() : NULL;
-        if(!volume || !body || data.type[rigid]!=PxDeformableAttachmentTargetType::eRIGID ||
+        if(!volume || volume->getCudaContextManager() || !body || data.type[rigid]!=PxDeformableAttachmentTargetType::eRIGID ||
            (body->getRigidBodyFlags() & PxRigidBodyFlag::eKINEMATIC)) continue;
         const bool tet=data.type[soft]==PxDeformableAttachmentTargetType::eTETRAHEDRON;
         const auto& indices=data.indices[soft];
@@ -617,12 +632,17 @@ PxDeformableAttachment* NpPhysics::createDeformableAttachment(const PxDeformable
     PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION,PX_FL,
         "CPU deformable attachments require a valid volume simulation point and dynamic rigid endpoint.");
     return NULL;
-#endif
 }
 
 PxDeformableElementFilter* NpPhysics::createDeformableElementFilter(const PxDeformableElementFilterData& data)
 {
 #if PX_SUPPORT_GPU_PHYSX
+    if(isHostDeformable(data.actor[0]) || isHostDeformable(data.actor[1]))
+    {
+        PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION,PX_FL,
+            "Deformable element filters require device storage.");
+        return NULL;
+    }
 	return NpFactory::getInstance().createDeformableElementFilter(data);
 #else
 	PX_UNUSED(data);

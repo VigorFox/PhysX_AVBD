@@ -1,5 +1,6 @@
 #pragma once
 #include "avbd/DyAvbdNodalShell.h"
+#include "avbd/AvbdSoftRigidCoupling.h"
 #include "SurfaceRows.cuh"
 
 namespace physx {
@@ -26,7 +27,7 @@ struct SurfaceElement
 };
 struct SurfaceState
 {
-    PxVec3 start, hat;
+    PxVec3 start, hat, frameStart;
     float invMass;
 };
 struct SurfaceBox { PxVec3 lo,hi; };
@@ -37,7 +38,7 @@ struct SurfaceLevel
     const SurfaceBasisNode* interpolation;
     const SurfaceBasisTerm* terms;
     const PxU32* offsets;
-    const float* stiffness;
+    const float *stiffness, *diagonal;
     PxVec3 *delta,*centers,*rotations;
     PxU32 count;
 };
@@ -59,7 +60,7 @@ struct SurfaceTable
     PxU32* heads;
     PxU32* diagnostics; volatile PxU32* failure;
     PxU32 count, colors, slot, capacity;
-    float radius;
+    float radius, ogcSep;
     PxU32 faces, leaves, featureCapacity, epoch;
     PxU32 *selfHeads, *featureCount;
     SurfaceBox *boxes, *faceBoxes;
@@ -75,5 +76,11 @@ struct SurfaceTable
     PxU32 pairCapacity;
     SurfaceLevel levels[3];
     PxVec3 *residual, *supportNormals;
+    AvbdSoftRigidAccum* rigidAccum;
+    PxU32* dynamicCount;
+    PxU32 numRigidBodies;
+    PxU32 hasJoints;
+    PxVec3 gravity;
+    float linearDamping;
 };
 }

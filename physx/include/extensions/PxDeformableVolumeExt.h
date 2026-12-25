@@ -196,7 +196,7 @@ public:
 	\brief allocates and initializes pinned host memory buffers from an actor with shape.
 
 	\param[in] deformableVolume A PxDeformableVolume that has a valid shape attached to it.
-	\param[in] cudaContextManager The PxCudaContextManager of the scene this deformable volume will be simulated in
+	\param[in] cudaContextManager Use the CUDA context for pinned mirrors, or NULL for CPU mirrors. Release CPU mirrors with PX_FREE.
     \param[in] simPositionInvMassPinned A reference to a pointer for the return value of the simPositionInvMassPinned buffer, will be set by this function.
     \param[in] simVelocityPinned A reference to a pointer for the return value of the simVelocityPinned buffer, will be set by this function.
     \param[in] collPositionInvMassPinned A reference to a pointer for the return value of the collPositionInvMassPinned buffer, will be set by this function.

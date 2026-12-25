@@ -143,6 +143,11 @@ namespace physx
 	}
 
 
+	bool PxgSoftBodyCore::usesNodalContacts() const
+	{
+		return mGpuContext->getGpuSolverCore() && mGpuContext->getGpuSolverCore()->usesNodalVolumeStep();
+	}
+
 	void PxgSoftBodyCore::preIntegrateSystem(PxgDevicePointer<PxgSoftBody> softbodiesd, PxgDevicePointer<PxU32> activeSoftbodiesd,
 		const PxU32 nbActiveSoftBodies, const PxU32 maxVerts, const PxVec3 gravity, const PxReal dt, CUstream bpStream) 
 	{
@@ -157,7 +162,12 @@ namespace physx
 			PxgDevicePointer<PxReal> speculativeCCDContactOffsetd = mSpeculativeCCDContactOffset.getTypedDevicePtr();
 			
 			mCudaContext->memsetD32Async(speculativeCCDContactOffsetd, 0, totalSize / sizeof(PxU32), bpStream);
-			
+
+			// DCD consumes the accepted state. Only the shared primal kernel may
+			// advance nodal positions and velocities, including on rejected steps.
+			if (usesNodalContacts())
+				return;
+
 			const CUfunction GMPreIntegrateKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::SB_SIM_PREINTEGRATION);
 
 			const PxU32 numThreadsPerWarp = 32;

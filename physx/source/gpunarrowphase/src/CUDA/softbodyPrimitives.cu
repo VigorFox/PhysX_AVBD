@@ -354,6 +354,40 @@ PX_FORCE_INLINE __device__ void writeContactNoBarycentricFullWarp(PxgFEMContactW
 	}
 }
 
+// A single closest point leaves the other vertices of a flat support
+// unconstrained. If the complete tetrahedron projects inside one finite
+// face and is on its exterior side, all four signed distances are exact.
+// Retain the convex primitive path for edges, corners and overlaps.
+__device__ static inline bool tetBoxFaceContacts(const TetCollideScratch& scratch,
+    const PxTransform& pose,const PxVec3& half,const PxNodeIndex rigidId,
+    PxU32 softId,PxU32 tet,PxReal distance,PxReal rest,PxgFEMContactWriter& writer,PxU32 material)
+{
+    const PxU32 lane=threadIdx.x;
+    const PxVec3 p=lane<4 ? scratch.vB[lane] : PxVec3(0);
+    const PxVec3 q=pose.transformInv(p);
+    const PxReal eps=16*PX_EPS_REAL*(1+half.maxElement());
+    for(PxU32 axis=0;axis<3;++axis)
+    {
+        const PxU32 u=(axis+1)%3,v=(axis+2)%3;
+        const bool inside=PxAbs(q[u])<=half[u] && PxAbs(q[v])<=half[v];
+        const PxReal side=__shfl_sync(FULL_MASK,q[axis],0)>=0 ? 1.f : -1.f;
+        const PxReal gap=side*q[axis]-half[axis];
+        if(!__all_sync(FULL_MASK,lane>=4 || (inside && gap>=-eps)))continue;
+        const bool active=lane<4 && gap<=distance;
+        const PxU32 index=globalScanExclusiveSingleWarp(active,writer.totalContactCount);
+        if(active && index<writer.maxNumContacts)
+        {
+            PxVec3 local(0);
+            local[axis]=side;
+            const PxVec3 n=pose.rotate(local);
+            writer.writeRigidVsDeformableContactNoBarycentric(index,make_float4(p.x,p.y,p.z,rest),
+                make_float4(n.x,n.y,n.z,gap),rigidId.getInd(),PxEncodeSoftBodyIndex(softId,tet),rigidId.getInd(),material);
+        }
+        return true;
+    }
+    return false;
+}
+
 __device__ static inline void sbPrimitiveCollision(
 	PxU32 globalWarpIndex,
 	const PxReal toleranceLength,
@@ -371,6 +405,7 @@ __device__ static inline void sbPrimitiveCollision(
 	TetCollideScratch&			ss_scratch,
 	PxgRigidFilterPair*			pairs,
 	const PxU32					nbPairs,
+	const bool					vertexManifold,
 	PxgFEMContactWriter&		writer	
 	)
 {
@@ -451,6 +486,11 @@ __device__ static inline void sbPrimitiveCollision(
 
 	__syncwarp();
 	
+	if (vertexManifold && rigidType == PxGeometryType::eBOX && rigidId.isStaticBody() &&
+		tetBoxFaceContacts(ss_scratch, rigidTransformCache.transform, rigidShape.scale.scale, rigidId,
+			softbodyId, tetrahedronIdx, cDistance, restDist, writer, rigidShape.materialIndex))
+		return;
+
 	if (rigidType == PxGeometryType::ePLANE)
 	{
 		
@@ -579,6 +619,7 @@ void sb_primitiveContactGenLaunch(
 	PxgRigidFilterPair*							softBodyRigidPairs,
 	const PxU32									numSoftBodyRigidPairs,
 	PxU32* PX_RESTRICT							stackSizeNeededOnDevice,				
+	const bool									vertexManifold,
 	PxgFEMContactWriter							writer
 )
 {
@@ -625,6 +666,7 @@ void sb_primitiveContactGenLaunch(
 			ss_scratch,
 			softBodyRigidPairs,
 			numSoftBodyRigidPairs,
+			vertexManifold,
 			writer			
 			);
 	}

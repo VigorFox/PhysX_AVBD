@@ -1031,6 +1031,20 @@ struct ArticulationConstraintProcessingConfigGPU : public ArticulationConstraint
 		return items; 
 	}
 
+	// Internal-only configs for embedded AVBD-Featherstone ADMM coupling
+	// (AVBD owns all rigid/static/self contacts and external 1D joints).
+	static PX_FORCE_INLINE ArticulationConstraintProcessingConfigGPU getTendonMimicOnlyConfig()
+	{
+		ArticulationConstraintProcessingConfigGPU items(false, true, false, VelLimit::eNONE, false);
+		return items;
+	}
+
+	static PX_FORCE_INLINE ArticulationConstraintProcessingConfigGPU getDriveLimitOnlyConfig()
+	{
+		ArticulationConstraintProcessingConfigGPU items(false, false, true, VelLimit::eBEFORE_STATIC_CONSTRAINTS, false);
+		return items;
+	}
+
 	bool mPropagateRigidBodyImpulsesAndSolveSelfConstraints;
 };
 

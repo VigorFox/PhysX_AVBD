@@ -39,6 +39,8 @@
 #include "DyContactPrepShared.h"
 #include "DySleep.h"
 #include "DyIslandManager.h"
+#include "PxConstraint.h"
+#include "avbd/DyAvbdEmbeddedBlock.h"
 #if PGS_SUPPORT_COMPOUND_CONSTRAINTS
 	#include "PxsMaterialManager.h"
 	#include "DyContactReduction.h"
@@ -786,6 +788,8 @@ public:
 
 		ThreadContext& threadContext = *mIslandContext.mThreadContext;
 		PxSolverConstraintDesc* contactDescPtr = threadContext.mContactDescPtr;
+		if (threadContext.mAvbdEmbedded)
+			threadContext.mAvbdEmbedded->reset();
 
 		//PxU32 constraintCount = mCounts.constraints + mCounts.contactManagers;
 
@@ -810,9 +814,23 @@ public:
 				
 					Dy::Constraint* constraint = mIslandManager.getConstraint(edgeId);
 					mContext.setDescFromIndices_Constraints(desc, islandSim, edgeId, mBodyRemapTable, mSolverBodyOffset);
-					desc.constraint = reinterpret_cast<PxU8*>(constraint);
-					desc.constraintType = DY_SC_TYPE_RB_1D;
-					contactDescPtr++;
+					const PxU16 disabledMask = PxU16(PxConstraintFlag::eDISABLE_CONSTRAINT) | PxU16(PxConstraintFlag::eBROKEN);
+					const bool useEmbeddedAvbd = constraint && constraint->solverPrep &&
+						!(constraint->flags & disabledMask) &&
+						(constraint->flags & PxU16(PxConstraintFlag::eFORCE_AVBD_SOLVER)) &&
+						!constraint->multiBody && !constraint->elasticFramePrep &&
+						desc.linkIndexA == PxSolverConstraintDesc::RIGID_BODY &&
+						desc.linkIndexB == PxSolverConstraintDesc::RIGID_BODY;
+					if (useEmbeddedAvbd)
+					{
+						threadContext.getOrCreateAvbdEmbedded()->addPendingJoint(constraint, desc.bodyADataIndex, desc.bodyBDataIndex);
+					}
+					else
+					{
+						desc.constraint = reinterpret_cast<PxU8*>(constraint);
+						desc.constraintType = DY_SC_TYPE_RB_1D;
+						contactDescPtr++;
+					}
 
 					GET_NEXT_ISLAND_EDGE
 				}
@@ -1346,6 +1364,25 @@ public:
 				params.mMaxArticulationLinks = threadContext.mMaxArticulationLinks;
 				params.dt = mContext.mDt;
 				params.invDt = mContext.mInvDt;
+
+				if (threadContext.mAvbdEmbedded && threadContext.mAvbdEmbedded->hasPendingJoints())
+				{
+					threadContext.mAvbdEmbedded->prepareFramePGS(
+						mContext.mSolverBodyPool.begin(),
+						solverBodyDatas,
+						mContext.mDt,
+						params.positionIterations,
+						mContext.getLengthScale(),
+						mContext.getAvbdEmbeddedHistory());
+				}
+				params.avbdEmbedded = (threadContext.mAvbdEmbedded && threadContext.mAvbdEmbedded->hasJoints())
+					? threadContext.mAvbdEmbedded : NULL;
+				params.solverBodyPoolBase = mContext.mSolverBodyPool.begin();
+				params.writebackPool = &mContext.getConstraintWriteBackPool();
+				params.avbdHistoryCache = mContext.getAvbdEmbeddedHistory();
+				params.lengthScale = mContext.getLengthScale();
+				params.avbdSolveClaim = 0;
+				params.avbdSolveDone = 0;
 
 				const PxU32 unrollSize = 8;
 				const PxU32 denom = PxMax(1u, (threadContext.mMaxPartitions*unrollSize));

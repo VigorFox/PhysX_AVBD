@@ -25,7 +25,7 @@ struct AvbdSoftParticle
 	PxVec3 pHat;
 	PxVec3 pStart;
 	PxVec3 vel;
-	PxVec3 supportedGravityTravel;
+	PxVec3 supportTravel;
 	PxReal mass;
 	PxReal invMass;
 };

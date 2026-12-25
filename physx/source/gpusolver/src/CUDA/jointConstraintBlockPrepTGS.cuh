@@ -243,6 +243,14 @@ static __device__ void setupSolverConstraintBlockGPUTGS(PxgBlockConstraint1DData
 													const PxU32 threadIndex, PxgTGSBlockSolverConstraint1DHeader* header, PxgTGSBlockSolverConstraint1DCon* rowsCon, const PxgSolverConstraintManagerConstants& managerConstants)
 {
 	//distance constraint might have zero number of rows	
+	if (constraintData->mFlags[threadIndex] & PxConstraintFlag::eFORCE_AVBD_SOLVER)
+	{
+		// Solved by substep-embedded GPU AVBD Block-GS; suppress duplicate TGS 1D rows and writeback.
+		header->rowCounts_breakable_orthoAxisCount[threadIndex] = make_uchar4(0, 0, 0, 0);
+		header->writeBackOffset[threadIndex] = 0xFFFFFFFF;
+		return;
+	}
+
 	const PxU32 numRows = constraintData->mNumRows[threadIndex];
 
 	uchar4 rowCounts_breakable_orthoAxisCount;

@@ -27,6 +27,7 @@
 // Copyright (c) 2001-2004 NovodeX AG. All rights reserved.  
 
 #include "DyDynamicsBase.h"
+#include "avbd/DyAvbdEmbeddedBlock.h"
 #include "DyIslandManager.h"
 #include "foundation/PxSort.h"
 #include "common/PxProfileZone.h"
@@ -55,12 +56,20 @@ DynamicsContextBase::DynamicsContextBase(
 	mTaskPool			(taskPool),
 	mKinematicCount		(0),
 	mThresholdStreamOut	(0),
-	mCurrentIndex		(0)
+	mCurrentIndex		(0),
+	mAvbdEmbeddedHistory(PX_NEW(AvbdEmbeddedHistoryCache)())
 {
 }
 
 DynamicsContextBase::~DynamicsContextBase()
 {
+	PX_DELETE(mAvbdEmbeddedHistory);
+}
+
+void DynamicsContextBase::invalidateConstraint(const Constraint* constraint)
+{
+	if (mAvbdEmbeddedHistory)
+		mAvbdEmbeddedHistory->invalidateConstraint(constraint);
 }
 
 PxU32 DynamicsContextBase::reserveSharedSolverConstraintsArrays(const IG::IslandSim& islandSim, PxU32 maxArticulationLinks)

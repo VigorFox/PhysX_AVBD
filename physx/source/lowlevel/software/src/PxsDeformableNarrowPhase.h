@@ -4,7 +4,6 @@
 // packets prepare the same NP epoch/continuation; there is no solver here.
 #ifndef PXS_DEFORMABLE_NARROW_PHASE_H
 #define PXS_DEFORMABLE_NARROW_PHASE_H
-#if !PX_SUPPORT_GPU_PHYSX
 #include "PxsDeformableContact.h"
 #include "PxsDeformableTriangleFilter.h"
 #include "GuDistancePointTriangle.h"
@@ -489,21 +488,35 @@ class PxsDeformableNpBatch : public PxUserAllocated
         }
         PxsNpFiniteSupport a(pair.facts->shapes[0]),b(pair.facts->shapes[1]);
         PxsNpFiniteSupport* support[2]={&a,&b};PxTransform pose[2];
+        PxVec3 worldSimplex[2][4];
         for(PxU32 s=0;s<2;++s)
         {
             const auto* view=pair.facts->deformable[s];
-            support[s]->nodal=view!=NULL;pose[s]=view?PxTransform(PxIdentity):pair.facts->shapes[s].shapeToWorld;
+            support[s]->nodal=view!=NULL;
             if(view)
             {
                 support[s]->count=view->state->mesh.arity;
+                PxVec3 center(0.f);
                 for(PxU32 k=0;k<support[s]->count;++k)
-                    support[s]->triangle[k]=point(view->state->mesh,view->state->mesh.vertices[support[s]->count*candidate.feature[s]+k]);
+                {
+                    worldSimplex[s][k]=point(view->state->mesh,view->state->mesh.vertices[support[s]->count*candidate.feature[s]+k]);
+                    center+=worldSimplex[s][k];
+                }
+                center*=1.f/PxReal(support[s]->count);
+                pose[s]=PxTransform(center);
+                for(PxU32 k=0;k<support[s]->count;++k)
+                    support[s]->triangle[k]=worldSimplex[s][k]-center;
             }
+            else pose[s]=pair.facts->shapes[s].shapeToWorld;
         }
         PxVec3 normal;PxReal separation;
         if(!PxGjkQuery::proximityInfo(a,b,pose[0],pose[1],pair.reach,tolerance,
             contact.point[0],contact.point[1],normal,separation))return;
         if(!normal.isFinite() || !PxIsFinite(separation)){PxAtomicExchange(&failed,1);return;}
+        for(PxU32 s=0;s<2;++s)
+            if(support[s]->nodal)
+                for(PxU32 k=0;k<support[s]->count;++k)
+                    support[s]->triangle[k]=worldSimplex[s][k];
         const auto& geometry=*pair.facts->deformable[pair.soft];
         if(pair.self && geometry.selfFilterDistance && *geometry.selfFilterDistance!=0)
         {
@@ -559,6 +572,9 @@ class PxsDeformableNpBatch : public PxUserAllocated
                 return low-v.abs().dot(half);
             };
             PxReal best=gap(axis);
+            const PxReal witnessSep=normal.dot(contact.point[0]-contact.point[1]);
+            const PxReal shrinkTol=32.f*PX_EPS_F32*(half.magnitude()+PxAbs(best)+1.f);
+            bool refitWitness=(best>=0 && PxAbs(witnessSep-best)>shrinkTol);
             if(best<0)
             {
                 bool improved=false;
@@ -576,31 +592,33 @@ class PxsDeformableNpBatch : public PxUserAllocated
                     for(const auto& v:basis)test(edge.cross(v));
                     for(PxU32 k=j+1;k<n;++k)test(edge.cross(local[k]-local[i]));
                 }
-                if(improved)
+                refitWitness=improved;
+            }
+            if(refitWitness)
+            {
+                if(best>pair.reach)return;
+                PxReal low=axis.dot(local[0]);
+                for(PxU32 i=1;i<n;++i)low=PxMin(low,axis.dot(local[i]));
+                const PxReal eps=16*PX_EPS_F32*(half.magnitude()+PxAbs(low));
+                PxU32 ids[4],count=0;
+                for(PxU32 i=0;i<n;++i)if(axis.dot(local[i])<=low+eps)ids[count++]=i;
+                const auto probe=box.shapeToWorld.transformInv(contact.point[soft]);
+                PxReal u=0,v=0;PxVec3 p=local[ids[0]];
+                if(count==2)
                 {
-                    PxReal low=axis.dot(local[0]);
-                    for(PxU32 i=1;i<n;++i)low=PxMin(low,axis.dot(local[i]));
-                    const PxReal eps=16*PX_EPS_F32*(half.magnitude()+PxAbs(low));
-                    PxU32 ids[4],count=0;
-                    for(PxU32 i=0;i<n;++i)if(axis.dot(local[i])<=low+eps)ids[count++]=i;
-                    const auto probe=box.shapeToWorld.transformInv(contact.point[soft]);
-                    PxReal u=0,v=0;PxVec3 p=local[ids[0]];
-                    if(count==2)
-                    {
-                        const auto e=local[ids[1]]-p;
-                        if(e.magnitudeSquared()>0)u=PxClamp((probe-p).dot(e)/e.magnitudeSquared(),0.f,1.f);
-                        p+=e*u;
-                    }
-                    else if(count>=3)p=Gu::closestPtPointTriangle(probe,p,local[ids[1]],local[ids[2]],u,v);
-                    contact.weights[soft]=PxVec4(0.f);
-                    contact.weights[soft][ids[0]]=1-u-v;
-                    if(count>=2)contact.weights[soft][ids[1]]=u;
-                    if(count>=3)contact.weights[soft][ids[2]]=v;
-                    auto q=p.maximum(-half).minimum(half);
-                    for(PxU32 d=0;d<3;++d)if(PxAbs(axis[d])>16*PX_EPS_F32)q[d]=axis[d]>0?half[d]:-half[d];
-                    contact.point[soft]=box.shapeToWorld.transform(p);contact.point[rigid]=box.shapeToWorld.transform(q);
-                    normal=box.shapeToWorld.q.rotate(soft==0?axis:-axis);
+                    const auto e=local[ids[1]]-p;
+                    if(e.magnitudeSquared()>0)u=PxClamp((probe-p).dot(e)/e.magnitudeSquared(),0.f,1.f);
+                    p+=e*u;
                 }
+                else if(count>=3)p=Gu::closestPtPointTriangle(probe,p,local[ids[1]],local[ids[2]],u,v);
+                contact.weights[soft]=PxVec4(0.f);
+                contact.weights[soft][ids[0]]=1-u-v;
+                if(count>=2)contact.weights[soft][ids[1]]=u;
+                if(count>=3)contact.weights[soft][ids[2]]=v;
+                auto q=p.maximum(-half).minimum(half);
+                for(PxU32 d=0;d<3;++d)if(PxAbs(axis[d])>16*PX_EPS_F32)q[d]=axis[d]>0?half[d]:-half[d];
+                contact.point[soft]=box.shapeToWorld.transform(p);contact.point[rigid]=box.shapeToWorld.transform(q);
+                normal=box.shapeToWorld.q.rotate(soft==0?axis:-axis);
             }
         }
         contact.normal=normal;contact.separation=normal.dot(contact.point[0]-contact.point[1]);
@@ -728,15 +746,15 @@ public:
         PxsMaterialManager* materials=thread->mMaterialManager;context.putNpThreadContext(thread);
         for(PxsContactManager* cm:cms.mContactManagerMapping)
         {
-            auto& unit=cm->getWorkUnit();if(!unit.mDeformable[0] && !unit.mDeformable[1])continue;
-            if(!cm->mContactGeometry)cm->mContactGeometry=PX_NEW(PxsContactGeometry);
+            auto& unit=cm->getWorkUnit();
+            if(!(unit.mFlags & PxcNpWorkUnitFlag::eSOFT_BODY))continue;
             auto& facts=*cm->mContactGeometry;
+            PX_ASSERT(facts.deformable[0] || facts.deformable[1]);
             if(!facts.deformableOutput)
             {
                 facts.deformableOutput=PX_NEW(PxsDeformableContactOutput);
                 facts.deformableOutput->birthEpoch=context.mCpuDeformableEpoch;
             }
-            facts.deformable[0]=unit.mDeformable[0];facts.deformable[1]=unit.mDeformable[1];
             facts.contactDistance=unit.getShapeCore0()->mContactOffset+unit.getShapeCore1()->mContactOffset;
             const PxsShapeCore* source[2]={unit.getShapeCore0(),unit.getShapeCore1()};
             const PxsRigidCore* body[2]={unit.mRigidCore0,unit.mRigidCore1};
@@ -872,5 +890,4 @@ public:
     }
 };
 }
-#endif
 #endif

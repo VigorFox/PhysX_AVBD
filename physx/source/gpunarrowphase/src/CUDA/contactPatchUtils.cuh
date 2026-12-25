@@ -172,6 +172,9 @@ PX_FORCE_INLINE __device__ void insertIntoPatchStream(const PxsMaterialData* PX_
 		patch->restitution = restitution;
 		patch->materialIndex0 = materialIndex0;
 		patch->materialIndex1 = materialIndex1;
+		// Four uint4 loads read the entire 64-byte patch including trailing pad bytes.
+		for (PxU32 i = 0; i < sizeof(patch->pad) / sizeof(patch->pad[0]); ++i)
+			patch->pad[i] = 0;
 		PX_ASSERT(materialFlags <= PX_MAX_U8);
 		patch->materialFlags = PxU8(materialFlags);
 		patch->internalFlags = 0;

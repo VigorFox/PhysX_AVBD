@@ -67,7 +67,7 @@ INCLUDE(${PHYSX_ROOT_DIR}/snippets/${PROJECT_CMAKE_FILES_DIR}/${TARGET_BUILD_PLA
 SET(SOURCE_DISTRO_FILE_LIST "")
 
 # Include all of the projects
-SET(SNIPPETS_LIST ArticulationRC BVHStructure CCD ContactModification ContactReport ContactReportCCD ConvexMeshCreate
+SET(SNIPPETS_LIST ArticulationCoupling ArticulationRC BVHStructure CCD ContactModification ContactReport ContactReportCCD ConvexMeshCreate
 	Chainmail CustomJoint CustomProfiler DeformableMesh DeformableSurfaceAVBD DeformableVolumeAVBD FrustumQuery GearJoint GeometryQuery Gyroscopic HelloWorld ImmediateArticulation ImmediateMode Joint JointDrive MassProperties
 	JointSoftBody MBP MimicJoint MultiPruners MultiThreading OmniPvd PathTracing PointDistanceQuery ProfilerConverter PrunerSerialization QuerySystemAllQueries QuerySystemCustomCompound RackJoint Serialization SplitFetchResults
 	SplitSim StandaloneBVH StandaloneBroadphase StandaloneQuerySystem Stepper ToleranceScale TriangleMeshCreate Triggers CustomGeometry CustomConvex CustomGeometryCollision CustomGeometryQueries FixedTendon SpatialTendon)
@@ -130,6 +130,10 @@ IF (PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY)
 	IF(TARGET SnippetDeformableSurfaceAVBD AND TARGET PhysXGpu)
 		ADD_DEPENDENCIES(SnippetDeformableSurfaceAVBD PhysXGpu)
 		TARGET_COMPILE_DEFINITIONS(SnippetDeformableSurfaceAVBD PRIVATE SNIPPET_AVBD_NATIVE_CUDA=1)
+	ENDIF()
+	IF(TARGET SnippetArticulationCoupling AND TARGET PhysXGpu)
+		ADD_DEPENDENCIES(SnippetArticulationCoupling PhysXGpu)
+		TARGET_COMPILE_DEFINITIONS(SnippetArticulationCoupling PRIVATE SNIPPET_AVBD_NATIVE_CUDA=1)
 	ENDIF()
 	FOREACH(SNIPPET_NAME ${GPU_SNIPPET_LIST})
 		ADD_DEPENDENCIES(Snippet${SNIPPET_NAME} PhysXGpu)

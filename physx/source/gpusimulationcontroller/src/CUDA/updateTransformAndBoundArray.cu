@@ -56,7 +56,10 @@ extern "C" __global__ void mergeTransformCacheAndBoundArrayChanges(
     const PxBounds3* PX_RESTRICT boundsArray,
     const PxsCachedTransform* PX_RESTRICT transformsArray,
     const PxgBoundTransformUpdate* PX_RESTRICT changes,
-    const PxU32 numChanges
+    const PxU32 numChanges,
+    const PxgBodySim* PX_RESTRICT bodies,
+    const PxgShapeSim* PX_RESTRICT instances,
+    const PxgShape* PX_RESTRICT shapes
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < numChanges) {
@@ -66,6 +69,16 @@ extern "C" __global__ void mergeTransformCacheAndBoundArrayChanges(
         if (isNew) {
             deviceBounds[indexTo] = boundsArray[indexFrom];
             deviceTransforms[indexTo] = transformsArray[indexFrom];
+        } else if (indexTo == indexFrom) {
+            // Resident rigid body gained a new shape; compose from device body2World.
+            const PxgShapeSim& shape = instances[indexTo];
+            const PxNodeIndex node = shape.mBodySimIndex;
+            if (!node.isValid() || node.isArticulation())
+                return;
+            const PxgBodySim& body = bodies[node.index()];
+            const PxTransform pose = getAbsPose(body.body2World.getTransform(), shape.mTransform,
+                body.body2Actor_maxImpulseW.getTransform());
+            updateCacheAndBound(pose, shape, indexTo, deviceTransforms, deviceBounds, shapes, true);
         } else {
             deviceBounds[indexTo] = deviceBounds[indexFrom];
             deviceTransforms[indexTo] = deviceTransforms[indexFrom];

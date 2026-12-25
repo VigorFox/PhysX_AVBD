@@ -286,6 +286,19 @@ namespace physx
 			return mChangesMapped.size();
 		}
 
+		// On a resident Direct-GPU actor, an in-place device source (indexFrom == element)
+		// signals the merge kernel to compose the world pose from the device body state.
+		PX_FORCE_INLINE void useResidentPose(PxU32 element)
+		{
+			const PxHashMap<PxU32, PxU32>::Entry* entry = mChangeMap.find(element);
+			if (entry)
+			{
+				PxgBoundTransformUpdate& change = mChangesMapped[entry->second];
+				if (change.indexFrom == (element | (1u << 31)))
+					change.indexFrom = element;
+			}
+		}
+
 		PX_FORCE_INLINE const PxgBoundTransformUpdate* getStagingBuffer()
 		{
 			return mChangesMapped.begin();

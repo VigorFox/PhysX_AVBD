@@ -20,11 +20,11 @@ The solver combines contact, joint and material contributions in local blocks. R
 
 | Path | What you can try | Current limits |
 | --- | --- | --- |
-| CPU AVBD | Rigid contacts, joints and drives, loaded scissors, Chainmail, Particle3 cloth and volumes, Rigid6 comparisons | Deformable material combinations and attachment support are limited. Several physical regressions remain open. |
-| Hybrid CUDA | A CPU scene with a CUDA context. Eligible rigid contacts run on the GPU. | The host still assembles contacts, handles reports and publishes state. Eligibility depends on the entire program. |
-| Native CUDA | GPU broad phase and dynamics for supported rigid contacts, plus a specialized 40,000-vertex cloth demo | General joints, articulations, volumes and particle systems are unsupported. Device-side island management remains incomplete. |
+| CPU AVBD | Rigid contacts, general joints and drives, `PxMaximalArticulation` (closed loops, scissors, Chainmail), embedded Featherstone `PxArticulationReducedCoordinate` coupling (enabled by default), substep-embedded `eFORCE_AVBD_SOLVER` in PGS/TGS, Particle3 cloth and Neo-Hookean volumes | Surface elasticity/bending damping, multi-body surface coupling and deformable attachments remain explicitly rejected. |
+| Hybrid CUDA | A CPU scene with a CUDA context (`eENABLE_GPU_DYNAMICS` clear). Eligible rigid contacts run on the GPU. | The host still assembles contacts, handles reports and publishes state. Eligibility depends on the entire program. |
+| Native CUDA | GPU broad phase and dynamics for rigid contacts, general D6/CPU-prepped joints (Modes A/B/C), `PxMaximalArticulation`, substep-embedded `eFORCE_AVBD_SOLVER` in GPU PGS/TGS, embedded Featherstone `PxArticulationReducedCoordinate` coupling, single Neo-Hookean volumes, and Particle3 cloth sheets with two-way soft-rigid and RC coupling | Articulation tendons, PBD particle systems, multi-sheet/multi-volume soft-soft contacts and autonomous device island management remain outside scope (fail-closed rollback). |
 
-Start with the CPU build for the widest coverage. The five-body volume can exceed its final strain limit. The rotating-sphere cloth can overstretch on **both** CPU and CUDA. See [open issues and exit criteria](docs/ROADMAP.md) before choosing a backend for an application.
+Start with the CPU build for the widest coverage, or use `SnippetArticulationCoupling` to compare all six backends (`GPU/CPU` × `AVBD/TGS/PGS`) side by side. The rotating-sphere cloth matches official drape, bidirectional swirl and zero sphere penetration (`minSphereSdf ~ +10 mm`) while still exceeding the strict `1.80` peak-stretch showcase gate on **both** CPU and CUDA. See [open issues and exit criteria](docs/ROADMAP.md) before choosing a backend for an application.
 
 ## Headless CPU checks
 
@@ -47,7 +47,7 @@ python tools/run_snippet_articulation_rc_headless.py --bin-dir build/avbd-headle
 
 The [CPU workflow](.github/workflows/avbd-cpu.yml) runs 49 AVBD cases and 13 controls each for PGS and TGS. It separately checks seven unsupported operations, 13 rejected material inputs and one initially overlapping setup. The supported membrane tests use zero elasticity damping and the volume tests use Neo-Hookean material.
 
-The 360-step soft-body pair test runs with and without a floor. The original floor case can fail the final strain limit after a second impact. It remains a required check named `avbd.volume.secondary_impact`. See the [measurements and other open cases](docs/ROADMAP.md#fix-first).
+The 360-step soft-body pair test runs with and without a floor. Both `soft-soft-unloaded` and `avbd.volume.secondary_impact` (`soft-soft-recovery`) now pass across 2/4/8 workers and remain required CI checks. See the [measurements and remaining open cases](docs/ROADMAP.md#fix-first).
 
 ## Build on Windows
 
@@ -58,7 +58,7 @@ git lfs install
 git lfs pull
 Push-Location physx
 .\generate_projects.bat vc17win64-cpu-only
-cmake --build compiler\vc17win64-cpu-only --config checked --target SnippetHelloWorld SnippetJoint SnippetJointDrive SnippetArticulationRC SnippetChainmail SnippetDeformableVolumeAVBD SnippetDeformableSurfaceAVBD
+cmake --build compiler\vc17win64-cpu-only --config checked --target SnippetHelloWorld SnippetJoint SnippetJointDrive SnippetArticulationRC SnippetArticulationCoupling SnippetChainmail SnippetDeformableVolumeAVBD SnippetDeformableSurfaceAVBD
 Pop-Location
 ```
 
@@ -86,14 +86,16 @@ Use a separate checkout for this build. Both presets write DLLs with the same na
 ```powershell
 Push-Location physx
 .\generate_projects.bat vc17win64
-cmake --build compiler\vc17win64 --config checked --target PhysXGpu SnippetDeformableSurfaceAVBD
+cmake --build compiler\vc17win64 --config checked --target PhysXGpu SnippetArticulationCoupling SnippetDeformableSurfaceAVBD
 Pop-Location
 $bin = ".\physx\bin\win.x86_64.vc143.md\checked"
 python tools/run_avbd_gpu_full_pipeline_probe.py "$bin" --no-bench
-& "$bin\SnippetDeformableSurfaceAVBD_64.exe" --headless --case=rotating-sphere --frames=100 --dispatcher-threads=4
+& "$bin\SnippetArticulationCoupling_64.exe" --verify-all
+& "$bin\SnippetArticulationCoupling_64.exe" --verify-all --no-force-avbd
+& "$bin\SnippetDeformableSurfaceAVBD_64.exe" --headless --case=rotating-sphere --frames=240 --dispatcher-threads=4
 ```
 
-The GPU probe builds a small client with the Visual Studio 2022 Community toolchain. One of its eleven tests checks rejection of a joint scene. Look for `backend=cuda` in the cloth route record. For the exact scene flags, eligibility rules and transfer boundaries, see [architecture](docs/AVBD_ARCHITECTURE.md).
+Run `SnippetArticulationCoupling_64.exe` without `--verify-all` to open the interactive 6-bay multi-solver RC/MC/cloth coupling arena (keys `1`–`6` switch `GPU/CPU AVBD/TGS/PGS`, `F` toggles `eFORCE_AVBD_SOLVER`). The GPU probe builds a small client with the Visual Studio 2022 Community toolchain and validates rigid contacts, sleep/wake, Direct GPU API and fail-closed rollback. Look for `backend=cuda` in the cloth route record. For the exact scene flags, eligibility rules and transfer boundaries, see [architecture](docs/AVBD_ARCHITECTURE.md).
 
 ## Developer guide
 

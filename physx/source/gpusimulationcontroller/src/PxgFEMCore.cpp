@@ -134,6 +134,10 @@ PxgFEMCore::PxgFEMCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, PxCudaCo
 	mEEContactInfoBuffer.allocateElements(maxContacts, PX_FL);
 	mVolumeContactOrVTContactCountBuffer.allocateElements(1, PX_FL);
 	mEEContactCountBuffer.allocateElements(1, PX_FL);
+	// The first cloth sort can precede a VT refresh. Volumes never emit
+	// edge-edge pairs, but the shared statistics copy reads both counters.
+	mCudaContext->memsetD32(mVolumeContactOrVTContactCountBuffer.getDevicePtr(), 0, 1);
+	mCudaContext->memsetD32(mEEContactCountBuffer.getDevicePtr(), 0, 1);
 	mPrevFemContactCountBuffer.allocateElements(1, PX_FL);
 
 	//fem vs particle contact buffer

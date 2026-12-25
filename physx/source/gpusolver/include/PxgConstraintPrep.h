@@ -45,7 +45,9 @@ namespace physx
 		PxU32 mFlags;				//20	4
 		float mLinBreakForce;		//24	4
 		float mAngBreakForce;		//28	4
+		PxU32 writebackIndex;		//32	4
 	};
+	static_assert(sizeof(PxgConstraintPrePrep) == 32, "native pre-prep transfer stride");
 
 	struct PxgConstraintData
 	{

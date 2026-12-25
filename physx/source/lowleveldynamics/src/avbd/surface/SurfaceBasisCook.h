@@ -10,6 +10,7 @@ struct SurfaceBasisCook
     PxArray<SurfaceBasisTerm> terms;
     PxArray<PxU32> offsets;
     PxArray<float> stiffness;
+    PxArray<float> diagonal;
 
     bool build(const PxTriangleMesh& mesh,const SurfaceCook& cook,PxU32 span)
     {
@@ -26,7 +27,7 @@ struct SurfaceBasisCook
         const auto nx=PxMax(1u,PxU32(PxCeil(extent[a]/spacing)));
         const auto ny=PxMax(1u,PxU32(PxCeil(extent[b]/spacing)));
         const PxU32 count=(nx+1)*(ny+1);
-        offsets.resize(count+1,0);stiffness.resize(count,0);interpolation.resize(n);
+        offsets.resize(count+1,0);stiffness.resize(count,0);diagonal.resize(count,0);interpolation.resize(n);
         for(PxU32 v=0;v<n;++v)
         {
             const auto uv=points[v]-lo;
@@ -66,8 +67,11 @@ struct SurfaceBasisCook
             }
             const float coeff=e.rest.area*(2*e.mu+e.lambda);
             for(PxU32 i=0;i<size;++i)
+            {
+                diagonal[ids[i]]+=coeff*gradients[i].magnitudeSquared();
                 for(PxU32 j=0;j<size;++j)
                     stiffness[ids[i]]+=coeff*PxAbs(gradients[i].dot(gradients[j]));
+            }
         }
         return true;
     }

@@ -1,5 +1,6 @@
 #include "SnippetChainmailHeadless.h"
 #include "PxPhysicsAPI.h"
+#include "extensions/PxMaximalArticulation.h"
 #include "../snippetcommon/SnippetHeadless.h"
 #include <cstdio>
 #include <cstring>
@@ -125,7 +126,8 @@ struct Fixture {
 };
 
 #include "SnippetChainmailVolley.inl"
-static bool supportedCase(const char* c){return Snippets::equalsIgnoreCase(c,"topology")||Snippets::equalsIgnoreCase(c,"sag")||Snippets::equalsIgnoreCase(c,"impact")||Snippets::equalsIgnoreCase(c,"projectile")||Snippets::equalsIgnoreCase(c,"volley");}
+#include "SnippetChainmailMixed.inl"
+static bool supportedCase(const char* c){return Snippets::equalsIgnoreCase(c,"topology")||Snippets::equalsIgnoreCase(c,"sag")||Snippets::equalsIgnoreCase(c,"impact")||Snippets::equalsIgnoreCase(c,"projectile")||Snippets::equalsIgnoreCase(c,"volley")||Snippets::equalsIgnoreCase(c,"mixed")||Snippets::equalsIgnoreCase(c,"multi-island");}
 }
 
 bool snippetChainmailHeadlessShouldRun(int argc,const char*const*argv){if(Snippets::isEnabledEnvironmentValue(std::getenv("PHYSX_SNIPPET_HEADLESS")))return true;for(int i=1;i<argc;++i)if(argv[i]&&std::strcmp(argv[i],"--headless")==0)return true;return false;}
@@ -138,6 +140,8 @@ int snippetChainmailHeadlessMain(int argc,const char*const*argv){
 	if(volley && !o.framesExplicit)o.frames=4200;
 	if(!Snippets::applyExecutionEnvironment(o))return Snippets::eHEADLESS_CONFIG_ERROR; Snippets::printHeadlessConfig("SnippetChainmail",o);
 	if(volley)return runVolley(o);
+	if(Snippets::equalsIgnoreCase(o.caseName.c_str(),"mixed"))return runMixed(o);
+	if(Snippets::equalsIgnoreCase(o.caseName.c_str(),"multi-island"))return runMultiIsland(o);
 	const bool topology=Snippets::equalsIgnoreCase(o.caseName.c_str(),"topology"),sag=Snippets::equalsIgnoreCase(o.caseName.c_str(),"sag"),projectile=Snippets::equalsIgnoreCase(o.caseName.c_str(),"projectile");
 	Fixture f; bool ok=f.init(o,!topology&&!sag,projectile); const PxU32 frames=topology?1:o.frames; for(PxU32 i=0;ok&&i<frames;++i)ok=f.step(o.dt);
 	const Metrics&m=f.metrics;const bool activity=topology||(m.centerMinY<NET_Y-1e-4f); const bool contact=(topology||sag)||(m.contacts>0&&m.contactPoints>0); const bool retained=(topology||sag)||(m.finalBallY>20.0f&&m.ballMinY>20.0f&&m.finalCenterY>20.0f&&m.maxBallPlanarSeparation==0.0f); const bool impactEnergy=topology||sag||(projectile?(m.maxBallSpeed<70.0f&&m.maxNetSpeed<60.0f):(m.maxBallSpeed<35.0f&&m.maxNetSpeed<60.0f));

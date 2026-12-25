@@ -195,28 +195,68 @@ PxU32 Sc::DeformableVolumeCore::getGpuIndex() const
 	return sim ? sim->getGpuIndex() : 0xffffffff;
 }
 
+static PxU32 addVolumePoint(Sc::DeformableVolumeCore& volume, Sc::BodyCore* rigid,
+    PxU32 element, bool tet, const PxVec4& weights, const PxVec3& actorPoint)
+{
+    auto* sim = volume.getSim();
+    if(!sim || !rigid || !rigid->getSim() || &rigid->getSim()->getScene()!=&sim->getScene()) return PX_MAX_U32;
+    auto* manager = sim->getScene().getSimpleIslandManager();
+    const auto edge = manager->addContactManager(NULL,sim->getNodeIndex(),rigid->getSim()->getNodeIndex(),
+        NULL,IG::Edge::eSOFT_BODY_CONTACT);
+    manager->setEdgeConnected(edge,IG::Edge::eSOFT_BODY_CONTACT);
+    sim->getLowLevelDeformableVolume()->rigidAttachments.pushBack({&rigid->getCore(),edge,element,tet,weights,actorPoint});
+    rigid->wakeUp(Sc::ScInternalWakeCounterResetValue);
+    volume.setWakeCounter(Sc::ScInternalWakeCounterResetValue);
+    return edge;
+}
+
+PxU32 Sc::DeformableVolumeCore::addRigidAttachment(Sc::BodyCore* rigid, PxU32 id, const PxVec3& point, bool doConversion)
+{
 #if PX_SUPPORT_GPU_PHYSX
-PxU32 Sc::DeformableVolumeCore::addRigidAttachment(Sc::BodyCore* core, PxU32 particleId, const PxVec3& actorSpacePose, bool doConversion)
-{
-	Sc::DeformableVolumeSim* sim = getSim();
-	PxU32 handle = 0xFFFFFFFF;
-	if(sim)
-		handle = sim->getScene().addRigidAttachment(core, *sim, particleId, actorSpacePose, doConversion);
-
-	return handle;
+    auto* sim = getSim();
+    if(sim && !sim->getCpuNpState())
+        return sim->getScene().addRigidAttachment(rigid, *sim, id, point, doConversion);
+#else
+    PX_UNUSED(doConversion);
+#endif
+    return addVolumePoint(*this,rigid,id,false,PxVec4(1,0,0,0),point);
 }
 
-void Sc::DeformableVolumeCore::removeRigidAttachment(Sc::BodyCore* core, PxU32 handle)
+void Sc::DeformableVolumeCore::removeRigidAttachment(Sc::BodyCore* rigid, PxU32 handle)
 {
-	Sc::DeformableVolumeSim* sim = getSim();
-	if (sim)
-	{
-		sim->getScene().removeRigidAttachment(core, *sim, handle);
-		setWakeCounterInternal(ScInternalWakeCounterResetValue);
-	}
+    auto* sim = getSim();
+    if(!sim) return;
+#if PX_SUPPORT_GPU_PHYSX
+    if(!sim->getCpuNpState())
+    {
+        sim->getScene().removeRigidAttachment(rigid,*sim,handle);
+        setWakeCounterInternal(ScInternalWakeCounterResetValue);
+        return;
+    }
+#endif
+    auto& points = sim->getLowLevelDeformableVolume()->rigidAttachments;
+    for(PxU32 i=0;i<points.size();++i) if(points[i].edge==handle)
+    {
+        sim->getScene().getSimpleIslandManager()->removeConnection(handle);
+        points.replaceWithLast(i);
+        if(rigid && rigid->getSim()) rigid->wakeUp(ScInternalWakeCounterResetValue);
+        setWakeCounter(ScInternalWakeCounterResetValue);
+        return;
+    }
+}
+PxU32 Sc::DeformableVolumeCore::addTetRigidAttachment(Sc::BodyCore* rigid, PxU32 id, const PxVec4& weights, const PxVec3& point, bool doConversion)
+{
+#if PX_SUPPORT_GPU_PHYSX
+    auto* sim = getSim();
+    if(sim && !sim->getCpuNpState())
+        return sim->getScene().addTetRigidAttachment(rigid, *sim, id, weights, point, doConversion);
+#else
+    PX_UNUSED(doConversion);
+#endif
+    return addVolumePoint(*this,rigid,id,true,weights,point);
 }
 
-
+#if PX_SUPPORT_GPU_PHYSX
 void Sc::DeformableVolumeCore::addTetRigidFilter(Sc::BodyCore* core, PxU32 tetIdx)
 {
 	Sc::DeformableVolumeSim* sim = getSim();
@@ -231,17 +271,6 @@ void Sc::DeformableVolumeCore::removeTetRigidFilter(Sc::BodyCore* core, PxU32 te
 	{
 		sim->getScene().removeTetRigidFilter(core, *sim, tetIdx);
 	}
-}
-
-PxU32 Sc::DeformableVolumeCore::addTetRigidAttachment(Sc::BodyCore* core, PxU32 tetIdx, const PxVec4& barycentric,
-	const PxVec3& actorSpacePose, bool doConversion)
-{
-	Sc::DeformableVolumeSim* sim = getSim();
-	PxU32 handle = 0xFFFFFFFF;
-	if (sim)
-		handle = sim->getScene().addTetRigidAttachment(core, *sim, tetIdx, barycentric, actorSpacePose, doConversion);
-
-	return handle;
 }
 
 void Sc::DeformableVolumeCore::addSoftBodyFilter(Sc::DeformableVolumeCore& core, PxU32 tetIdx0, PxU32 tetIdx1)
@@ -328,46 +357,8 @@ void Sc::DeformableVolumeCore::removeClothAttachment(Sc::DeformableSurfaceCore& 
 		sim->getScene().removeClothAttachment(core, *sim, handle);
 }
 #else // !PX_SUPPORT_GPU_PHYSX
-static PxU32 addVolumePoint(Sc::DeformableVolumeCore& volume, Sc::BodyCore* rigid,
-    PxU32 element, bool tet, const PxVec4& weights, const PxVec3& actorPoint)
-{
-    auto* sim = volume.getSim();
-    if(!sim || !rigid || !rigid->getSim() || &rigid->getSim()->getScene()!=&sim->getScene()) return PX_MAX_U32;
-    auto* manager = sim->getScene().getSimpleIslandManager();
-    const auto edge = manager->addContactManager(NULL,sim->getNodeIndex(),rigid->getSim()->getNodeIndex(),
-        NULL,IG::Edge::eSOFT_BODY_CONTACT);
-    manager->setEdgeConnected(edge,IG::Edge::eSOFT_BODY_CONTACT);
-    sim->getLowLevelDeformableVolume()->rigidAttachments.pushBack({&rigid->getCore(),edge,element,tet,weights,actorPoint});
-    rigid->wakeUp(Sc::ScInternalWakeCounterResetValue);
-    volume.setWakeCounter(Sc::ScInternalWakeCounterResetValue);
-    return edge;
-}
-
-PxU32 Sc::DeformableVolumeCore::addRigidAttachment(Sc::BodyCore* rigid, PxU32 id, const PxVec3& point, bool)
-{
-    return addVolumePoint(*this,rigid,id,false,PxVec4(1,0,0,0),point);
-}
-
-void Sc::DeformableVolumeCore::removeRigidAttachment(Sc::BodyCore* rigid, PxU32 handle)
-{
-    auto* sim = getSim();
-    if(!sim) return;
-    auto& points = sim->getLowLevelDeformableVolume()->rigidAttachments;
-    for(PxU32 i=0;i<points.size();++i) if(points[i].edge==handle)
-    {
-        sim->getScene().getSimpleIslandManager()->removeConnection(handle);
-        points.replaceWithLast(i);
-        if(rigid && rigid->getSim()) rigid->wakeUp(ScInternalWakeCounterResetValue);
-        setWakeCounter(ScInternalWakeCounterResetValue);
-        return;
-    }
-}
 void Sc::DeformableVolumeCore::addTetRigidFilter(Sc::BodyCore*, PxU32) {}
 void Sc::DeformableVolumeCore::removeTetRigidFilter(Sc::BodyCore*, PxU32) {}
-PxU32 Sc::DeformableVolumeCore::addTetRigidAttachment(Sc::BodyCore* rigid, PxU32 id, const PxVec4& weights, const PxVec3& point, bool)
-{
-    return addVolumePoint(*this,rigid,id,true,weights,point);
-}
 void Sc::DeformableVolumeCore::addSoftBodyFilter(Sc::DeformableVolumeCore&, PxU32, PxU32) {}
 void Sc::DeformableVolumeCore::removeSoftBodyFilter(Sc::DeformableVolumeCore&, PxU32, PxU32) {}
 void Sc::DeformableVolumeCore::addSoftBodyFilters(Sc::DeformableVolumeCore&, PxU32*, PxU32*, PxU32) {}
