@@ -872,6 +872,7 @@ static const uint PXG_1D_eANGULAR_CONSTRAINT = 1u << 6;
 // PxConstraintFlag
 static const uint PXG_CONSTRAINT_eDRIVE_LIMITS_ARE_FORCES = 1u << 5;
 static const uint PXG_CONSTRAINT_eDISABLE_PREPROCESSING = 1u << 8;
+static const uint PXG_CONSTRAINT_eFORCE_AVBD_SOLVER = 1u << 13;
 
 // PxConstraintSolveHint
 static const uint PXG_SOLVE_eNONE = 0u;
@@ -1752,6 +1753,14 @@ void pxgSetupSolverConstraintBlockGPUTGS(PxgBlockConstraint1DData* constraintDat
     PxgTGSBlockSolverConstraint1DHeader* header, PxgTGSBlockSolverConstraint1DCon* rowsCon,
     PxgSolverConstraintManagerConstants managerConstants, uint3 gtid)
 {
+    if ((constraintData->mFlags[threadIndex] & PXG_CONSTRAINT_eFORCE_AVBD_SOLVER) != 0u)
+    {
+        // Solved by substep-embedded GPU AVBD Block-GS; suppress duplicate TGS 1D rows and writeback.
+        header->rowCounts_breakable_orthoAxisCount[threadIndex] = 0u;
+        header->writeBackOffset[threadIndex] = 0xFFFFFFFFu;
+        return;
+    }
+
     const uint numRows = constraintData->mNumRows[threadIndex];
 
     // uchar4: x = rowCount, y = breakable, z = orthoAxisCount, w = unused
@@ -2890,6 +2899,15 @@ void pxgSetupSolverConstraintBlockGPU(PxgBlockConstraint1DData* constraintData,
     PxgBlockSolverConstraint1DMod* rowsMod, PxgSolverConstraintManagerConstants managerConstants, uint3 gtid)
 {
     // distance constraint might have zero number of rows
+    if ((constraintData->mFlags[threadIndex] & PXG_CONSTRAINT_eFORCE_AVBD_SOLVER) != 0u)
+    {
+        // Solved by iteration-embedded GPU AVBD Block-GS; suppress duplicate PGS 1D rows and writeback.
+        header->rowCounts[threadIndex] = uint16_t(0);
+        header->writeBackOffset[threadIndex] = 0xFFFFFFFFu;
+        header->breakable[threadIndex] = uint16_t(0);
+        return;
+    }
+
     header->rowCounts[threadIndex] = uint16_t(constraintData->mNumRows[threadIndex]);
 
     header->writeBackOffset[threadIndex] = managerConstants.mConstraintWriteBackIndex;
@@ -3996,6 +4014,9 @@ void pxgSolve1DBlock(PxgBlockConstraintBatch* batch, inout PxgVec3 b0LinVel, ino
     PxgBlockSolverConstraint1DMod* rowsMod, float ref0, float ref1)
 {
     PxgBlockSolverConstraint1DHeader* header = &headers[batch->mConstraintBatchIndex];
+    const uint rowCount = uint(header->rowCounts[threadIndex]);
+    if (rowCount == 0u)
+        return;
     PxgBlockSolverConstraint1DCon* baseCon = &rowsCon[batch->startConstraintIndex];
     PxgBlockSolverConstraint1DMod* baseMod = &rowsMod[batch->startConstraintIndex];
 
@@ -4086,6 +4107,9 @@ void pxgSolveExt1DBlock(PxgBlockConstraintBatch* batch, inout PxgUnAlignedSpatia
     inout PxgUnAlignedSpatialVector impulse1, float ref0, float ref1)
 {
     PxgBlockSolverConstraint1DHeader* header = &headers[batch->mConstraintBatchIndex];
+    const uint rowCount = uint(header->rowCounts[threadIndex]);
+    if (rowCount == 0u)
+        return;
     PxgBlockSolverConstraint1DCon* baseCon = &rowsCon[batch->startConstraintIndex];
     PxgBlockSolverConstraint1DMod* baseMod = &rowsMod[batch->startConstraintIndex];
 
@@ -4864,8 +4888,9 @@ void pxgMarkActiveSlabRigidBodyPGS(PxgSolverCoreDesc* solverDesc, PxgSolverShare
 
             if (batch->constraintType == PXG_CONSTRAINT_TYPE_1D)
             {
-                // For joint constraints, simply mark slabs as active for efficiency.
-                isActiveSlab = true;
+                // Skip slabs whose 1D constraints were delegated to iteration-embedded GPU AVBD (rowCount == 0).
+                PxgBlockSolverConstraint1DHeader* header = &iterativeData.blockJointConstraintHeaders[batch->mConstraintBatchIndex];
+                isActiveSlab = (header->rowCounts[threadIndexInWarp] > 0);
             }
             else
             {
@@ -5415,9 +5440,9 @@ static const float PXG_DY_ARTICULATION_MIN_RESPONSE = 1e-12f;
 // block-solve core touches are named; the rest is explicit padding.
 struct PxgArticulationBlockLinkData
 {
-    uint8_t pad[27648];
+    uint8_t pad[26624];
     float4 mDeltaQ[32];
-    uint8_t padEnd[1024];
+    uint8_t padEnd[2048];
 };
 
 struct PxgArticulationBlockData
@@ -5462,7 +5487,7 @@ struct PxgArticulationCoreDesc
     void* mTempRootBitFieldBlocks;
 
     void* mPathToRootBitFieldBlocks;
-    void* mArticulationDofBlocks;
+    uint8_t* mArticulationDofBlocks;
     void* mArticulationSpatialTendonBlocks;
     void* mArticulationSpatialTendonConstraintBlocks;
     void* mArticulationAttachmentBlocks;
@@ -6262,6 +6287,8 @@ void pxgSolve1DBlockTGS(PxgBlockConstraintBatch* batch, inout PxgVec3 b0LinVel, 
     const uint rowCounts = header->rowCounts_breakable_orthoAxisCount[threadIndex];
 
     const uint rowCount = rowCounts & 0xFFu;
+    if (rowCount == 0u)
+        return;
 
     const float4 ang0Ortho0_recipResponseW = header->angOrthoAxis0_recipResponseW[0][threadIndex];
     const float4 ang0Ortho1_recipResponseW = header->angOrthoAxis0_recipResponseW[1][threadIndex];
@@ -6425,6 +6452,8 @@ void pxgSolveExt1DBlockTGS(PxgBlockConstraintBatch* batch, inout PxgUnAlignedSpa
     const uint rowCounts = header->rowCounts_breakable_orthoAxisCount[threadIndex];
 
     const uint rowCount = rowCounts & 0xFFu;
+    if (rowCount == 0u)
+        return;
 
     const float cfm = header->cfm[threadIndex];
 
@@ -7422,8 +7451,9 @@ void pxgMarkActiveSlabRigidBodyTGS(PxgSolverCoreDesc* solverDesc, PxgSolverShare
 
             if (batch->constraintType == PXG_CONSTRAINT_TYPE_1D)
             {
-                // For joint constraints, simply mark slabs as active for efficiency.
-                isActiveSlab = true;
+                // Skip slabs whose 1D constraints were delegated to substep-embedded GPU AVBD (rowCount == 0).
+                PxgTGSBlockSolverConstraint1DHeader* header = &iterativeData->blockJointConstraintHeaders[batch->mConstraintBatchIndex];
+                isActiveSlab = ((header->rowCounts_breakable_orthoAxisCount[threadIndexInWarp] & 0xFFu) > 0u);
             }
             else
             {
@@ -8938,7 +8968,7 @@ struct PxgConstraintPrePrep
     uint mFlags;              // 16
     float mLinBreakForce;     // 20
     float mAngBreakForce;     // 24
-    uint pad;                 // 28
+    uint writebackIndex;      // 28
 };
 
 struct PxgConstraintData
@@ -9261,8 +9291,8 @@ struct PxgConstraintHelper
         if (isSoft)
         {
             flags |= uint16_t(PXG_1D_eSPRING);
-            c->mods1 = limit.stiffness; // spring.stiffness
-            c->mods0 = limit.damping;   // spring.damping
+            c->mods0 = limit.stiffness; // spring.stiffness
+            c->mods1 = limit.damping;   // spring.damping
         }
         else
         {
@@ -9292,8 +9322,8 @@ struct PxgConstraintHelper
             flags |= uint16_t(PXG_1D_eOUTPUT_FORCE);
 
         c->flags = flags;
-        c->mods1 = drive.stiffness; // spring.stiffness
-        c->mods0 = drive.damping;   // spring.damping
+        c->mods0 = drive.stiffness; // spring.stiffness
+        c->mods1 = drive.damping;   // spring.damping
 
         c->minImpulse = -drive.forceLimit;
         c->maxImpulse = drive.forceLimit;
@@ -9420,7 +9450,7 @@ struct PxgConstraintHelper
 };
 
 // computeJacobianAxes (PxgConstraintHelper.h)
-void pxgComputeJacobianAxes(PxgVec3 row[3], PxgQuat qa, PxgQuat qb)
+void pxgComputeJacobianAxes(out PxgVec3 row[3], PxgQuat qa, PxgQuat qb)
 {
     const float wa = qa.w;
     const float wb = qb.w;
@@ -9726,7 +9756,7 @@ uint pxgD6JointSolverPrep(Px1DConstraint* constraints, PxgD6JointData data, PxgT
     const uint ANGULAR_MASK = SWING1_FLAG | SWING2_FLAG | TWIST_FLAG;
     const uint LINEAR_MASK = (1u << PXG_D6AXIS_eX) | (1u << PXG_D6AXIS_eY) | (1u << PXG_D6AXIS_eZ);
 
-    const uint locked = data.locked;
+    uint locked = data.locked;
     uint limited = data.limited;
     const uint driving = data.driving;
 
@@ -9939,11 +9969,11 @@ uint pxgD6JointSolverPrep(Px1DConstraint* constraints, PxgD6JointData data, PxgT
     if (angularLocked == SWING1_FLAG)
     {
         g.angularHard(&constraints[constraintCount++], pxgCross(bX, aZ), -pxgDot(bX, aZ));
-        limited = limited & (~SWING1_FLAG);
+        locked = locked & (~SWING1_FLAG);
     }
     else if (angularLocked == SWING2_FLAG)
     {
-        limited = limited & (~SWING2_FLAG);
+        locked = locked & (~SWING2_FLAG);
         g.angularHard(&constraints[constraintCount++], pxgCross(bX, aY), -pxgDot(bX, aY));
     }
 
@@ -11621,6 +11651,7 @@ void pxgWriteBackContactBlockWgsl(uint batch, uint threadIndex, uint bodies,
 {
     const PxgBlockConstraintBatchWgsl b = pxgArenaLdBlockConstraintBatchWgsl(batch);
     const uint headerStride = isTGS ? 2048u : 1920u;
+    const uint frictionHeaderStride = isTGS ? 1664u : 1408u;
     const uint pointStride = isTGS ? 1792u : 1664u;
 
     const uint bodyAIndex = pxgArenaU(b.bodyAIndex + threadIndex * 4u);
@@ -11634,7 +11665,7 @@ void pxgWriteBackContactBlockWgsl(uint batch, uint threadIndex, uint bodies,
 
     {
         const uint contactHeader = contactHeaders + pxgArenaU(b.mConstraintBatchIndex) * headerStride;
-        const uint frictionHeader = frictionHeaders + pxgArenaU(b.mConstraintBatchIndex) * 1408u;
+        const uint frictionHeader = frictionHeaders + pxgArenaU(b.mConstraintBatchIndex) * frictionHeaderStride;
 
         const uint forceWritebackOffset = pxgArenaU(contactHeader + 1536u + threadIndex * 4u);
 
@@ -12191,8 +12222,9 @@ void pxgMarkActiveSlabRigidBodyPGSWgsl(uint solverDesc, uint sharedDesc,
 
             if (pxgArenaLdU16(b.constraintType) == PXG_CONSTRAINT_TYPE_1D)
             {
-                // For joint constraints, simply mark slabs as active for efficiency.
-                isActiveSlab = true;
+                // Skip slabs whose 1D constraints were delegated to iteration-embedded GPU AVBD (rowCount == 0).
+                const uint header = iterativeData.blockJointConstraintHeaders + pxgArenaU(b.mConstraintBatchIndex) * 1664u;
+                isActiveSlab = (pxgArenaLdU16(header + threadIndexInWarp * 2u) > 0u);
             }
             else
             {
@@ -12694,8 +12726,9 @@ void pxgMarkActiveSlabRigidBodyTGSWgsl(uint solverDesc, uint sharedDesc,
 
             if (pxgArenaLdU16(b.constraintType) == PXG_CONSTRAINT_TYPE_1D)
             {
-                // For joint constraints, simply mark slabs as active for efficiency.
-                isActiveSlab = true;
+                // Skip slabs whose 1D constraints were delegated to substep-embedded GPU AVBD (rowCount == 0).
+                const uint header = iterativeData.blockJointConstraintHeaders + pxgArenaU(b.mConstraintBatchIndex) * 4992u;
+                isActiveSlab = ((pxgArenaU(header + threadIndexInWarp * 4u) & 0xFFu) > 0u);
             }
             else
             {
@@ -12932,6 +12965,9 @@ void pxgSolve1DBlockWgsl(uint batch, inout PxgVec3 b0LinVel, inout PxgVec3 b0Ang
 {
     const PxgBlockConstraintBatchWgsl b = pxgArenaLdBlockConstraintBatchWgsl(batch);
     const uint header = headers + pxgArenaU(b.mConstraintBatchIndex) * 1664u;
+    const uint rowCount = pxgArenaLdU16(header + threadIndex * 2u);
+    if (rowCount == 0u)
+        return;
     const uint baseCon = rowsCon + pxgArenaU(b.startConstraintIndex) * 2304u;
     const uint baseMod = rowsMod + pxgArenaU(b.startConstraintIndex) * 896u;
 
@@ -13522,6 +13558,8 @@ void pxgSolve1DBlockTGSWgsl(uint batch, inout PxgVec3 b0LinVel, inout PxgVec3 b0
     const uint rowCounts = pxgArenaU(header + threadIndex * 4u);
 
     const uint rowCount = rowCounts & 0xFFu;
+    if (rowCount == 0u)
+        return;
 
     const float4 ang0Ortho0_recipResponseW = pxgArenaLdFloat4(header + 1536u + 0u * 512u + threadIndex * 16u);
     const float4 ang0Ortho1_recipResponseW = pxgArenaLdFloat4(header + 1536u + 1u * 512u + threadIndex * 16u);
@@ -14211,6 +14249,9 @@ void pxgSolveExt1DBlockWgsl(uint batch, inout PxgUnAlignedSpatialVector vel0,
 {
     const PxgBlockConstraintBatchWgsl b = pxgArenaLdBlockConstraintBatchWgsl(batch);
     const uint header = headers + pxgArenaU(b.mConstraintBatchIndex) * 1664u;
+    const uint rowCount = pxgArenaLdU16(header + threadIndex * 2u);
+    if (rowCount == 0u)
+        return;
     const uint baseCon = rowsCon + pxgArenaU(b.startConstraintIndex) * 2304u;
     const uint baseMod = rowsMod + pxgArenaU(b.startConstraintIndex) * 896u;
     const uint response = artiResponse + pxgArenaU(b.mArticulationResponseIndex) * 1536u;
@@ -14360,6 +14401,8 @@ void pxgSolveExt1DBlockTGSWgsl(uint batch, inout PxgUnAlignedSpatialVector vel0,
     const uint rowCounts = pxgArenaU(header + threadIndex * 4u);
 
     const uint rowCount = rowCounts & 0xFFu;
+    if (rowCount == 0u)
+        return;
 
     const float cfm = asfloat(pxgArenaU(header + 4864u + threadIndex * 4u));
 
@@ -14371,6 +14414,7 @@ void pxgSolveExt1DBlockTGSWgsl(uint batch, inout PxgUnAlignedSpatialVector vel0,
     for (uint i = 0; i < rowCount; ++i)
     {
         const uint ccon = baseCon + i * 3200u;
+        const uint r = resp + i * 1536u;
 
         const float4 _clinVel0_coeff0W = pxgArenaLdFloat4(ccon + 0u + threadIndex * 16u);
         const float4 _clinVel1_coeff1W = pxgArenaLdFloat4(ccon + 512u + threadIndex * 16u);
@@ -14447,14 +14491,14 @@ void pxgSolveExt1DBlockTGSWgsl(uint batch, inout PxgUnAlignedSpatialVector vel0,
         li1 = clinVel1 * deltaF + li1;
         ai1 = cangVel1 * deltaF + ai1;
 
-        const PxgVec3 linVa = ref0 * pxgVec3(asfloat(pxgArenaU(resp + 0u + threadIndex * 4u)),
-            asfloat(pxgArenaU(resp + 128u + threadIndex * 4u)), asfloat(pxgArenaU(resp + 256u + threadIndex * 4u)));
-        const PxgVec3 angVa = ref0 * pxgVec3(asfloat(pxgArenaU(resp + 384u + threadIndex * 4u)),
-            asfloat(pxgArenaU(resp + 512u + threadIndex * 4u)), asfloat(pxgArenaU(resp + 640u + threadIndex * 4u)));
-        const PxgVec3 linVb = ref1 * pxgVec3(asfloat(pxgArenaU(resp + 768u + threadIndex * 4u)),
-            asfloat(pxgArenaU(resp + 896u + threadIndex * 4u)), asfloat(pxgArenaU(resp + 1024u + threadIndex * 4u)));
-        const PxgVec3 angVb = ref1 * pxgVec3(asfloat(pxgArenaU(resp + 1152u + threadIndex * 4u)),
-            asfloat(pxgArenaU(resp + 1280u + threadIndex * 4u)), asfloat(pxgArenaU(resp + 1408u + threadIndex * 4u)));
+        const PxgVec3 linVa = ref0 * pxgVec3(asfloat(pxgArenaU(r + 0u + threadIndex * 4u)),
+            asfloat(pxgArenaU(r + 128u + threadIndex * 4u)), asfloat(pxgArenaU(r + 256u + threadIndex * 4u)));
+        const PxgVec3 angVa = ref0 * pxgVec3(asfloat(pxgArenaU(r + 384u + threadIndex * 4u)),
+            asfloat(pxgArenaU(r + 512u + threadIndex * 4u)), asfloat(pxgArenaU(r + 640u + threadIndex * 4u)));
+        const PxgVec3 linVb = ref1 * pxgVec3(asfloat(pxgArenaU(r + 768u + threadIndex * 4u)),
+            asfloat(pxgArenaU(r + 896u + threadIndex * 4u)), asfloat(pxgArenaU(r + 1024u + threadIndex * 4u)));
+        const PxgVec3 angVb = ref1 * pxgVec3(asfloat(pxgArenaU(r + 1152u + threadIndex * 4u)),
+            asfloat(pxgArenaU(r + 1280u + threadIndex * 4u)), asfloat(pxgArenaU(r + 1408u + threadIndex * 4u)));
 
         linVel0 = linVa * deltaF + linVel0;
         angVel0 = angVa * deltaF + angVel0;
@@ -15961,6 +16005,13 @@ void pxgSetupSolverConstraintBlockGPUWgsl(uint constraintData, uint rowVelocitie
     PxgSolverConstraintManagerConstantsWgsl managerConstants, uint3 gtid)
 {
     // distance constraint might have zero number of rows
+    if ((pxgArenaU(constraintData + 1664u + threadIndex * 4u) & PXG_CONSTRAINT_eFORCE_AVBD_SOLVER) != 0u)
+    {
+        pxgArenaStU16(header + threadIndex * 2u, 0u);
+        pxgArenaSetU(header + 1408u + threadIndex * 4u, 0xFFFFFFFFu);
+        pxgArenaStU16(header + 128u + threadIndex * 2u, 0u);
+        return;
+    }
     const uint numRows = pxgArenaU(constraintData + 1536u + threadIndex * 4u);
     pxgArenaStU16(header + threadIndex * 2u, numRows);
     pxgArenaSetU(header + 1408u + threadIndex * 4u, managerConstants.mConstraintWriteBackIndex);
@@ -16246,6 +16297,13 @@ void pxgSetupSolverConstraintBlockGPUTGSWgsl(uint constraintData, uint rowVeloci
     float recipTotalDt, float lengthScale, float biasCoefficient, uint batch, uint threadIndex, uint header,
     uint conBase, PxgSolverConstraintManagerConstantsWgsl managerConstants, uint3 gtid)
 {
+    if ((pxgArenaU(constraintData + 1664u + threadIndex * 4u) & PXG_CONSTRAINT_eFORCE_AVBD_SOLVER) != 0u)
+    {
+        pxgArenaSetU(header + threadIndex * 4u, 0u);
+        pxgArenaSetU(header + 1408u + threadIndex * 4u, 0xFFFFFFFFu);
+        return;
+    }
+
     const uint numRows = pxgArenaU(constraintData + 1536u + threadIndex * 4u);
 
     // uchar4: x = rowCount, y = breakable, z = orthoAxisCount, w = unused
@@ -18265,8 +18323,11 @@ void constraintContactBlockPrePrepLaunch(uint gDesc, uint sharedDesc,
                     forceIndex = (lo >> 2u) | (hi << 30u);
                 }
 
-                prevFrictionPatchCount = pxgArenaU(shDesc.prevFrictionPatchCount + edgeIndex * 4u);
-                pxgArenaSetU(shDesc.currFrictionPatchCount + edgeIndex * 4u, cmNbPatches);
+                if (shDesc.currFrictionPatchCount != 0u)
+                {
+                    prevFrictionPatchCount = pxgArenaU(shDesc.prevFrictionPatchCount + edgeIndex * 4u);
+                    pxgArenaSetU(shDesc.currFrictionPatchCount + edgeIndex * 4u, cmNbPatches);
+                }
 
                 if (hasContacts && patchIndex < cmNbPatches)
                 {
@@ -18307,7 +18368,7 @@ void constraintContactBlockPrePrepLaunch(uint gDesc, uint sharedDesc,
         pxgArenaSetU(b.blockContactIndex, contactIndex);
 
         const uint maxFrictions = 4u;
-        const uint oldFriction = pxgScratchAtomicAddU(0u, maxFrictions);
+        const uint oldFriction = (shDesc.currFrictionPatchCount != 0u) ? pxgScratchAtomicAddU(0u, maxFrictions) : 0u;
         pxgArenaSetU(b.startFrictionIndex, oldFriction);
 
         if (batchHeader.constraintType == PXG_CONSTRAINT_TYPE_ARTICULATION_CONTACT)
@@ -18575,7 +18636,7 @@ void pxgEmitLinearDriveWgsl(uint rowAddr, PxgVec3 axis, PxgVec3 mRa, PxgVec3 mRb
         flags |= PXG_1D_eOUTPUT_FORCE;
     pxgArenaSt1DConstraintWgsl(rowAddr, axis, error, pxgCross(mRa, axis), velTarget,
         axis, -drive.forceLimit, pxgCross(mRb, axis), drive.forceLimit,
-        drive.damping, drive.stiffness, flags, PXG_SOLVE_eNONE);
+        drive.stiffness, drive.damping, flags, PXG_SOLVE_eNONE);
 }
 
 void pxgEmitAngularHardWgsl(uint rowAddr, PxgVec3 axis, float posErr)
@@ -18594,7 +18655,7 @@ void pxgEmitAngularDriveWgsl(uint rowAddr, PxgVec3 axis, float velTarget, float 
         flags |= PXG_1D_eOUTPUT_FORCE;
     pxgArenaSt1DConstraintWgsl(rowAddr, pxgVec3Zero(), error, axis, velTarget,
         pxgVec3Zero(), -drive.forceLimit, axis, drive.forceLimit,
-        drive.damping, drive.stiffness, flags, hint);
+        drive.stiffness, drive.damping, flags, hint);
 }
 
 void pxgEmitLinearLimitRowWgsl(uint rowAddr, PxgVec3 axis, PxgVec3 mRa, PxgVec3 mRb, float error, PxgJointLimitParameters limit)
@@ -18608,8 +18669,8 @@ void pxgEmitLinearLimitRowWgsl(uint rowAddr, PxgVec3 axis, PxgVec3 mRa, PxgVec3 
     if (isSoft)
     {
         flags |= PXG_1D_eSPRING;
-        mods0 = limit.damping;
-        mods1 = limit.stiffness;
+        mods0 = limit.stiffness;
+        mods1 = limit.damping;
         minImp = -PXG_MAX_F32;
         hint = PXG_SOLVE_eNONE;
     }
@@ -18639,8 +18700,8 @@ void pxgEmitAngularLimitRowWgsl(uint rowAddr, PxgVec3 axis, float error, PxgJoin
     if (isSoft)
     {
         flags |= PXG_1D_eSPRING;
-        mods0 = limit.damping;
-        mods1 = limit.stiffness;
+        mods0 = limit.stiffness;
+        mods1 = limit.damping;
         minImp = -PXG_MAX_F32;
         hint = PXG_SOLVE_eNONE;
     }
@@ -18685,7 +18746,7 @@ uint pxgD6JointSolverPrepWgsl(uint rowBase, PxgD6JointDataWgsl data, PxgTransfor
     const uint ANGULAR_MASK = SWING1_FLAG | SWING2_FLAG | TWIST_FLAG;
     const uint LINEAR_MASK = (1u << PXG_D6AXIS_eX) | (1u << PXG_D6AXIS_eY) | (1u << PXG_D6AXIS_eZ);
 
-    const uint locked = data.locked;
+    uint locked = data.locked;
     uint limited = data.limited;
     const uint driving = data.driving;
     uint constraintCount = 0u;
@@ -18957,11 +19018,11 @@ uint pxgD6JointSolverPrepWgsl(uint rowBase, PxgD6JointDataWgsl data, PxgTransfor
     if (angularLocked == SWING1_FLAG)
     {
         pxgEmitAngularHardWgsl(rowBase + (constraintCount++) * 80u, pxgCross(bX, aZ), -pxgDot(bX, aZ));
-        limited = limited & (~SWING1_FLAG);
+        locked = locked & (~SWING1_FLAG);
     }
     else if (angularLocked == SWING2_FLAG)
     {
-        limited = limited & (~SWING2_FLAG);
+        locked = locked & (~SWING2_FLAG);
         pxgEmitAngularHardWgsl(rowBase + (constraintCount++) * 80u, pxgCross(bX, aY), -pxgDot(bX, aY));
     }
 
@@ -22707,9 +22768,11 @@ void constraintContactBlockPrePrepLaunch(PxgPrePrepDesc* gDesc, PxgSolverSharedD
                 if (cmOutput->contactForces != (float*)0)
                     forceIndex = uint((uint64_t)(cmOutput->contactForces) - (uint64_t)(shDesc->cpuForceBufferBase)) / 4u;
 
-                prevFrictionPatchCount = shDesc->prevFrictionPatchCount[edgeIndex];
-
-                shDesc->currFrictionPatchCount[edgeIndex] = uint(cmOutput->nbPatches);
+                if (uint64_t(shDesc->currFrictionPatchCount) != 0ull)
+                {
+                    prevFrictionPatchCount = shDesc->prevFrictionPatchCount[edgeIndex];
+                    shDesc->currFrictionPatchCount[edgeIndex] = uint(cmOutput->nbPatches);
+                }
 
                 if (hasContacts && patchIndex < uint(cmOutput->nbPatches))
                 {
@@ -22738,7 +22801,8 @@ void constraintContactBlockPrePrepLaunch(PxgPrePrepDesc* gDesc, PxgSolverSharedD
 
                 const uint maxFrictions = 4u;
                 uint oldFriction = 0u;
-                InterlockedAdd(sharedFrictionIndex[0], maxFrictions, oldFriction);
+                if (uint64_t(shDesc->currFrictionPatchCount) != 0ull)
+                    InterlockedAdd(sharedFrictionIndex[0], maxFrictions, oldFriction);
                 batch->startFrictionIndex = oldFriction;
 
                 if (uint(batchHeader.constraintType) == PXG_CONSTRAINT_TYPE_ARTICULATION_CONTACT)

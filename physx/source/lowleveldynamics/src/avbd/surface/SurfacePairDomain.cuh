@@ -11,7 +11,8 @@ AVBD_SHEET_FN void certifySurfacePair(const SurfaceTable& t,const PxU32* ids,flo
     const auto origin=t.state[ids[0]].start;
     constexpr bool material=(split==3);
     const float eps=8*PX_EPS_F32*(1+origin.abs().maxElement());
-    const float budget=(material?3.f:2.f)*t.radius+2*eps;
+    const float sep=t.ogcSep;
+    const float budget=(material?PxMax(3.f*t.radius,2.f*sep+t.radius):2.f*t.radius)+2*eps;
     PxVec3 x[6],y[6],ea[3],eb[3],centers[2]={PxVec3(0),PxVec3(0)};
     for(PxU32 k=0;k<size;++k)
     {
@@ -44,9 +45,10 @@ AVBD_SHEET_FN void certifySurfacePair(const SurfaceTable& t,const PxU32* ids,flo
     }
     // Adjacent simplices share material. Their opposite features need a
     // strict separating plane, but have no second layer of cloth between
-    // them. Reserve numerical clearance there and physical clearance between
-    // disjoint faces. Both endpoint halfspaces still certify the entire sweep.
-    const float margin=.5f*PxMin(best.gap,material?t.radius:eps);
+    // them. Keep the hard geometric plane margin well inside the smooth
+    // OGC barrier radius (0.5 * t.radius) so resting layers settle smoothly
+    // under the OGC potential instead of locking against floor == 0 walls.
+    const float margin=.5f*PxMin(best.gap,material?PxMax(eps,.05f*t.radius):eps);
     const float plane=PxClamp((best.endA+best.endB)*.5f,best.startB+margin,best.startA-margin);
     float coeff[6],floor[6],lower[6],weightA=0,weightB=0;
     PxU32 planes=0;
@@ -66,7 +68,7 @@ AVBD_SHEET_FN void certifySurfacePair(const SurfaceTable& t,const PxU32* ids,flo
         coeff[i]/=(i<split?weightA:-weightB);
         gapLower+=PxAbs(coeff[i])*lower[i];
     }
-    const bool force=material && gapLower<.5f*t.radius+eps;
+    const bool force=material && gapLower<sep+eps;
     // No relative contact is possible if the worst signed endpoint slacks
     // still overlap a separating-plane interval for every independent trial.
     float minA=PX_MAX_F32,minB=PX_MAX_F32,limitA=PX_MAX_F32,limitB=PX_MAX_F32;

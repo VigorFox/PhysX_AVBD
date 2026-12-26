@@ -424,6 +424,7 @@ class NpScene : public NpSceneAccessor, public PxUserAllocated
 
 					bool							addArticulationInternal(PxArticulationReducedCoordinate&);
 					void							removeArticulationInternal(PxArticulationReducedCoordinate&, bool wakeOnLostTouch, bool removeFromAggregate);
+					bool							rejectUnsupportedReducedCoordinateArticulation(const char* file, int line, const char* message) const;
 	// materials
 					void							addMaterial(const NpMaterial& mat);
 					void							updateMaterial(const NpMaterial& mat);

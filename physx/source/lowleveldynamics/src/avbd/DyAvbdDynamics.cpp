@@ -28,6 +28,7 @@
 #include "DyConstraintPrep.h"
 #include "DyFeatherstoneArticulation.h"
 #include "DyArticulationJointCore.h"
+#include "DyCpuGpuBiasCoefficient.h"
 #include "DyIslandManager.h"
 #include "DySleep.h"
 #include "PxcNpWorkUnit.h"
@@ -2472,7 +2473,8 @@ void AvbdDynamicsContext::solveIncidenceContact(PxU32 first)
 void AvbdDynamicsContext::compileBlockColors()
 {
     const PxU64 profileStart=mStep.profile?PxTime::getCurrentCounterValue():0;
-	AvbdBlockColoring graph;
+	mBlockColoring.reset();
+	AvbdBlockColoring& graph = mBlockColoring;
     mLoopColors.clear();mLoopCursor=0;
     if(compileIncidencePrimal())
     {
@@ -2487,13 +2489,14 @@ void AvbdDynamicsContext::compileBlockColors()
 	{
 		const AvbdBlock &block = mBlocks[i];
 		writable[i] = block.type == eAVBD_BLOCK_RIGID6 ? (mBodies[block.objectIndex].invMass > 0.0f &&
-		                                                  !mBodies[block.objectIndex].isKinematic)
-		                                               : (block.particle && block.particle->invMass > 0.0f);
+		                                                  !mBodies[block.objectIndex].isKinematic && !pointBodyRetired(block.objectIndex) &&
+		                                                  !(mStep.particlesRetired && block.objectIndex < mRetiredBodyMask.size() && mRetiredBodyMask[block.objectIndex]))
+		                                               : (!mStep.particlesRetired && block.particle && block.particle->invMass > 0.0f);
 	}
     bool closedChart=false;for(PxU8 b:mLocalTranslationClosed)closedChart |= b!=0;
     PxArray<PxU32> previousGroups;
     if(mStep.localBudget && closedChart && mStep.iteration>0)previousGroups=mRigidGroupRoots;
-    PxArray<PxU32> seedRows(mRows.size());for(PxU32 r=0;r<mRows.size();++r)seedRows[r]=r;
+    PxArray<PxU32> seedRows; if(mStep.localBudget && closedChart){seedRows.resizeUninitialized(mRows.size());for(PxU32 r=0;r<mRows.size();++r)seedRows[r]=r;}
     if(mStep.localBudget && closedChart)
     {
         PxArray<PxU32> slots;
@@ -2535,10 +2538,33 @@ void AvbdDynamicsContext::compileBlockColors()
     mRigidGroups.clear();mRigidGroupRoots.clear();mRigidGroupRows.clear();mRigidGroupSharedRows.clear();mRigidGroupFactorOffsets.clear();
     mRigidGroupFactorOffsets.pushBack(0);
     bool grouped=false;
-    const bool rigidJoints=!mStep.commonProgram && !mStep.localBudget && !mStep.hasParticleBlocks &&
-        mTetrahedronMaterials.empty() && mElasticFrameMaterials.empty() && (!mJoints.empty() || !mArticJoints.empty());
-    if(rigidJoints || !mTetrahedronMaterials.empty() || !mElasticFrameMaterials.empty())
+    const bool hybridFeatherstoneRigid = mStep.featherstoneCoupling && mStep.hasParticleBlocks && mNpDomainMode == 0;
+    const bool canRigidComponents = ((!mStep.commonProgram && !mStep.localBudget && !mStep.hasParticleBlocks) || hybridFeatherstoneRigid) &&
+        mTetrahedronMaterials.empty() && mElasticFrameMaterials.empty() && !mBodies.empty();
+    const bool rigidJoints = canRigidComponents && (!mJoints.empty() || !mArticJoints.empty());
+    PxArray<PxU32> rigidComp, rigidCompSize;
+    bool anySmallRigidComp = false;
+    if(canRigidComponents)
     {
+        const auto responds = [&](PxU32 b) { return b < mBodies.size() && avbdBodyResponds(mBodies[b]); };
+        mRowProgram.components(rigidComp, responds, [&](PxU32 r)
+        {
+            return r >= mContactRowCount || !(mRows[r].header().flags & eAVBD_ROW_INACTIVE);
+        });
+        if(rigidComp.size() >= mBodies.size())
+        {
+            rigidCompSize.resize(mBodies.size(), 0);
+            for(PxU32 i = 0; i < mBodies.size(); ++i)
+                if(responds(i)) ++rigidCompSize[rigidComp[i]];
+            if(rigidJoints)
+                for(PxU32 i = 0; i < mBodies.size(); ++i)
+                    if(responds(i) && rigidComp[i] == i && rigidCompSize[i] >= 2 && rigidCompSize[i] <= AvbdRigidLoop::Bodies)
+                    { anySmallRigidComp = true; break; }
+        }
+    }
+    if((rigidJoints && anySmallRigidComp) || !mTetrahedronMaterials.empty() || !mElasticFrameMaterials.empty())
+    {
+        if(seedRows.size()!=mRows.size()){seedRows.resizeUninitialized(mRows.size());for(PxU32 r=0;r<mRows.size();++r)seedRows[r]=r;}
         mRigidGroups.resize(mBodies.size());mRigidGroupRoots.resize(mBodies.size());
         for(PxU32 i=0;i<mBodies.size();++i)
         { mRigidGroupRoots[i]=i;AvbdRigidGroup g={};g.blocks[0]=i;g.count=1;mRigidGroups[i]=g; }
@@ -2564,7 +2590,14 @@ void AvbdDynamicsContext::compileBlockColors()
             if(phase==0?!mStep.localBudget:
                 ((kernel!=eAVBD_ROW_KERNEL_TETRAHEDRON && kernel!=eAVBD_ROW_KERNEL_ELASTIC_FRAME && !(rigidJoints && isLoopEquality(row))) ||
                     (row.header().flags&eAVBD_ROW_INACTIVE)))continue;
-            PxU32 count=0;mRowProgram.forEachBlock(r,[&](PxU32 b){count+=b<mBodies.size() && writable[b];});
+            PxU32 count=0;bool touchesArtic=false;mRowProgram.forEachBlock(r,[&](PxU32 b){if(b<mBodies.size() && mBodies[b].hasArticEffMass)touchesArtic=true;count+=b<mBodies.size() && writable[b];});
+            if(touchesArtic) continue;
+            if(rigidJoints && !rigidCompSize.empty())
+            {
+                bool smallComp = false;
+                mRowProgram.forEachBlock(r,[&](PxU32 b){if(b<rigidComp.size() && writable[b] && rigidCompSize[rigidComp[b]]<=AvbdRigidLoop::Bodies)smallComp=true;});
+                if(!smallComp) continue;
+            }
             if(count>=2 && count<=4)seeds[phase][count-2].pushBack(r);
         }
         // Couple NP links before material links when their penalty dominates
@@ -2691,13 +2724,61 @@ void AvbdDynamicsContext::compileBlockColors()
 	}
 	for(PxU32 i=0;i<mBodies.size();++i)
 		jointPrograms[rootOf(i)] |= jointPrograms[i];
+	if (mStep.iteration == 0)
+	{
+		if (rigidJoints && !mStep.featherstoneCoupling)
+			buildPointContactProgram(jointPrograms, rigidComp.empty() ? NULL : &rigidComp);
+		else
+		{
+			mPointBodyMask.clear();
+			mPointInterfaceRows.clear();
+			mStep.hasPointNetwork = false;
+			mStep.allPointNetwork = false;
+		}
+		if (mStep.hasPointNetwork)
+		{
+			mStep.pointIterationLimit = PxMax(4u, mStep.rigidPositionBudget);
+			mStep.pointInterfaceCursor = 0;
+			mStep.pointInterfaceEnd = mPointInterfaceRows.size();
+			if (mStep.allPointNetwork)
+				mStep.iterationLimit = mStep.minimumJointIterations = mStep.pointIterationLimit;
+			if (mStep.hasPointChebyshev && !mStep.useJointChebyshev)
+			{
+				mStep.useJointChebyshev = true;
+				mChebyPrevPosScratch.resize(mBodies.size());
+				mChebyPrevPrevPosScratch.resize(mBodies.size());
+				mChebyPrevRotScratch.resize(mBodies.size());
+				mChebyPrevPrevRotScratch.resize(mBodies.size());
+				for (PxU32 bi = 0; bi < mBodies.size(); ++bi)
+				{
+					mChebyPrevPosScratch[bi] = mChebyPrevPrevPosScratch[bi] = mBodies[bi].p;
+					mChebyPrevRotScratch[bi] = mChebyPrevPrevRotScratch[bi] = mBodies[bi].q;
+				}
+			}
+		}
+	}
+	if (mStep.iteration == 0)
+	{
+		if (canRigidComponents && !mStep.featherstoneCoupling)
+			buildSmallIslands(rigidComp, rigidCompSize, writable, jointPrograms);
+		else
+		{
+			mSmallIslands.clear();
+			mSmallIslandBodyMask.clear();
+			mSmallIslandJointMask.clear();
+			mSmallIslandContactMask.clear();
+			mSmallIslandArticMask.clear();
+			mStep.smallIslandsPending = false;
+			mStep.smallIslandsActive = false;
+		}
+	}
 	PxU32 reorderableCount = 0;
 	for (PxU32 kind = 0; kind < 3; ++kind)
 		for (PxU32 i = 0; i < mBlocks.size(); ++i)
 		{
 			const AvbdBlock& block = mBlocks[i];
 			const PxU32 blockKind = block.type != eAVBD_BLOCK_RIGID6 ? 0 :
-				(jointPrograms[block.objectIndex] == 1 ? 1 : 2);
+				((jointPrograms[block.objectIndex] == 1 || (mStep.hasPointNetwork && block.objectIndex < mPointBodyMask.size() && mPointBodyMask[block.objectIndex] != 0)) ? 1 : 2);
 			if (writable[i] && rootOf(i)==i && blockKind == kind)
 			{
 				order.pushBack(i);
@@ -2719,13 +2800,15 @@ void AvbdDynamicsContext::compileBlockColors()
     }
 	// The finite policy preserves read/write conflicts, not the historical
 	// hard-joint visitation order. A grid must not become a serial wavefront.
-    const bool pointNetwork = rigidJoints && !grouped && pointContactProgram(jointPrograms);
-    if (pointNetwork && mStep.iteration == 0)
+    const bool independentOrder=mStep.allPointNetwork || mStep.localBudget || (!mStep.hasParticleBlocks && mJoints.empty() && mArticJoints.empty());
+    if(order.empty())
     {
-        mStep.iterationLimit = mStep.minimumJointIterations = PxMax(4u, mStep.rigidPositionBudget);
-        mStep.pointInterfaceEnd = mNpContactRowCount;
+        mColorOffsets.clear();
+        mColorBlocks.clear();
+        mLoopColors.clear();
+        if(mStep.profile)mStep.colorTicks+=PxTime::getCurrentCounterValue()-profileStart;
+        return;
     }
-    const bool independentOrder=pointNetwork || mStep.localBudget || (!mStep.hasParticleBlocks && mJoints.empty() && mArticJoints.empty());
 	graph.build(order, mBlocks.size(), mColorOffsets, mColorBlocks,
         independentOrder?order.size():reorderableCount);
     if(mStep.profile)mStep.colorTicks+=PxTime::getCurrentCounterValue()-profileStart;
@@ -2733,6 +2816,116 @@ void AvbdDynamicsContext::compileBlockColors()
 }
 
 #include "DyAvbdPointResponse.inl"
+#include "DyAvbdIslandSolve.inl"
+
+void AvbdDynamicsContext::retireParticleBlocks()
+{
+	if (!mStep.hasParticleBlocks || mStep.particlesRetired)
+		return;
+	const PxU32 nbBodies = mBodies.size();
+	PxArray<PxU32> parent(nbBodies);
+	for (PxU32 i = 0; i < nbBodies; ++i)
+		parent[i] = i;
+	const auto findRoot = [&](PxU32 x)
+	{
+		while (parent[x] != x)
+		{
+			parent[x] = parent[parent[x]];
+			x = parent[x];
+		}
+		return x;
+	};
+	const auto unite = [&](PxU32 a, PxU32 b)
+	{
+		if (a >= nbBodies || b >= nbBodies)
+			return;
+		a = findRoot(a);
+		b = findRoot(b);
+		if (a != b)
+			parent[b] = a;
+	};
+	const PxU32 nbArtics = mArticulationArray.size();
+	PxArray<PxU32> articFirstBody(nbArtics, PX_MAX_U32);
+	for (PxU32 i = 0; i < nbBodies; ++i)
+	{
+		const FeatherstoneArticulation* artic = mBodies[i].artic;
+		if (!artic)
+			continue;
+		for (PxU32 a = 0; a < nbArtics; ++a)
+		{
+			if (mArticulationArray[a] == artic)
+			{
+				if (articFirstBody[a] == PX_MAX_U32)
+					articFirstBody[a] = i;
+				else
+					unite(articFirstBody[a], i);
+				break;
+			}
+		}
+	}
+	for (PxU32 j = 0; j < mJoints.size(); ++j)
+		unite(mJoints[j].bodyA, mJoints[j].bodyB);
+	for (PxU32 r = 0; r < mContactRowCount; ++r)
+	{
+		const auto& h = mRows[r].header();
+		if (!(h.flags & eAVBD_ROW_INACTIVE))
+			unite(h.bodyA, h.bodyB);
+	}
+	PxArray<PxU8> compHasRigidJoint(nbBodies, 0);
+	for (PxU32 j = 0; j < mJoints.size(); ++j)
+	{
+		if (mJoints[j].bodyA < nbBodies)
+			compHasRigidJoint[findRoot(mJoints[j].bodyA)] = 1;
+		if (mJoints[j].bodyB < nbBodies)
+			compHasRigidJoint[findRoot(mJoints[j].bodyB)] = 1;
+	}
+	PxArray<PxU8> compTouchesParticle(nbBodies, 0);
+	for (PxU32 i = 0; i < mNodalContacts.size(); ++i)
+	{
+		const auto& nc = mNodalContacts[i];
+		if (nc.first[0] < nbBodies)
+			compTouchesParticle[findRoot(nc.first[0])] = 1;
+		if (nc.first[1] < nbBodies)
+			compTouchesParticle[findRoot(nc.first[1])] = 1;
+	}
+	for (PxU32 r = mContactRowCount; r < mNativeMaterialEnd; ++r)
+	{
+		const auto& h = mRows[r].header();
+		if (h.bodyA < nbBodies)
+			compTouchesParticle[findRoot(h.bodyA)] = 1;
+		if (h.bodyB < nbBodies)
+			compTouchesParticle[findRoot(h.bodyB)] = 1;
+		for (PxU32 k = h.supportStart; k < h.supportStart + h.supportCount; ++k)
+		{
+			const PxU32 blk = mRowSupports[k].block;
+			if (blk < mBlocks.size() && mBlocks[blk].type == eAVBD_BLOCK_RIGID6 && mBlocks[blk].objectIndex < nbBodies)
+				compTouchesParticle[findRoot(mBlocks[blk].objectIndex)] = 1;
+		}
+	}
+	for (PxU32 i = 0; i < nbBodies; ++i)
+	{
+		const PxU32 root = findRoot(i);
+		if (compTouchesParticle[root] && compHasRigidJoint[root])
+			return;
+	}
+	mStep.particlesRetired = true;
+	mRetiredBodyMask.clear();
+	mRetiredBodyMask.resize(nbBodies, 0);
+	for (PxU32 i = 0; i < nbBodies; ++i)
+	{
+		if (compTouchesParticle[findRoot(i)])
+			mRetiredBodyMask[i] = 1;
+	}
+	mRetiredArticMask.clear();
+	mRetiredArticMask.resize(nbArtics, 0);
+	for (PxU32 a = 0; a < nbArtics; ++a)
+	{
+		if (articFirstBody[a] < nbBodies && compTouchesParticle[findRoot(articFirstBody[a])])
+			mRetiredArticMask[a] = 1;
+	}
+	if (mColorTasks)
+		mColorTasks->clear();
+}
 
 void AvbdDynamicsContext::preparePrimalSweep()
 {
@@ -2743,6 +2936,10 @@ void AvbdDynamicsContext::preparePrimalSweep()
 		mPrimalChangedIteration.clear();mPrimalChangedIteration.resize(mBlocks.size(),0);
 		mPrimalIdleSkips.clear();mPrimalIdleSkips.resize(mBlocks.size(),0);
 	}
+	if(mStep.pointNetworkRetired)
+		for (PxU32 i = 0; i < mActiveBlocks.size(); ++i)
+			mPrimalSteps[mActiveBlocks[i]] = 0.0f;
+	else
 	for (PxU32 i = 0; i < mBlocks.size(); ++i)
 	{
 		mPrimalSteps[i] = 0.0f;
@@ -2827,8 +3024,9 @@ void AvbdDynamicsContext::solvePrimalBatch()
 bool AvbdDynamicsContext::localCapability()
 {
     const char* reason=NULL;
+    const bool requireRigidNpDomain = !(mStep.featherstoneCoupling && mNpDomainMode == 0);
     if(!mArticJoints.empty())reason="articulation_update_uncompiled";
-    else if(mContactRowCount && (mNpDomainMode!=2 || mNpDomainUnsupported ||
+    else if(mContactRowCount && requireRigidNpDomain && (mNpDomainMode!=2 || mNpDomainUnsupported ||
         mNpDomainUnseparated || mNpDomainPolicyExcluded))reason="contact_geometry_or_policy_uncompiled";
     for(const auto& domain:mNpDomains)for(PxU32 s=0;s<2;++s)
         if(domain.points[s].empty() || domain.points[s].size()>AvbdNpQuery::PointLimit)reason="np_support_capacity";
@@ -2869,6 +3067,96 @@ void AvbdDynamicsContext::solveLocalBatch(PxU32 begin,PxU32 end,PxU32 stage,PxU3
             const PxU32 first=PxU32(PxAtomicAdd(&mMaterialCursor,PxI32(mMaterialStep)))-mMaterialStep;
             if(first>=mMaterialEnd)break;
             program.execute(first,PxMin(first+mMaterialStep,mMaterialEnd),mDt);
+        }
+        return;
+    }
+    if(stage==PointInterfaceStage)
+    {
+        if(begin<end){for(PxU32 i=begin;i<end;++i)conditionPointInterface(mPointInterfaceRows[i]);return;}
+        for(;;)
+        {
+            const PxU32 next=PxU32(PxAtomicAdd(&mMaterialCursor,PxI32(mMaterialStep)));
+            const PxU32 lo=next-mMaterialStep;
+            if(lo>=mMaterialEnd)break;
+            const PxU32 hi=PxMin(next,mMaterialEnd);
+            for(PxU32 i=lo;i<hi;++i)conditionPointInterface(mPointInterfaceRows[i]);
+        }
+        return;
+    }
+    if(stage==JointRefreshStage)
+    {
+        const bool beginStep=mStep.jointRefreshBeginStep;
+        const bool fuseDual=mStep.jointRefreshFuseDual;
+        if(begin<end){refreshJointRange(begin,end,beginStep,fuseDual);return;}
+        for(;;)
+        {
+            const PxU32 next=PxU32(PxAtomicAdd(&mMaterialCursor,PxI32(mMaterialStep)));
+            const PxU32 lo=next-mMaterialStep;
+            if(lo>=mMaterialEnd)break;
+            refreshJointRange(lo,PxMin(next,mMaterialEnd),beginStep,fuseDual);
+        }
+        return;
+    }
+    if(stage==DualJointStage)
+    {
+        if(begin<end){applyDualJointRange(begin,end);return;}
+        for(;;)
+        {
+            const PxU32 next=PxU32(PxAtomicAdd(&mMaterialCursor,PxI32(mMaterialStep)));
+            const PxU32 lo=next-mMaterialStep;
+            if(lo>=mMaterialEnd)break;
+            applyDualJointRange(lo,PxMin(next,mMaterialEnd));
+        }
+        return;
+    }
+    if(stage==DualContactStage)
+    {
+        const bool skipSmall = mStep.smallIslandsActive;
+        if(begin<end){applyDualRange(begin,end,skipSmall);return;}
+        for(;;)
+        {
+            const PxU32 next=PxU32(PxAtomicAdd(&mMaterialCursor,PxI32(mMaterialStep)));
+            const PxU32 lo=next-mMaterialStep;
+            if(lo>=mMaterialEnd)break;
+            applyDualRange(lo,PxMin(next,mMaterialEnd),skipSmall);
+        }
+        return;
+    }
+    if(stage==IslandSolveStage)
+    {
+        if(begin<end){for(PxU32 i=begin;i<end;++i)solveSmallIsland(i);return;}
+        for(;;)
+        {
+            const PxU32 next=PxU32(PxAtomicAdd(&mMaterialCursor,PxI32(mMaterialStep)));
+            const PxU32 lo=next-mMaterialStep;
+            if(lo>=mMaterialEnd)break;
+            const PxU32 hi=PxMin(next,mMaterialEnd);
+            for(PxU32 i=lo;i<hi;++i)solveSmallIsland(i);
+        }
+        return;
+    }
+    if(stage==FinishJointsStage)
+    {
+        const bool syncDual=mStep.fusedDualDirty;
+        if(begin<end){finishJointRange(begin,end,syncDual);return;}
+        for(;;)
+        {
+            const PxU32 next=PxU32(PxAtomicAdd(&mMaterialCursor,PxI32(mMaterialStep)));
+            const PxU32 lo=next-mMaterialStep;
+            if(lo>=mMaterialEnd)break;
+            finishJointRange(lo,PxMin(next,mMaterialEnd),syncDual);
+        }
+        return;
+    }
+    if(stage==FinalizeBodiesStage)
+    {
+        if(begin<end){finalizeRigidBodyRange(begin,end,mDt);return;}
+        for(;;)
+        {
+            const PxU32 next=PxU32(PxAtomicAdd(&mMaterialCursor,PxI32(mMaterialStep)));
+            const PxU32 lo=next-mMaterialStep;
+            if(lo>=mMaterialEnd)break;
+            finalizeRigidBodyRange(lo,PxMin(next,mMaterialEnd),mDt);
         }
         return;
     }
@@ -2941,7 +3229,7 @@ void AvbdDynamicsContext::solveLocalBatch(PxU32 begin,PxU32 end,PxU32 stage,PxU3
     if(mStep.countNodalSolves)PxAtomicMax(&mPeakPrimalTasks,PxAtomicIncrement(&mActivePrimalTasks));
     if(stage==SurfacePackStage)packSurfaceRows(begin,end);
     else if(stage==PointInterfaceStage)
-        for(PxU32 i=begin;i<end;++i)conditionPointInterface(i);
+        for(PxU32 i=begin;i<end;++i)conditionPointInterface(mPointInterfaceRows[i]);
     else if(stage==WarmCheckStage)
     {
         if(begin<end)for(PxU32 i=begin;i<end;++i)checkWarmRows(i);
@@ -2961,7 +3249,17 @@ void AvbdDynamicsContext::solveLocalBatch(PxU32 begin,PxU32 end,PxU32 stage,PxU3
     else if(stage==3)for(PxU32 i=begin;i<end;++i)solveLocalWorkJob(i);
     else if(stage==2)for(PxU32 i=begin;i<end;++i)
         validateLocalRow(i<mContactRowCount?i:mNativeMaterialEnd-mNodalContacts.size()+i-mContactRowCount);
-    else if(stage==1)applyDualRange(begin,end);
+    else if(stage==1)
+    {
+        if(mStep.featherstoneCoupling && mNpDomainMode==0 && !mJoints.empty())
+        {
+            const PxU32 jointBase = PxMax(mContactRowCount, mNativeMaterialEnd);
+            if(begin < jointBase)
+                applyDualRange(begin, PxMin(end, jointBase));
+        }
+        else
+            applyDualRange(begin,end);
+    }
     else if(leaf)
     {
         executeColorLeaf(begin);
@@ -3002,7 +3300,7 @@ void AvbdDynamicsContext::finishLocalProfileWave()
     const PxU64 span=PxTime::getCurrentCounterValue()-mStep.localWaveStart;
     const PxU32 stage=mStep.localWaveStage;
     PxU64 work=0,longest=0,first=~PxU64(0),last=0;
-    PxU64 durations[LocalTaskLimit],loads[32]={};
+    PxU64 durations[LocalTaskLimit],loads[64]={};
     for(PxU32 i=0;i<mStep.localWaveTaskCount;++i)
     {
         durations[i]=mStep.localWaveTaskTicks[i];work+=durations[i];longest=PxMax(longest,durations[i]);
@@ -3114,11 +3412,11 @@ PxU32 AvbdDynamicsContext::localDualRows() const
 
 void AvbdDynamicsContext::bakeLocalColorTasks()
 {
-    if(!mStep.localBudget || !mStep.hasParticleBlocks)
+    if(!mStep.localBudget || !mStep.hasParticleBlocks || mStep.particlesRetired)
     {if(mColorTasks)mColorTasks->clear();return;}
     if(!mColorTasks)mColorTasks=PX_NEW(AvbdColorTasks)();
     auto& plan=*mColorTasks;
-    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,32u):1;
+    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,64u):1;
     const bool incidence=mStep.incidencePrimal;
     const auto equal=[](const PxArray<PxU32>& a,const PxArray<PxU32>& b)
     {return a.size()==b.size() && (a.empty() || !std::memcmp(a.begin(),b.begin(),size_t(a.size())*sizeof(PxU32)));};
@@ -3414,7 +3712,7 @@ bool AvbdDynamicsContext::dispatchUnifiedPrimal()
         }
         return true;
     }
-    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,32u):1;
+    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,64u):1;
     if(mStep.continuation)while(u.lanes.size()<workers)u.lanes.pushBack(PX_NEW(AvbdUnifiedPrimalLane)(*this,mContextID,u.lanes.size()));
     u.active=true;u.started=PxTime::getCurrentCounterValue();
     u.flow.begin(u.shape,mStep.reverseColors?u.reverse:u.forward,workers);
@@ -3426,13 +3724,130 @@ bool AvbdDynamicsContext::dispatchUnifiedPrimal()
 
 bool AvbdDynamicsContext::dispatchRowRanges(PxU32 stage,PxU32& cursor,PxU32 end,PxU32 perTask)
 {
-    const PxU32 workers=mStep.continuation ? PxClamp(mStep.workers,1u,32u) : 1u;
-    const PxU32 limit=workers==1?1:workers*LocalQueueDepth;
+    const PxU32 workers=mStep.continuation ? PxClamp(mStep.workers,1u,64u) : 1u;
+    const PxU32 limit=PxMin(PxU32(LocalTaskLimit),workers==1?1u:workers*LocalQueueDepth);
     PxU32 starts[LocalTaskLimit],stops[LocalTaskLimit],count=0;
     if(stage==NpContactPackStage)
     {
         const PxU32 remaining=end-cursor;
         count=PxMax(1u,PxMin(workers,(remaining+1u)/2u));
+        if(count>1u)
+        {
+            mMaterialCursor=PxI32(cursor);
+            mMaterialEnd=end;
+            mMaterialStep=1u;
+            cursor=end;
+            for(PxU32 lane=0;lane<count;++lane){starts[lane]=0u;stops[lane]=0u;}
+            return submitLocalWave(stage,count,starts,stops);
+        }
+        starts[0]=cursor;stops[0]=end;cursor=end;
+        return submitLocalWave(stage,1u,starts,stops);
+    }
+    if(stage==PointInterfaceStage)
+    {
+        const PxU32 remaining=end-cursor;
+        count=PxMax(1u,PxMin(workers,(remaining+1u)/2u));
+        if(count>1u)
+        {
+            mMaterialCursor=PxI32(cursor);
+            mMaterialEnd=end;
+            mMaterialStep=2u;
+            cursor=end;
+            for(PxU32 lane=0;lane<count;++lane){starts[lane]=0u;stops[lane]=0u;}
+            return submitLocalWave(stage,count,starts,stops);
+        }
+        starts[0]=cursor;stops[0]=end;cursor=end;
+        return submitLocalWave(stage,1u,starts,stops);
+    }
+    if(stage==JointRefreshStage)
+    {
+        const PxU32 remaining=end-cursor;
+        const PxU32 minJointsPerLane=64u;
+        count=PxMax(1u,PxMin(workers,remaining/minJointsPerLane));
+        if(count>1u)
+        {
+            mMaterialCursor=PxI32(cursor);
+            mMaterialEnd=end;
+            mMaterialStep=64u;
+            cursor=end;
+            for(PxU32 lane=0;lane<count;++lane){starts[lane]=0u;stops[lane]=0u;}
+            return submitLocalWave(stage,count,starts,stops);
+        }
+        starts[0]=cursor;stops[0]=end;cursor=end;
+        return submitLocalWave(stage,1u,starts,stops);
+    }
+    if(stage==DualJointStage)
+    {
+        const PxU32 remaining=end-cursor;
+        const PxU32 minJointsPerLane=128u;
+        count=PxMax(1u,PxMin(workers,remaining/minJointsPerLane));
+        if(count>1u)
+        {
+            mMaterialCursor=PxI32(cursor);
+            mMaterialEnd=end;
+            mMaterialStep=64u;
+            cursor=end;
+            for(PxU32 lane=0;lane<count;++lane){starts[lane]=0u;stops[lane]=0u;}
+            return submitLocalWave(stage,count,starts,stops);
+        }
+        starts[0]=cursor;stops[0]=end;cursor=end;
+        return submitLocalWave(stage,1u,starts,stops);
+    }
+    if(stage==DualContactStage)
+    {
+        const PxU32 remaining=end-cursor;
+        const PxU32 minContactsPerLane=8u;
+        count=PxMax(1u,PxMin(workers,remaining/minContactsPerLane));
+        if(count>1u)
+        {
+            mMaterialCursor=PxI32(cursor);
+            mMaterialEnd=end;
+            mMaterialStep=8u;
+            cursor=end;
+            for(PxU32 lane=0;lane<count;++lane){starts[lane]=0u;stops[lane]=0u;}
+            return submitLocalWave(stage,count,starts,stops);
+        }
+        starts[0]=cursor;stops[0]=end;cursor=end;
+        return submitLocalWave(stage,1u,starts,stops);
+    }
+    if(stage==FinishJointsStage)
+    {
+        const PxU32 remaining=end-cursor;
+        const PxU32 minJointsPerLane=64u;
+        count=PxMax(1u,PxMin(workers,remaining/minJointsPerLane));
+        if(count>1u)
+        {
+            mMaterialCursor=PxI32(cursor);
+            mMaterialEnd=end;
+            mMaterialStep=64u;
+            cursor=end;
+            for(PxU32 lane=0;lane<count;++lane){starts[lane]=0u;stops[lane]=0u;}
+            return submitLocalWave(stage,count,starts,stops);
+        }
+        starts[0]=cursor;stops[0]=end;cursor=end;
+        return submitLocalWave(stage,1u,starts,stops);
+    }
+    if(stage==FinalizeBodiesStage)
+    {
+        const PxU32 remaining=end-cursor;
+        const PxU32 minBodiesPerLane=64u;
+        count=PxMax(1u,PxMin(workers,remaining/minBodiesPerLane));
+        if(count>1u)
+        {
+            mMaterialCursor=PxI32(cursor);
+            mMaterialEnd=end;
+            mMaterialStep=64u;
+            cursor=end;
+            for(PxU32 lane=0;lane<count;++lane){starts[lane]=0u;stops[lane]=0u;}
+            return submitLocalWave(stage,count,starts,stops);
+        }
+        starts[0]=cursor;stops[0]=end;cursor=end;
+        return submitLocalWave(stage,1u,starts,stops);
+    }
+    if(stage==IslandSolveStage)
+    {
+        const PxU32 remaining=end-cursor;
+        count=PxMax(1u,PxMin(workers,remaining));
         if(count>1u)
         {
             mMaterialCursor=PxI32(cursor);
@@ -3560,11 +3975,14 @@ bool AvbdDynamicsContext::dispatchLocalBatch(PxU32 stage)
     // Tiny 3x3 stencils cost less than a CPU dispatch. Coalesce independent
     // work within the same color; sufficiently wide colors still issue two
     // jobs per lane. Device work items and both hard batch bounds are intact.
-    const PxU32 lanes=mStep.hasParticleBlocks && mStep.localColorWork<=128*workers?workers:2*workers;
-    const PxU32 rowTarget=stage==0 && workers>1?
-        PxU32(PxMax(PxU64(mStep.hasParticleBlocks?16:1),PxMin(PxU64(256),(mStep.localColorWork+lanes-1)/lanes))):256;
+    const bool inlineSmallRigid = stage==0 && mStep.particlesRetired && (end - cursor) <= 32u && mStep.localColorWork <= 256u;
+    const PxU32 effWorkers = inlineSmallRigid ? 1u : workers;
+    const PxU32 effTaskLimit = inlineSmallRigid ? 1u : taskLimit;
+    const PxU32 lanes=mStep.hasParticleBlocks && !mStep.particlesRetired && mStep.localColorWork<=128*effWorkers?effWorkers:2*effWorkers;
+    const PxU32 rowTarget=stage==0 && effWorkers>1?
+        PxU32(PxMax(PxU64(mStep.hasParticleBlocks && !mStep.particlesRetired?16:1),PxMin(PxU64(256),(mStep.localColorWork+lanes-1)/lanes))):256;
     PxU32 starts[LocalTaskLimit],stops[LocalTaskLimit],count=0;
-    while(count<taskLimit && cursor<end)
+    while(count<effTaskLimit && cursor<end)
     {
         if(stage==1)
         {
@@ -3668,7 +4086,7 @@ void AvbdDynamicsContext::runLocalWaveLane(PxU32 slot,PxU32 begin,PxU32 end,PxU3
 
 bool AvbdDynamicsContext::submitLocalWave(PxU32 stage,PxU32 count,const PxU32* starts,const PxU32* stops,PxU32 firstTile)
 {
-    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,32u):1u;
+    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,64u):1u;
     mStep.localQueuePeak=PxMax(mStep.localQueuePeak,count);
     if(mStep.profile)
     {mStep.localWaveStart=PxTime::getCurrentCounterValue();mStep.localWaveStage=stage;
@@ -3769,7 +4187,7 @@ void AvbdDynamicsContext::compileNodalSurfaceRows()
 {
     // Native materials and NP contacts share the same block CSR and colors.
     PxU32 rowCount=0,supportCount=0;
-    for(auto& cache:mIslandSurfaceCache)if(cache.liveStamp==mIslandSurfaceLiveStamp && cache.surface)
+    for(auto& cache:mIslandSurfaceCache)if(cache.liveStamp==mIslandSurfaceLiveStamp && cache.surface && !cache.sheetAdmitted)
     {
         const auto& core=cache.surface->getCore();
         if(core.cpuElasticityDamping!=0 || core.cpuBendingDamping!=0)
@@ -4664,6 +5082,11 @@ void AvbdDynamicsContext::finishNodalAssembly(PxU32 block,const AvbdNodalAssembl
     const PxU32 begin=mRowProgram.blockOffsets[block],end=mRowProgram.blockOffsets[block+1];
     // All terms fit in a single tile. Keep the direction and line search in
     // registers. Only oversized stars need resumable candidate storage.
+    AvbdNodalVec3 activePlanes[2];
+    PxU32 activeCount=0,projAttempts=0;
+    AvbdNodalReal L[3][3]={};
+    AvbdNodalVec3 freeStep(0);
+    bool factored=false;
     AvbdNodalReal fraction=1;
     for(PxU32 search=0;search<AvbdLocalWork::SearchLimit;++search,fraction*=AvbdNodalReal(.5))
     {
@@ -4679,6 +5102,110 @@ void AvbdDynamicsContext::finishNodalAssembly(PxU32 block,const AvbdNodalAssembl
             trial.original=initial;trial.direction=step;trial.fraction=fraction;
             AvbdNodalEnergy proof;
             evaluateRejectedNodalRow(block,failed,trial,search,proof);
+            // If a tight nodal contact blocks even a quarter of the step,
+            // project the Newton direction onto the active contact plane(s)
+            // in the assembled SPD metric so tangential relaxation proceeds
+            // within the same fixed iteration without altering the objective.
+            const PxU32 failedRow=mRowProgram.blockRows[failed];
+            if(proof.excluded>=2u && projAttempts<2u &&
+                mRows[failedRow].header().kernelId==eAVBD_ROW_KERNEL_NODAL_CONTACT)
+            {
+                const auto& h=mRows[failedRow].header();
+                const auto& d=mNodalContacts[h.geometryIndex-1];
+                const PxU32 side=(d.geometry->deformable[0] && d.geometry->deformable[1])
+                    ? avbdNodalPairSide(d,block) : (d.geometry->deformable[0]?0u:1u);
+                const PxVec3 nW=d.rigidFrame!=PX_MAX_U32
+                    ? avbdNodalWorldAxis(mBodies[d.rigidFrame].qStart,mBodies[d.rigidFrame].q,mRows[failedRow].scalar().n)
+                    : mRows[failedRow].scalar().n;
+                PxReal wSum=0.f;
+                for(PxU32 k=h.supportStart;k<h.supportStart+h.supportCount;++k)
+                    if(mRowSupports[k].block==block)wSum+=mRowSupports[k].weight;
+                PxVec3 nDir=wSum!=0.f ? (wSum>0.f?nW:-nW) : (side==0u?nW:-nW);
+                const bool softSoft=d.geometry->deformable[0] && d.geometry->deformable[1];
+                const bool stalled=mPrimalChangedIteration[block]<mStep.iteration;
+                const bool allowProj=(stalled || (softSoft ? (proof.excluded>=8u) :
+                    (d.rigidFrame!=PX_MAX_U32 || mBlocks[block].particleKernel==eAVBD_PARTICLE_KERNEL_TET)));
+                const PxReal nLen=allowProj ? nDir.magnitude() : 0.f;
+                if(nLen>1.e-6f)
+                {
+                    const AvbdNodalVec3 nAdm(nDir.x/nLen,nDir.y/nLen,nDir.z/nLen);
+                    bool independent=nAdm.dot(step)<AvbdNodalReal(0);
+                    for(PxU32 a=0;a<activeCount && independent;++a)
+                        if(PxAbs(activePlanes[a].dot(nAdm))>AvbdNodalReal(.999))independent=false;
+                    if(independent)
+                    {
+                        if(!factored)
+                        {
+                            factored=avbdFactorNodal3(rows.metric,L) &&
+                                avbdSolveFactoredNodal3(L,rows.gradient,freeStep);
+                            if(factored && rows.plane.parallel && !rows.plane.axis.isZero())
+                            {
+                                const AvbdNodalReal z=rows.plane.axis.dot(freeStep);
+                                if(z<rows.plane.low)activePlanes[activeCount++]=rows.plane.axis;
+                                else if(z>rows.plane.high)activePlanes[activeCount++]=-rows.plane.axis;
+                            }
+                        }
+                        if(factored && activeCount<2u)
+                        {
+                            activePlanes[activeCount++]=nAdm;
+                            AvbdNodalVec3 r[2],projStep=freeStep;
+                            bool ok=true;
+                            for(PxU32 a=0;a<activeCount && ok;++a)
+                                ok=avbdSolveFactoredNodal3(L,-activePlanes[a],r[a]);
+                            if(ok)
+                            {
+                                const AvbdNodalReal epsOut=AvbdNodalReal(16)*AvbdNodalReal(PX_EPS_F32)*
+                                    (AvbdNodalReal(initial.abs().maxElement())+AvbdNodalReal(freeStep.abs().maxElement())+AvbdNodalReal(1));
+                                auto solveActive=[&](AvbdNodalReal bias,AvbdNodalVec3& outStep)
+                                {
+                                    if(activeCount==1u)
+                                    {
+                                        const AvbdNodalReal s00=activePlanes[0].dot(r[0]);
+                                        if(!(s00>AvbdNodalReal(0)))return false;
+                                        const AvbdNodalReal mu0=(bias-activePlanes[0].dot(freeStep))/s00;
+                                        if(!(mu0>AvbdNodalReal(0)))return false;
+                                        outStep=freeStep+r[0]*mu0;
+                                        return outStep.isFinite() && rows.gradient.dot(outStep)<AvbdNodalReal(0);
+                                    }
+                                    const AvbdNodalReal s00=activePlanes[0].dot(r[0]);
+                                    const AvbdNodalReal s01=activePlanes[0].dot(r[1]);
+                                    const AvbdNodalReal s11=activePlanes[1].dot(r[1]);
+                                    const AvbdNodalReal det=s00*s11-s01*s01;
+                                    const AvbdNodalReal b0=bias-activePlanes[0].dot(freeStep);
+                                    const AvbdNodalReal b1=bias-activePlanes[1].dot(freeStep);
+                                    if(det>AvbdNodalReal(1.e-10)*s00*s11)
+                                    {
+                                        const AvbdNodalReal mu0=(s11*b0-s01*b1)/det;
+                                        const AvbdNodalReal mu1=(-s01*b0+s00*b1)/det;
+                                        if(mu0>=AvbdNodalReal(0) && mu1>=AvbdNodalReal(0))
+                                        {
+                                            outStep=freeStep+r[0]*mu0+r[1]*mu1;
+                                            return outStep.isFinite() && rows.gradient.dot(outStep)<AvbdNodalReal(0);
+                                        }
+                                        if(mu1>AvbdNodalReal(0) && s11>AvbdNodalReal(0))
+                                        {
+                                            activePlanes[0]=activePlanes[1];r[0]=r[1];activeCount=1u;
+                                            outStep=freeStep+r[0]*(b1/s11);
+                                            return outStep.isFinite() && rows.gradient.dot(outStep)<AvbdNodalReal(0);
+                                        }
+                                    }
+                                    return false;
+                                };
+                                const AvbdNodalReal minDescent=rows.gradient.dot(step)*(fraction/AvbdNodalReal(1u<<proof.excluded))*AvbdNodalReal(4);
+                                if((solveActive(epsOut,projStep) || solveActive(AvbdNodalReal(0),projStep)) &&
+                                    rows.gradient.dot(projStep)<minDescent)
+                                {
+                                    step=projStep;
+                                    fraction=AvbdNodalReal(2);
+                                    search=PX_MAX_U32;
+                                    ++projAttempts;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             fraction/=AvbdNodalReal(1u<<proof.excluded);
             search+=proof.excluded;
         }
@@ -4857,6 +5384,7 @@ void AvbdDynamicsContext::solvePrimalBlock(PxU32 blockIndex)
 	const AvbdBlock &block = mBlocks[blockIndex];
 	if (block.type == eAVBD_BLOCK_RIGID6)
 	{
+        if(pointBodyRetired(block.objectIndex)) return;
         if(block.objectIndex<mRigidGroups.size() && mRigidGroups[block.objectIndex].count>1)
         {
             if(mRigidGroups[block.objectIndex].leafCount){solveLoopGroup(block.objectIndex,invH2);return;}
@@ -4893,6 +5421,10 @@ void AvbdDynamicsContext::solvePrimalBlock(PxU32 blockIndex)
 PxReal AvbdDynamicsContext::finishPrimalSweep(bool *coupledDomainStationary)
 {
 	PxReal step = 0.0f;
+	if(mStep.pointNetworkRetired)
+		for(PxU32 i = 0; i < mActiveBlocks.size(); ++i)
+			step = PxMax(step, mPrimalSteps[mActiveBlocks[i]]);
+	else
 	for(PxU32 i = 0; i < mPrimalSteps.size(); ++i)
 		step = PxMax(step, mPrimalSteps[i]);
 	*coupledDomainStationary = true;
@@ -5014,6 +5546,12 @@ void AvbdDynamicsContext::prepareIslandDeformableVolumes(PxReal dt, const PxVec3
             cache->publishedDt==dt;
         const PxVec3 gravityTravel=(core.actorFlags & PxActorFlag::eDISABLE_GRAVITY)?PxVec3(0):gravity*(dt*dt);
         const PxReal gravitySquared=gravityTravel.magnitudeSquared();
+        cache->unforced=gravitySquared==0 && vol->rigidAttachments.empty();
+        cache->multipleSupports=false;
+        cache->carryPlaneResponse=false;
+        if(!continued || !cache->unforced || !cache->hasContact || cache->nodalRestMesh!=vol->getSimulationMesh() ||
+            cache->nodalRestAux!=vol->getAuxData() || (core.dirtyFlags & PxDeformableVolumeDataFlag::eREST_POSITION_INVMASS))
+            cache->supportPair=NULL;
         cache->previousSupportNormal=continued && cache->planarSupport ? cache->supportNormal : PxVec3(0);
         cache->supportNormal=PxVec3(0);
         cache->supportFraction=1;
@@ -5029,14 +5567,25 @@ void AvbdDynamicsContext::prepareIslandDeformableVolumes(PxReal dt, const PxVec3
 			AvbdSoftParticle& p = cache->particles[i];
             if(mStep.localBudget && pv.w>0)
                 cache->maximumSpeedSquared=PxMax(cache->maximumSpeedSquared,vv.getXYZ().magnitudeSquared());
-            p.supportedGravityTravel=PxVec3(0);
-            if(continued && gravitySquared>0 && p.p==pv.getXYZ() && p.vel==vv.getXYZ() && p.invMass==pv.w)
+            p.supportTravel=PxVec3(0);
+            if(continued && (gravitySquared>0 || cache->supportPair))
             {
-                const PxVec3 response=p.pHat-p.p;
-                const PxReal norm=response.magnitudeSquared();
-                if(norm>0)p.supportedGravityTravel=response*PxClamp(response.dot(gravityTravel)/norm,0.f,1.f);
+                if(p.p==pv.getXYZ() && p.vel==vv.getXYZ() && p.invMass==pv.w)
+                {
+                    const PxVec3 response=p.pHat-p.p;
+                    // Under an external field estimate only the balanced part
+                    // of its load. Without a field the previous displacement
+                    // residual is the negative of h^2 times the accepted acceleration.
+                    if(cache->unforced)p.supportTravel=response;
+                    else
+                    {
+                        const PxReal norm=response.magnitudeSquared();
+                        if(norm>0)p.supportTravel=response*PxClamp(response.dot(gravityTravel)/norm,0.f,1.f);
+                    }
+                }
+                else cache->supportPair=NULL;
             }
-			p.p = pv.getXYZ();
+            p.p = pv.getXYZ();
 			p.pHat = p.p;
 			p.pStart = p.p;
 			p.vel = vv.getXYZ();
@@ -5227,7 +5776,7 @@ void AvbdDynamicsContext::prepareIslandDeformableSurfaces(PxReal dt, const PxVec
 		{
 			const PxVec4 pv = core.positionInvMass[i];
 			AvbdSoftParticle& p = cache->particles[i];
-            p.supportedGravityTravel=continued && gravitySquared>0 && p.p==pv.getXYZ() &&
+            p.supportTravel=continued && gravitySquared>0 && p.p==pv.getXYZ() &&
                 p.vel==core.velocity[i].getXYZ() && p.invMass==pv.w ?
                 gravityTravel*PxClamp((p.pHat-p.p).dot(gravityTravel)/gravitySquared,0.f,1.f) : PxVec3(0);
             if(cache->membrane && cache->membrane->published &&
@@ -5519,7 +6068,8 @@ void AvbdDynamicsContext::collectHostRange(PxU32 index)
     const PxU32 managerEnd=manager+PxMin(mContactList.size()-manager,PxU32(HostManagersPerRange));
     if(!mIslandEdgeEnds.empty()) enumerateRigidEdges(manager,managerEnd);
     if(mProfileCudaHost) range.edgesEnd=PxTime::getCurrentCounterValue();
-    captureManagers(range,manager,managerEnd);
+    if(mStep.batchCaptureContacts) captureManagers(range,manager,managerEnd);
+    else range.capturedEnd=manager;
     if(mProfileCudaHost) range.end = PxTime::getCurrentCounterValue();
 }
 
@@ -5542,6 +6092,11 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
     mNativeMaterialEnd=0;mNodalVolumeMaterials.clear();mNodalContacts.clear();mNodalImpactRows.clear();
     mNodalVolumeStartMetrics.clear();
     mLocalTranslationClosed.clear();
+    mActiveBlocks.clear();
+    mActiveContactRows.clear();
+    mRetiredBodyMask.clear();
+    mRetiredArticMask.clear();
+    mSheetPrograms.clear();
     const IG::IslandSim& activeIsland = mIslandManager.getAccurateIslandSim();
     const bool nativeParticles = activeIsland.getNbActiveNodes(IG::Node::eDEFORMABLE_VOLUME_TYPE) ||
         activeIsland.getNbActiveNodes(IG::Node::eDEFORMABLE_SURFACE_TYPE);
@@ -5564,7 +6119,8 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
         }
     }
     mStep.workers=continuation ? continuation->getTaskManager()->getCpuDispatcher()->getWorkerCount() : 0;
-    mStep.profile=(mStep.boundedCommon && std::getenv("PHYSX_AVBD_BOUNDED_PROFILE")!=NULL) ||
+    mStep.stepProfile = std::getenv("PHYSX_AVBD_STEP_PROFILE") != NULL;
+    mStep.profile = mStep.stepProfile || (mStep.boundedCommon && std::getenv("PHYSX_AVBD_BOUNDED_PROFILE")!=NULL) ||
         (mStep.localBudget && std::getenv("PHYSX_AVBD_LOCAL_PROFILE")!=NULL);
     mStep.localTimeline=mStep.profile && std::getenv("PHYSX_AVBD_LOCAL_TIMELINE")!=NULL;
     mStep.countNodalSolves=mStep.profile || std::getenv("PHYSX_AVBD_COMMON_STATS")!=NULL;
@@ -5587,7 +6143,7 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
 	// permitted before or after this backend program.
 	prepareIslandDeformableVolumes(dt, gravity);
 	prepareIslandDeformableSurfaces(dt, gravity);
-    const bool hasSurface=anyLiveDeformableSurface();
+    const bool hasSurface = anyLiveDeformableSurface();
     if(!hasSurface)mNodalShellMaterials.clear();
 	mStep.hasParticleBlocks = anyCoupledDeformableVolume() || hasSurface;
 
@@ -5598,13 +6154,14 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
 	mKinematicCount = islandSim.getNbActiveKinematics();
 	const PxU32 islandCount = islandSim.getNbActiveIslands();
 	const IG::IslandId* islandIds = islandSim.getActiveIslands();
-	const PxU32 bodyCount = islandSim.getNbActiveNodes(IG::Node::eRIGID_BODY_TYPE);
-	const PxU32 articCount = islandSim.getNbActiveNodes(IG::Node::eARTICULATION_TYPE);
-	const PxU32 contactCount = islandSim.getNbActiveEdges(IG::Edge::eCONTACT_MANAGER);
+	PxU32 bodyCount = islandSim.getNbActiveNodes(IG::Node::eRIGID_BODY_TYPE);
+	PxU32 articCount = islandSim.getNbActiveNodes(IG::Node::eARTICULATION_TYPE);
+	PxU32 contactCount = islandSim.getNbActiveEdges(IG::Edge::eCONTACT_MANAGER);
+	PxU32 constraintCount = islandSim.getNbActiveEdges(IG::Edge::eCONSTRAINT);
 
 	const bool deferPrediction = mKernels.isBound(AVBD_RIGID_CONTACT_STEP) && bodyCount && contactCount &&
 		!articCount && !mKinematicCount && !mStep.commonProgram && !mStep.hasParticleBlocks &&
-		!islandSim.getNbActiveEdges(IG::Edge::eCONSTRAINT);
+		!constraintCount;
 	const auto predict = [&]() {
 		AvbdPredictionBatch batch = {mCudaPrediction, mBodies, gravity, dt, 0};
 		mKernels.launch(PREDICT_INERTIAL, &batch);
@@ -5625,12 +6182,18 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
 		counts.bodies = bodyCount;
 		counts.articulations = articCount;
 		counts.contactManagers = contactCount;
-		counts.constraints = islandSim.getNbActiveEdges(IG::Edge::eCONSTRAINT);
+		counts.constraints = constraintCount;
 
 		reserveSharedSolverConstraintsArrays(islandSim, maxArticulationLinks);
-        const char* domain = deferPrediction ? std::getenv("PHYSX_NP_GEOMETRY_CERTIFICATES") : NULL;
-        const bool batchHost = deferPrediction && lostTouchTask && mReusableContactRows && mStep.workers>1 &&
+        const char* domain = (!mStep.commonProgram && !mStep.hasParticleBlocks) ? std::getenv("PHYSX_NP_GEOMETRY_CERTIFICATES") : NULL;
+        const bool cudaBatchHost = deferPrediction && lostTouchTask && mReusableContactRows && mStep.workers>1 &&
             contactCount>=2*NpPointsPerRange && !(domain && (domain[0]=='1' || domain[0]=='2'));
+        const bool cpuBatchHost = !deferPrediction && !mKernels.isBound(PREDICT_INERTIAL) &&
+            lostTouchTask && continuation && mStep.workers>1 && !mUseEnhancedDeterminism &&
+            !articCount && !mKinematicCount && !mStep.commonProgram && !mStep.hasParticleBlocks &&
+            !(domain && (domain[0]=='1' || domain[0]=='2')) &&
+            (bodyCount>=2*HostBodiesPerRange || contactCount>=2*HostManagersPerRange);
+        const bool batchHost = cudaBatchHost || cpuBatchHost;
         const PxNodeIndex* activeNodes=NULL;
 #if IG_CACHE_CONTACT_MANAGER_DATA
         if(batchHost && !mUseEnhancedDeterminism)
@@ -5652,9 +6215,11 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
 #endif
         {
             mSolverBodyRemapTable.forceSize_Unsafe(0);
-            mSolverBodyRemapTable.resize(bodyCount);
+            const PxU32 remapSize = islandSim.getNbActiveNodes(IG::Node::eRIGID_BODY_TYPE);
+            mSolverBodyRemapTable.resize(PxMax(bodyCount, remapSize));
             iterateIslandsNodes(counts,islandCount,islandIds,mBodyCoreArray.begin(),mRigidBodyArray.begin(),
                 mArticulationArray.begin(),mSolverBodyRemapTable.begin(),mNodeIndexArray.begin());
+            mArticulationArray.forceSize_Unsafe(articCount);
             const PxU32 n=iterateIslandsContactEdges(counts,islandCount,islandIds,mContactList.begin(),
                 mSolverBodyRemapTable.begin());
             mContactList.forceSize_Unsafe(n);
@@ -5671,7 +6236,11 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
                 managers ? 1+(managers-1)/HostManagersPerRange : 0u);
             if(mHostRanges.size()<mStep.hostRangeCount) mHostRanges.resize(mStep.hostRangeCount);
             mStep.bodyUpload=upload;
+            mStep.batchDeferPrediction=deferPrediction;
+            mStep.batchCaptureContacts=deferPrediction || (contactCount>=2*NpPointsPerRange);
+            mStep.prepareCheckpoint=prepareStart;
             mStep.npLifetime=lostTouchTask; lostTouchTask->addReference();
+            mStep.lostTouchLifetime=lostTouchTask; lostTouchTask->addReference();
             mStep.continuation=continuation; continuation->addReference();
             if(mProfileCudaHost) mStep.hostDispatchStart=PxTime::getCurrentCounterValue();
             advancePrimal();
@@ -5680,13 +6249,17 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
         rigidPositionBudget=collectBodies(0,bodyCount,upload);
 		// Active kinematics are not dynamic island nodes. Retain them as
 		// read-only endpoints so NP and solverPrep do not freeze world anchors.
+		AvbdBodyIndex kinIdx;
+		const bool kinHash = mKinematicCount > 0 && (mBodies.size() >= 32u || mKinematicCount >= 16u);
+		if(kinHash) kinIdx.build(mBodies);
 		const PxNodeIndex* kinematics = islandSim.getActiveKinematics();
 		for(PxU32 i = 0; i < mKinematicCount; ++i)
 		{
 			PxsRigidBody* rigid = getRigidBodyFromIG(islandSim, kinematics[i]);
-			if(!rigid || findBody(&rigid->getCore()) != PX_MAX_U32) continue;
+			if(!rigid || (kinHash ? kinIdx.find(&rigid->getCore()) : findBody(&rigid->getCore())) != PX_MAX_U32) continue;
 			AvbdSolverBody boundary;
 			initSolverBody(boundary, rigid->getCore(), rigid, gravity, h);
+			if(kinHash) kinIdx.insert(&rigid->getCore(), mBodies.size());
 			mBodies.pushBack(boundary);
 		}
 
@@ -5704,22 +6277,27 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
 		{
 			const PxNodeIndex* kinematics = islandSim.getActiveKinematics();
 			mBodies.reserve(mKinematicCount);
+			AvbdBodyIndex kinIdx;
+			const bool kinHash = mKinematicCount >= 16u;
 			for(PxU32 i = 0; i < mKinematicCount; ++i)
 			{
 				PxsRigidBody* rigid = getRigidBodyFromIG(islandSim, kinematics[i]);
-				if(!rigid || findBody(&rigid->getCore()) != PX_MAX_U32) continue;
+				if(!rigid || (kinHash ? kinIdx.find(&rigid->getCore()) : findBody(&rigid->getCore())) != PX_MAX_U32) continue;
 				AvbdSolverBody boundary;
 				initSolverBody(boundary, rigid->getCore(), rigid, gravity, dt);
+				if(kinHash) kinIdx.insert(&rigid->getCore(), mBodies.size());
 				mBodies.pushBack(boundary);
 			}
 		}
 	}
 
+    if(lostTouchTask){mStep.lostTouchLifetime=lostTouchTask;lostTouchTask->addReference();}
     if(continuation){mStep.continuation=continuation;continuation->addReference();}
     prepareCollectedBodies(deferPrediction,rigidPositionBudget,prepareStart);
 }
 
 #include "surface/SurfaceDispatch.inl"
+#include "DyAvbdFeatherstoneCoupling.inl"
 
 void AvbdDynamicsContext::prepareCollectedBodies(bool deferPrediction, PxU32 rigidPositionBudget, PxU64 prepareStart)
 {
@@ -5729,7 +6307,15 @@ void AvbdDynamicsContext::prepareCollectedBodies(bool deferPrediction, PxU32 rig
     const PxU32 articCount = islandSim.getNbActiveNodes(IG::Node::eARTICULATION_TYPE);
     const PxU32 contactCount = islandSim.getNbActiveEdges(IG::Edge::eCONTACT_MANAGER);
     const bool hasSurface = mStep.hasParticleBlocks && anyLiveDeformableSurface();
-    if(articCount) buildArticJointSources();
+    mStep.featherstoneCoupling = (articCount > 0 && supportsReducedCoordinateArticulations());
+    if(mStep.featherstoneCoupling)
+    {
+        mArticJoints.clear();
+        prepareFeatherstoneCoupling(mDt, mGravity);
+        if(mStep.localBudget > 0 && !std::getenv("PHYSX_AVBD_LOCAL_ITERATIONS"))
+            mStep.localBudget = PxMax(mStep.localBudget, PxU32(6));
+    }
+    else if(articCount) buildArticJointSources();
     else mArticJoints.clear();
     const auto markPrepare=[&](PxU32 part)
     {if(mStep.profile){const PxU64 now=PxTime::getCurrentCounterValue();mStep.prepareTicks[part]+=now-prepareStart;prepareStart=now;}};
@@ -5739,12 +6325,23 @@ void AvbdDynamicsContext::prepareCollectedBodies(bool deferPrediction, PxU32 rig
 	// AVBD_2 joint path assigns Position-AL the geometry normal only, whereas a
 	// contact-only island also admits the Coulomb position coordinates.
 	buildJointSources(islandCount, islandIds);
+	if(mStep.featherstoneCoupling && mStep.localBudget > 0 && !mJoints.empty() && !std::getenv("PHYSX_AVBD_LOCAL_ITERATIONS"))
+	{
+		if(mStep.hasParticleBlocks)
+			mStep.particleIterationLimit = mStep.localBudget;
+		mStep.localBudget = PxMax(mStep.localBudget, PxU32(32));
+	}
+	if(mStep.featherstoneCoupling && !mFeatherstoneSelfLoopSources.empty())
+		prepareFeatherstoneSelfLoops(mDt);
     markPrepare(1);
 	const bool measure = mMeasureContactAssembly && contactCount && !articCount && !mStep.hasParticleBlocks && !mKinematicCount;
 	const PxU64 contactStart = (mStep.profile || measure) ? PxTime::getCurrentCounterValue() : 0;
 	if(measure && !mCudaPrediction) mStep.cpuAssemblyStart = contactStart;
 	auto& previousWarm = mPreviousCudaWarm;
-	buildContactRows(deferPrediction ? &previousWarm : NULL);
+	const bool sheetOnly = hasSurface && compileSheetProgram();
+	if(!sheetOnly) buildContactRows(deferPrediction ? &previousWarm : NULL);
+	if(mStep.featherstoneCoupling)
+		extractFeatherstoneSelfContacts(mDt);
     if(mStep.npLifetime) { mStep.npLifetime->removeReference(); mStep.npLifetime=NULL; }
     const PxU64 rowsEnd = mProfileCudaHost ? PxTime::getCurrentCounterValue() : 0;
     if(mStep.profile)mStep.contactPackTicks+=PxTime::getCurrentCounterValue()-contactStart;
@@ -5754,8 +6351,10 @@ void AvbdDynamicsContext::prepareCollectedBodies(bool deferPrediction, PxU32 rig
     mElasticFrameMaterials.beginStep(mDt);
 
 
+    // compileSheetProgram() already ran before buildContactRows() so coexisting
+    // rigid contacts pack on the normal rigid path when all sheets are admitted.
 	compileHeterogeneousBlocks();
-    if(hasSurface && compileSheetProgram())
+    if(sheetOnly)
     {
         mStep.iterationLimit=mStep.localBudget;
         mStep.rowProgramValid=true;
@@ -5765,10 +6364,10 @@ void AvbdDynamicsContext::prepareCollectedBodies(bool deferPrediction, PxU32 rig
     }
     // Keep immutable shell supports at the start of the shared table. Host
     // contacts, bilateral attachments and joints append only to its suffix.
-    if(hasSurface)
+    if(hasSurface && mStep.hasParticleBlocks)
     {
         PxU64 surfaceSupports=0;
-        for(const auto& cache:mIslandSurfaceCache)if(cache.liveStamp==mIslandSurfaceLiveStamp && cache.surface)
+        for(const auto& cache:mIslandSurfaceCache)if(cache.liveStamp==mIslandSurfaceLiveStamp && cache.surface && !cache.sheetAdmitted)
             surfaceSupports+=3ull*cache.nbTriangles+(cache.surface->getCore().cpuBendingStiffness>0?4ull*cache.nbBends:0);
         if(surfaceSupports>PX_MAX_U32 || !mRowSupports.resize(PxU32(surfaceSupports),{0,1.f,PxVec3(0)}))
         {mLocalDomainFailed=1;finishStep();return;}
@@ -5777,7 +6376,12 @@ void AvbdDynamicsContext::prepareCollectedBodies(bool deferPrediction, PxU32 rig
 	// Point anchors persist; spring damping freezes a new material coordinate
 	// each step. Both must be compiled before the common inertial predictor.
 	if(!mJoints.empty())
-		refreshJointRows(true);
+	{
+		if(beginParallelJointRefresh(true))
+			mStep.jointRefreshPhase = 1;
+		else
+			refreshJointRows(true);
+	}
     markPrepare(3);
 	mStep.rigidPositionBudget = rigidPositionBudget;
 	mIterations = AVBD_ITERS_CONTACT;
@@ -5785,9 +6389,12 @@ void AvbdDynamicsContext::prepareCollectedBodies(bool deferPrediction, PxU32 rig
 	if(!mStep.commonProgram && !mStep.hasParticleBlocks && mJoints.empty() && !articCount)
 		mIterations = rigidPositionBudget;
 	if(mJoints.size())
-		mIterations = AVBD_ITERS_JOINT;
+		mIterations = (rigidPositionBudget > 4u) ? PxClamp(rigidPositionBudget * 4u, PxU32(AVBD_ITERS_JOINT), PxU32(AVBD_ITERS_ARTIC_MAX)) : AVBD_ITERS_JOINT;
 	if(mArticJoints.size())
 		mIterations = AVBD_ITERS_ARTIC_MAX;
+	if(mStep.featherstoneCoupling)
+		mIterations = PxMax(mIterations, !mFeatherstoneSelfLoopSources.empty()
+			? PxClamp(rigidPositionBudget, PxU32(16), PxU32(AVBD_ITERS_ARTIC_MAX)) : PxU32(16));
 	if(mStep.hasParticleBlocks)
 	{
 		PxU32 authoredSoftIterations = 1;
@@ -5918,6 +6525,15 @@ bool AvbdDynamicsContext::finishPrimalPreparation()
     const auto markPrepare=[&](PxU32 part)
     {if(mStep.profile){const PxU64 now=PxTime::getCurrentCounterValue();mStep.prepareTicks[part]+=now-prepareStart;prepareStart=now;}};
     warmstartBlocks();
+    if(mStep.featherstoneCoupling)
+    {
+        for(PxU32 bi = 0; bi < mBodies.size(); ++bi)
+            if(mBodies[bi].hasArticEffMass)
+            {
+                mBodies[bi].p = mBodies[bi].articFsPos;
+                mBodies[bi].q = mBodies[bi].articFsRot;
+            }
+    }
     mWarmFailureMasks.clear();
     if(mStep.hasGroundedJoint) seedAnchoredJointReactions();
     if(mStep.profile)mStep.warmTicks+=PxTime::getCurrentCounterValue()-mStep.warmStartTicks;
@@ -5942,7 +6558,39 @@ bool AvbdDynamicsContext::finishPrimalPreparation()
 	mStep.convergedContactJointSweeps = 0;
 	if(!mStep.hasParticleBlocks)
 	{
+		if(!mJoints.empty() && beginParallelJointRefresh(false))
+		{
+			mStep.jointRefreshPhase = 2;
+			mStep.prepareCheckpoint = prepareStart;
+			return true;
+		}
 		refreshJointRows();
+	}
+	mStep.prepareCheckpoint = prepareStart;
+	return finishPostWarmPreparation();
+}
+
+bool AvbdDynamicsContext::finishPostWarmPreparation()
+{
+	PxU64 prepareStart = mStep.prepareCheckpoint;
+	const auto markPrepare = [&](PxU32 part)
+	{if(mStep.profile){const PxU64 now=PxTime::getCurrentCounterValue();mStep.prepareTicks[part]+=now-prepareStart;prepareStart=now;}};
+	if(!mStep.hasParticleBlocks)
+	{
+		if(!mStep.featherstoneCoupling && tryReuseCompiledTopology())
+		{
+			mStep.topologyCacheHit = true;
+			mStep.requiresDomainClosure = false;
+			mStep.heterogeneousConverged = true;
+			mStep.contactJointConverged = !mStep.contactJointClosure;
+			mStep.lastCoupledDomainStationary = false;
+			markPrepare(6);
+			if(mStep.profile) mStep.packTicks = PxTime::getCurrentCounterValue() - mStep.backendStart;
+			markPrepare(7);
+			return true;
+		}
+		mTopologyCache.valid = false;
+		// Joint rows already refreshed in finishPrimalPreparation or JointRefreshStage.
 		compileRowProgram();
 		if(mLocalDomainFailed)return false;
 		mStep.rowProgramValid = true;
@@ -5953,7 +6601,7 @@ bool AvbdDynamicsContext::finishPrimalPreparation()
 	// Chebyshev semi-iteration below.  It is deliberately disabled for mixed
 	// row programs: those require their own spectral contract, and contact/joint
 	// islands already terminate on complementarity closure.
-	mStep.useJointChebyshev = !mStep.localBudget && mJoints.size() && !mContactRowCount &&
+	mStep.useJointChebyshev = !mStep.localBudget && !mStep.featherstoneCoupling && mJoints.size() && !mContactRowCount &&
 		!mArticJoints.size() && !mStep.hasParticleBlocks;
 	for(PxU32 ri = mContactRowCount; ri < mRows.size() && mStep.useJointChebyshev; ++ri)
 	{
@@ -6029,7 +6677,7 @@ void AvbdDynamicsContext::advancePrimal()
         if(mProfileCudaHost) mStep.hostJoined=PxTime::getCurrentCounterValue();
         PxU32 budget=1;
         for(PxU32 i=0; i<mStep.hostRangeCount; ++i) budget=PxMax(budget,mHostRanges[i].budget);
-        prepareCollectedBodies(true,budget,0);
+        prepareCollectedBodies(mStep.batchDeferPrediction,budget,mStep.prepareCheckpoint);
         return;
     }
     if(!mStep.cudaContactsPending && mStep.npPackCursor < mNpPackRanges.size())
@@ -6047,7 +6695,20 @@ void AvbdDynamicsContext::advancePrimal()
         mStep.cudaContactsPending = false;
         if(!finishCudaContactPreparation()) return;
     }
-    if(mStep.materialPending){finishStep();return;}
+    if(mStep.materialPending || mStep.finishPhase){finishStep();return;}
+    if(mStep.jointRefreshPending && mStep.jointRefreshPhase==1)
+    {
+        while(mStep.jointRefreshCursor < mJoints.size())
+            if(!dispatchRowRanges(JointRefreshStage,mStep.jointRefreshCursor,mJoints.size(),32)) return;
+        (void)finishParallelJointRefresh(true);
+        mStep.jointRefreshPhase = 0;
+        if(mStep.profile)
+        {
+            const PxU64 now = PxTime::getCurrentCounterValue();
+            mStep.prepareTicks[3] += now - mStep.prepareCheckpoint;
+            mStep.prepareCheckpoint = now;
+        }
+    }
     if(mStep.packingRows)
     {
         while(mStep.surfaceCursor<mNodalShellMaterials.size() && !mLocalDomainFailed)
@@ -6095,30 +6756,61 @@ void AvbdDynamicsContext::advancePrimal()
         }
         while(mStep.warmMaskCursor<mWarmFailureMasks.size() && !mLocalDomainFailed)
             if(!dispatchRowRanges(WarmCheckStage,mStep.warmMaskCursor,mWarmFailureMasks.size(),AvbdLocalWork::RowLimit/32))return;
-        mStep.preparingInertia=false;
-        if(mLocalDomainFailed || !finishPrimalPreparation()){finishStep();return;}
+        // preparingInertia clears after finishPrimalPreparation / Phase 2 JointRefreshStage
+        if(mStep.jointRefreshPending && mStep.jointRefreshPhase==2)
+        {
+            while(mStep.jointRefreshCursor < mJoints.size())
+                if(!dispatchRowRanges(JointRefreshStage,mStep.jointRefreshCursor,mJoints.size(),32)) return;
+            (void)finishParallelJointRefresh(false);
+            mStep.jointRefreshPhase = 0;
+            mStep.preparingInertia = false;
+            if(mLocalDomainFailed || !finishPostWarmPreparation()){finishStep();return;}
+        }
+        else
+        {
+            if(mLocalDomainFailed || !finishPrimalPreparation()){mStep.preparingInertia=false;finishStep();return;}
+            if(mStep.jointRefreshPending && mStep.jointRefreshPhase==2)
+            {
+                while(mStep.jointRefreshCursor < mJoints.size())
+                    if(!dispatchRowRanges(JointRefreshStage,mStep.jointRefreshCursor,mJoints.size(),32)) return;
+                (void)finishParallelJointRefresh(false);
+                mStep.jointRefreshPhase = 0;
+                mStep.preparingInertia = false;
+                if(mLocalDomainFailed || !finishPostWarmPreparation()){finishStep();return;}
+            }
+            else
+                mStep.preparingInertia=false;
+        }
     }
 
     while(mStep.matchNodal && mStep.nominationCursor<nominationJobs() && !mLocalDomainFailed)
         if(!dispatchLocalBatch(NodalMatchStage))return;
     while(mStep.matchNodal && mStep.loadCursor<mNodalContacts.size() && !mLocalDomainFailed)
         if(!dispatchLocalBatch(NodalLoadStage))return;
+    if(!mSheetPrograms.empty() && mStep.sheetIndex < mSheetPrograms.size() && !mLocalDomainFailed)
+    {
+        if(!dispatchSheetRanges())return;
+        if(mLocalDomainFailed || mStep.sheetOnly){finishStep();return;}
+    }
 	while ((mStep.iteration < mStep.iterationLimit ||
         (mStep.localBudget && mStep.queryCursor<mContactRowCount+mNodalContacts.size())) && !mLocalDomainFailed)
 	{
-        if(mStep.sheet)
-        {
-            if(!dispatchSheetRanges())return;
-            if(mLocalDomainFailed)break;
-            ++mStep.iteration;
-            mStep.sweepPrepared=false;
-            continue;
-        }
+        if(mStep.sheetOnly) { break; }
         if(mStep.localBudget && mStep.iteration==mStep.iterationLimit)
         {if(!dispatchLocalBatch(2))return;continue;}
 		if (!mStep.sweepPrepared)
 		{
-			if (mStep.useJointChebyshev)
+			if (mStep.pointIterationLimit && !mStep.pointNetworkRetired &&
+				mStep.iteration == mStep.pointIterationLimit)
+				retirePointNetwork();
+			bool particleRetiredNow = false;
+			if (mStep.particleIterationLimit && !mStep.particlesRetired &&
+				mStep.iteration == mStep.particleIterationLimit)
+			{
+				retireParticleBlocks();
+				particleRetiredNow = mStep.particlesRetired;
+			}
+			if (mStep.useJointChebyshev && !mStep.pointNetworkRetired)
 			{
 				for (PxU32 i = 0; i < mBodies.size(); ++i)
 				{
@@ -6134,7 +6826,17 @@ void AvbdDynamicsContext::advancePrimal()
 			// refresh; new features wait for the next step's DCD.
 			bool primalTopologyChanged = false;
 			if (mStep.hasParticleBlocks)
-				primalTopologyChanged = refreshJointRows();
+			{
+				if (mStep.iteration == 0 || !mStep.jointRowsRefreshedAfterPrimal)
+					primalTopologyChanged = refreshJointRows();
+				else if (mStep.featherstoneCoupling && mStep.articLinkPoseMoved)
+				{
+					if (!refreshArticJointRowsInPlace())
+						primalTopologyChanged = refreshJointRows();
+				}
+				mStep.jointRowsRefreshedAfterPrimal = false;
+				mStep.articLinkPoseMoved = false;
+			}
 			// A new DCD epoch initially contains only contact rows. Persisted
 			// solverPrep row counts can stay equal even though joints have just
 			// been appended to that epoch for the first time.
@@ -6142,8 +6844,8 @@ void AvbdDynamicsContext::advancePrimal()
 			// DCD supports remain fixed until the next step. Recompile the
 			// execution graph only when its actual row incidence can have changed.
 			const bool colorsChanged =
-			    mStep.iteration == 0 || primalTopologyChanged || !mStep.rowProgramValid ||
-                (mStep.localBudget && !mLocalTranslationClosed.empty());
+			    (mStep.iteration == 0 && !mStep.topologyCacheHit) || primalTopologyChanged || !mStep.rowProgramValid ||
+                particleRetiredNow || (mStep.localBudget && !mLocalTranslationClosed.empty());
 			if (!mStep.rowProgramValid || primalTopologyChanged)
 			{
                 if(mStep.iteration>0 && primalTopologyChanged)mLocalTranslationClosed.clear();
@@ -6155,6 +6857,8 @@ void AvbdDynamicsContext::advancePrimal()
             {
 				compileBlockColors();
                 bakeLocalColorTasks();
+                if(mStep.iteration == 0 && !primalTopologyChanged && !mLocalDomainFailed && !mStep.localBudget)
+                    saveCompiledTopology();
                 if(mStep.localBudget && !localCapability())
                 {mLocalDomainFailed=1;break;}
             }
@@ -6186,7 +6890,7 @@ void AvbdDynamicsContext::advancePrimal()
 			mStep.nextColor = 0;
             // Alternate the traversal of the same independent color batches
             // to avoid keeping one side of a loaded interface last.
-            mStep.reverseColors=mStep.localBudget && mStep.hasParticleBlocks &&
+            mStep.reverseColors=mStep.localBudget && mStep.hasParticleBlocks && !mStep.particlesRetired && !(mStep.featherstoneCoupling && !mJoints.empty()) &&
                 ((mStep.incidencePrimal && !mNodalContacts.empty()) ||
                 ((mStep.iteration+mIslandSoftLiveStamp)&1));
             if(mStep.reverseColors && mColorOffsets.size()>1)mStep.nextColor=mColorOffsets.size()-2;
@@ -6194,9 +6898,18 @@ void AvbdDynamicsContext::advancePrimal()
             mStep.coarseSurface=0;mStep.coarseLevel=0;mStep.coarsePass=0;mStep.coarseColor=0;mStep.coarsePhase=0;
 			mStep.sweepPrepared = true;
 		}
+        if (mStep.iteration >= mStep.iterationLimit)
+            break;
+        if (mStep.stepProfile && mStep.pointInterfaceCursor < mStep.pointInterfaceEnd && !mStep.stepPointIfStart)
+            mStep.stepPointIfStart = PxTime::getCurrentCounterValue();
         while (mStep.pointInterfaceCursor < mStep.pointInterfaceEnd)
             if (!dispatchRowRanges(PointInterfaceStage, mStep.pointInterfaceCursor, mStep.pointInterfaceEnd, 8))
                 return;
+        if (mStep.stepProfile && mStep.stepPointIfStart)
+        {
+            mStep.stepPointIfTicks += PxTime::getCurrentCounterValue() - mStep.stepPointIfStart;
+            mStep.stepPointIfStart = 0;
+        }
         if (mLocalDomainFailed)
             break;
         if(mStep.boundedCommon)
@@ -6223,10 +6936,35 @@ void AvbdDynamicsContext::advancePrimal()
             while(mStep.incidencePrimal && mStep.coarsePhase==0)
                 if(!dispatchCoarseMembrane())return;
             if(mColorTasks && mColorTasks->unified && mColorTasks->unified->available &&
-                mStep.nextColor+1<mColorOffsets.size())
+                mLoopColors.empty() && mStep.nextColor+1<mColorOffsets.size())
                 if(!dispatchUnifiedPrimal())return;
             while(mStep.nextColor+1<mColorOffsets.size() && !mLocalDomainFailed)
             {
+                const auto color=mStep.nextColor;
+                if(color+1<mLoopColors.size() && mLoopColors[color]<mLoopColors[color+1])
+                {
+                    const auto start=mLoopColors[color],stop=mLoopColors[color+1];
+                    if(mStep.stepProfile && !mStep.stepPrimalStart)mStep.stepPrimalStart=PxTime::getCurrentCounterValue();
+                    while(start+mLoopCursor<stop)
+                    {
+                        const auto& w=mLoopWaves[start+mLoopCursor++];
+                        if(!dispatchReadyWave(w))return;
+                    }
+                    if(mLocalDomainFailed)break;
+                    for(PxU32 i=mLoopOwnerOffsets[color];i<mLoopOwnerOffsets[color+1];++i)
+                    {
+                        const PxU32 root=mLoopOwners[i];
+                        if(!mLoopScratch[mRigidGroups[root].loopSlot]->wholeLoopJob)
+                            solvePrimalBlock(root);
+                    }
+                    if(mStep.stepProfile && mStep.stepPrimalStart){mStep.stepPrimalTicks+=PxTime::getCurrentCounterValue()-mStep.stepPrimalStart;mStep.stepPrimalStart=0;}
+                    mLoopCursor=0;
+                    if(mStep.reverseColors)
+                        mStep.nextColor=mStep.nextColor?mStep.nextColor-1:mColorOffsets.size()-1;
+                    else ++mStep.nextColor;
+                    mStep.localCursor=localColorStart(mStep.nextColor);
+                    continue;
+                }
                 if(mStep.localCursor<localColorStart(mStep.nextColor+1))
                 {if(!dispatchLocalBatch(false))return;continue;}
                 if(!dispatchLocalWork())return;
@@ -6237,14 +6975,44 @@ void AvbdDynamicsContext::advancePrimal()
                 mStep.localCursor=localColorStart(mStep.nextColor);
             }
             if(mLocalDomainFailed)break;
-            if(mStep.dualCursor<localDualRows())
+            if(mStep.particlesRetired)
+            {
+                const PxU64 dt0 = mStep.stepProfile ? PxTime::getCurrentCounterValue() : 0;
+                if(mContactRowCount > 0)
+                    applyDualRange(0, mContactRowCount);
+                if(mStep.stepProfile) mStep.stepDualTicks += PxTime::getCurrentCounterValue() - dt0;
+            }
+            else if(mStep.dualCursor<localDualRows())
             {if(!dispatchLocalBatch(true))return;continue;}
             traceLocalMomentum("primal");
+            if(mStep.featherstoneCoupling && mNpDomainMode==0 && !mJoints.empty())
+            {
+                const PxU64 rt0 = mStep.stepProfile ? PxTime::getCurrentCounterValue() : 0;
+                if(refreshJointRows())mStep.rowProgramValid=false;
+                const PxU64 dt0 = mStep.stepProfile ? PxTime::getCurrentCounterValue() : 0;
+                if(mStep.stepProfile) mStep.stepRefreshTicks += dt0 - rt0;
+                const PxU32 jointBase = PxMax(mContactRowCount, mNativeMaterialEnd);
+                applyDualRange(jointBase, mRows.size());
+                writeJointDualState();
+                const PxU64 ft0 = mStep.stepProfile ? PxTime::getCurrentCounterValue() : 0;
+                if(mStep.stepProfile) mStep.stepDualTicks += ft0 - dt0;
+                mStep.articLinkPoseMoved = stepFeatherstoneCoupling(mStep.iteration+1<mStep.iterationLimit);
+                if(mStep.stepProfile) mStep.stepPointIfTicks += PxTime::getCurrentCounterValue() - ft0;
+                mStep.jointRowsRefreshedAfterPrimal = true;
+                ++mStep.iteration;mStep.sweepPrepared=false;
+                continue;
+            }
             writeJointDualState();
+            if(mStep.featherstoneCoupling)
+                mStep.articLinkPoseMoved = stepFeatherstoneCoupling(mStep.iteration+1<mStep.iterationLimit && mNpDomainMode==0);
             ++mStep.iteration;mStep.sweepPrepared=false;
             if(refreshJointRows())mStep.rowProgramValid=false;
+            mStep.jointRowsRefreshedAfterPrimal = true;
+            mStep.articLinkPoseMoved = false;
             continue;
         }
+		if (mStep.stepProfile && !mStep.stepPrimalStart && mStep.nextColor + 1 < mColorOffsets.size())
+			mStep.stepPrimalStart = PxTime::getCurrentCounterValue();
 		while (mStep.nextColor + 1 < mColorOffsets.size())
 		{
 			const PxU32 begin = mColorOffsets[mStep.nextColor], end = mColorOffsets[mStep.nextColor + 1];
@@ -6270,14 +7038,14 @@ void AvbdDynamicsContext::advancePrimal()
 			// Batch independent blocks to amortize dispatcher overhead. Workers claim
 			// blocks dynamically because equal block counts need not mean equal work.
 			// The advancing worker also solves; none waits for a queued child.
-			const PxU32 minimumBlocksPerTask = 32;
+			const PxU32 minimumBlocksPerTask = 16;
 			const PxU32 count = PxMin(mStep.workers, (end - begin) / minimumBlocksPerTask);
 			if (mStep.continuation && count > 1)
 			{
 				if (!mColorContinuation)
 					mColorContinuation = PX_NEW(AvbdAdvanceTask)(*this, mContextID);
 				AvbdAdvanceTask *next = mColorContinuation;
-				next->setContinuation(*mStep.continuation->getTaskManager(), NULL);
+				next->reserveWave(*mStep.continuation->getTaskManager(), count);
 				mColorCursor = PxI32(begin);
 				mColorEnd = end;
 				while (mBlockTasks.size() + 1 < count)
@@ -6286,9 +7054,9 @@ void AvbdDynamicsContext::advancePrimal()
 				{
 					AvbdBlockSolveTask *task = mBlockTasks[i];
                     task->local=false;task->bounded=false;task->coarse=false;
-					task->setContinuation(next);
+					task->submitDirect(*next);
 					++mStep.submittedTasks;
-					task->removeReference();
+					// submitted via reserveWave + submitDirect
 				}
 				solvePrimalBatch();
 				if(next->completeInline())
@@ -6298,14 +7066,176 @@ void AvbdDynamicsContext::advancePrimal()
 			for (PxU32 i = begin; i < end; ++i)
 				solvePrimalBlock(mColorBlocks[i]);
 		}
-		bool coupledDomainStationary = !mStep.hasParticleBlocks;
-		const PxReal primalNormalizedStep = finishPrimalSweep(&coupledDomainStationary);
+		if (mStep.iterPhase == 0)
+		{
+			bool coupledDomainStationaryLocal = !mStep.hasParticleBlocks;
+			mStep.iterPrimalStep = finishPrimalSweep(&coupledDomainStationaryLocal);
+			if (mStep.stepProfile && mStep.stepPrimalStart)
+			{
+				mStep.stepPrimalTicks += PxTime::getCurrentCounterValue() - mStep.stepPrimalStart;
+				mStep.stepPrimalStart = 0;
+			}
+			mStep.lastCoupledDomainStationary = coupledDomainStationaryLocal;
+			const PxU32 startJoint = mStep.pointNetworkRetired ? mStep.retiredJointCount : 0;
+			const bool noLargeArtics = !mStep.smallIslandsActive ? mArticJoints.empty() : !mStep.largeHasArtics;
+			const bool canFuse = mStep.continuation && mStep.workers > 1 && !mStep.hasParticleBlocks &&
+				noLargeArtics && mJoints.size() >= startJoint + 128u;
+			if (canFuse)
+			{
+				if (mContactRowCount)
+				{
+					const bool skipSmall = mStep.smallIslandsActive;
+					if (mStep.stepProfile) mStep.stepDualStart = PxTime::getCurrentCounterValue();
+					if (mStep.pointNetworkRetired)
+					{
+						for (PxU32 i = 0; i < mActiveContactRows.size(); ++i)
+							applyDualRange(mActiveContactRows[i], mActiveContactRows[i] + 1, skipSmall);
+					}
+					else if (mContactRowCount >= 32u)
+					{
+						mStep.dualContactCursor = 0;
+						mStep.dualContactPending = true;
+					}
+					else
+						applyDualRange(0, mContactRowCount, skipSmall);
+				}
+				mStep.iterPhase = 10;
+			}
+			else
+			{
+				if (mStep.stepProfile) mStep.stepRefreshStart = PxTime::getCurrentCounterValue();
+				if (beginParallelJointRefresh(false, false))
+					mStep.jointRefreshPhase = 3;
+				else
+					mStep.iterJointTopologyChanged = refreshJointRows();
+				mStep.iterPhase = 1;
+			}
+		}
+		if (mStep.iterPhase == 10)
+		{
+			if (mStep.dualContactPending)
+			{
+				while (mStep.dualContactCursor < mContactRowCount)
+					if (!dispatchRowRanges(DualContactStage, mStep.dualContactCursor, mContactRowCount, 8))
+						return;
+				mStep.dualContactPending = false;
+			}
+			if (mStep.stepProfile && mStep.stepDualStart)
+			{
+				mStep.stepDualTicks += PxTime::getCurrentCounterValue() - mStep.stepDualStart;
+				mStep.stepDualStart = 0;
+			}
+			if (mStep.stepProfile) mStep.stepRefreshStart = PxTime::getCurrentCounterValue();
+			if (beginParallelJointRefresh(false, true))
+			{
+				mStep.jointRefreshPhase = 3;
+				mStep.iterPhase = 11;
+			}
+			else
+			{
+				mStep.iterJointTopologyChanged = refreshJointRows();
+				if (mStep.stepProfile && mStep.stepRefreshStart)
+				{
+					mStep.stepRefreshTicks += PxTime::getCurrentCounterValue() - mStep.stepRefreshStart;
+					mStep.stepRefreshStart = 0;
+				}
+				if (mStep.stepProfile) mStep.stepDualStart = PxTime::getCurrentCounterValue();
+				const PxU32 rowBase = mStep.pointNetworkRetired ? mStep.retiredRowEnd : PxMax(mContactRowCount, mNativeMaterialEnd);
+				applyDualRange(rowBase, mRows.size(), mStep.smallIslandsActive);
+				writeJointDualState();
+				mStep.iterPhase = 12;
+			}
+		}
+		if (mStep.iterPhase == 11)
+		{
+			while (mStep.jointRefreshCursor < mJoints.size())
+				if (!dispatchRowRanges(JointRefreshStage, mStep.jointRefreshCursor, mJoints.size(), 64))
+					return;
+			mStep.iterJointTopologyChanged = finishParallelJointRefresh(false);
+			mStep.jointRefreshPhase = 0;
+			if (mStep.stepProfile && mStep.stepRefreshStart)
+			{
+				mStep.stepRefreshTicks += PxTime::getCurrentCounterValue() - mStep.stepRefreshStart;
+				mStep.stepRefreshStart = 0;
+			}
+			mStep.iterPhase = 12;
+		}
+		if (mStep.iterPhase == 1)
+		{
+			if (mStep.jointRefreshPending && mStep.jointRefreshPhase == 3)
+			{
+				while (mStep.jointRefreshCursor < mJoints.size())
+					if (!dispatchRowRanges(JointRefreshStage, mStep.jointRefreshCursor, mJoints.size(), 64))
+						return;
+				mStep.iterJointTopologyChanged = finishParallelJointRefresh(false);
+				mStep.jointRefreshPhase = 0;
+			}
+			if (mStep.stepProfile && mStep.stepRefreshStart)
+			{
+				mStep.stepRefreshTicks += PxTime::getCurrentCounterValue() - mStep.stepRefreshStart;
+				mStep.stepRefreshStart = 0;
+			}
+			if (mStep.stepProfile) mStep.stepDualStart = PxTime::getCurrentCounterValue();
+			const PxU32 dualStartJoint = mStep.pointNetworkRetired ? mStep.retiredJointCount : 0;
+			const bool parallelDual = mStep.continuation && mStep.workers > 1 && !mStep.hasParticleBlocks &&
+				mJointRowOffsets.size() == mJoints.size() && (mJoints.size() >= dualStartJoint + 256u);
+			if (parallelDual)
+			{
+				if (mStep.pointNetworkRetired)
+				{
+					for (PxU32 i = 0; i < mActiveContactRows.size(); ++i)
+						applyDualRange(mActiveContactRows[i], mActiveContactRows[i] + 1);
+				}
+				else if (mContactRowCount)
+					applyDualRange(0, mContactRowCount, mStep.smallIslandsActive);
+				mStep.dualJointStart = dualStartJoint;
+				mStep.dualJointCursor = dualStartJoint;
+				mStep.dualPending = true;
+			}
+			else
+				applyDual();
+			mStep.iterPhase = 2;
+		}
+		if (mStep.iterPhase == 2 && mStep.dualPending)
+		{
+			while (mStep.dualJointCursor < mJoints.size())
+				if (!dispatchRowRanges(DualJointStage, mStep.dualJointCursor, mJoints.size(), 64))
+					return;
+			mStep.dualPending = false;
+			if (!mArticJoints.empty())
+			{
+				PxU32 cursor = mJoints.empty() ? PxMax(mContactRowCount, mNativeMaterialEnd) : (mJointRowOffsets.back() + mJoints.back().nbRows);
+				if (cursor < mRows.size())
+				{
+					applyDualRange(cursor, mRows.size(), mStep.smallIslandsActive);
+					for (PxU32 j = 0; j < mArticJoints.size(); ++j)
+					{
+						AvbdArticJointSrc& src = mArticJoints[j];
+						for (PxU32 r = 0; r < src.nbRows && cursor < mRows.size(); ++r)
+						{
+							const AvbdRowConstRef& row = mRows[cursor++];
+							src.lambda[r] = row.scalar().lambda;
+							src.rho[r] = row.scalar().rho;
+						}
+					}
+				}
+			}
+		}
+		if (mStep.stepProfile && mStep.stepDualStart)
+		{
+			mStep.stepDualTicks += PxTime::getCurrentCounterValue() - mStep.stepDualStart;
+			mStep.stepDualStart = 0;
+		}
+		const bool coupledDomainStationary = mStep.lastCoupledDomainStationary;
+		const PxReal primalNormalizedStep = mStep.iterPrimalStep;
+		const bool jointTopologyChanged = mStep.iterJointTopologyChanged;
+		// primal sweep finished in iterPhase == 0 above
 
-		mStep.lastCoupledDomainStationary = coupledDomainStationary;
-		const bool jointTopologyChanged = refreshJointRows();
-		applyDual();
+		// coupledDomainStationary saved in iterPhase == 0 above
+		// refreshJointRows & applyDual executed in iterPhase == 1/2 above
+		// dual handled above
 		++mStep.rigidDualSweeps;
-		if (mStep.useJointChebyshev && mStep.iteration >= 2)
+		if (mStep.useJointChebyshev && !mStep.pointNetworkRetired && mStep.iteration >= 2)
 		{
 			const PxReal rhoSq = AVBD_JOINT_CHEBYSHEV_RHO * AVBD_JOINT_CHEBYSHEV_RHO;
 			mStep.chebyOmega = mStep.iteration == 2 ? 2.0f / (2.0f - rhoSq)
@@ -6314,7 +7244,7 @@ void AvbdDynamicsContext::advancePrimal()
 			for (PxU32 i = 0; i < mBodies.size(); ++i)
 			{
 				AvbdSolverBody &b = mBodies[i];
-				if (b.invMass <= 0.0f || b.isKinematic)
+				if (b.invMass <= 0.0f || b.isKinematic || (mStep.hasPointNetwork && (i >= mPointBodyMask.size() || mPointBodyMask[i] != 2)))
 					continue;
 				b.p = mChebyPrevPrevPosScratch[i] + (b.p - mChebyPrevPrevPosScratch[i]) * mStep.chebyOmega;
 				PxQuat qCurrent = b.q;
@@ -6337,9 +7267,9 @@ void AvbdDynamicsContext::advancePrimal()
 				}
 			}
 		}
-		if (jointTopologyChanged)
+		if (jointTopologyChanged && (mTopologyCache.valid = false, true))
 			mStep.rowProgramValid = false;
-		if (mStep.contactJointClosure && mStep.iteration + 1 >= mStep.minimumJointIterations)
+		if (mStep.contactJointClosure && !mStep.featherstoneCoupling && mStep.iteration + 1 >= mStep.minimumJointIterations)
 		{
 			// NP normals are unilateral AL rows. Their stopping certificate is
 			// complementarity plus closing displacement, not a zero raw gap or
@@ -6347,15 +7277,18 @@ void AvbdDynamicsContext::advancePrimal()
 			bool finiteNpState = true;
 			bool hasNpRow = false;
 			bool hasSpringObjective = false;
-			for(PxU32 ri = mContactRowCount; ri < mRows.size(); ++ri)
+			for(PxU32 ri = mStep.pointNetworkRetired ? mStep.retiredRowEnd : mContactRowCount; ri < mRows.size(); ++ri)
 				if((mRows[ri].header().flags & (eAVBD_ROW_DRIVE | eAVBD_ROW_INACTIVE)) == eAVBD_ROW_DRIVE)
 					hasSpringObjective = true;
 			PxReal residual = 0.0f, closing = 0.0f;
 			const PxReal feasibilityTolerance =
 			    AVBD_NP_JOINT_CLOSURE_REL_TOL * PxMax(getLengthScale(), 1.0e-6f);
-			for (PxU32 ri = 0; ri < mNpContactRowCount; ++ri)
+			const PxU32 npLimit = mStep.pointNetworkRetired ? mActiveContactRows.size() : mNpContactRowCount;
+			for (PxU32 idx = 0; idx < npLimit; ++idx)
 			{
-				const AvbdRowConstRef&row = mRows[ri];
+				const PxU32 ri = mStep.pointNetworkRetired ? mActiveContactRows[idx] : idx;
+				if (ri >= mNpContactRowCount) continue;
+				const AvbdRowConstRef&row = mRows[ri]; if(pointRowRetired(row.header().bodyA, row.header().bodyB)) continue;
 				if (row.header().flags & eAVBD_ROW_INACTIVE)
 					continue;
 				hasNpRow = true;
@@ -6405,16 +7338,57 @@ void AvbdDynamicsContext::advancePrimal()
 					break;
 			}
 		}
+		if (mStep.featherstoneCoupling)
+			stepFeatherstoneCoupling(mStep.iteration + 1 < mStep.iterationLimit);
 		++mStep.iteration;
 		mStep.sweepPrepared = false;
+		mStep.iterPhase = 0;
+	}
+	if (mStep.smallIslandsPending && !mLocalDomainFailed)
+	{
+		if (mStep.smallIslandCursor == 0 && mStep.iteration == 0 && mStep.iterationLimit == 0)
+			preparePrimalSweep();
+		while (mStep.smallIslandCursor < mSmallIslands.size())
+			if (!dispatchRowRanges(IslandSolveStage, mStep.smallIslandCursor, mSmallIslands.size(), 1))
+				return;
+		mStep.smallIslandsPending = false;
+		if (mIslandTopologyFallback)
+			finishFallbackSmallIslands();
 	}
 	finishStep();
 }
 
 void AvbdDynamicsContext::finishStep()
 {
-    if(!mStep.materialPending)
+    if(mStep.finishPhase == 1)
     {
+        while(mStep.finishJointCursor < mJoints.size())
+            if(!dispatchRowRanges(FinishJointsStage, mStep.finishJointCursor, mJoints.size(), 64)) return;
+        mStep.fusedDualDirty = false;
+        if(mJointBroken)
+        {
+            Cm::PinnableArray<ConstraintWriteback>& pool = getConstraintWriteBackPool();
+            for(PxU32 j = 0; j < mJoints.size(); ++j)
+            {
+                const AvbdJointSrc& src = mJoints[j];
+                if(src.constraint && src.constraint->index < pool.size() && pool[src.constraint->index].broken)
+                {
+                    if(src.bodyA < mBodies.size()) mReleasedRigidBodies.pushBack(src.bodyA);
+                    if(src.bodyB < mBodies.size()) mReleasedRigidBodies.pushBack(src.bodyB);
+                }
+            }
+        }
+        mStep.finishPhase = 2;
+    }
+    if(mStep.finishPhase == 3)
+    {
+        while(mStep.finishBodyCursor < mBodies.size())
+            if(!dispatchRowRanges(FinalizeBodiesStage, mStep.finishBodyCursor, mBodies.size(), 64)) return;
+        mStep.finishPhase = 4;
+    }
+    if(!mStep.materialPending && mStep.finishPhase == 0)
+    {
+	    if (mStep.stepProfile) mStep.stepFinishStart = PxTime::getCurrentCounterValue();
 	    clearCommonPublication();
 	    if(!mLocalDomainFailed && mStep.requiresDomainClosure && !mStep.lastCoupledDomainStationary)
 	    {
@@ -6428,6 +7402,7 @@ void AvbdDynamicsContext::finishStep()
 			compileRowProgram();
 		if (mLocalDomainFailed)
 		{
+			mTopologyCache.valid = false;
 			if(mStep.commonProgram)
 			{
 				// Rejected backend iterates must not seed a later physical epoch.
@@ -6442,7 +7417,39 @@ void AvbdDynamicsContext::finishStep()
 			    "AVBD could not verify the local contact/material domain; step not published.");
 			goto complete;
 		}
-		writeJointConstraintWriteback();
+		if(!mJoints.empty() && mStep.continuation && mStep.workers > 1 && !mStep.hasParticleBlocks &&
+		   mJointRowOffsets.size() == mJoints.size() && mJoints.size() >= 256u)
+		{
+			mJointBroken = 0;
+			mStep.finishJointCursor = 0;
+			mStep.finishPhase = 1;
+			while(mStep.finishJointCursor < mJoints.size())
+				if(!dispatchRowRanges(FinishJointsStage, mStep.finishJointCursor, mJoints.size(), 64)) return;
+			mStep.fusedDualDirty = false;
+			if(mJointBroken)
+			{
+				Cm::PinnableArray<ConstraintWriteback>& pool = getConstraintWriteBackPool();
+				for(PxU32 j = 0; j < mJoints.size(); ++j)
+				{
+					const AvbdJointSrc& src = mJoints[j];
+					if(src.constraint && src.constraint->index < pool.size() && pool[src.constraint->index].broken)
+					{
+						if(src.bodyA < mBodies.size()) mReleasedRigidBodies.pushBack(src.bodyA);
+						if(src.bodyB < mBodies.size()) mReleasedRigidBodies.pushBack(src.bodyB);
+					}
+				}
+			}
+			mStep.finishPhase = 2;
+		}
+		else
+		{
+			if(mStep.fusedDualDirty) writeJointDualState();
+			writeJointConstraintWriteback();
+			mStep.finishPhase = 2;
+		}
+    }
+    if(!mStep.materialPending && mStep.finishPhase == 2)
+    {
 		if(mStep.commonProgram)
 		{
             for(PxU32 i=mNpContactRowCount;i<mRows.size();++i)
@@ -6452,11 +7459,13 @@ void AvbdDynamicsContext::finishStep()
                     *row.scalar().reactionOutput=-row.scalar().lambda;
             }
 		}
-		if (mStep.hasParticleBlocks)
+		if(mStep.featherstoneCoupling)
+			finalizeFeatherstoneCoupling();
+		if (mStep.hasParticleBlocks || !mSheetPrograms.empty())
 			prepareDeformableVelocities(mDt);
 		// Prescribed supports have no writable rigid velocity components.
         // Their compact surface table has no general rigid incidence graph.
-        if(!mStep.deviceMaterialImpulses && !mStep.sheet) prepareRigidVelocities(mDt);
+        if(!mStep.deviceMaterialImpulses && !mStep.sheetOnly) prepareRigidVelocities(mDt);
     }
     if(mStep.materialPending)
     {
@@ -6464,19 +7473,51 @@ void AvbdDynamicsContext::finishStep()
         publishContactMaterial();
         mStep.materialPending=false;
     }
-	applyHeterogeneousContactMaterial();
+	if(mStep.finishPhase != 4) { applyHeterogeneousContactMaterial();
     publishNpContactImpulses();
 	mStep.deviceMaterialImpulses = NULL;
 	traceLocalMomentum("velocity",true);
-	finalizeRigidBodies(mDt);
+	if(mStep.continuation && mStep.workers > 1 && !mStep.hasParticleBlocks && mArticJoints.empty() && mBodies.size() >= 256u)
+	{
+		mStep.finishBodyCursor = 0;
+		mStep.finishPhase = 3;
+		while(mStep.finishBodyCursor < mBodies.size())
+			if(!dispatchRowRanges(FinalizeBodiesStage, mStep.finishBodyCursor, mBodies.size(), 64)) return;
+		mStep.finishPhase = 4;
+	}
+	else
+	{
+		finalizeRigidBodies(mDt);
+		mStep.finishPhase = 4;
+	}
+	}
+	if (mStep.stepProfile && mStep.stepFinishStart)
+	{
+		mStep.stepFinishTicks += PxTime::getCurrentCounterValue() - mStep.stepFinishStart;
+		mStep.stepFinishStart = 0;
+	}
 	if (mStep.hasParticleBlocks)
+		finalizeDeformableBlocks(mDt);
+	if (!mStep.hasParticleBlocks && !mSheetPrograms.empty())
 		finalizeDeformableBlocks(mDt);
 	if(mStep.commonProgram && std::getenv("PHYSX_AVBD_COMMON_STATS"))
 		std::fprintf(stderr,"[AVBD_COMMON_FRAME] status=ACCEPTED poseForcePublications=1 bdf=1 stationary=%u iterations=%u\n",
 			unsigned(mStep.lastCoupledDomainStationary),mStep.iteration);
 complete:
+    mStep.finishPhase=0;
     if(mLocalWork)mLocalWork->active=false;
     const PxU64 profileEnd=mStep.profile?PxTime::getCurrentCounterValue():0;
+    if(mStep.stepProfile)
+    {
+        const auto& frequency=PxTime::getBootCounterFrequency();
+        const double ms=double(frequency.mNumerator)/double(frequency.mDenominator)*1.e-5;
+        std::fprintf(stderr,"[AVBD_STEP_PROFILE] workers=%u bodies=%u joints=%u contacts=%u rows=%u iters=%u totalMs=%.4f collectMs=%.4f jointSrcMs=%.4f contactMs=%.4f initRefMs=%.4f packMs=%.4f warmMs=%.4f rowProgMs=%.4f colorMs=%.4f pointIfMs=%.4f primalMs=%.4f iterRefMs=%.4f dualMs=%.4f finishMs=%.4f\n",
+            mStep.workers,mBodies.size(),mJoints.size(),mContactRowCount,mRows.size(),mStep.iteration,
+            (profileEnd-mStep.backendStart)*ms,mStep.prepareTicks[0]*ms,mStep.prepareTicks[1]*ms,mStep.prepareTicks[2]*ms,
+            mStep.prepareTicks[3]*ms,mStep.prepareTicks[4]*ms,mStep.prepareTicks[5]*ms,mStep.prepareTicks[6]*ms,
+            mStep.colorTicks*ms,mStep.stepPointIfTicks*ms,mStep.stepPrimalTicks*ms,mStep.stepRefreshTicks*ms,
+            mStep.stepDualTicks*ms,mStep.stepFinishTicks*ms);
+    }
     if(mStep.sheet && (std::getenv("PHYSX_AVBD_SURFACE_STATS") || std::getenv("PHYSX_AVBD_COMMON_STATS")))
     {
         const AvbdSurfaceProgram& sheet=*mStep.sheet;
@@ -6609,10 +7650,12 @@ complete:
 		for(PxU32 i=0;i<mPrimalIdleSkips.size();++i) idleSkips+=mPrimalIdleSkips[i];
 		for (PxU32 c = 0; c + 1 < mColorOffsets.size(); ++c)
 			width = PxMax(width, mColorOffsets[c + 1] - mColorOffsets[c]);
+		PxU32 reportedBlocks = mColorBlocks.size(), reportedBudget = mStep.iterationLimit, reportedSweeps = mStep.rigidDualSweeps;
+		if (mStep.smallIslandsActive) for (PxU32 isl = 0; isl < mSmallIslands.size(); ++isl) { reportedBlocks += mSmallIslands[isl].orderCount; reportedBudget = PxMax(reportedBudget, mSmallIslands[isl].iterationLimit); reportedSweeps = PxMax(reportedSweeps, mSmallIslands[isl].completedSweeps); }
 		std::fprintf(stderr,
 		             "[AVBD_SCHEDULE] blocks=%u colors=%u maxWidth=%u tasks=%u peakTasks=%d workers=%u idleSkips=%u positionBudget=%u rigidDualSweeps=%u\n",
-		             mColorBlocks.size(), mColorOffsets.empty() ? 0 : mColorOffsets.size() - 1, width,
-		             mStep.submittedTasks, int(mPeakPrimalTasks), mStep.workers,idleSkips,mStep.iterationLimit,mStep.rigidDualSweeps);
+		             reportedBlocks, mColorOffsets.empty() ? 0 : mColorOffsets.size() - 1, width,
+		             mStep.submittedTasks, int(mPeakPrimalTasks), mStep.workers,idleSkips,reportedBudget,reportedSweeps);
 		std::fprintf(stderr,"[AVBD_STORAGE] bodies=%u rows=%u joints=%u bodyBytes=%llu rowBytes=%llu jointBytes=%llu rowStride=%llu supports=%u triangleDomains=%u trianglePoints=%u volumeCaches=%u surfaceCaches=%u softPairContacts=%u\n",
 			mBodies.size(),mRows.size(),mJoints.size(),static_cast<unsigned long long>(PxU64(mBodies.size())*sizeof(AvbdSolverBody)),
 			static_cast<unsigned long long>(mRows.bytes()),static_cast<unsigned long long>(PxU64(mJoints.size())*sizeof(AvbdJointSrc)+PxU64(mJointStates.size())*sizeof(AvbdJointState)),
@@ -6713,6 +7756,10 @@ complete:
             mStep.hostRangeCount,capturedManagers,capturedPoints,(mStep.hostJoined-mStep.hostDispatchStart)*us,
             bodyWork*us,captureWork*us,longest*us,(mStep.hostJoined-lastGather)*us,mIslandEdgeEnds.empty()?0u:mStep.hostRangeCount,nodeWork*us,edgeWork*us);
     }
+    PxBaseTask *lostTouchLifetime = mStep.lostTouchLifetime;
+    mStep.lostTouchLifetime = NULL;
+    if (lostTouchLifetime)
+        lostTouchLifetime->removeReference();
     PxBaseTask *continuation = mStep.continuation;
 	mStep.continuation = NULL;
 	if (continuation)

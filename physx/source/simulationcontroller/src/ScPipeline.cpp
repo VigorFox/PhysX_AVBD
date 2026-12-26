@@ -258,16 +258,16 @@ void Sc::Scene::preRigidBodyNarrowPhase(PxBaseTask* continuation)
 {
 	PX_PROFILE_ZONE("Scene.preNarrowPhase", mContextId);
 
-#if !PX_SUPPORT_GPU_PHYSX
-    // Publish the CPU deformable query envelope before BOTH NP and BP fork.
-    // Updating it in broadPhase raced the first NP pass and used stale reach.
+    // Publish the Host query envelope before BP and NP fork.
+    if(!mLLContext->mCpuDeformables.empty())
+    {
 #if PX_SUPPORT_DEFORMABLE_SURFACE
-    updateDeformableSurfaceBounds();
+        updateDeformableSurfaceBounds();
 #endif
 #if PX_SUPPORT_DEFORMABLE_VOLUME
-    updateDeformableVolumeBounds();
+        updateDeformableVolumeBounds();
 #endif
-#endif
+    }
 
 	updateContactDistances(continuation);
 	updateDirtyShapes(continuation);
@@ -987,7 +987,7 @@ namespace
 					interaction->mEdgeIndex = edgeIdx;
 
 					//If it is a deformable volume or particle overlap, treat it as a contact for now (we can hook up touch found/lost events later maybe)
-					if(initialOverlapIsTouch(actorTypeLargest))
+					if(initialOverlapIsTouch(actorTypeLargest, bs0.getScene().isUsingGpuDynamics()))
 					{
 						// PT: codepath needed for AttachmentTests.DeformableSurfaceFiltering_GPU, also reached in ParticleCollisionTests.RigidDeltaAccum etc
 						mGPUTypes.mLock.lock();	// PT: this is not a common case so we just use a plain mutex for now
@@ -2121,12 +2121,15 @@ void Sc::Scene::updateDynamics(PxBaseTask* /*continuation*/)
 
 	Cm::FlushPool& flushPool = mLLContext->getTaskPool();
 
-#if PX_SUPPORT_DEFORMABLE_SURFACE && !PX_SUPPORT_GPU_PHYSX
-	prepareDeformableSurfaceHostOverlaps();
+    if(!mLLContext->mCpuDeformables.empty())
+    {
+#if PX_SUPPORT_DEFORMABLE_SURFACE
+        prepareDeformableSurfaceHostOverlaps();
 #endif
 #if PX_SUPPORT_DEFORMABLE_VOLUME
-	prepareDeformableVolumeHostOverlaps();
+        prepareDeformableVolumeHostOverlaps();
 #endif
+    }
 
 	if(isUsingGpuDynamicsOrBp())
 	{

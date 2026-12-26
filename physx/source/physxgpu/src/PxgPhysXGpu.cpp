@@ -37,9 +37,7 @@
 #include "PxgSimulationController.h"
 #include "PxgArticulationCore.h"
 #include "PxgDynamicsContext.h"
-#if !defined(PX_PHYSX_NO_CUDA)
 #include "PxgAvbdDynamicsContext.h"
-#endif
 #include "PxgTGSDynamicsContext.h"
 #include "CudaKernelWrangler.h"
 #include "CudaContextManager.h"
@@ -262,19 +260,13 @@ Dy::Context* PxgPhysXGpu::createGpuDynamicsContext(Cm::FlushPool& taskPool, PxsK
 
 	PxgAllocatorDesc allocDesc = PxgCreateAllocatorDesc(static_cast<PxgHeapMemoryAllocatorManager&>(heapMemoryManager));
 
-#if !defined(PX_PHYSX_NO_CUDA)
-	if(solverType == PxSolverType::eAVBD && cudaContextManager->getCudaContext()->isCudaBackend())
+	if(solverType == PxSolverType::eAVBD)
 		return PX_PLACEMENT_NEW(PX_ALLOC(sizeof(PxgAvbdDynamicsContext), "PxgAvbdDynamicsContext"), PxgAvbdDynamicsContext)(taskPool, gpuKernelWrangler, cudaContextManager, config, islandManager,
 			maxNumPartitions, maxNumStaticPartitions, maxBiasCoefficient, simStats,
 			allocDesc, lengthScale, contextID, sceneFlags);
-#endif
 	if(solverType == PxSolverType::eTGS)
 		return PX_PLACEMENT_NEW(PX_ALLOC(sizeof(PxgTGSDynamicsContext), "PxgDynamicsContext"), PxgTGSDynamicsContext)(taskPool, gpuKernelWrangler, cudaContextManager, config, islandManager,
 			maxNumPartitions, maxNumStaticPartitions, maxBiasCoefficient, simStats, 
-			allocDesc, lengthScale, contextID, sceneFlags);
-	else if(solverType == PxSolverType::eAVBD)
-		return PX_PLACEMENT_NEW(PX_ALLOC(sizeof(PxgSlangAvbdDynamicsContext), "PxgDynamicsContext"), PxgSlangAvbdDynamicsContext)(taskPool, gpuKernelWrangler, cudaContextManager, config, islandManager,
-			maxNumPartitions, maxNumStaticPartitions, maxBiasCoefficient, simStats,
 			allocDesc, lengthScale, contextID, sceneFlags);
 	else
 		return PX_PLACEMENT_NEW(PX_ALLOC(sizeof(PxgDynamicsContext), "PxgDynamicsContext"), PxgDynamicsContext)(taskPool, gpuKernelWrangler, cudaContextManager, config, islandManager,

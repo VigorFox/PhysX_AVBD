@@ -22,8 +22,9 @@ void AvbdDynamicsContext::invalidateConstraint(const Constraint* constraint)
 {
     // A pool address can be reused by a different constraint before the next
     // DCD epoch. Host invalidation removes its history before that reuse.
-    for(PxU32 i=0;i<mJoints.size();++i)
-        if(mJoints[i].constraint==constraint) { mJoints.remove(i);return; }
+    if(constraint) mInvalidatedConstraints.insert(constraint);
+    // Deferred O(1) invalidation consumed and cleared in buildJointSources().
+    // See mInvalidatedConstraints check during warm-history lookup below.
 }
 
 void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
@@ -34,20 +35,31 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
     {
         mJoints.clear();
         mJointStates.clear();
+        mInvalidatedConstraints.clear();
+        mFeatherstoneSelfLoopSources.clear();
+        mFeatherstoneSelfLoopRows.clear();
         return;
     }
-	PxArray<AvbdJointSrc> prev;
-	prev.swap(mJoints);
-	PxArray<AvbdJointState> previousStates;
-	previousStates.swap(mJointStates);
+	mPrevJoints.swap(mJoints); mJoints.clear(); const PxArray<AvbdJointSrc>& prev = mPrevJoints;
+	mFeatherstoneSelfLoopSources.clear();
+	mFeatherstoneSelfLoopRows.clear();
+	mJoints.reserve(PxMax(prev.size(), islandSim.getNbActiveEdges(IG::Edge::eCONSTRAINT)));
+	mPrevJointStates.swap(mJointStates); mJointStates.clear(); const PxArray<AvbdJointState>& previousStates = mPrevJointStates;
+	mJointStates.reserve(PxMax(previousStates.size(), islandSim.getNbActiveEdges(IG::Edge::eCONSTRAINT)));
 	// Lookup only: preserve island/row order and the first matching old source.
 	// These indices live for this packing call, so removals, sleeping islands
 	// and endpoint remapping cannot leave a persistent stale identity cache.
-	PxHashMap<const Constraint*, PxU32> previousSources;
-	for(PxU32 p = 0; p < prev.size(); ++p)
-		previousSources.insert(prev[p].constraint, p);
-	AvbdBodyIndex bodyIndices;bodyIndices.build(mBodies);
+	PxHashMap<const Constraint*, PxU32> previousSources; bool previousMapBuilt = false;
+	AvbdBodyIndex bodyIndices; bool bodyIndexBuilt = false;
+	const auto findBodyIdx = [&](const PxsBodyCore* core, PxU32 hint) -> PxU32
+	{
+		if(!core) return PX_MAX_U32;
+		if(hint < mBodies.size() && mBodies[hint].core == core) return hint;
+		if(!bodyIndexBuilt) { bodyIndices.build(mBodies); bodyIndexBuilt = true; }
+		return bodyIndices.find(core);
+	};
 	PxHashSet<const Constraint*> visited;
+	struct ClearInvalidated { PxHashSet<const Constraint*>& set; ~ClearInvalidated() { set.clear(); } } clearInvalidated{mInvalidatedConstraints};
 	for(PxU32 i = 0; i < nbIslands; ++i)
 	{
 		const IG::Island& island = islandSim.getIsland(islandIds[i]);
@@ -62,7 +74,8 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
 			if(constraint->flags & PxConstraintFlag::eBROKEN)
 				continue;
 			if(constraint->multiBody && !visited.insert(constraint)) continue;
-            if(constraint->multiBody)
+            if(constraint->multiBody) {
+                if(!bodyIndexBuilt) { bodyIndices.build(mBodies); bodyIndexBuilt = true; }
                 for(PxU32 support=0;support<4;++support)
                 {
                     PxsBodyCore* core=constraint->multiBody->bodies[support];
@@ -79,34 +92,72 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
                     bodyIndices.insert(core,mBodies.size());
                     mBodies.pushBack(boundary);
                 }
-			AvbdJointSrc src;
+            }
+			AvbdJointSrc& src = *mJoints.insert();
 			PxMemZero(&src, sizeof(src));
 			src.constraint = constraint;
-			src.bodyA = bodyIndices.find(constraint->bodyCore0);
-			src.bodyB = bodyIndices.find(constraint->bodyCore1);
+			const bool hasInvalidated = mInvalidatedConstraints.size() != 0;
+			PxU32 prevIdx = PX_MAX_U32;
+			const PxU32 slotHint = mJoints.size() - 1;
+			if(slotHint < prev.size() && prev[slotHint].constraint == constraint &&
+				(!hasInvalidated || !mInvalidatedConstraints.contains(constraint)))
+				prevIdx = slotHint;
+			else if(!prev.empty())
+			{
+				if(!previousMapBuilt)
+				{
+					previousSources.reserve(prev.size());
+					for(PxU32 p = 0; p < prev.size(); ++p)
+						if(!hasInvalidated || !mInvalidatedConstraints.contains(prev[p].constraint))
+							previousSources.insert(prev[p].constraint, p);
+					previousMapBuilt = true;
+				}
+				const auto* found = previousSources.find(constraint);
+				if(found) prevIdx = found->second;
+			}
+			const PxU32 candidateBodyA = findBodyIdx(constraint->bodyCore0, prevIdx != PX_MAX_U32 ? prev[prevIdx].bodyA : PX_MAX_U32);
+			const PxU32 candidateBodyB = findBodyIdx(constraint->bodyCore1, prevIdx != PX_MAX_U32 ? prev[prevIdx].bodyB : PX_MAX_U32);
+			if(mStep.featherstoneCoupling && !constraint->multiBody && !constraint->elasticFramePrep &&
+				candidateBodyA < mBodies.size() && candidateBodyB < mBodies.size() &&
+				mBodies[candidateBodyA].artic && mBodies[candidateBodyA].artic == mBodies[candidateBodyB].artic)
+			{
+				mJoints.popBack();
+				AvbdFeatherstoneSelfLoopSource sl;
+				sl.constraint = constraint;
+				sl.bodyA = candidateBodyA;
+				sl.bodyB = candidateBodyB;
+				mFeatherstoneSelfLoopSources.pushBack(sl);
+				GET_NEXT_ISLAND_EDGE
+				continue;
+			}
+			src.bodyA = candidateBodyA;
+			src.bodyB = candidateBodyB;
 			src.nbRows = 0;
             if(!constraint->multiBody && !constraint->elasticFramePrep)
             {
-                AvbdJointState state;
+                AvbdJointState& state = *mJointStates.insert();
                 PxMemZero(&state,sizeof(state));
-                for(PxU32 r=0;r<AVBD_MAX_JOINT_ROWS;++r) state.rho[r]=AVBD_RHO;
-                const auto* previous=previousSources.find(constraint);
+                if(prevIdx == PX_MAX_U32) for(PxU32 r=0;r<AVBD_MAX_JOINT_ROWS;++r) state.rho[r]=AVBD_RHO;
+                const bool previous = (prevIdx != PX_MAX_U32);
                 if(previous)
                 {
-                    const AvbdJointSrc& old=prev[previous->second];
+                    const AvbdJointSrc& old=prev[prevIdx];
                     const AvbdJointState& history=previousStates[old.payloadIndex];
                     src.nbRows=old.nbRows;
                     state.pointLocalA=history.pointLocalA;state.pointLocalB=history.pointLocalB;
-                    state.pointLock=history.pointLock;state.pointInitialized=history.pointInitialized;
-                    for(PxU32 r=0;r<AVBD_MAX_JOINT_ROWS;++r)
+                    state.pointLock=history.pointLock;state.pointInitialized=history.pointInitialized;state.pointOutputForce=history.pointOutputForce;for(PxU32 k=0;k<3;++k){state.pointMinLambda[k]=history.pointMinLambda[k];state.pointMaxLambda[k]=history.pointMaxLambda[k];}
+                    for(PxU32 r=old.nbRows;r<AVBD_MAX_JOINT_ROWS;++r) state.rho[r]=AVBD_RHO;
+                    for(PxU32 r=0;r<old.nbRows;++r)
                     {
-                        state.lambda[r]=history.lambda[r]*AVBD_ALPHA*AVBD_GAMMA;
+                        // Featherstone-coupled solverPrep rows rotate with cA2w without -alpha*C0 softening; dampen warmstart to prevent Nyquist oscillation.
+                        const PxReal lamWarm = mStep.featherstoneCoupling ? 0.5f : (AVBD_ALPHA * AVBD_GAMMA);
+                        state.lambda[r]=history.lambda[r]*lamWarm;
                         state.rho[r]=PxClamp(history.rho[r]*AVBD_GAMMA,AVBD_RHO,AVBD_RHO_MAX);
                     }
                 }
-                src.payloadIndex=mJointStates.size();mJointStates.pushBack(state);
+                src.payloadIndex=mJointStates.size()-1;
             }
-			mJoints.pushBack(src);
+
 			GET_NEXT_ISLAND_EDGE
 		}
 	}
@@ -118,6 +169,8 @@ void AvbdDynamicsContext::buildArticJointSources()
 	prev.swap(mArticJoints);
 	const PxReal h = mDt;
 	const PxReal invH2 = (h > 0.0f) ? (1.0f / (h * h)) : 3600.0f;
+	AvbdBodyIndex bodyIndices;
+	bodyIndices.build(mBodies);
 	for(PxU32 i = 0; i < mBodies.size(); ++i)
 	{
 		const AvbdSolverBody& child = mBodies[i];
@@ -129,7 +182,7 @@ void AvbdDynamicsContext::buildArticJointSources()
 		const ArticulationLink& link = artData.getLink(child.linkIndex);
 		if(!link.inboundJoint || link.parent == DY_ARTICULATION_LINK_NONE)
 			continue;
-		const PxU32 parentBody = findBody(artData.getLink(link.parent).bodyCore);
+		const PxU32 parentBody = bodyIndices.find(artData.getLink(link.parent).bodyCore);
 		if(parentBody == PX_MAX_U32)
 			continue;
 		AvbdArticJointSrc src;
@@ -245,9 +298,11 @@ static void avbdPushInactiveArticRow(AvbdRows& rows, AvbdArticJointSrc& src,
 
 void AvbdDynamicsContext::refreshArticJointRows()
 {
+	mArticRowOffsets.resizeUninitialized(mArticJoints.size());
 	for(PxU32 j = 0; j < mArticJoints.size(); ++j)
 	{
 		AvbdArticJointSrc& src = mArticJoints[j];
+		mArticRowOffsets[j] = mRows.size();
 		if(!src.joint || src.parentBody >= mBodies.size() || src.childBody >= mBodies.size())
 			continue;
 		src.nbRows = 0;
@@ -323,18 +378,34 @@ void AvbdDynamicsContext::refreshArticJointRows()
 
 bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
 {
-	AvbdBodyIndex bodyIndices;if(beginStep)bodyIndices.build(mBodies);
+	AvbdBodyIndex bodyIndices; bool bodyIndexBuilt = false;
+	if(mStep.fusedDualDirty) writeJointDualState();
+	mStep.jointRowTotal = 0;
 	bool topologyChanged = false;
-	for(PxU32 i = 0; i < mBodies.size(); ++i)
+	if(mStep.pointNetworkRetired && !beginStep)
 	{
-		mBodies[i].pLin = mBodies[i].p;
-		mBodies[i].qLin = mBodies[i].q;
+		for(PxU32 idx = 0; idx < mActiveBlocks.size(); ++idx)
+		{
+			const PxU32 i = mActiveBlocks[idx];
+			if(i < mBodies.size()) { mBodies[i].pLin = mBodies[i].p; mBodies[i].qLin = mBodies[i].q; }
+		}
+		mRows.truncate(mStep.retiredRowEnd);
 	}
-	mRows.truncate(PxMax(mContactRowCount,mNativeMaterialEnd));
+	else
+	{
+		for(PxU32 i = 0; i < mBodies.size(); ++i)
+		{
+			mBodies[i].pLin = mBodies[i].p;
+			mBodies[i].qLin = mBodies[i].q;
+		}
+		mRows.truncate(PxMax(mContactRowCount,mNativeMaterialEnd));
+	}
+	mJointRowOffsets.resizeUninitialized(mJoints.size());
 	Px1DConstraint rows[MAX_CONSTRAINT_ROWS];
-	for(PxU32 j = 0; j < mJoints.size(); ++j)
+	for(PxU32 j = (mStep.pointNetworkRetired && !beginStep) ? mStep.retiredJointCount : 0; j < mJoints.size(); ++j)
 	{
 		AvbdJointSrc& src = mJoints[j];
+		mJointRowOffsets[j] = mRows.size();
 		const PxU32 oldNbRows = src.nbRows;
         Constraint& c=*src.constraint;
         if(c.elasticFramePrep)
@@ -392,6 +463,7 @@ bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
                 for(PxU32 s=0;s<4;++s)
                 {
                     AvbdRowSupport support;
+                    if(!bodyIndexBuilt) { bodyIndices.build(mBodies); bodyIndexBuilt = true; }
                     support.block=bodyIndices.find(c.multiBody->bodies[s]);
                     if(c.multiBody->bodies[s] && support.block==PX_MAX_U32)
                     {
@@ -422,6 +494,44 @@ bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
             continue;
         }
 		AvbdJointState& state=mJointStates[src.payloadIndex];
+		if(!beginStep && state.pointLock && state.pointInitialized && src.nbRows == 3 &&
+			pointRowRetired(src.bodyA, src.bodyB))
+		{
+			PxVec3 anchorAWorld = state.pointLocalA;
+			PxVec3 anchorBWorld = state.pointLocalB;
+			if(src.bodyA < mBodies.size())
+				anchorAWorld = avbdWorldPoint(mBodies[src.bodyA], state.pointLocalA);
+			if(src.bodyB < mBodies.size())
+				anchorBWorld = avbdWorldPoint(mBodies[src.bodyB], state.pointLocalB);
+			for(PxU32 r = 0; r < 3; ++r)
+			{
+				const PxVec3 axis = r == 0 ? PxVec3(1.0f, 0.0f, 0.0f) :
+					(r == 1 ? PxVec3(0.0f, 1.0f, 0.0f) : PxVec3(0.0f, 0.0f, 1.0f));
+				AvbdRowBuilder row;
+				PxMemZero(&row, sizeof(row));
+				row.header().bodyA = src.bodyA;
+				row.header().bodyB = src.bodyB;
+				row.header().flags = eAVBD_ROW_POINT_LOCK |
+					(state.pointOutputForce ? eAVBD_ROW_OUTPUT_FORCE : 0);
+				row.scalar().n = axis;
+				row.scalar().rA = state.pointLocalA;
+				row.scalar().rB = state.pointLocalB;
+				row.scalar().jLinA = axis;
+				row.scalar().jLinB = -axis;
+				row.scalar().jAngA = src.bodyA < mBodies.size() ?
+					mBodies[src.bodyA].q.rotate(state.pointLocalA).cross(axis) : PxVec3(0.0f);
+				row.scalar().jAngB = src.bodyB < mBodies.size() ?
+					mBodies[src.bodyB].q.rotate(state.pointLocalB).cross(-axis) : PxVec3(0.0f);
+				row.scalar().C0 = axis.dot(anchorAWorld - anchorBWorld);
+				row.scalar().CLin = row.scalar().C0;
+				row.scalar().lambda = state.lambda[r];
+				row.scalar().minLambda = state.pointMinLambda[r];
+				row.scalar().maxLambda = state.pointMaxLambda[r];
+				row.scalar().rho = mStep.featherstoneCoupling ? state.rho[r] : AVBD_POINT_LOCK_PENALTY;
+				mRows.pushBack(row);
+			}
+			continue;
+		}
 		setupConstraintRows(rows, MAX_CONSTRAINT_ROWS);
 		// Identity: contact/joint mass-inertia scale is unsupported on AVBD.
 		PxConstraintInvMassScale massScale(1.0f, 1.0f, 1.0f, 1.0f);
@@ -583,6 +693,12 @@ bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
 				row.header().flags |= eAVBD_ROW_UNILATERAL;
 			if(row1d.flags & Px1DConstraintFlag::eOUTPUT_FORCE)
 				row.header().flags |= eAVBD_ROW_OUTPUT_FORCE;
+			if(pointLock && r < 3)
+			{
+				state.pointOutputForce = PxU8((row1d.flags & Px1DConstraintFlag::eOUTPUT_FORCE) != 0);
+				state.pointMinLambda[r] = row.scalar().minLambda;
+				state.pointMaxLambda[r] = row.scalar().maxLambda;
+			}
 			if(row1d.flags & Px1DConstraintFlag::eSPRING)
 			{
 				row.header().flags |= eAVBD_ROW_DRIVE;
@@ -610,7 +726,7 @@ bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
 				if(state.rho[r] <= 0.0f)
 					row.header().flags |= eAVBD_ROW_INACTIVE;
 			}
-			row.scalar().rho = pointLock ? AVBD_POINT_LOCK_PENALTY : state.rho[r];
+			row.scalar().rho = (pointLock && !mStep.featherstoneCoupling) ? AVBD_POINT_LOCK_PENALTY : state.rho[r];
 			row.scalar().reactionOutput = NULL;
 			mRows.pushBack(row);
 		}
@@ -623,6 +739,629 @@ bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
 // inertial gradient can be balanced exactly at the DCD pose. Seed the ordinary
 // scalar duals by spatial wrench balance, so finite GS does not have to learn
 // a long cantilever's static load anew from positional drift.
+bool AvbdDynamicsContext::beginParallelJointRefresh(bool beginStep, bool fuseDual)
+{
+	const PxU32 startJoint = (mStep.pointNetworkRetired && !beginStep) ? mStep.retiredJointCount : 0;
+	if(!mStep.continuation || mStep.workers <= 1 || mStep.hasParticleBlocks || mJoints.size() < startJoint + 128u)
+		return false;
+	const PxU32 rowBase = (mStep.pointNetworkRetired && !beginStep) ? mStep.retiredRowEnd : PxMax(mContactRowCount, mNativeMaterialEnd);
+	const bool hasActiveArtics = !mStep.smallIslandsActive ? !mArticJoints.empty() : mStep.largeHasArtics;
+	const bool allowPrefixReuse = mStep.smallIslandsActive && !hasActiveArtics;
+	const bool fastReuse = !beginStep && !mStep.pointNetworkRetired && !hasActiveArtics &&
+		mStep.jointRowTotal > 0 && mJointRowOffsets.size() == mJoints.size() &&
+		mRows.reuseScalarSlots(rowBase, mStep.jointRowTotal, !allowPrefixReuse);
+	if(!fastReuse)
+	{
+		if(mStep.fusedDualDirty)
+			writeJointDualState();
+		mJointRowOffsets.resizeUninitialized(mJoints.size());
+		PxU32 totalRows = 0;
+		for(PxU32 j = startJoint; j < mJoints.size(); ++j)
+		{
+			const AvbdJointSrc& src = mJoints[j];
+			const Constraint& c = *src.constraint;
+			if(c.elasticFramePrep || c.multiBody || src.nbRows == 0 || src.nbRows > AVBD_MAX_JOINT_ROWS)
+				return false;
+			mJointRowOffsets[j] = rowBase + totalRows;
+			totalRows += src.nbRows;
+		}
+		if(!mRows.reuseScalarSlots(rowBase, totalRows, !allowPrefixReuse))
+		{
+			mRows.truncate(rowBase);
+			if(!mRows.appendScalarSlots(totalRows))
+				return false;
+		}
+		mStep.jointRowTotal = (!mStep.pointNetworkRetired && !hasActiveArtics) ? totalRows : 0;
+	}
+	if(mStep.pointNetworkRetired && !beginStep)
+	{
+		for(PxU32 idx = 0; idx < mActiveBlocks.size(); ++idx)
+		{
+			const PxU32 i = mActiveBlocks[idx];
+			if(i < mBodies.size()) { mBodies[i].pLin = mBodies[i].p; mBodies[i].qLin = mBodies[i].q; }
+		}
+	}
+	else
+	{
+		for(PxU32 i = 0; i < mBodies.size(); ++i)
+		{
+			mBodies[i].pLin = mBodies[i].p;
+			mBodies[i].qLin = mBodies[i].q;
+		}
+	}
+	mJointTopologyChanged = 0;
+	mJointHasGrounded = 0;
+	mStep.jointRefreshStart = startJoint;
+	mStep.jointRefreshCursor = startJoint;
+	mStep.jointRefreshRowBase = rowBase;
+	mStep.jointRefreshBeginStep = beginStep;
+	mStep.jointRefreshFuseDual = fuseDual && !beginStep && !hasActiveArtics;
+	mStep.jointRefreshPending = true;
+	return true;
+}
+
+void AvbdDynamicsContext::refreshJointRange(PxU32 begin, PxU32 end, bool beginStep, bool fuseDual)
+{
+	const bool syncPrevDual = mStep.fusedDualDirty;
+	Px1DConstraint rows[MAX_CONSTRAINT_ROWS];
+	for(PxU32 j = begin; j < end; ++j)
+	{
+		if(!beginStep && mStep.smallIslandsActive && j < mSmallIslandJointMask.size() && mSmallIslandJointMask[j])
+			continue;
+		AvbdJointSrc& src = mJoints[j];
+		const PxU32 oldNbRows = src.nbRows;
+		const Constraint& c = *src.constraint;
+		AvbdJointState& state = mJointStates[src.payloadIndex];
+		const PxU32 rowOffset = mJointRowOffsets[j];
+		if(syncPrevDual)
+		{
+			for(PxU32 r = 0; r < oldNbRows; ++r)
+			{
+				const AvbdRowConstRef prevRow = mRows[rowOffset + r];
+				state.lambda[r] = prevRow.scalar().lambda;
+				state.rho[r] = prevRow.scalar().rho;
+			}
+		}
+		if(!beginStep && state.pointLock && state.pointInitialized && src.nbRows == 3 &&
+			pointRowRetired(src.bodyA, src.bodyB))
+		{
+			PxVec3 anchorAWorld = state.pointLocalA;
+			PxVec3 anchorBWorld = state.pointLocalB;
+			if(src.bodyA < mBodies.size())
+				anchorAWorld = avbdWorldPoint(mBodies[src.bodyA], state.pointLocalA);
+			if(src.bodyB < mBodies.size())
+				anchorBWorld = avbdWorldPoint(mBodies[src.bodyB], state.pointLocalB);
+			for(PxU32 r = 0; r < 3; ++r)
+			{
+				const PxVec3 axis = r == 0 ? PxVec3(1.0f, 0.0f, 0.0f) :
+					(r == 1 ? PxVec3(0.0f, 1.0f, 0.0f) : PxVec3(0.0f, 0.0f, 1.0f));
+				AvbdRowRef dst = mRows[rowOffset + r];
+				const PxU32 sIdx = dst.header().scalarIndex;
+				PxMemZero(&dst.header(), sizeof(AvbdRow));
+				dst.header().scalarIndex = sIdx;
+				PxMemZero(&dst.scalar(), sizeof(AvbdScalarRowPayload));
+				dst.header().bodyA = src.bodyA;
+				dst.header().bodyB = src.bodyB;
+				dst.header().flags = eAVBD_ROW_POINT_LOCK |
+					(state.pointOutputForce ? eAVBD_ROW_OUTPUT_FORCE : 0);
+				dst.scalar().n = axis;
+				dst.scalar().rA = state.pointLocalA;
+				dst.scalar().rB = state.pointLocalB;
+				dst.scalar().jLinA = axis;
+				dst.scalar().jLinB = -axis;
+				dst.scalar().jAngA = src.bodyA < mBodies.size() ?
+					mBodies[src.bodyA].q.rotate(state.pointLocalA).cross(axis) : PxVec3(0.0f);
+				dst.scalar().jAngB = src.bodyB < mBodies.size() ?
+					mBodies[src.bodyB].q.rotate(state.pointLocalB).cross(-axis) : PxVec3(0.0f);
+				dst.scalar().C0 = axis.dot(anchorAWorld - anchorBWorld);
+				dst.scalar().CLin = dst.scalar().C0;
+				dst.scalar().lambda = state.lambda[r];
+				dst.scalar().minLambda = state.pointMinLambda[r];
+				dst.scalar().maxLambda = state.pointMaxLambda[r];
+				dst.scalar().rho = mStep.featherstoneCoupling ? state.rho[r] : AVBD_POINT_LOCK_PENALTY;
+			}
+			continue;
+		}
+		setupConstraintRows(rows, MAX_CONSTRAINT_ROWS);
+		PxConstraintInvMassScale massScale(1.0f, 1.0f, 1.0f, 1.0f);
+		PxVec3p bodyAWorldOffset(0.0f);
+		PxVec3p cAtW(0.0f), cBtW(0.0f);
+		const PxTransform frameA = bodyPose(src.bodyA, c.bodyCore0);
+		const PxTransform frameB = bodyPose(src.bodyB, c.bodyCore1);
+		const bool extended = (c.flags & PxConstraintFlag::eENABLE_EXTENDED_LIMITS) != 0;
+		const PxU32 nbRows = (*c.solverPrep)(rows, bodyAWorldOffset,
+			MAX_CONSTRAINT_ROWS, massScale, c.constantBlock, frameA, frameB,
+			extended, cAtW, cBtW);
+		const PxU32 newNbRows = PxMin(nbRows, AVBD_MAX_JOINT_ROWS);
+		if(newNbRows != oldNbRows)
+		{
+			PxAtomicExchange(&mJointTopologyChanged, 1);
+			continue;
+		}
+		if(beginStep)
+		{
+			state.passiveLock = PxU8(newNbRows == 6);
+			for(PxU32 r = 0; r < newNbRows && state.passiveLock; ++r)
+				state.passiveLock = PxU8(rows[r].solveHint == PxConstraintSolveHint::eEQUALITY &&
+					rows[r].velocityTarget == 0 && !(rows[r].flags & Px1DConstraintFlag::eSPRING));
+			if(state.passiveLock && (!c.bodyCore0 || !c.bodyCore1))
+				PxAtomicExchange(&mJointHasGrounded, 1);
+		}
+		state.body0WorldOffset = bodyAWorldOffset;
+		bool finiteSprings = newNbRows > 0;
+		for(PxU32 r = 0; r < newNbRows; ++r)
+			finiteSprings &= (rows[r].flags & Px1DConstraintFlag::eSPRING) != 0 &&
+				rows[r].mods.spring.stiffness > 0.0f &&
+				rows[r].minImpulse < 0.0f && rows[r].maxImpulse > 0.0f;
+		if(!finiteSprings)
+			for(PxU32 r = 0; r < AVBD_MAX_JOINT_ROWS; ++r)
+				if(state.integratedInitialized[r] == 2) state.integratedInitialized[r] = 0;
+		if(beginStep && finiteSprings)
+			for(PxU32 r = 0; r < newNbRows; ++r)
+			{
+				state.integratedC0[r] = rows[r].geometricError;
+				state.integratedInitialized[r] = 2;
+			}
+		for(PxU32 r = 0; r < newNbRows; ++r)
+			finiteSprings &= state.integratedInitialized[r] == 2;
+		bool pointLock = newNbRows == 3;
+		for(PxU32 r = 0; r < newNbRows && pointLock; ++r)
+		{
+			const Px1DConstraint& pr = rows[r];
+			const PxU16 excluded = PxU16(Px1DConstraintFlag::eANGULAR_CONSTRAINT) |
+				PxU16(Px1DConstraintFlag::eSPRING);
+			pointLock = (pr.flags & excluded) == 0 &&
+				pr.minImpulse < 0.0f && pr.maxImpulse > 0.0f &&
+				PxAbs(pr.linear0.magnitudeSquared() - 1.0f) < 1.0e-3f &&
+				(pr.linear0 - pr.linear1).magnitudeSquared() < 1.0e-6f;
+		}
+		if(pointLock)
+		{
+			pointLock = PxAbs(rows[0].linear0.dot(rows[1].linear0)) < 1.0e-3f &&
+				PxAbs(rows[0].linear0.dot(rows[2].linear0)) < 1.0e-3f &&
+				PxAbs(rows[1].linear0.dot(rows[2].linear0)) < 1.0e-3f;
+		}
+		if(pointLock && !state.pointInitialized)
+		{
+			const PxVec3 anchorAWorld = PxVec3(cAtW);
+			const PxVec3 anchorBWorld = PxVec3(cBtW);
+			state.pointLocalA = src.bodyA < mBodies.size() ?
+				mBodies[src.bodyA].q.rotateInv(anchorAWorld - mBodies[src.bodyA].p) :
+				anchorAWorld;
+			state.pointLocalB = src.bodyB < mBodies.size() ?
+				mBodies[src.bodyB].q.rotateInv(anchorBWorld - mBodies[src.bodyB].p) :
+				anchorBWorld;
+		}
+		state.pointLock = PxU8(pointLock);
+		state.pointInitialized = 1;
+		PxVec3 anchorAWorld = state.pointLocalA;
+		PxVec3 anchorBWorld = state.pointLocalB;
+		if(pointLock && src.bodyA < mBodies.size())
+			anchorAWorld = avbdWorldPoint(mBodies[src.bodyA], state.pointLocalA);
+		if(pointLock && src.bodyB < mBodies.size())
+			anchorBWorld = avbdWorldPoint(mBodies[src.bodyB], state.pointLocalB);
+		for(PxU32 r = 0; r < newNbRows; ++r)
+		{
+			const Px1DConstraint& row1d = rows[r];
+			AvbdRowRef dst = mRows[rowOffset + r];
+			const PxU32 sIdx = dst.header().scalarIndex;
+			PxMemZero(&dst.header(), sizeof(AvbdRow));
+			dst.header().scalarIndex = sIdx;
+			PxMemZero(&dst.scalar(), sizeof(AvbdScalarRowPayload));
+			dst.header().bodyA = src.bodyA;
+			dst.header().bodyB = src.bodyB;
+			dst.header().flags = 0;
+			if(pointLock)
+			{
+				const PxVec3 axis = r == 0 ? PxVec3(1.0f, 0.0f, 0.0f) :
+					(r == 1 ? PxVec3(0.0f, 1.0f, 0.0f) : PxVec3(0.0f, 0.0f, 1.0f));
+				dst.scalar().n = axis;
+				dst.scalar().rA = state.pointLocalA;
+				dst.scalar().rB = state.pointLocalB;
+				dst.scalar().jLinA = axis;
+				dst.scalar().jLinB = -axis;
+				dst.scalar().jAngA = src.bodyA < mBodies.size() ?
+					mBodies[src.bodyA].q.rotate(state.pointLocalA).cross(axis) : PxVec3(0.0f);
+				dst.scalar().jAngB = src.bodyB < mBodies.size() ?
+					mBodies[src.bodyB].q.rotate(state.pointLocalB).cross(-axis) : PxVec3(0.0f);
+				dst.scalar().C0 = axis.dot(anchorAWorld - anchorBWorld);
+				dst.scalar().CLin = dst.scalar().C0;
+				dst.header().flags = eAVBD_ROW_POINT_LOCK;
+			}
+			else
+			{
+				dst.scalar().jLinA = row1d.linear0;
+				dst.scalar().jAngA = row1d.angular0;
+				dst.scalar().jLinB = -row1d.linear1;
+				dst.scalar().jAngB = -row1d.angular1;
+				const bool angularOnly = row1d.linear0.magnitudeSquared() < 1.0e-12f &&
+					row1d.linear1.magnitudeSquared() < 1.0e-12f &&
+					(row1d.angular0.magnitudeSquared() +
+					 row1d.angular1.magnitudeSquared()) > 1.0e-12f;
+				const bool angularCoupling = angularOnly && newNbRows == 1 &&
+					row1d.angular0.magnitudeSquared() > 1.0e-12f &&
+					row1d.angular1.magnitudeSquared() > 1.0e-12f &&
+					row1d.minImpulse < 0.0f && row1d.maxImpulse > 0.0f &&
+					(row1d.flags & Px1DConstraintFlag::eSPRING) == 0;
+				dst.scalar().integratedAngular = PxU8(angularCoupling);
+				if(dst.scalar().integratedAngular)
+				{
+					if(!state.integratedInitialized[r])
+					{
+						state.integratedC0[r] = row1d.geometricError - row1d.velocityTarget * mDt;
+						state.integratedInitialized[r] = 1;
+					}
+					dst.scalar().C0 = state.integratedC0[r];
+					dst.scalar().CLin = dst.scalar().C0;
+				}
+				else
+				{
+					dst.scalar().C0 = row1d.geometricError;
+					dst.scalar().CLin = row1d.geometricError;
+				}
+			}
+			dst.scalar().lambda = state.lambda[r];
+			dst.scalar().mu = 0.0f;
+			dst.scalar().minLambda = -row1d.maxImpulse;
+			dst.scalar().maxLambda = -row1d.minImpulse;
+			if(row1d.minImpulse >= 0.0f && row1d.maxImpulse > 0.0f)
+				dst.header().flags |= eAVBD_ROW_UNILATERAL;
+			if(row1d.flags & Px1DConstraintFlag::eOUTPUT_FORCE)
+				dst.header().flags |= eAVBD_ROW_OUTPUT_FORCE;
+			if(pointLock && r < 3)
+			{
+				state.pointOutputForce = PxU8((row1d.flags & Px1DConstraintFlag::eOUTPUT_FORCE) != 0);
+				state.pointMinLambda[r] = dst.scalar().minLambda;
+				state.pointMaxLambda[r] = dst.scalar().maxLambda;
+			}
+			if(row1d.flags & Px1DConstraintFlag::eSPRING)
+			{
+				dst.header().flags |= eAVBD_ROW_DRIVE;
+				const PxReal k = PxMax(row1d.mods.spring.stiffness, 0.0f);
+				const PxReal d = PxMax(row1d.mods.spring.damping, 0.0f);
+				dst.scalar().driveStiffness = k;
+				dst.scalar().driveDampingOverDt = mDt > 0.0f ? d / mDt : 0.0f;
+				dst.scalar().driveVelocityTarget = row1d.velocityTarget * mDt;
+				if(finiteSprings)
+				{
+					dst.header().kernelId = eAVBD_ROW_KERNEL_FINITE_SPRING;
+					dst.scalar().C0 = state.integratedC0[r];
+				}
+				dst.scalar().accelerationDrive = PxU8(
+					(row1d.flags & Px1DConstraintFlag::eACCELERATION_SPRING) != 0);
+				state.rho[r] = k + dst.scalar().driveDampingOverDt;
+				if(!mStep.commonProgram || mStep.localBudget) dst.scalar().lambda = 0.0f;
+				if((row1d.flags & Px1DConstraintFlag::eHAS_DRIVE_LIMIT) &&
+					(c.flags & PxConstraintFlag::eDRIVE_LIMITS_ARE_FORCES) == 0 &&
+					mDt > 0.0f)
+				{
+					dst.scalar().minLambda /= mDt;
+					dst.scalar().maxLambda /= mDt;
+				}
+				if(state.rho[r] <= 0.0f)
+					dst.header().flags |= eAVBD_ROW_INACTIVE;
+			}
+			dst.scalar().rho = (pointLock && !mStep.featherstoneCoupling) ? AVBD_POINT_LOCK_PENALTY : state.rho[r];
+			dst.scalar().reactionOutput = NULL;
+		}
+		if(fuseDual)
+			applyDualRange(rowOffset, rowOffset + newNbRows);
+	}
+}
+
+bool AvbdDynamicsContext::refreshArticJointRowsInPlace()
+{
+	if(mJointRowOffsets.size() != mJoints.size() || !mArticJoints.empty() || mStep.fusedDualDirty)
+		return false;
+	const PxU32 nbBodies = mBodies.size();
+	for(PxU32 i = 0; i < nbBodies; ++i)
+	{
+		if(mBodies[i].hasArticEffMass)
+		{
+			mBodies[i].pLin = mBodies[i].p;
+			mBodies[i].qLin = mBodies[i].q;
+		}
+	}
+	mJointTopologyChanged = 0;
+	for(PxU32 j = 0; j < mJoints.size(); ++j)
+	{
+		const AvbdJointSrc& src = mJoints[j];
+		const bool touchesArtic =
+			(src.bodyA < nbBodies && mBodies[src.bodyA].hasArticEffMass) ||
+			(src.bodyB < nbBodies && mBodies[src.bodyB].hasArticEffMass);
+		if(!touchesArtic)
+			continue;
+		if(src.constraint->elasticFramePrep || src.constraint->multiBody)
+			return false;
+		refreshJointRange(j, j + 1, false, false);
+		if(mJointTopologyChanged != 0)
+			return false;
+	}
+	return true;
+}
+
+bool AvbdDynamicsContext::finishParallelJointRefresh(bool beginStep)
+{
+	mStep.jointRefreshPending = false;
+	const bool fuseDual = mStep.jointRefreshFuseDual;
+	mStep.jointRefreshFuseDual = false;
+	if(mJointHasGrounded)
+		mStep.hasGroundedJoint = true;
+	if(mJointTopologyChanged)
+	{
+		mStep.jointRowTotal = 0;
+		mStep.fusedDualDirty = false;
+		(void)refreshJointRows(beginStep);
+		if(fuseDual)
+		{
+			applyDualRange(mStep.jointRefreshRowBase, mRows.size());
+			writeJointDualState();
+		}
+		return true;
+	}
+	if(fuseDual)
+		mStep.fusedDualDirty = true;
+	if(!mStep.smallIslandsActive || mStep.largeHasArtics)
+		refreshArticJointRows();
+	return false;
+}
+
+bool AvbdDynamicsContext::refreshSingleJointInPlace(PxU32 j)
+{
+	Px1DConstraint rows[MAX_CONSTRAINT_ROWS];
+	AvbdJointSrc& src = mJoints[j];
+	const PxU32 oldNbRows = src.nbRows;
+	const Constraint& c = *src.constraint;
+	AvbdJointState& state = mJointStates[src.payloadIndex];
+	const PxU32 rowOffset = mJointRowOffsets[j];
+	setupConstraintRows(rows, MAX_CONSTRAINT_ROWS);
+	PxConstraintInvMassScale massScale(1.0f, 1.0f, 1.0f, 1.0f);
+	PxVec3p bodyAWorldOffset(0.0f);
+	PxVec3p cAtW(0.0f), cBtW(0.0f);
+	const PxTransform frameA = bodyPose(src.bodyA, c.bodyCore0);
+	const PxTransform frameB = bodyPose(src.bodyB, c.bodyCore1);
+	const bool extended = (c.flags & PxConstraintFlag::eENABLE_EXTENDED_LIMITS) != 0;
+	const PxU32 nbRows = (*c.solverPrep)(rows, bodyAWorldOffset,
+		MAX_CONSTRAINT_ROWS, massScale, c.constantBlock, frameA, frameB,
+		extended, cAtW, cBtW);
+	const PxU32 newNbRows = PxMin(nbRows, AVBD_MAX_JOINT_ROWS);
+	if(newNbRows != oldNbRows)
+		return false;
+	state.body0WorldOffset = bodyAWorldOffset;
+	bool finiteSprings = newNbRows > 0;
+	for(PxU32 r = 0; r < newNbRows; ++r)
+		finiteSprings &= (rows[r].flags & Px1DConstraintFlag::eSPRING) != 0 &&
+			rows[r].mods.spring.stiffness > 0.0f &&
+			rows[r].minImpulse < 0.0f && rows[r].maxImpulse > 0.0f;
+	if(!finiteSprings)
+		for(PxU32 r = 0; r < AVBD_MAX_JOINT_ROWS; ++r)
+			if(state.integratedInitialized[r] == 2) state.integratedInitialized[r] = 0;
+	for(PxU32 r = 0; r < newNbRows; ++r)
+		finiteSprings &= state.integratedInitialized[r] == 2;
+	bool pointLock = newNbRows == 3;
+	for(PxU32 r = 0; r < newNbRows && pointLock; ++r)
+	{
+		const Px1DConstraint& pr = rows[r];
+		const PxU16 excluded = PxU16(Px1DConstraintFlag::eANGULAR_CONSTRAINT) |
+			PxU16(Px1DConstraintFlag::eSPRING);
+		pointLock = (pr.flags & excluded) == 0 &&
+			pr.minImpulse < 0.0f && pr.maxImpulse > 0.0f &&
+			PxAbs(pr.linear0.magnitudeSquared() - 1.0f) < 1.0e-3f &&
+			(pr.linear0 - pr.linear1).magnitudeSquared() < 1.0e-6f;
+	}
+	if(pointLock)
+	{
+		pointLock = PxAbs(rows[0].linear0.dot(rows[1].linear0)) < 1.0e-3f &&
+			PxAbs(rows[0].linear0.dot(rows[2].linear0)) < 1.0e-3f &&
+			PxAbs(rows[1].linear0.dot(rows[2].linear0)) < 1.0e-3f;
+	}
+	if(pointLock && !state.pointInitialized)
+	{
+		const PxVec3 anchorAWorld = PxVec3(cAtW);
+		const PxVec3 anchorBWorld = PxVec3(cBtW);
+		state.pointLocalA = src.bodyA < mBodies.size() ?
+			mBodies[src.bodyA].q.rotateInv(anchorAWorld - mBodies[src.bodyA].p) : anchorAWorld;
+		state.pointLocalB = src.bodyB < mBodies.size() ?
+			mBodies[src.bodyB].q.rotateInv(anchorBWorld - mBodies[src.bodyB].p) : anchorBWorld;
+	}
+	state.pointLock = PxU8(pointLock);
+	state.pointInitialized = 1;
+	PxVec3 anchorAWorld = state.pointLocalA;
+	PxVec3 anchorBWorld = state.pointLocalB;
+	if(pointLock && src.bodyA < mBodies.size())
+		anchorAWorld = avbdWorldPoint(mBodies[src.bodyA], state.pointLocalA);
+	if(pointLock && src.bodyB < mBodies.size())
+		anchorBWorld = avbdWorldPoint(mBodies[src.bodyB], state.pointLocalB);
+	for(PxU32 r = 0; r < newNbRows; ++r)
+	{
+		const Px1DConstraint& row1d = rows[r];
+		AvbdRowRef dst = mRows[rowOffset + r];
+		const PxU32 sIdx = dst.header().scalarIndex;
+		PxMemZero(&dst.header(), sizeof(AvbdRow));
+		dst.header().scalarIndex = sIdx;
+		PxMemZero(&dst.scalar(), sizeof(AvbdScalarRowPayload));
+		dst.header().bodyA = src.bodyA;
+		dst.header().bodyB = src.bodyB;
+		dst.header().flags = 0;
+		if(pointLock)
+		{
+			const PxVec3 axis = r == 0 ? PxVec3(1.0f, 0.0f, 0.0f) :
+				(r == 1 ? PxVec3(0.0f, 1.0f, 0.0f) : PxVec3(0.0f, 0.0f, 1.0f));
+			dst.scalar().n = axis;
+			dst.scalar().rA = state.pointLocalA;
+			dst.scalar().rB = state.pointLocalB;
+			dst.scalar().jLinA = axis;
+			dst.scalar().jLinB = -axis;
+			dst.scalar().jAngA = src.bodyA < mBodies.size() ?
+				mBodies[src.bodyA].q.rotate(state.pointLocalA).cross(axis) : PxVec3(0.0f);
+			dst.scalar().jAngB = src.bodyB < mBodies.size() ?
+				mBodies[src.bodyB].q.rotate(state.pointLocalB).cross(-axis) : PxVec3(0.0f);
+			dst.scalar().C0 = axis.dot(anchorAWorld - anchorBWorld);
+			dst.scalar().CLin = dst.scalar().C0;
+			dst.header().flags = eAVBD_ROW_POINT_LOCK;
+		}
+		else
+		{
+			dst.scalar().jLinA = row1d.linear0;
+			dst.scalar().jAngA = row1d.angular0;
+			dst.scalar().jLinB = -row1d.linear1;
+			dst.scalar().jAngB = -row1d.angular1;
+			const bool angularOnly = row1d.linear0.magnitudeSquared() < 1.0e-12f &&
+				row1d.linear1.magnitudeSquared() < 1.0e-12f &&
+				(row1d.angular0.magnitudeSquared() + row1d.angular1.magnitudeSquared()) > 1.0e-12f;
+			const bool angularCoupling = angularOnly && newNbRows == 1 &&
+				row1d.angular0.magnitudeSquared() > 1.0e-12f &&
+				row1d.angular1.magnitudeSquared() > 1.0e-12f &&
+				row1d.minImpulse < 0.0f && row1d.maxImpulse > 0.0f &&
+				(row1d.flags & Px1DConstraintFlag::eSPRING) == 0;
+			dst.scalar().integratedAngular = PxU8(angularCoupling);
+			if(dst.scalar().integratedAngular)
+			{
+				if(!state.integratedInitialized[r])
+				{
+					state.integratedC0[r] = row1d.geometricError - row1d.velocityTarget * mDt;
+					state.integratedInitialized[r] = 1;
+				}
+				dst.scalar().C0 = state.integratedC0[r];
+				dst.scalar().CLin = dst.scalar().C0;
+			}
+			else
+			{
+				dst.scalar().C0 = row1d.geometricError;
+				dst.scalar().CLin = row1d.geometricError;
+			}
+		}
+		dst.scalar().lambda = state.lambda[r];
+		dst.scalar().mu = 0.0f;
+		dst.scalar().minLambda = -row1d.maxImpulse;
+		dst.scalar().maxLambda = -row1d.minImpulse;
+		if(row1d.minImpulse >= 0.0f && row1d.maxImpulse > 0.0f)
+			dst.header().flags |= eAVBD_ROW_UNILATERAL;
+		if(row1d.flags & Px1DConstraintFlag::eOUTPUT_FORCE)
+			dst.header().flags |= eAVBD_ROW_OUTPUT_FORCE;
+		if(pointLock && r < 3)
+		{
+			state.pointOutputForce = PxU8((row1d.flags & Px1DConstraintFlag::eOUTPUT_FORCE) != 0);
+			state.pointMinLambda[r] = dst.scalar().minLambda;
+			state.pointMaxLambda[r] = dst.scalar().maxLambda;
+		}
+		if(row1d.flags & Px1DConstraintFlag::eSPRING)
+		{
+			dst.header().flags |= eAVBD_ROW_DRIVE;
+			const PxReal k = PxMax(row1d.mods.spring.stiffness, 0.0f);
+			const PxReal d = PxMax(row1d.mods.spring.damping, 0.0f);
+			dst.scalar().driveStiffness = k;
+			dst.scalar().driveDampingOverDt = mDt > 0.0f ? d / mDt : 0.0f;
+			dst.scalar().driveVelocityTarget = row1d.velocityTarget * mDt;
+			if(finiteSprings)
+			{
+				dst.header().kernelId = eAVBD_ROW_KERNEL_FINITE_SPRING;
+				dst.scalar().C0 = state.integratedC0[r];
+			}
+			dst.scalar().accelerationDrive = PxU8((row1d.flags & Px1DConstraintFlag::eACCELERATION_SPRING) != 0);
+			state.rho[r] = k + dst.scalar().driveDampingOverDt;
+			if(!mStep.commonProgram || mStep.localBudget) dst.scalar().lambda = 0.0f;
+			if((row1d.flags & Px1DConstraintFlag::eHAS_DRIVE_LIMIT) &&
+				(c.flags & PxConstraintFlag::eDRIVE_LIMITS_ARE_FORCES) == 0 && mDt > 0.0f)
+			{
+				dst.scalar().minLambda /= mDt;
+				dst.scalar().maxLambda /= mDt;
+			}
+			if(state.rho[r] <= 0.0f)
+				dst.header().flags |= eAVBD_ROW_INACTIVE;
+		}
+		dst.scalar().rho = (pointLock && !mStep.featherstoneCoupling) ? AVBD_POINT_LOCK_PENALTY : state.rho[r];
+		dst.scalar().reactionOutput = NULL;
+	}
+	return true;
+}
+
+void AvbdDynamicsContext::finishJointRange(PxU32 begin, PxU32 end, bool syncDual)
+{
+	Cm::PinnableArray<ConstraintWriteback>& pool = getConstraintWriteBackPool();
+	const PxReal dt = mDt;
+	for(PxU32 j = begin; j < end; ++j)
+	{
+		const AvbdJointSrc& src = mJoints[j];
+		const PxU32 rowStart = mJointRowOffsets[j];
+		const PxU32 nbRows = src.nbRows;
+		const bool hasState = !src.constraint->multiBody && !src.constraint->elasticFramePrep;
+		if(syncDual && hasState)
+		{
+			AvbdJointState& state = mJointStates[src.payloadIndex];
+			for(PxU32 r = 0; r < nbRows && rowStart + r < mRows.size(); ++r)
+			{
+				const AvbdRowConstRef row = mRows[rowStart + r];
+				state.lambda[r] = row.scalar().lambda;
+				state.rho[r] = row.scalar().rho;
+			}
+		}
+		PxVec3 lin(0.0f);
+		PxVec3 ang(0.0f);
+		for(PxU32 r = 0; r < nbRows && rowStart + r < mRows.size(); ++r)
+		{
+			const AvbdRowConstRef row = mRows[rowStart + r];
+			if(row.header().flags & eAVBD_ROW_OUTPUT_FORCE)
+			{
+				PxReal force = row.scalar().lambda;
+				if((!mStep.commonProgram || mStep.localBudget) && (row.header().flags & eAVBD_ROW_DRIVE))
+				{
+					PxReal penalty = row.scalar().rho;
+					if(row.scalar().accelerationDrive)
+					{
+						PxReal mobility = 0.0f;
+						if(row.header().bodyA < mBodies.size())
+						{
+							const AvbdSolverBody& b = mBodies[row.header().bodyA];
+							const PxVec3 ja = b.qStart.rotateInv(row.scalar().jAngA);
+							mobility += b.invMass * row.scalar().jLinA.magnitudeSquared() +
+								ja.x*ja.x*b.invInertia.x + ja.y*ja.y*b.invInertia.y +
+								ja.z*ja.z*b.invInertia.z;
+						}
+						if(row.header().bodyB < mBodies.size())
+						{
+							const AvbdSolverBody& b = mBodies[row.header().bodyB];
+							const PxVec3 jb = b.qStart.rotateInv(row.scalar().jAngB);
+							mobility += b.invMass * row.scalar().jLinB.magnitudeSquared() +
+								jb.x*jb.x*b.invInertia.x + jb.y*jb.y*b.invInertia.y +
+								jb.z*jb.z*b.invInertia.z;
+						}
+						if(mobility > 1.0e-12f && PxIsFinite(mobility))
+							penalty /= mobility;
+					}
+					force = PxMin(row.scalar().maxLambda, PxMax(row.scalar().minLambda,
+						penalty * avbdEvalC(row, mBodies)));
+				}
+				const PxReal impulse = -force * dt;
+				lin += row.scalar().jLinA * impulse;
+				ang += row.scalar().jAngA * impulse;
+			}
+		}
+		if(hasState)
+			ang -= mJointStates[src.payloadIndex].body0WorldOffset.cross(lin);
+		if(!src.constraint)
+			continue;
+		const PxU32 id = src.constraint->index;
+		if(id >= pool.size())
+			continue;
+		ConstraintWriteback& writeback = pool[id];
+		writeback.linearImpulse = lin;
+		writeback.angularImpulse = ang;
+		const bool linBreakable = src.constraint->linBreakForce < PX_MAX_F32;
+		const bool angBreakable = src.constraint->angBreakForce < PX_MAX_F32;
+		writeback.broken =
+			((linBreakable && lin.magnitude() > src.constraint->linBreakForce * dt) ||
+			 (angBreakable && ang.magnitude() > src.constraint->angBreakForce * dt))
+				? 1u : 0u;
+		if(writeback.broken)
+		{
+			PxAtomicExchange(&mJointBroken, 1);
+			for(PxU32 r = 0; r < nbRows && rowStart + r < mRows.size(); ++r)
+				mRows[rowStart + r].header().flags |= eAVBD_ROW_INACTIVE;
+		}
+	}
+}
+
 void AvbdDynamicsContext::seedAnchoredJointReactions()
 {
     if(mLocalDomainFailed) return;
@@ -858,8 +1597,9 @@ void AvbdDynamicsContext::seedAnchoredJointReactions()
 }
 void AvbdDynamicsContext::writeJointDualState()
 {
-	PxU32 cursor = PxMax(mContactRowCount,mNativeMaterialEnd);
-	for(PxU32 j = 0; j < mJoints.size(); ++j)
+	mStep.fusedDualDirty = false;
+	PxU32 cursor = mStep.pointNetworkRetired ? mStep.retiredRowEnd : PxMax(mContactRowCount,mNativeMaterialEnd);
+	for(PxU32 j = mStep.pointNetworkRetired ? mStep.retiredJointCount : 0; j < mJoints.size(); ++j)
 	{
 		AvbdJointSrc& src = mJoints[j];
 		if(src.constraint->multiBody || src.constraint->elasticFramePrep) { cursor+=src.nbRows;continue; }
@@ -873,6 +1613,7 @@ void AvbdDynamicsContext::writeJointDualState()
 			state.rho[r] = row.scalar().rho;
 		}
 	}
+	mArticRowOffsets.resizeUninitialized(mArticJoints.size());
 	for(PxU32 j = 0; j < mArticJoints.size(); ++j)
 	{
 		AvbdArticJointSrc& src = mArticJoints[j];

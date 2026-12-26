@@ -219,13 +219,11 @@ void PxgPinnedHostLinearMemoryAllocator::reserveAndGrow(const PxU64 size)
 		const PxU64 newSize = PxMax(size, PxU64(PxCeil(mTotalSize * 1.5f))); 
 
 		mStart = reinterpret_cast<PxU8*>(PxgPinnedMemoryAllocate(*mCudaContext, newSize, CU_MEMHOSTALLOC_PORTABLE, PX_FL));
+		// mDeviceStart backs host-dereferenced contact/patch/force/friction stream pools
+		// (PxContactPair::extractContacts, CPU fallback NP). GPU kernels only compute
+		// pointer differences against mDataStream, so keep it equal to host mStart on
+		// all backends (CUDA UVA already has devAddr == mStart; Vulkan BDA would not).
 		mDeviceStart = mStart;
-		if(mStart && !mCudaContext->usesWgslLayout())
-		{
-			CUdeviceptr devAddr = 0;
-			if(mCudaContext->memHostGetDevicePointer(&devAddr, mStart, 0).value == 0 && devAddr)
-				mDeviceStart = reinterpret_cast<PxU8*>(devAddr);
-		}
 		mTotalSize = newSize;
 		mCurrentSize = 0;
 	}
@@ -237,12 +235,6 @@ void PxgPinnedHostLinearMemoryAllocator::reserve(const PxU64 size)
 
 	mStart = reinterpret_cast<PxU8*>(PxgPinnedMemoryAllocate(*mCudaContext, size, CU_MEMHOSTALLOC_PORTABLE, PX_FL));
 	mDeviceStart = mStart;
-	if(mStart && !mCudaContext->usesWgslLayout())
-	{
-		CUdeviceptr devAddr = 0;
-		if(mCudaContext->memHostGetDevicePointer(&devAddr, mStart, 0).value == 0 && devAddr)
-			mDeviceStart = reinterpret_cast<PxU8*>(devAddr);
-	}
 	mTotalSize = size;
 	mCurrentSize = 0;
 }

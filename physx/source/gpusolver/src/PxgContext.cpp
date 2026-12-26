@@ -32,6 +32,10 @@
 #include "common/PxProfileZone.h"
 #include "PxgIslandContext.h"
 #include "PxgSolverCore.h"
+#include "PxgAvbdCudaSolverCore.h"
+#include "PxgKernelWrangler.h"
+#include "DyConstraint.h"
+#include "PxConstraint.h"
 #include "PxvSimStats.h"
 #include "DyConstraintPrep.h"
 #include "PxgArticulation.h"
@@ -351,8 +355,8 @@ namespace physx
 		mActiveNodeIndex(allocDesc.hostAlloc, PxsHeapStats::eSOLVER),
 		mSolverBodyPool(allocDesc.hostAlloc, PxsHeapStats::eSOLVER),
 		mBody2WorldPool(allocDesc.hostAlloc, PxsHeapStats::eSOLVER),
-		mLinkAndJointAndRootStateDataPool(allocDesc.hostAlloc, PxsHeapStats::eSOLVER),
-		mArticulationSleepDataPool(allocDesc.hostAlloc, PxsHeapStats::eSOLVER),
+		mLinkAndJointAndRootStateDataPool(allocDesc.hostMappedAlloc, PxsHeapStats::eSOLVER),
+		mArticulationSleepDataPool(allocDesc.hostMappedAlloc, PxsHeapStats::eSOLVER),
 		m1dConstraintBatchIndices(allocDesc.hostAlloc, PxsHeapStats::eSOLVER),
 		mContactConstraintBatchIndices(allocDesc.hostAlloc, PxsHeapStats::eSOLVER),
 		mArti1dConstraintBatchIndices(allocDesc.hostAlloc, PxsHeapStats::eSOLVER),
@@ -380,6 +384,11 @@ namespace physx
 		mIslandStaticTouchCounts(allocDesc.hostAlloc, PxsHeapStats::eSOLVER),
 		mIsTGS(isTGS),
 		mIsExternalForcesEveryTgsIterationEnabled(false),
+		mEmbeddedAvbdSolverCore(NULL),
+		mHybridKernelWrangler(NULL),
+		mHybridCudaContextManager(NULL),
+		mHybridAllocDesc(allocDesc),
+		mHasEmbeddedAvbdJoints(false),
 		mEnableDirectGPUAPI(sceneFlags & PxSceneFlag::eENABLE_DIRECT_GPU_API),
 		mRecomputeArticulationBlockFormat(false),
 		mEnforceConstraintWriteBackToHostCopy(false),
@@ -420,6 +429,7 @@ namespace physx
 		mGpuSolverCore->releaseContext();
 
 		PX_DELETE(mGpuArticulationCore);
+		PX_DELETE(mEmbeddedAvbdSolverCore);
 		PX_DELETE(mGpuSolverCore);
 	}
 
@@ -586,10 +596,10 @@ namespace physx
 			mIncrementalPartition.getCombinedSlabMaxNbPartitions(), mConstraintsPerPartition, mArtiConstraintsPerPartition,
 			mGravity, mSolveArticulationContactLast);
 
+		const PxU32 offset = 1 + mKinematicCount;
+
 		if (mHasForceThresholds)
 			mGpuSolverCore->accumulatedForceThresholdStream(maxNodes + 1);
-
-		const PxU32 offset = 1 + mKinematicCount;
 
 		//KS - todo - use separate streams. In addition, read number of threshold streams before DMAing back data
 		mGpuSolverCore->gpuMemDMAbackSolverData(mForceStreamPool.mHostDataStream,
@@ -602,7 +612,8 @@ namespace physx
 
 		mGpuSolverCore->integrateCoreParallel(offset, mSolverBodyPool.size());
 
-		mGpuArticulationCore->updateBodies(mDt, !mIsTGS, mEnableDirectGPUAPI);
+		if (!mGpuSolverCore->usesNativeArticulationSolver())
+			mGpuArticulationCore->updateBodies(mDt, !mIsTGS, mEnableDirectGPUAPI);
 
 		mSimulationController->update(changedHandleMap);
 
@@ -1279,7 +1290,7 @@ namespace physx
 		mIslandContextPool[0].mNumPositionIterations = mCachedPositionIterations;
 		mIslandContextPool[0].mNumVelocityIterations = mCachedVelocityIterations;
 
-		mNum1dConstraintBatches = (PxI32)mIncrementalPartition.getNbConstraintBatches();
+		mNum1dConstraintBatches = (mJointInput == eDENSE_SLOTS) ? 0 : (PxI32)mIncrementalPartition.getNbConstraintBatches();
 		mNumContactBatches = (PxI32)mIncrementalPartition.getNbContactBatches();
 		mNumArtiContactBatches = (PxI32)mIncrementalPartition.getNbArtiContactBatches();
 		mNumArti1dConstraintBatches = (PxI32)mIncrementalPartition.getNbArtiConstraintBatches();
@@ -1294,6 +1305,7 @@ namespace physx
 			nbStaticSlabs, mMaxNumStaticPartitions);
 
 		//Allocate enough space for the friction patches now that we know how many we need after constraint partitioning
+		if (mGpuSolverCore->usesLegacyFrictionPatchStreams())
 		{
 			PX_PROFILE_ZONE("GpuDynamics.allocateFrictionPatchStreams", 0);
 			mGpuSolverCore->allocateFrictionPatchStream(mNumContactBatches + mNumStaticRigidContactBatches, mNumArtiContactBatches + mNumStaticArtiContactBatches + mNumSelfArtiContactBatches);
@@ -1332,7 +1344,7 @@ namespace physx
 
 		{
 			PX_PROFILE_ZONE("Process Partitions", 0);
-			for (PxU32 i = 0; i < mIncrementalPartition.getNbPartitions(); ++i) // this is looping over "true" partitions, not the combined ones for the solver
+			for (PxU32 i = 0; mJointInput != eDENSE_SLOTS && i < mIncrementalPartition.getNbPartitions(); ++i) // this is looping over "true" partitions, not the combined ones for the solver
 			{
 				const Partition& partition = mIncrementalPartition.getPartitionSlabs()[i / PXG_BATCH_SIZE]->mPartitions[i&(PXG_BATCH_SIZE - 1)];
 				const PxU32 nbContacts = partition.mPartitionIndices[PxgEdgeType::eCONTACT_MANAGER].size();
@@ -1656,8 +1668,9 @@ namespace physx
 
 		mGpuArticulationCore->createStaticContactAndConstraintsBatch(mArticulationCount);
 
-		mGpuSolverCore->constraintPrePrepParallel(mNumConstraintBatches + mNumRigidStaticConstraintBatches + mNumArticConstraintBatches + mNumArtiStaticConstraintBatches + mNumArtiSelfConstraintBatches, gpuRigidJointSize + gpuArtiJointSize,
-			mIslandContextPool->mBodyCount);
+		if (mJointInput != eDENSE_SLOTS)
+			mGpuSolverCore->constraintPrePrepParallel(mNumConstraintBatches + mNumRigidStaticConstraintBatches + mNumArticConstraintBatches + mNumArtiStaticConstraintBatches + mNumArtiSelfConstraintBatches, gpuRigidJointSize + gpuArtiJointSize,
+				mIslandContextPool->mBodyCount);
 	}
 
 	void PxgCpuJointPrePrepTask::runInternal()
@@ -1833,7 +1846,8 @@ namespace physx
 				currentEdgeIndex += descStride;
 			}
 
-			for (PxU32 i = 0; i < nbRemaining; ++i)
+			// Copy only the valid edge IDs belonging to the batches prepared by this task.
+			for (PxU32 i = 0; i < currentEdgeIndex; ++i)
 			{
 				const PxU32 uniqueId = edgeIds[i + partitionStartIdx];
 				mPinnedEdgeIds[uniqueStartIndex + i] = uniqueId;
@@ -1843,8 +1857,6 @@ namespace physx
 			partitionIdx++;
 			partitionStartIdx = 0;
 			startSlabOffset = 0;
-
-			//PxMemCopy(mPinnedEdgeIds + uniqueStartIndex, edgeIds, sizeof(PxU32) * nbRemaining);
 		}
 	}
 
@@ -1869,7 +1881,7 @@ namespace physx
 		const PxU64 totalIslandsAllocationSize = (totalIslands * sizeof(PxgIslandContext)) + alignment;
 		sizeNeeded += totalIslandsAllocationSize;
 
-		mNumConstraintBatches = mIncrementalPartition.getNbConstraintBatches() + mIncrementalPartition.getNbContactBatches();
+		mNumConstraintBatches = (mJointInput == eDENSE_SLOTS) ? 0 : (mIncrementalPartition.getNbConstraintBatches() + mIncrementalPartition.getNbContactBatches());
 
 		PxgBodySimManager& bodyManager = getSimulationController()->getBodySimManager();
 		const PxU32 maxStaticRigidJoints = bodyManager.mMaxStaticRBJoints;
@@ -1907,7 +1919,7 @@ namespace physx
 		const PxU64 allocationSizeConstraintBatchHeaderAligned = allocationSizeConstraintBatchHeader + alignment;
 		sizeNeeded += allocationSizeConstraintBatchHeaderAligned;
 		
-		const PxU32 totalJoints = mIncrementalPartition.getTotalConstraints();
+		const PxU32 totalJoints = (mJointInput == eDENSE_SLOTS) ? 0 : mIncrementalPartition.getTotalConstraints();
 		const PxU32 totalContacts = mIncrementalPartition.getTotalContacts();
 		const PxU32 totalArticulationJoints = mIncrementalPartition.getTotalArticulationConstraints();
 		const PxU32 totalArticulationContacts = mIncrementalPartition.getTotalArticulationContacts();
@@ -1987,7 +1999,8 @@ void PxgGpuContext::doConstraintPrepGPU()
 	mGpuSolverCore->artiJointConstraintPrepare(PxU32(mNumArti1dConstraintBatches + mNumStaticArti1dConstraintBatches + mNumSelfArti1dConstraintBatches));
 	mGpuSolverCore->artiContactConstraintPrepare(PxU32(mNumArtiContactBatches + mNumStaticArtiContactBatches + mNumSelfArtiContactBatches));
 
-	mGpuArticulationCore->precomputeDependencies(PxMin(mIncrementalPartition.getNbPartitions(), mIncrementalPartition.getCombinedSlabMaxNbPartitions()));
+	if (!mGpuSolverCore->usesNativeArticulationSolver())
+		mGpuArticulationCore->precomputeDependencies(PxMin(mIncrementalPartition.getNbPartitions(), mIncrementalPartition.getCombinedSlabMaxNbPartitions()));
 }
 
 void PxgGpuContext::doPreIntegrationGPU()
@@ -2001,6 +2014,11 @@ void PxgGpuContext::doPreIntegrationGPU()
 
 void PxgGpuContext::doArticulationGPU()
 {
+	if (mGpuSolverCore->usesNativeArticulationSolver())
+	{
+		mGpuArticulationCore->prepareArticulationDesc(mArticulationStartIndex, mArticulationCount, mDt, mGravity, 1.0f / mLengthScale, false, mIsSleepingDisabled);
+		return;
+	}
 	if(mIsTGS)
 	{
 		mGpuArticulationCore->computeUnconstrainedVelocities(mArticulationStartIndex, mArticulationCount, mDt, mGravity, 1.0f/mLengthScale, mIsExternalForcesEveryTgsIterationEnabled, mRecomputeArticulationBlockFormat, mIsSleepingDisabled);
@@ -2033,7 +2051,7 @@ void PxgGpuContext::doFEMClothGPU()
 
 void PxgGpuContext::doConstraintPrePrepGPU()
 {
-	if(mIsTGS)
+	if(mIsTGS && !mGpuSolverCore->usesNativeArticulationSolver())
 	{
 		//Kick off articulation internal constraint setup code. At this point, we know the iteration count so we 
 		//know how large time-steps will be.
@@ -2361,6 +2379,64 @@ void PxgGpuContext::updatePostPartitioning(PxBaseTask* lostTouchTask, PxvNphaseI
 	Cm::PinnableArray<PxU32>& islandStaticTouchCounts = mIslandStaticTouchCounts;
 
 	const PxU32 nbConstraints = islandSim.getNbActiveEdges(IG::Edge::eCONSTRAINT);
+	mRigidJointDataChanged = getSimulationController()->getJointManager().getDirtyGPURigidJointDataIndices().size() != 0;
+
+	mHasEmbeddedAvbdJoints = false;
+	if (getSolverType() != PxSolverType::eAVBD && nbConstraints > 0u && mHybridKernelWrangler && mHybridCudaContextManager)
+	{
+		const PxU32 nbActiveIslands = islandSim.getNbActiveIslands();
+		const IG::IslandId* activeIslands = islandSim.getActiveIslands();
+		const PxU16 disabledMask = PxU16(PxConstraintFlag::eDISABLE_CONSTRAINT) | PxU16(PxConstraintFlag::eBROKEN);
+		bool anyEmbeddedAvbd = false;
+		for (PxU32 i = 0u; i < nbActiveIslands && !anyEmbeddedAvbd; ++i)
+		{
+			const IG::Island& island = islandSim.getIsland(activeIslands[i]);
+			if (island.mEdges.getCount(IG::Edge::eCONSTRAINT) == 0u)
+				continue;
+			START_ENUMERATING_ISLAND_EDGES(IG::Edge::eCONSTRAINT)
+			{
+				GET_CURRENT_ISLAND_EDGE
+				const Dy::Constraint* c = mIslandManager.getConstraint(edgeId);
+				if (c && !(c->flags & disabledMask) && (c->flags & PxU16(PxConstraintFlag::eFORCE_AVBD_SOLVER)))
+				{
+					const PxNodeIndex n0 = islandSim.mCpuData.getNodeIndex1(edgeId);
+					const PxNodeIndex n1 = islandSim.mCpuData.getNodeIndex2(edgeId);
+					if (!n0.isArticulation() && !n1.isArticulation())
+					{
+						anyEmbeddedAvbd = true;
+						break;
+					}
+				}
+				GET_NEXT_ISLAND_EDGE
+			}
+		}
+
+		if (anyEmbeddedAvbd)
+		{
+			if (!mEmbeddedAvbdSolverCore)
+			{
+				mEmbeddedAvbdSolverCore = PX_NEW(PxgAvbdCudaSolverCore)(
+					static_cast<PxgCudaKernelWranglerManager*>(mHybridKernelWrangler),
+					mHybridCudaContextManager, this, mHybridAllocDesc, mHybridGpuConfig, true);
+			}
+			mHasEmbeddedAvbdJoints = (mEmbeddedAvbdSolverCore != NULL);
+		}
+	}
+
+	if (mJointInput != eBATCHES)
+	{
+		PxgJointManager& manager = getSimulationController()->getJointManager();
+		const PxgBodySimManager& bodies = getSimulationController()->getBodySimManager();
+		// Dense slot access requires every active constraint to be an occupied GPU rigid D6 slot
+		// with no contacts, static rows, articulations, or force thresholds.
+		const bool dense = nbConstraints && !mArticulationCount &&
+			nbConstraints == mIncrementalPartition.getTotalConstraints() &&
+			nbConstraints == manager.getGpuNbActiveRigidConstraints() &&
+			nbConstraints == manager.getGpuNbRigidConstraints() &&
+			!mIncrementalPartition.getTotalContacts() && !bodies.mTotalStaticRBContacts &&
+			!bodies.mTotalStaticRBJoints && !mIncrementalPartition.hasForceThresholds();
+		mJointInput = dense ? eDENSE_SLOTS : eDEVICE_SLOTS;
+	}
 
 	// At this point we are ready to allocate the pinned memory for the solver.
 	allocateTempPinnedSolverMemoryCommon();
@@ -2457,9 +2533,11 @@ void PxgGpuContext::updatePostPartitioning(PxBaseTask* lostTouchTask, PxvNphaseI
 	mTotalPreviousEdges = mTotalEdges;
 	mTotalEdges = totalEdges;
 
-	mGpuSolverCore->allocateFrictionPatchIndexStream(totalEdges * maxPatchesPerCM); //How many batches
-
-	mGpuSolverCore->allocateFrictionCounts(totalEdges);
+	if (mGpuSolverCore->usesLegacyFrictionPatchStreams())
+	{
+		mGpuSolverCore->allocateFrictionPatchIndexStream(totalEdges * maxPatchesPerCM); //How many batches
+		mGpuSolverCore->allocateFrictionCounts(totalEdges);
+	}
 
 	currentDescIndex = mIncrementalPartition.getTotalConstraints() + mIncrementalPartition.getTotalContacts();
 
@@ -2480,7 +2558,8 @@ void PxgGpuContext::updatePostPartitioning(PxBaseTask* lostTouchTask, PxvNphaseI
 	islandStaticTouchCounts.forceSize_Unsafe(islandSim.getNbIslands());
 
 	//npIndexArray might be changed in island gen while solver is running, so we need to double buffer it
-	PxMemCopy(npIndexArrayStagingBuffer.begin(), npIndexArrayIter.begin(), sizeof(PxU32) * npIndexArrayIter.size());
+	if (mJointInput != eDENSE_SLOTS)
+		PxMemCopy(npIndexArrayStagingBuffer.begin(), npIndexArrayIter.begin(), sizeof(PxU32) * npIndexArrayIter.size());
 	PxMemCopy(islandIds.begin(), islandSim.getIslandIds(), sizeof(PxU32) * islandSim.getNbNodes());
 	PxMemCopy(islandStaticTouchCounts.begin(), islandSim.getIslandStaticTouchCount(), sizeof(PxU32) * islandSim.getNbIslands());
 

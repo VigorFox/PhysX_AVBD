@@ -94,7 +94,7 @@ namespace physx
 
 		void solveAVBD(PxgDevicePointer<PxgPrePrepDesc> prePrepDescd, PxgDevicePointer<PxgSolverCoreDesc> solverCoreDescd,
 					   PxgDevicePointer<PxgSolverSharedDescBase> sharedDescd, PxgDevicePointer<PxgArticulationCoreDesc> artiCoreDescd,
-					   PxReal dt, CUstream solverStream, const PxVec3& gravity);
+					   PxReal dt, CUstream solverStream, const PxVec3& gravity, PxU32 numSolverBodies = 0u, bool hasJoints = false);
 
 		void finalizeVelocitiesAVBD(PxReal dt);
 
@@ -171,7 +171,7 @@ namespace physx
 		void solveShellEnergy(PxgFEMCloth* femClothsd, PxgDevicePointer<PxU32> activeFEMClothsd, PxU32 nbActiveFEMCloths, PxReal dt, bool ogc, PxU32 iteration);
 		void solveNonSharedTriangles(PxgFEMCloth* femClothsd, PxgDevicePointer<PxU32> activeFEMClothsd, PxU32 nbActiveFEMCloths, PxReal dt);
 		void solveTrianglePairs(PxgFEMCloth* femClothsd, PxgDevicePointer<PxU32> activeFEMClothsd, PxU32 nbActiveFEMCloths, PxReal dt,
-								bool isSharedTrianglePair, bool ogc, PxU32 iteration);
+								bool isSharedTrianglePair, bool ogc, PxU32 iteration, PxU32 resetBoundsMode = 0u);
 
 		void queryRigidContactReferenceCount(PxgDevicePointer<PxgPrePrepDesc> prePrepDescd,
 											 PxgDevicePointer<PxgSolverCoreDesc> solverCoreDescd,
@@ -217,7 +217,7 @@ namespace physx
 		void releaseOgcClothCache();
 		void prepareOgcClothCollision(PxU32 nbActiveFEMCloths, PxReal subDt, PxU32 iter, PxU32 maxIter, bool forceRefresh);
 		void solveOgcClothCollision(PxU32 nbActiveFEMCloths, PxReal dt, PxU32 numPasses = 1u, PxU32 warmStartMode = 0u, bool clearWarmAtEnd = true);
-		void clampOgcClothBounds(PxU32 nbActiveFEMCloths, PxReal invDt, CUstream stream);
+		void clampOgcClothBounds(PxU32 nbActiveFEMCloths, PxReal invDt, PxReal dt, CUstream stream);
 
 		// Solve cloth vs particle contact and output to cloth delta buffer
 		void solveParticleContactsOutputClothDelta(CUstream particleStream, PxReal biasCoefficient);
@@ -256,6 +256,7 @@ namespace physx
 
 		bool mAvbdCacheValid;
 		bool mAvbdHasPrevStep;
+		bool mAvbdHasDynamicRigids;
 		PxU32 mAvbdTotalVerts;
 		PxU32 mAvbdTotalTris;
 		PxU32 mAvbdTotalHinges;
@@ -317,9 +318,12 @@ namespace physx
 		PxgCudaBuffer mAvbdObstaclesBuf;
 		PxgCudaBuffer mAvbdObstacleDualStateBuf;
 		PxgCudaBuffer mAvbdHandledObsNodesBuf;
+		PxgCudaBuffer mAvbdDynRigidRowsBuf;
+		PxgCudaBuffer mAvbdSoftRigidAccumBuf;
 		PxgCudaBuffer mAvbdBpContactDistBuf;
 		PxgCudaBuffer mAvbdNpContactDistBuf;
 		PxU32 mAvbdOgcCapacity;
+		PxU32 mAvbdMaxDynRigidRows;
 		PxU32 mAvbdMaxContactsPerVert;
 		PxU32 mAvbdMaxObsPerVert;
 		PxU32 mAvbdObstacleCapacity;

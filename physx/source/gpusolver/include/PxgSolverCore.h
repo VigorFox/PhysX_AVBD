@@ -287,6 +287,9 @@ namespace physx
 		// Most solvers query the authored offsets. A swept surface program can
 		// supply its own search radii without modifying the physical rest gaps.
 		virtual CUdeviceptr surfaceContactDistances(CUdeviceptr distances, size_t, CUstream) { return distances; }
+		virtual bool usesSweptStartPoseSurfaceStep() const { return false; }
+		virtual bool usesNodalVolumeStep() const { return false; }
+		virtual bool usesNativeArticulationSolver() const { return false; }
 		virtual void nonRigidConstraintPrepare(PxU32 nbParticulations) = 0;
 
 		virtual void solveContactMultiBlockParallel(PxgIslandContext* islandContexts, const PxU32 numIslands, const PxU32 maxPartitions,
@@ -314,6 +317,10 @@ namespace physx
 
 		PX_FORCE_INLINE PxgDevicePointer<PxgConstraintWriteback> getConstraintWriteBackBufferDevicePtr() const { return mConstraintWriteBackBuffer.getTypedDevicePtr(); }
 
+		virtual CUdeviceptr getIslandIdsDevicePtr() const { return 0; }
+		virtual CUdeviceptr getIslandStaticTouchCountDevicePtr() const { return 0; }
+
+		virtual bool usesLegacyFrictionPatchStreams() const { return true; }
 		void allocateFrictionPatchStream(PxI32 numContactBatches, PxI32 numArtiContactBatches);
 		PxgBlockFrictionIndex* allocateFrictionPatchIndexStream(PxU32 totalFrictionPatchCount);
 		void allocateFrictionCounts(PxU32 totalEdges);
@@ -341,7 +348,7 @@ namespace physx
 		void gpuMemDMAUpArtiJointData(const Cm::PinnableArray<PxgConstraintData>& artiJointDataPool, const Cm::PinnableArray<Px1DConstraint>& artiJointRowPool,
 			PxU32 nbCpuArtiJoints, PxU32 nbGpuArtiJoints, PxU32 totalArtiRows);
 
-		void constraintPrePrepParallel(PxU32 nbConstraintBatches, PxU32 nbD6Joints, PxU32 numBodies);
+		virtual void constraintPrePrepParallel(PxU32 nbConstraintBatches, PxU32 nbD6Joints, PxU32 numBodies);
 		
 		void precomputeReferenceCount(PxgIslandContext* islandContext, PxU32 islandIndex, Cm::PinnableArray<PxU32>& constraintsPerPartition,
 			Cm::PinnableArray<PxU32>& artiConstraintsPerPartition, bool isTGS, PxReal minPen = 0.0f, PxReal elapsedTime = 0.0f);

@@ -33,6 +33,7 @@
 #include "DySolverControl.h"
 #include "DySolverContext.h"
 #include "DyFeatherstoneArticulation.h"
+#include "avbd/DyAvbdEmbeddedBlock.h"
 
 namespace physx
 {
@@ -224,7 +225,10 @@ void solveV_Blocks(SolverIslandParams& params, const PxReal articulationBiasCoef
 
 	PX_ASSERT(positionIterations >= 1);
 
-	if(numConstraintHeaders == 0)
+	AvbdEmbeddedIslandBlock* const avbdEmbedded = (params.avbdEmbedded && params.avbdEmbedded->hasJoints())
+		? params.avbdEmbedded : NULL;
+
+	if(numConstraintHeaders == 0 && !avbdEmbedded)
 	{
 		solveNoContactsCase(bodyListSize, bodyListStart, motionVelocityArray,
 							articulationListSize, articulationListStart, cache.deltaV,
@@ -256,10 +260,18 @@ void solveV_Blocks(SolverIslandParams& params, const PxReal articulationBiasCoef
 			 cache, contactIterator,
 			 iteration == 1 ? gVTableSolveConcludeBlock : gVTableSolveBlock, normalIter);
 
+		if (avbdEmbedded)
+		{
+			avbdEmbedded->solvePositionIterPGS(params.solverBodyPoolBase, params.bodyDataList,
+				params.dt, positionIterations - iteration, positionIterations, params.lengthScale);
+		}
+
 		++normalIter;
 	}
 
 	saveMotionVelocities(bodyListSize, bodyListStart, motionVelocityArray);
+	if (avbdEmbedded)
+		avbdEmbedded->snapshotPostPosVelPGS(params.solverBodyPoolBase, params.bodyDataList);
 	
 	for (PxU32 i = 0; i < articulationListSize; i++)
 		FeatherstoneArticulation::saveVelocity(articulationListStart[i], cache.deltaV);
@@ -278,6 +290,9 @@ void solveV_Blocks(SolverIslandParams& params, const PxReal articulationBiasCoef
 			 constraintList, batchCount, batchCount,
 			 cache, contactIterator,
 			 gVTableSolveBlock, normalIter);
+
+		if (avbdEmbedded)
+			avbdEmbedded->solveVelIterPGS(params.solverBodyPoolBase, params.bodyDataList, params.dt);
 
 		++normalIter;
 	}
@@ -302,6 +317,13 @@ void solveV_Blocks(SolverIslandParams& params, const PxReal articulationBiasCoef
 			 constraintList, batchCount, batchCount,
 			 cache, contactIterator,
 			 gVTableSolveWriteBackBlock, normalIter);
+
+		if (avbdEmbedded)
+		{
+			avbdEmbedded->solveVelIterPGS(params.solverBodyPoolBase, params.bodyDataList, params.dt);
+			if (params.writebackPool)
+				avbdEmbedded->writebackAndSaveHistory(*params.writebackPool, params.dt, params.avbdHistoryCache);
+		}
 
 		++normalIter;
 	}
@@ -641,6 +663,23 @@ void solveVParallelAndWriteBack(SolverIslandParams& params, Cm::SpatialVectorF* 
 	PxI32 targetArticIndex = 0;
 
 	const SolverDt solverDt = {params.dt, params.dt, params.invDt};	
+	AvbdEmbeddedIslandBlock* const avbdEmbedded = (params.avbdEmbedded && params.avbdEmbedded->hasJoints())
+		? params.avbdEmbedded : NULL;
+	PxI32 avbdStepToken = 0;
+	const auto runAvbdBarrier = [&](auto&& fn)
+	{
+		if (!avbdEmbedded)
+			return;
+		const PxI32 nextToken = avbdStepToken + 1;
+		if (PxAtomicCompareExchange(&params.avbdSolveClaim, nextToken, avbdStepToken) == avbdStepToken)
+		{
+			fn();
+			PxMemoryBarrier();
+			PxAtomicAdd(&params.avbdSolveDone, 1);
+		}
+		WAIT_FOR_PROGRESS(&params.avbdSolveDone, nextToken);
+		avbdStepToken = nextToken;
+	};
 
 	//Run all position iterations with:
 	//gVTableSolveConcludeBlock on the last position iteration
@@ -670,6 +709,11 @@ void solveVParallelAndWriteBack(SolverIslandParams& params, Cm::SpatialVectorF* 
 				 maxNormalIndex, index, endIndexCount, targetConstraintIndex,
 				 constraintIndex, constraintIndexCompleted);
 
+			runAvbdBarrier([&]() {
+				avbdEmbedded->solvePositionIterPGS(params.solverBodyPoolBase, params.bodyDataList,
+					params.dt, a, PxU32(positionIterations), params.lengthScale);
+			});
+
 			++normalIteration;
 		}
 	}
@@ -681,6 +725,9 @@ void solveVParallelAndWriteBack(SolverIslandParams& params, Cm::SpatialVectorF* 
 		 cache, 
 		 &params.bodyListIndex, &params.bodyListIndexCompleted);
 
+	runAvbdBarrier([&]() {
+		avbdEmbedded->snapshotPostPosVelPGS(params.solverBodyPoolBase, params.bodyDataList);
+	});
 	
 	//Perform (nbVelIters -1) velocity iterations.
 	//We'll run a final velocity iteration later to make sure that we always run at least 1.
@@ -704,6 +751,10 @@ void solveVParallelAndWriteBack(SolverIslandParams& params, Cm::SpatialVectorF* 
 				gVTableSolveBlock,
 				maxNormalIndex, index, endIndexCount, targetConstraintIndex,
 				constraintIndex, constraintIndexCompleted);
+
+		runAvbdBarrier([&]() {
+			avbdEmbedded->solveVelIterPGS(params.solverBodyPoolBase, params.bodyDataList, params.dt);
+		});
 
 		++normalIteration;
 	}
@@ -737,6 +788,12 @@ void solveVParallelAndWriteBack(SolverIslandParams& params, Cm::SpatialVectorF* 
 				gVTableSolveWriteBackBlock,
 				maxNormalIndex, index, endIndexCount, targetConstraintIndex,
 				constraintIndex, constraintIndexCompleted);
+
+		runAvbdBarrier([&]() {
+			avbdEmbedded->solveVelIterPGS(params.solverBodyPoolBase, params.bodyDataList, params.dt);
+			if (params.writebackPool)
+				avbdEmbedded->writebackAndSaveHistory(*params.writebackPool, params.dt, params.avbdHistoryCache);
+		});
 
 		// At this point we've awaited the completion all rigid partitions and all articulations
 		// No more syncing on the outside of this function is required.

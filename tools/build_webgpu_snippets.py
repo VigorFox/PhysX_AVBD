@@ -1,7 +1,13 @@
-"""Build, verify, and serve browser-openable WebGPU versions of official PhysX GPU snippets.
+"""Build, verify, and package serverless WebGPU versions of official PhysX GPU snippets.
+
+Works directly via local double-click (file://) and any static CDN / static host
+(GitHub Pages, Cloudflare Pages, OSS/S3, jsDelivr, Nginx) with zero backend server
+and zero COOP/COEP header requirements.
 
 Usage:
     python tools/build_webgpu_snippets.py --verify
+    python tools/build_webgpu_snippets.py --no-build --verify
+    python tools/build_webgpu_snippets.py --no-build --pack-dist dist/physx-webgpu-demo
     python tools/build_webgpu_snippets.py --no-build --serve --port 8090
     python tools/build_webgpu_snippets.py --snippets hellogrb,pbf --serve
 """
@@ -11,6 +17,8 @@ import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import functools
+import gzip
+import hashlib
 import http.server
 import json
 import os
@@ -34,6 +42,34 @@ DEFAULT_OUT_DIR = PHYSX_ROOT / "compiler" / "emscripten-wasm64" / "webgpu_snippe
 DEFAULT_CHROME = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 
 SNIPPETS: list[dict] = [
+    {
+        "id": "articulation_coupling",
+        "title": "ArticulationCoupling · 6 仓多求解器耦合竞技场",
+        "subtitle": "RC + MC + Rigid + Cloth · GPU/CPU AVBD / TGS / PGS 热切换",
+        "desc": "6 个同步耦合试验仓：RC 机械臂撞塔与 MC 链帘、RC+5 节 MC 链锤、40kg 重载与 RC 在 MC 弹簧桥上、MC 闭环剪刀升降台托浮 RC 机器人、饱和推墙、RC 球臂与 GPU 布料耦合；支持 1-6 热切 6 种后端与 F 键切换 eFORCE_AVBD_SOLVER。",
+        "tags": ["GPU AVBD", "RC + MC Coupling", "6-Bay Arena", "Hot-Switch"],
+        "sources": [
+            "snippetarticulationcoupling/SnippetArticulationCoupling.cpp",
+            "snippetarticulationcoupling/SnippetArticulationCouplingRender.cpp",
+        ],
+        "actions": [
+            {"key": "1", "label": "1·GPU AVBD"},
+            {"key": "2", "label": "2·CPU AVBD"},
+            {"key": "3", "label": "3·GPU TGS"},
+            {"key": "4", "label": "4·CPU TGS"},
+            {"key": "5", "label": "5·GPU PGS"},
+            {"key": "6", "label": "6·CPU PGS"},
+            {"key": "F", "label": "F·ForceAVBD: ON"},
+            {"key": "R", "label": "R·重置"},
+            {"key": "0", "label": "0·全览"},
+            {"key": "U", "label": "U·Bay1 臂/帘"},
+            {"key": "I", "label": "I·Bay2 链锤"},
+            {"key": "O", "label": "O·Bay3 40kg桥"},
+            {"key": "J", "label": "J·Bay4 剪刀台"},
+            {"key": "K", "label": "K·Bay5 推墙"},
+            {"key": "L", "label": "L·Bay6 布料"},
+        ],
+    },
     {
         "id": "hellogrb",
         "title": "HelloGRB · GPU 刚体堆栈",
@@ -177,6 +213,7 @@ def common_cxx_flags() -> list[str]:
     return [
         "-O3",
         "-std=c++17",
+        "-fno-rtti",
         "-sMEMORY64=1",
         "-msimd128",
         "-msse2",
@@ -352,7 +389,7 @@ INDEX_HTML = """<!doctype html>
   <aside class="sidebar">
     <div class="header">
       <h1>PhysX 5.9 WebGPU <span class="badge">WASM64</span></h1>
-      <p>官方 GPU Snippets 直接通过 Slang → WGSL + Chrome WebGPU 运行。</p>
+      <p>官方 GPU Snippets 直接通过 Slang → WGSL + WebGPU 运行，支持本地双击（file://）与静态 CDN 托管。</p>
     </div>
     <div class="list" id="snippetList"></div>
     <div class="footer">
@@ -370,24 +407,54 @@ const listEl = document.getElementById('snippetList');
 const frameEl = document.getElementById('viewerFrame');
 const standaloneEl = document.getElementById('standaloneLink');
 const supportEl = document.getElementById('gpuSupportText');
+const isFileProto = location.protocol === 'file:';
+const params = new URLSearchParams(location.search);
+const hasCdn = !!(params.get('cdn') || params.get('assetBase') || globalThis.__PX_ASSET_BASE__);
+const modeLabel = isFileProto ? (hasCdn ? '本地+CDN' : '本地离线') : (hasCdn ? 'CDN 托管' : '静态网页');
 
 if (navigator.gpu) {
-  supportEl.textContent = 'WebGPU API 就绪';
+  supportEl.textContent = 'WebGPU 就绪 · ' + modeLabel;
   supportEl.style.color = '#76e4a8';
 } else {
   supportEl.textContent = '当前浏览器未开启 navigator.gpu';
   supportEl.style.color = '#ff7b7b';
 }
 
+let isFirstSelect = true;
+function buildViewerUrl(id) {
+  const vq = new URLSearchParams();
+  vq.set('snippet', id);
+  for (const key of ['cdn', 'assetBase', 'mode', 'noprewarm']) {
+    const val = params.get(key);
+    if (val) vq.set(key, val);
+  }
+  if (!vq.get('cdn') && !vq.get('assetBase') && globalThis.__PX_ASSET_BASE__) {
+    vq.set('cdn', String(globalThis.__PX_ASSET_BASE__));
+  }
+  if (isFirstSelect) {
+    for (const key of ['solver', 'forceAvbd', 'selfCollision', 'autorun']) {
+      const val = params.get(key);
+      if (val) vq.set(key, val);
+    }
+  }
+  if (!isFileProto) vq.set('v', '__BUILD_STAMP__');
+  return 'viewer.html?' + vq.toString();
+}
+
 function selectSnippet(id) {
-  const url = 'viewer.html?snippet=' + encodeURIComponent(id) + '&v=__BUILD_STAMP__';
+  const url = buildViewerUrl(id);
+  isFirstSelect = false;
   // Force full reload of iframe so WASM64 module tears down cleanly between demos
   frameEl.src = 'about:blank';
   setTimeout(() => { frameEl.src = url; }, 30);
   standaloneEl.href = url;
-  if (history.replaceState) {
-    history.replaceState(null, '', '?snippet=' + encodeURIComponent(id));
-  }
+  try {
+    if (!isFileProto && history.replaceState) {
+      const nextUrl = new URL(location.href);
+      nextUrl.searchParams.set('snippet', id);
+      history.replaceState(null, '', nextUrl.pathname + nextUrl.search);
+    }
+  } catch (_e) {}
   document.querySelectorAll('.card').forEach((el) => {
     el.classList.toggle('active', el.dataset.id === id);
   });
@@ -406,7 +473,6 @@ for (const s of SNIPPETS) {
   listEl.appendChild(btn);
 }
 
-const params = new URLSearchParams(location.search);
 const initId = params.get('snippet') || (SNIPPETS[0] && SNIPPETS[0].id) || 'hellogrb';
 selectSnippet(SNIPPETS.some((s) => s.id === initId) ? initId : SNIPPETS[0].id);
 </script>
@@ -433,6 +499,12 @@ VIEWER_HTML = """<!doctype html>
     display: flex; justify-content: space-between; align-items: flex-start;
     pointer-events: none; gap: 12px; z-index: 10;
   }
+  .hud-left { display: flex; flex-direction: column; gap: 8px; max-width: 56%; pointer-events: none; }
+  .hud-extra {
+    margin: 0; white-space: pre-wrap; font-family: ui-monospace, Consolas, monospace;
+    font-size: 10.5px; line-height: 1.42; color: #d6e4fb; padding: 8px 11px;
+  }
+  .hud-extra.hidden { display: none; }
   .pill {
     pointer-events: auto;
     background: rgba(14, 20, 32, 0.82); backdrop-filter: blur(8px);
@@ -448,12 +520,12 @@ VIEWER_HTML = """<!doctype html>
   .val { color: #7ae5b0; font-weight: 600; }
   .val.warn { color: #ffd166; }
   .val.err { color: #ff6b6b; }
-  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .controls { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; max-width: 43%; justify-content: flex-end; }
   button.ctrl {
     pointer-events: auto; cursor: pointer;
     background: rgba(29, 41, 64, 0.92); color: #e8eef8;
     border: 1px solid rgba(120, 160, 225, 0.35); border-radius: 7px;
-    padding: 6px 10px; font-size: 12px; font-weight: 600;
+    padding: 5px 9px; font-size: 11.5px; font-weight: 600;
     transition: background 0.12s, border-color 0.12s;
   }
   button.ctrl:hover { background: rgba(45, 65, 102, 0.96); border-color: #4cc2ff; }
@@ -481,18 +553,21 @@ VIEWER_HTML = """<!doctype html>
 <canvas id="glCanvas"></canvas>
 
 <div class="hud-top">
-  <div class="pill">
-    <div class="title-main" id="snippetTitle">加载中…</div>
-    <div class="stats-grid">
-      <span>FPS: <b class="val" id="sFps">--</b></span>
-      <span>Step: <b class="val" id="sStepMs">--</b></span>
-      <span>Pipelines: <b class="val" id="sPipes">--</b></span>
-      <span>Dispatches: <b class="val" id="sDisp">--</b></span>
-      <span>Subgroups: <b class="val" id="sSg">--</b></span>
-      <span>Submits/f: <b class="val" id="sSub">--</b></span>
-      <span>Objs/Pts: <b class="val" id="sGeo">--</b></span>
-      <span>Errors: <b class="val" id="sErr">0</b></span>
+  <div class="hud-left">
+    <div class="pill">
+      <div class="title-main" id="snippetTitle">加载中…</div>
+      <div class="stats-grid">
+        <span>FPS: <b class="val" id="sFps">--</b></span>
+        <span>Step: <b class="val" id="sStepMs">--</b></span>
+        <span>Pipelines: <b class="val" id="sPipes">--</b></span>
+        <span>Dispatches: <b class="val" id="sDisp">--</b></span>
+        <span>Subgroups: <b class="val" id="sSg">--</b></span>
+        <span>Submits/f: <b class="val" id="sSub">--</b></span>
+        <span>Objs/Pts: <b class="val" id="sGeo">--</b></span>
+        <span>Errors: <b class="val" id="sErr">0</b></span>
+      </div>
     </div>
+    <pre class="pill hud-extra hidden" id="hudExtra"></pre>
   </div>
   <div class="pill controls" id="ctrlBar">
     <button class="ctrl" id="btnPause">暂停</button>
@@ -505,7 +580,7 @@ VIEWER_HTML = """<!doctype html>
 
 <div class="hud-bottom">
   <div class="pill" style="font-size:11.5px; color:#9db0ce;" id="helpText">
-    操作：左键拖拽旋转视角 · 右键/中键拖拽平移 · 滚轮缩放 · WASD/QE 飞行 · 适配器：<b id="sAdapter" style="color:#4cc2ff">-</b>
+    操作：左键拖拽旋转视角 · 右键/中键拖拽平移 · 滚轮缩放 · WASD/QE 飞行 · 适配器：<b id="sAdapter" style="color:#4cc2ff">-</b> · 模式：<b id="sMode" style="color:#7ae5b0">-</b>
   </div>
 </div>
 
@@ -519,7 +594,20 @@ VIEWER_HTML = """<!doctype html>
 const SNIPPETS = __SNIPPETS_JSON__;
 const qs = new URLSearchParams(location.search);
 const snippetId = qs.get('snippet') || 'hellogrb';
+const isFileProto = location.protocol === 'file:';
+const rawAssetBase = (qs.get('cdn') || qs.get('assetBase') || globalThis.__PX_ASSET_BASE__ || '').trim();
+const assetBase = rawAssetBase ? (rawAssetBase.endsWith('/') ? rawAssetBase : rawAssetBase + '/') : '';
+const forceRawAssets = qs.get('mode') === 'raw' && !isFileProto;
+const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=__BUILD_STAMP__');
 const autorunFrames = parseInt(qs.get('autorun') || '0', 10) || 0;
+const canPostTelemetry = autorunFrames > 0 && !isFileProto;
+if (canPostTelemetry) {
+  const _origErr = console.error.bind(console);
+  console.error = (...args) => {
+    _origErr(...args);
+    fetch('/log', { method: 'POST', body: '[CONSOLE_ERR] ' + args.map(String).join(' ') }).catch(() => {});
+  };
+}
 const wantScreenshot = qs.get('screenshot') === '1';
 const snippetCfg = SNIPPETS.find((s) => s.id === snippetId) || SNIPPETS[0];
 
@@ -1100,6 +1188,20 @@ let lastFrameTime = performance.now();
 const stepTimes = [];
 let autorunDone = false;
 
+const hudExtraEl = document.getElementById('hudExtra');
+const solverKeyMap = {
+  GPU_AVBD: '1', CPU_AVBD: '2', GPU_TGS: '3', CPU_TGS: '4', GPU_PGS: '5', CPU_PGS: '6'
+};
+const camKeyMap = {
+  'Overview (All 6 Bays)': '0',
+  'Bay 1: RC Arm vs Tower + MC Curtain': 'U',
+  'Bay 2: RC Arm + 5-Link MC Flail': 'I',
+  'Bay 3: 40kg Load + RC Rig on MC Bridge': 'O',
+  'Bay 4: MC Scissor Lift + Floating RC Bot': 'J',
+  'Bay 5: Saturated RC Ram vs Wall + Block': 'K',
+  'Bay 6: RC Sphere Arm + Deformable Cloth': 'L',
+};
+
 globalThis.__pxSnippetViewer = {
   configure: (title, eye, dir, nearClip, farClip, fov) => {
     initEye = eye.slice(); initDir = dir.slice();
@@ -1107,6 +1209,42 @@ globalThis.__pxSnippetViewer = {
     syncAnglesFromDir(dir);
     cam.near = nearClip; cam.far = farClip; cam.fov = fov;
     cam.changed = true;
+  },
+  setCameraPose: (eye, dir) => {
+    cam.eye = eye.slice();
+    syncAnglesFromDir(dir);
+    cam.changed = false;
+  },
+  setHudText: (txt) => {
+    if (!hudExtraEl) return;
+    if (txt && txt.length > 0) {
+      hudExtraEl.textContent = txt;
+      hudExtraEl.classList.remove('hidden');
+      if (snippetId === 'articulation_coupling') {
+        const mSolver = txt.match(/SOLVER:\s*([A-Z0-9_]+)/);
+        if (mSolver) {
+          const activeKey = solverKeyMap[mSolver[1]];
+          for (const k of ['1', '2', '3', '4', '5', '6']) {
+            if (actionButtons[k]) actionButtons[k].classList.toggle('active', k === activeKey);
+          }
+        }
+        const mForce = txt.match(/eFORCE_AVBD_SOLVER:\s*(ON|OFF)/);
+        if (mForce && actionButtons['F']) {
+          const isOn = mForce[1] === 'ON';
+          actionButtons['F'].textContent = isOn ? 'F·ForceAVBD: ON' : 'F·ForceAVBD: OFF';
+          actionButtons['F'].classList.toggle('active', isOn);
+        }
+        const mCam = txt.match(/Cam:\[[^\]]+\]\s*\(([^)]+)\)/);
+        if (mCam) {
+          const activeCam = camKeyMap[mCam[1]];
+          for (const k of ['0', 'U', 'I', 'O', 'J', 'K', 'L']) {
+            if (actionButtons[k]) actionButtons[k].classList.toggle('active', k === activeCam);
+          }
+        }
+      }
+    } else {
+      hudExtraEl.classList.add('hidden');
+    }
   },
   registerStaticMesh: (meshId, vertsCopy, vertCount) => {
     staticMeshes.set(meshId, makeInstancedVao(vertsCopy));
@@ -1460,11 +1598,29 @@ globalThis.__pxSnippetViewer = {
         screenshotDataUrl: wantScreenshot ? canvas.toDataURL('image/png') : undefined,
         stats: gpuStats,
       };
-      fetch('/report', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      }).catch(() => {});
+      globalThis.__pxAutorunResult = payload;
+      document.documentElement.dataset.pxAutorun = JSON.stringify({
+        snippet: payload.snippet,
+        ok: payload.ok,
+        frames: payload.frames,
+        avgStepMs: payload.avgStepMs,
+        prims: payload.prims,
+        meshes: payload.meshes,
+        dynVerts: payload.dynVerts,
+        points: payload.points,
+        pipes: gpuStats ? gpuStats.pipelinesCompiled : 0,
+        dispatches: gpuStats ? gpuStats.dispatches : 0,
+        errs: gpuStats ? gpuStats.uncapturedErrors : -1,
+        mode: document.getElementById('sMode') ? document.getElementById('sMode').textContent : '',
+      });
+      console.log('[PX_AUTORUN_RESULT]', document.documentElement.dataset.pxAutorun);
+      if (canPostTelemetry) {
+        fetch('/report', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }).catch(() => {});
+      }
     }
   },
   waitNextFrame: async () => {
@@ -1473,6 +1629,37 @@ globalThis.__pxSnippetViewer = {
     return 0;
   },
 };
+
+function loadScript(url) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = url;
+    s.async = true;
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error('无法加载脚本: ' + url));
+    document.head.appendChild(s);
+  });
+}
+
+function decodeBase64ToUint8(b64) {
+  if (typeof Uint8Array.fromBase64 === 'function') {
+    return Uint8Array.fromBase64(b64);
+  }
+  const bin = atob(b64);
+  const len = bin.length;
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; ++i) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function gunzipBase64(b64) {
+  const gz = decodeBase64ToUint8(b64);
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('当前浏览器不支持 DecompressionStream(gzip)，请使用 Chrome / Edge 113+');
+  }
+  const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return await new Response(stream).arrayBuffer();
+}
 
 (async () => {
   try {
@@ -1512,20 +1699,83 @@ globalThis.__pxSnippetViewer = {
     };
 
     let prewarmList = null;
-    try {
-      const mr = await fetch('prewarm_manifest.json?v=__BUILD_STAMP__', { cache: 'no-store' });
-      if (mr.ok) {
-        const mj = await mr.json();
+    if (qs.get('noprewarm') !== '1') {
+      try {
+        if (!globalThis.__pxPrewarmManifest) {
+          await loadScript(bustUrl(assetBase + 'prewarm_manifest.js'));
+        }
+        const mj = globalThis.__pxPrewarmManifest;
         if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
+      } catch (_e) {
+        if (!isFileProto) {
+          try {
+            const mr = await fetch(bustUrl(assetBase + 'prewarm_manifest.json'), { cache: 'no-store' });
+            if (mr.ok) {
+              const mj = await mr.json();
+              if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
+            }
+          } catch (_e2) {}
+        }
       }
-    } catch (_e) {}
+    }
+
+    let preloadedWasm = null;
+    let preloadedData = null;
+    let loadModeLabel = assetBase ? 'CDN (raw)' : '静态托管 (raw)';
+
+    if (!forceRawAssets) {
+      const wasmKey = snippetCfg.id + '.wasm';
+      const dataKey = 'pxg_wgsl.data';
+      ovSub.textContent = '正在加载压缩资源包（' + wasmKey + '.js + ' + dataKey + '.js）…';
+      try {
+        await Promise.all([
+          loadScript(bustUrl(assetBase + wasmKey + '.js')),
+          loadScript(bustUrl(assetBase + dataKey + '.js')),
+        ]);
+        const bundles = globalThis.__pxGzBundles || {};
+        const wasmB64 = bundles[wasmKey];
+        const dataB64 = bundles[dataKey];
+        if (!wasmB64 || !dataB64) {
+          throw new Error('压缩资源包内容缺失');
+        }
+        delete bundles[wasmKey];
+        delete bundles[dataKey];
+        ovSub.textContent = '正在浏览器端解压 WASM64 与 WGSL 着色器包…';
+        const [wasmBuf, dataBuf] = await Promise.all([
+          gunzipBase64(wasmB64),
+          gunzipBase64(dataB64),
+        ]);
+        preloadedWasm = new Uint8Array(wasmBuf);
+        preloadedData = dataBuf;
+        loadModeLabel = isFileProto
+          ? (assetBase ? '本地+CDN' : '本地离线 (file://)')
+          : (assetBase ? 'CDN (gzip-js)' : '静态网页 (gzip-js)');
+      } catch (bundleErr) {
+        if (isFileProto) {
+          throw new Error(
+            '本地 file:// 双击模式需要 ' + wasmKey + '.js 与 ' + dataKey + '.js：' +
+            (bundleErr && bundleErr.message ? bundleErr.message : String(bundleErr))
+          );
+        }
+        console.warn('[PX_LOADER] Bundle scripts unavailable, falling back to raw fetch:', bundleErr);
+      }
+    }
+
+    const modeEl = document.getElementById('sMode');
+    if (modeEl) modeEl.textContent = loadModeLabel;
 
     ovSub.textContent = prewarmList
-      ? ('正在并行预热 ' + prewarmList.length + ' 条 WGSL 管线并加载 ' + snippetCfg.id + '.wasm…')
-      : ('正在加载 ' + snippetCfg.id + '.wasm（首次未预热着色器会在运行初期延迟编译）…');
+      ? ('正在并行预热 ' + prewarmList.length + ' 条 WGSL 管线并初始化 ' + snippetCfg.id + '…')
+      : ('正在初始化 ' + snippetCfg.id + '（首次未预热着色器会在运行初期延迟编译）…');
 
     globalThis.Module = {
-      locateFile: (p, prefix) => (prefix || '') + p + (p.includes('?') ? '&' : '?') + 'v=__BUILD_STAMP__',
+      locateFile: (p, prefix) => {
+        const mapped = p.endsWith('.data') ? 'pxg_wgsl.data' : p;
+        const base = assetBase || prefix || '';
+        return bustUrl(base + mapped);
+      },
+      ...(preloadedWasm ? { wasmBinary: preloadedWasm } : {}),
+      ...(preloadedData ? { getPreloadedPackage: () => preloadedData } : {}),
       preinitializedWebGPUDevice: dev,
       preinitializedWebGPUAdapterInfo: preInfo,
       prewarmWebGPUKernels: prewarmList,
@@ -1540,18 +1790,19 @@ globalThis.__pxSnippetViewer = {
             actionButtons['O'].classList.remove('active');
           }
         }
-        if (autorunFrames > 0) fetch('/log', { method: 'POST', body: '[OUT] ' + t }).catch(() => {});
+        if (canPostTelemetry) fetch('/log', { method: 'POST', body: '[OUT] ' + t }).catch(() => {});
       },
       printErr: (t) => {
         console.error('[PX_ERR]', t);
-        if (autorunFrames > 0) fetch('/log', { method: 'POST', body: '[ERR] ' + t }).catch(() => {});
+        if (canPostTelemetry) fetch('/log', { method: 'POST', body: '[ERR] ' + t }).catch(() => {});
       },
       onAbort: (w) => {
         spinnerEl.style.display = 'none';
         ov.classList.remove('hidden');
         ovTitle.textContent = 'WASM 运行中止';
         ovSub.textContent = String(w);
-        if (autorunFrames > 0) {
+        document.documentElement.dataset.pxAutorun = JSON.stringify({ snippet: snippetCfg.id, ok: false, abort: String(w) });
+        if (canPostTelemetry) {
           fetch('/report', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1561,11 +1812,11 @@ globalThis.__pxSnippetViewer = {
       },
     };
     const s = document.createElement('script');
-    s.src = snippetCfg.id + '.js?v=__BUILD_STAMP__';
+    s.src = bustUrl(assetBase + snippetCfg.id + '.js');
     s.onerror = () => {
       spinnerEl.style.display = 'none';
       ovTitle.textContent = '加载失败';
-      ovSub.textContent = '找不到 ' + snippetCfg.id + '.js / .wasm / .data，请确认是否已构建。';
+      ovSub.textContent = '找不到 ' + (assetBase + snippetCfg.id + '.js') + '，请确认静态资源路径是否完整。';
     };
     document.body.appendChild(s);
   } catch (e) {
@@ -1573,12 +1824,29 @@ globalThis.__pxSnippetViewer = {
     ov.classList.remove('hidden');
     ovTitle.textContent = '初始化错误';
     ovSub.textContent = String(e && e.stack ? e.stack : e);
+    document.documentElement.dataset.pxAutorun = JSON.stringify({
+      snippet: snippetCfg.id,
+      ok: false,
+      error: String(e && e.message ? e.message : e),
+    });
   }
 })();
 </script>
 </body>
 </html>
 """
+
+
+def write_prewarm_manifest_js(out_dir: Path) -> None:
+    manifest_json = out_dir / "prewarm_manifest.json"
+    data: dict = {}
+    if manifest_json.exists():
+        try:
+            data = json.loads(manifest_json.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    js = "globalThis.__pxPrewarmManifest=" + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + ";\n"
+    (out_dir / "prewarm_manifest.js").write_text(js, encoding="utf-8")
 
 
 def write_web_ui(out_dir: Path) -> None:
@@ -1593,17 +1861,131 @@ def write_web_ui(out_dir: Path) -> None:
         VIEWER_HTML.replace("__SNIPPETS_JSON__", sj).replace("__BUILD_STAMP__", stamp),
         encoding="utf-8",
     )
+    write_prewarm_manifest_js(out_dir)
 
 
-class CoopCoepHandler(http.server.SimpleHTTPRequestHandler):
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_gz_bundle_js(src: Path, dst: Path, bundle_key: str, compresslevel: int = 6) -> tuple[int, int]:
+    raw = src.read_bytes()
+    gz = gzip.compress(raw, compresslevel=compresslevel, mtime=0)
+    b64 = base64.b64encode(gz).decode("ascii")
+    payload = (
+        "globalThis.__pxGzBundles=globalThis.__pxGzBundles||{};\n"
+        f'globalThis.__pxGzBundles[{json.dumps(bundle_key)}]={json.dumps(b64)};\n'
+    )
+    dst.write_text(payload, encoding="ascii")
+    return len(raw), len(payload)
+
+
+def emit_serverless_bundles(out_dir: Path, selected: list[dict], force: bool = False) -> None:
+    """Deduplicate shared pxg_wgsl.data and emit gzip+base64 .js bundles for file:// and CDN."""
+    selected_ids = {s["id"] for s in selected}
+    shared_data = out_dir / "pxg_wgsl.data"
+
+    per_snippet_datas = [out_dir / f"{s['id']}.data" for s in SNIPPETS if (out_dir / f"{s['id']}.data").exists()]
+    if per_snippet_datas:
+        # Prefer newly linked selected snippets when picking canonical WGSL bundle.
+        selected_datas = [p for p in per_snippet_datas if p.stem in selected_ids]
+        canonical = max(selected_datas or per_snippet_datas, key=lambda p: p.stat().st_mtime)
+        canonical_hash = _sha256_file(canonical)
+        for p in selected_datas or per_snippet_datas:
+            if p != canonical and _sha256_file(p) != canonical_hash:
+                raise RuntimeError(f"Mismatched .data bundle hash between {canonical.name} and {p.name}")
+        if not shared_data.exists() or _sha256_file(shared_data) != canonical_hash:
+            shutil.copy2(canonical, shared_data)
+            print(f"[BUNDLE] deduplicated shared {shared_data.name} ({shared_data.stat().st_size / 1e6:.2f} MB)", flush=True)
+        for p in per_snippet_datas:
+            p.unlink()
+
+    jobs: list[tuple[Path, Path, str]] = []
+    if shared_data.exists():
+        data_js = out_dir / "pxg_wgsl.data.js"
+        if force or not data_js.exists() or data_js.stat().st_mtime < shared_data.stat().st_mtime:
+            jobs.append((shared_data, data_js, "pxg_wgsl.data"))
+
+    for s in SNIPPETS:
+        sid = s["id"]
+        wasm_path = out_dir / f"{sid}.wasm"
+        wasm_js = out_dir / f"{sid}.wasm.js"
+        if wasm_path.exists() and (force or not wasm_js.exists() or wasm_js.stat().st_mtime < wasm_path.stat().st_mtime):
+            jobs.append((wasm_path, wasm_js, f"{sid}.wasm"))
+
+    if jobs:
+        def pack_one(job: tuple[Path, Path, str]) -> None:
+            src, dst, key = job
+            raw_sz, js_sz = _write_gz_bundle_js(src, dst, key)
+            print(f"[BUNDLE] {dst.name}: {raw_sz / 1e6:.2f} MB -> {js_sz / 1e6:.2f} MB", flush=True)
+
+        with ThreadPoolExecutor(max_workers=min(6, len(jobs))) as ex:
+            list(ex.map(pack_one, jobs))
+
+    write_prewarm_manifest_js(out_dir)
+
+
+STATIC_DIST_README = """PhysX 5.9 WebGPU GPU Snippets (Serverless Static / CDN Release)
+================================================================
+
+1. Local double-click (zero server, zero CLI flags):
+   - Open `index.html` directly in Chrome / Edge 113+ (with WebGPU enabled).
+   - Or open a specific snippet directly:
+     `viewer.html?snippet=articulation_coupling`
+
+2. Static website / CDN hosting (zero backend, zero COOP/COEP headers):
+   - Upload all files in this folder as-is to GitHub Pages, Cloudflare Pages,
+     Vercel, Netlify, S3/OSS/COS, jsDelivr, or any static HTTP(S) server.
+   - Open `index.html` over HTTPS/HTTP.
+
+3. Split HTML + external CDN asset hosting:
+   - Host the `.js` asset files (`pxg_wgsl.data.js`, `prewarm_manifest.js`,
+     `<snippet>.js`, `<snippet>.wasm.js`) on any static CDN.
+   - Open `index.html?cdn=https://your-cdn.example.com/path/` (works even
+     when opening `index.html` locally via `file://`, with zero CORS config).
+"""
+
+
+def pack_static_dist(out_dir: Path, dist_dir: Path, selected: list[dict]) -> None:
+    """Export a clean ~35 MB static/CDN directory with zero server scripts or raw duplicates."""
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    required = [
+        "index.html",
+        "viewer.html",
+        "prewarm_manifest.js",
+        "pxg_wgsl.data.js",
+    ]
+    for s in selected:
+        sid = s["id"]
+        required.append(f"{sid}.js")
+        required.append(f"{sid}.wasm.js")
+
+    total_bytes = 0
+    for name in required:
+        src = out_dir / name
+        if not src.exists():
+            raise FileNotFoundError(f"Missing serverless bundle asset: {src}")
+        dst = dist_dir / name
+        shutil.copy2(src, dst)
+        total_bytes += dst.stat().st_size
+    (dist_dir / "README.txt").write_text(STATIC_DIST_README, encoding="utf-8")
+    print(f"[PACK_DIST] wrote {len(required)} assets ({total_bytes / 1e6:.2f} MB) to {dist_dir}", flush=True)
+
+
+class StaticDemoHandler(http.server.SimpleHTTPRequestHandler):
+    """Pure static file server with ZERO COOP/COEP headers (proves CDN compatibility)."""
+
     def __init__(self, *args, report_holder=None, report_event=None, **kwargs):
         self._report_holder = report_holder
         self._report_event = report_event
         super().__init__(*args, **kwargs)
 
     def end_headers(self):
-        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
-        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
@@ -1641,7 +2023,7 @@ def verify_one_snippet(
 ) -> dict:
     holder: dict = {}
     ev = threading.Event()
-    handler = functools.partial(CoopCoepHandler, directory=str(out_dir), report_holder=holder, report_event=ev)
+    handler = functools.partial(StaticDemoHandler, directory=str(out_dir), report_holder=holder, report_event=ev)
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -1748,14 +2130,16 @@ def verify_all(
             all_ok = False
         kernels = res.get("compiledKernels") or []
         if kernels:
-            manifest[sid] = kernels
+            prev = manifest.get(sid) if isinstance(manifest.get(sid), list) else []
+            manifest[sid] = sorted(set(prev) | set(kernels))
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    print(f"[VERIFY] saved prewarm_manifest.json ({len(manifest)} snippets)", flush=True)
+    write_prewarm_manifest_js(out_dir)
+    print(f"[VERIFY] saved prewarm_manifest.json + prewarm_manifest.js ({len(manifest)} snippets)", flush=True)
     return all_ok
 
 
 def serve(out_dir: Path, port: int) -> None:
-    handler = functools.partial(CoopCoepHandler, directory=str(out_dir))
+    handler = functools.partial(StaticDemoHandler, directory=str(out_dir))
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
     print(f"[SERVE] PhysX WebGPU Snippets Gallery running at http://127.0.0.1:{port}/", flush=True)
     try:
@@ -1774,6 +2158,8 @@ def main() -> int:
     ap.add_argument("--chrome", type=Path, default=Path(os.environ.get("PX_CHROME_EXE", str(DEFAULT_CHROME))))
     ap.add_argument("--snippets", default=None, help="Comma-separated snippet ids (default: all)")
     ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--repack-bundles", action="store_true", help="Force regeneration of .wasm.js / pxg_wgsl.data.js")
+    ap.add_argument("--pack-dist", type=Path, default=None, help="Export compact serverless/CDN release folder")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--verify-frames", type=int, default=15)
     ap.add_argument("--save-screenshots", type=Path, default=None)
@@ -1786,9 +2172,10 @@ def main() -> int:
     selected = [s for s in SNIPPETS if target_ids is None or s["id"] in target_ids]
     empp = args.emsdk / "upstream" / "emscripten" / ("em++.bat" if os.name == "nt" else "em++")
 
-    write_web_ui(args.out_dir)
     if not args.no_build:
         build_all(empp, args.out_dir, args.wgsl_dir, target_ids)
+    emit_serverless_bundles(args.out_dir, selected, force=args.repack_bundles)
+    write_web_ui(args.out_dir)
 
     if any(s["id"] == "deformable_surface" for s in selected):
         launchers = Path(__file__).with_name("webgpu_snippets")
@@ -1800,6 +2187,9 @@ def main() -> int:
     if args.verify:
         if not verify_all(args.chrome, args.out_dir, selected, frames=args.verify_frames, screenshots_dir=args.save_screenshots, query=args.query):
             return 1
+
+    if args.pack_dist is not None:
+        pack_static_dist(args.out_dir, args.pack_dist, selected)
 
     if args.serve:
         serve(args.out_dir, args.port)

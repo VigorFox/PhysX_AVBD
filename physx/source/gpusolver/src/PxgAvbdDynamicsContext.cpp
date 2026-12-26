@@ -30,9 +30,21 @@
 #include "PxgKernelWrangler.h"
 #include "PxgArticulationCore.h"
 #include "PxgAvbdCudaSolverCore.h"
+#include <cstdlib>
+#include <cstring>
 
 namespace physx
 {
+	static bool avbdGpuFeatherstoneCouplingEnabled()
+	{
+		const char* env = std::getenv("PHYSX_AVBD_EXPERIMENTAL_FEATHERSTONE");
+		return !(env && env[0] == '0' && env[1] == '\0');
+	}
+
+	bool PxgAvbdDynamicsContext::supportsReducedCoordinateArticulations() const
+	{
+		return avbdGpuFeatherstoneCouplingEnabled();
+	}
 	PxgAvbdDynamicsContext::PxgAvbdDynamicsContext(Cm::FlushPool& flushPool, PxsKernelWranglerManager* gpuKernelWrangler, PxCudaContextManager* cudaContextManager,
 		const PxGpuDynamicsMemoryConfig& config, IG::SimpleIslandManager& islandManager, PxU32 maxNumPartitions, PxU32 maxNumStaticPartitions,
 		PxReal maxBiasCoefficient, PxvSimStats& simStats, PxgAllocatorDesc& allocDesc,
@@ -41,6 +53,7 @@ namespace physx
 		PxgGpuContext(flushPool, islandManager, maxNumPartitions, maxNumStaticPartitions,
 			maxBiasCoefficient, simStats, allocDesc, lengthScale, contextID, false, sceneFlags)
 	{
+		mJointInput = eDEVICE_SLOTS;
 		mWorldSolverBody.linearVelocity = PxVec3(0);
 		mWorldSolverBody.angularVelocity = PxVec3(0);
 		mWorldSolverBodyData.invMass = 0;

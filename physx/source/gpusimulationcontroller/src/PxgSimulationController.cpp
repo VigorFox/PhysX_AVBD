@@ -257,6 +257,13 @@ namespace physx
 	void PxgSimulationController::addPxgShape(Sc::ShapeSimBase* shapeSimBase, const PxsShapeCore* shapeCore, PxNodeIndex nodeIndex, PxU32 index)
 	{
 		mSimulationCore->mPxgShapeSimManager.addPxgShape(shapeSimBase, shapeCore, nodeIndex, index);
+		if (mDynamicContext->getEnableDirectGPUAPI() && nodeIndex.isValid() && !nodeIndex.isArticulation())
+		{
+			// First DMA includes fresh actors that recycle an old node ID; their device slot is not authoritative yet.
+			const PxsRigidBody* body = static_cast<const PxsRigidBody*>(mBodySimManager.mBodies[nodeIndex.index()]);
+			if (!(body->mInternalFlags & PxsRigidBody::eFIRST_BODY_COPY_GPU))
+				static_cast<PxgBoundsArray*>(mSimulationCore->mBoundArray)->useResidentPose(index);
+		}
 	}
 
 	void PxgSimulationController::setPxgShapeBodyNodeIndex(PxNodeIndex nodeIndex, PxU32 index)
@@ -730,19 +737,25 @@ namespace physx
 		
 		
 		PxgCudaBuffer* aabbBounds = mSimulationCore->getBoundArrayBuffer();
-		aabbBounds->allocateCopyOldDataAsync(boundsArraySize, mCudaContextManager->getCudaContext(), npStream, PX_FL);
+		aabbBounds->allocateCopyOldDataZeroNewAsync(boundsArraySize, mCudaContextManager->getCudaContext(), npStream, PX_FL);
 		CUdeviceptr boundsPtr = aabbBounds->getDevicePtr();
 
 
-		gpuTransformCache.allocateCopyOldDataAsync(sizeof(PxsCachedTransform) * totalTransformCacheSize, mCudaContextManager->getCudaContext(), npStream, PX_FL);
+		gpuTransformCache.allocateCopyOldDataZeroNewAsync(sizeof(PxsCachedTransform) * totalTransformCacheSize, mCudaContextManager->getCudaContext(), npStream, PX_FL);
 		CUdeviceptr transformCachePtr = gpuTransformCache.getDevicePtr();
 
 		CUfunction kernelFunction = mSimulationCore->mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(
 			PxgKernelIds::MERGE_TRANSFORMCACHE_AND_BOUNDARRAY_CHANGES);
 
-		PxCudaKernelParam kernelParams[] = { PX_CUDA_KERNEL_PARAM(boundsPtr), PX_CUDA_KERNEL_PARAM(transformCachePtr), PX_CUDA_KERNEL_PARAM(updatedActorDescd),
-											 PX_CUDA_KERNEL_PARAM(cpuBounds), PX_CUDA_KERNEL_PARAM(cpuTransforms),
-											 PX_CUDA_KERNEL_PARAM(changes),	 PX_CUDA_KERNEL_PARAM(numChanges) };
+		CUdeviceptr bodies = mSimulationCore->getBodySimBufferDevicePtr();
+		CUdeviceptr instances = mSimulationCore->mPxgShapeSimManager.getShapeSimsDevicePtr();
+		CUdeviceptr shapes = mDynamicContext->getNarrowphaseCore()->mGpuShapesManager.mGpuShapesBuffer.getDevicePtr();
+		PxCudaKernelParam kernelParams[] = {
+			PX_CUDA_KERNEL_PARAM(boundsPtr), PX_CUDA_KERNEL_PARAM(transformCachePtr), PX_CUDA_KERNEL_PARAM(updatedActorDescd),
+			PX_CUDA_KERNEL_PARAM(cpuBounds), PX_CUDA_KERNEL_PARAM(cpuTransforms),
+			PX_CUDA_KERNEL_PARAM(changes), PX_CUDA_KERNEL_PARAM(numChanges),
+			PX_CUDA_KERNEL_PARAM(bodies), PX_CUDA_KERNEL_PARAM(instances), PX_CUDA_KERNEL_PARAM(shapes)
+		};
 
 		int gridDim = (numChanges + PxgSimulationCoreKernelBlockDim::MERGE_TRANSFORMCACHE_AND_BOUNDARRAY_CHANGES - 1) /
 					  PxgSimulationCoreKernelBlockDim::MERGE_TRANSFORMCACHE_AND_BOUNDARRAY_CHANGES;
@@ -785,12 +798,14 @@ namespace physx
 		CUstream npStream = npCore->getStream();
 		const bool hasShapeInstanceChanged = npCore->mGpuShapesManager.mHasShapeInstanceChanged; // we reset it in updateNarrowPhaseShape, but cache for computeRigidsToShapes.
 
-		// we are in Pxg-land, so GPU NP and dynamics is implied. Upload to GPU if dirty.
-		// The bounds array is shared by NP and BP, and at this point we are before NP and BP.
+		// Direct merge consumes newly uploaded shape-local data (including convex hull pool) on the NP stream.
+		const bool mergeDirectShapes = isDirectApiInitialized && hasShapeInstanceChanged;
+		if (mergeDirectShapes)
+			mNpContext->updateNarrowPhaseShape();
 		if (!isDirectApiInitialized || hasShapeInstanceChanged)
 			updateBoundsAndTransformCache(aabbManager, npStream, mNpContext->getContext().getTransformCache(), npCore->getTransformCache());
-			
-		mNpContext->updateNarrowPhaseShape();
+		if (!mergeDirectShapes)
+			mNpContext->updateNarrowPhaseShape();
 
 		// AD TODO: remove this if again once we have the warm-start implemented, or find a way to avoid doing this alltogether.
 		// this needs to run even if direct-GPU API is not initialized, because it is part of the initialization.
@@ -2435,7 +2450,7 @@ namespace physx
 
 		mSimulationCore->mPxgShapeSimManager.gpuMemDmaUpShapeSim(
 			mSimulationCore->mCudaContext,
-			mSimulationCore->getStream(),
+			mDynamicContext->getEnableDirectGPUAPI() ? mDynamicContext->getNarrowphaseCore()->getStream() : mSimulationCore->getStream(),
 			mSimulationCore->mGpuKernelWranglerManager->getKernelWrangler()
 		);
 
@@ -2470,6 +2485,23 @@ namespace physx
 			mMaxFixedTendons, mMaxTendonJoints, enableBodyAccelerations);
 
 		mSimulationCore->updateBodies(updatedBodySimPool.size(), mNewBodySimPool.size());
+
+		if (mArticulationUpdatePoolMapped.begin() && mArticulationUpdatePoolMapped.size() > 0)
+		{
+			PxCudaContext* cu = mCudaContextManager->getCudaContext();
+			cu->setMappedHostCpuToGpuOnly(mArticulationUpdatePoolMapped.begin(), true);
+			cu->setMappedHostActiveBytes(mArticulationUpdatePoolMapped.begin(),
+				mArticulationUpdatePoolMapped.size() * sizeof(PxgArticulationSimUpdate));
+			cu->markMappedHostDirty(mArticulationUpdatePoolMapped.begin());
+		}
+		if (mArticulationDofDataPoolMapped.begin() && mArticulationDofDataPoolMapped.size() > 0)
+		{
+			PxCudaContext* cu = mCudaContextManager->getCudaContext();
+			cu->setMappedHostCpuToGpuOnly(mArticulationDofDataPoolMapped.begin(), true);
+			cu->setMappedHostActiveBytes(mArticulationDofDataPoolMapped.begin(),
+				mArticulationDofDataPoolMapped.size() * sizeof(PxReal));
+			cu->markMappedHostDirty(mArticulationDofDataPoolMapped.begin());
+		}
 
 		mSimulationCore->updateArticulations(mBodySimManager.mNewArticulationSims.size(), mArticulationUpdatePoolMapped.begin(),
 			mArticulationUpdatePoolMapped.size(), mArticulationDofDataPoolMapped.begin());

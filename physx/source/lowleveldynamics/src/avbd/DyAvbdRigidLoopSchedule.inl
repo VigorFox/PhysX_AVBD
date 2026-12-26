@@ -11,18 +11,36 @@ static bool isLoopEquality(const AvbdRowConstRef &row)
 bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const PxArray<PxU32> &seedRows,
                                             PxArray<PxU32> &scores)
 {
+    PxArray<PxU8> nodalTouched(mBodies.size(), 0);
+    if (mStep.hasParticleBlocks)
+    {
+        for (const auto &row : mRows)
+        {
+            const auto &h = row.header();
+            if ((h.flags & eAVBD_ROW_INACTIVE) || h.kernelId != eAVBD_ROW_KERNEL_NODAL_CONTACT)
+                continue;
+            if (h.bodyA < mBodies.size()) nodalTouched[h.bodyA] = 1;
+            if (h.bodyB < mBodies.size()) nodalTouched[h.bodyB] = 1;
+        }
+    }
     PxArray<PxU32> refs(mBodies.size(), 0);
     for (PxU32 i = 0; i < mRigidGroups.size(); ++i)
     {
         auto &a = mRigidGroups[i];
         if (!writable[i] || !a.count || a.count > 4)
             continue;
+        bool excluded = false;
         for (unsigned j = 0; j < a.count; ++j)
         {
             const auto b = a.blocks[j];
+            if (b >= mBodies.size() || mBodies[b].hasArticEffMass || nodalTouched[b])
+            {
+                excluded = true;
+                break;
+            }
             refs[i] += mRowProgram.blockOffsets[b + 1] - mRowProgram.blockOffsets[b];
         }
-        if (refs[i] > 256)
+        if (excluded || refs[i] > 256)
             continue;
         a.leafCount = 1;
         a.cuts[0] = 0;
@@ -34,7 +52,7 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
         if (!isLoopEquality(row))
             continue;
         auto u = row.header().bodyA, v = row.header().bodyB;
-        if (u >= writable.size() || v >= writable.size() || !writable[u] || !writable[v])
+        if (u >= mRigidGroupRoots.size() || v >= mRigidGroupRoots.size() || !writable[u] || !writable[v])
             continue;
         u = mRigidGroupRoots[u];
         v = mRigidGroupRoots[v];
@@ -80,7 +98,7 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
                 const auto &h = row.header();
                 const auto other = id == h.bodyA ? h.bodyB : h.bodyA;
                 if (h.kernelId == eAVBD_ROW_KERNEL_CONSTRAINT && !(h.flags & eAVBD_ROW_CONTACT) &&
-                    other < writable.size() && writable[other] && mRigidGroupRoots[other] != i)
+                    other < mRigidGroupRoots.size() && writable[other] && mRigidGroupRoots[other] != i)
                     closed = false;
                 if (!isLoopEquality(row))
                     continue;
@@ -128,8 +146,8 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
                         !(row.header().flags & eAVBD_ROW_CONTACT) || (row.header().flags & eAVBD_ROW_INACTIVE))
                         continue;
                     auto b = row.header().bodyA == id ? row.header().bodyB : row.header().bodyA;
-                    if (b >= writable.size() || !writable[b] || mRigidGroupRoots[b] != b ||
-                        mRigidGroups[b].count != 1 || refs[b] + refs[root] > 1024)
+                    if (b >= mRigidGroupRoots.size() || !writable[b] || mBodies[b].hasArticEffMass || nodalTouched[b] ||
+                        mRigidGroupRoots[b] != b || mRigidGroups[b].count != 1 || refs[b] + refs[root] > 1024)
                         continue;
                     if (!scores[b])
                         touched.pushBack(b);
@@ -168,7 +186,8 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
             for (PxU32 member = 0; member < a.count; ++member)
                 scores[a.blocks[member]] = member;
         }
-    mStep.iterationLimit = mStep.minimumIterations;
+    if (!mStep.localBudget)
+        mStep.iterationLimit = mStep.minimumIterations;
     if (!slot)
         return false;
     for (const auto &row : mRows)
@@ -180,7 +199,7 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
         bool outside = false;
         for (PxU32 id : {h.bodyA, h.bodyB})
         {
-            if (id >= writable.size() || !writable[id])
+            if (id >= mRigidGroupRoots.size() || !writable[id])
                 continue;
             const auto owner = mRigidGroupRoots[id];
             if (!mRigidGroups[owner].leafCount)
@@ -197,11 +216,14 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
         if (outside && (!(h.flags & eAVBD_ROW_CONTACT) || root != PX_MAX_U32))
             return true;
     }
-    mStep.iterationLimit = 4;
-    for (PxU32 id = 0; id < mBodies.size(); ++id)
-        if (writable[id] && !mRigidGroups[mRigidGroupRoots[id]].leafCount && mBodies[id].core)
-            mStep.iterationLimit =
-                PxMax(mStep.iterationLimit, PxU32(mBodies[id].core->solverIterationCounts & 0xff));
+    if (!mStep.localBudget)
+    {
+        mStep.iterationLimit = 4;
+        for (PxU32 id = 0; id < mBodies.size(); ++id)
+            if (writable[id] && !mRigidGroups[mRigidGroupRoots[id]].leafCount && mBodies[id].core)
+                mStep.iterationLimit =
+                    PxMax(mStep.iterationLimit, PxU32(mBodies[id].core->solverIterationCounts & 0xff));
+    }
     mStep.useJointChebyshev = false;
     return true;
 }
@@ -265,9 +287,9 @@ void AvbdDynamicsContext::bakeLoopWaves()
     mLoopWaves.clear();
     mLoopOwnerOffsets.clear();
     mLoopColors.clear();
-    if (mStep.localBudget)
+    if (mStep.localBudget && !(mStep.featherstoneCoupling && mNpDomainMode == 0))
         return;
-    const unsigned workers = mStep.continuation ? PxClamp(mStep.workers, 1u, 32u) : 1u;
+    const unsigned workers = mStep.continuation ? PxClamp(mStep.workers, 1u, 64u) : 1u;
     struct Item
     {
         LoopJob job;
@@ -329,14 +351,24 @@ void AvbdDynamicsContext::bakeLoopWaves()
                 const auto id = ordinary[normal++];
                 items.pushBack({{id, PX_MAX_U32}, 1 + localItemRows(id, localItemBlocks(id))});
             }
-            w.count = PxMin(jobLimit, items.size());
             unsigned lo = 0, hi = 0;
             for (const auto &item : items)
             {
                 lo = PxMax(lo, item.cost);
                 hi += item.cost;
             }
-            while (lo < hi)
+            if (hi < 256u)
+            {
+                w.count = 1u;
+                w.forks = 0u;
+            }
+            else
+            {
+                w.count = PxMin(PxMin(jobLimit, items.size()), PxMax(1u, hi / 128u));
+            }
+            if (w.count == 1u)
+                lo = hi;
+            while (w.count > 1u && lo < hi)
             {
                 const auto mid = (lo + hi) / 2;
                 unsigned segments = 1, cost = 0;
@@ -376,9 +408,15 @@ void AvbdDynamicsContext::bakeLoopWaves()
 bool AvbdDynamicsContext::dispatchReadyWave(const LoopWave &w)
 {
     unsigned limit = w.count - 1; // The advancing worker executes one seed range inline.
+    unsigned totalLoopBodies = 0;
+    unsigned totalJobs = 0;
+    for (unsigned j = 0; j < w.count; ++j)
+        totalJobs += w.end[j] - w.start[j];
     for (unsigned k = w.beginOwner; k < w.endOwner; ++k)
     {
-        auto &b = *mLoopScratch[mRigidGroups[mLoopOwners[k]].loopSlot];
+        const auto &grp = mRigidGroups[mLoopOwners[k]];
+        totalLoopBodies += grp.count;
+        auto &b = *mLoopScratch[grp.loopSlot];
         if (b.wholeLoopJob)
             b.failed.store(false, std::memory_order_relaxed);
         else
@@ -387,6 +425,16 @@ bool AvbdDynamicsContext::dispatchReadyWave(const LoopWave &w)
             b.queueBase = limit;
             limit += b.forkCount;
         }
+    }
+    // Avoid threadpool dispatch/barrier overhead when a wave only contains one or two small rigid loops
+    // and no large particle/cloth color batch (never serialize active cloth vertices).
+    const bool inlineSmallLoop = (!mStep.hasParticleBlocks || mStep.particlesRetired) &&
+        (w.endOwner - w.beginOwner) <= 2u && totalLoopBodies <= 32u && totalJobs <= 48u;
+    if (inlineSmallLoop)
+    {
+        for (unsigned j = 0; j < w.count; ++j)
+            runReadySeed(w.start[j], w.end[j], false);
+        return true;
     }
     const bool parallel = mStep.continuation && mStep.workers > 1;
     const unsigned refs = w.count + (parallel ? w.forks : 0);

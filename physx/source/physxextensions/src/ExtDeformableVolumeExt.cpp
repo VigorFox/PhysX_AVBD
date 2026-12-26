@@ -279,43 +279,49 @@ void PxDeformableVolumeExt::copyToDevice(PxDeformableVolume& deformableVolume, P
 {
 	//Updating the collision mesh's vertices ensures that simulation mesh and collision mesh are
 	//represented in the same coordinate system and the same scale
-	updateEmbeddedCollisionMesh(deformableVolume, simPositionsPinned, collPositionsPinned);
+	if(simPositionsPinned && collPositionsPinned)
+		updateEmbeddedCollisionMesh(deformableVolume, simPositionsPinned, collPositionsPinned);
 
 #if PX_SUPPORT_GPU_PHYSX
-	PxScopedCudaLock _lock(*deformableVolume.getCudaContextManager());
-	PxCudaContext* ctx = deformableVolume.getCudaContextManager()->getCudaContext();
-
-	if (flags & PxDeformableVolumeDataFlag::ePOSITION_INVMASS && collPositionsPinned)
-		ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(deformableVolume.getPositionInvMassBufferD()), collPositionsPinned, deformableVolume.getCollisionMesh()->getNbVertices() * sizeof(PxVec4), stream);
-
-	if (flags & PxDeformableVolumeDataFlag::eREST_POSITION_INVMASS && restPositionsPinned)
-		ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(deformableVolume.getRestPositionBufferD()), restPositionsPinned, deformableVolume.getCollisionMesh()->getNbVertices() * sizeof(PxVec4), stream);
-
-	if (flags & PxDeformableVolumeDataFlag::eSIM_POSITION_INVMASS && simPositionsPinned)
-		ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(deformableVolume.getSimPositionInvMassBufferD()), simPositionsPinned, deformableVolume.getSimulationMesh()->getNbVertices() * sizeof(PxVec4), stream);
-
-	if (flags & PxDeformableVolumeDataFlag::eSIM_VELOCITY && simVelocitiesPinned)
-		ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(deformableVolume.getSimVelocityBufferD()), simVelocitiesPinned, deformableVolume.getSimulationMesh()->getNbVertices() * sizeof(PxVec4), stream);
-
-	// we need to synchronize if the stream is the default argument.
-	if (stream == 0)
+	if(PxCudaContextManager* manager = deformableVolume.getCudaContextManager())
 	{
-		ctx->streamSynchronize(stream);
+		PxScopedCudaLock _lock(*manager);
+		PxCudaContext* ctx = manager->getCudaContext();
+
+		if (flags & PxDeformableVolumeDataFlag::ePOSITION_INVMASS && collPositionsPinned)
+			ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(deformableVolume.getPositionInvMassBufferD()), collPositionsPinned, deformableVolume.getCollisionMesh()->getNbVertices() * sizeof(PxVec4), stream);
+
+		if (flags & PxDeformableVolumeDataFlag::eREST_POSITION_INVMASS && restPositionsPinned)
+			ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(deformableVolume.getRestPositionBufferD()), restPositionsPinned, deformableVolume.getCollisionMesh()->getNbVertices() * sizeof(PxVec4), stream);
+
+		if (flags & PxDeformableVolumeDataFlag::eSIM_POSITION_INVMASS && simPositionsPinned)
+			ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(deformableVolume.getSimPositionInvMassBufferD()), simPositionsPinned, deformableVolume.getSimulationMesh()->getNbVertices() * sizeof(PxVec4), stream);
+
+		if (flags & PxDeformableVolumeDataFlag::eSIM_VELOCITY && simVelocitiesPinned)
+			ctx->memcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(deformableVolume.getSimVelocityBufferD()), simVelocitiesPinned, deformableVolume.getSimulationMesh()->getNbVertices() * sizeof(PxVec4), stream);
+
+		// we need to synchronize if the stream is the default argument.
+		if (stream == 0)
+		{
+			ctx->streamSynchronize(stream);
+		}
 	}
-#else
-	PX_UNUSED(stream);
-	if (flags & PxDeformableVolumeDataFlag::ePOSITION_INVMASS && collPositionsPinned)
-		PxMemCopy(deformableVolume.getPositionInvMassBufferD(), collPositionsPinned, deformableVolume.getCollisionMesh()->getNbVertices() * sizeof(PxVec4));
-
-	if (flags & PxDeformableVolumeDataFlag::eREST_POSITION_INVMASS && restPositionsPinned)
-		PxMemCopy(deformableVolume.getRestPositionBufferD(), restPositionsPinned, deformableVolume.getCollisionMesh()->getNbVertices() * sizeof(PxVec4));
-
-	if (flags & PxDeformableVolumeDataFlag::eSIM_POSITION_INVMASS && simPositionsPinned)
-		PxMemCopy(deformableVolume.getSimPositionInvMassBufferD(), simPositionsPinned, deformableVolume.getSimulationMesh()->getNbVertices() * sizeof(PxVec4));
-
-	if (flags & PxDeformableVolumeDataFlag::eSIM_VELOCITY && simVelocitiesPinned)
-		PxMemCopy(deformableVolume.getSimVelocityBufferD(), simVelocitiesPinned, deformableVolume.getSimulationMesh()->getNbVertices() * sizeof(PxVec4));
+	else
 #endif
+	{
+		PX_UNUSED(stream);
+		if (flags & PxDeformableVolumeDataFlag::ePOSITION_INVMASS && collPositionsPinned)
+			PxMemCopy(deformableVolume.getPositionInvMassBufferD(), collPositionsPinned, deformableVolume.getCollisionMesh()->getNbVertices() * sizeof(PxVec4));
+
+		if (flags & PxDeformableVolumeDataFlag::eREST_POSITION_INVMASS && restPositionsPinned)
+			PxMemCopy(deformableVolume.getRestPositionBufferD(), restPositionsPinned, deformableVolume.getCollisionMesh()->getNbVertices() * sizeof(PxVec4));
+
+		if (flags & PxDeformableVolumeDataFlag::eSIM_POSITION_INVMASS && simPositionsPinned)
+			PxMemCopy(deformableVolume.getSimPositionInvMassBufferD(), simPositionsPinned, deformableVolume.getSimulationMesh()->getNbVertices() * sizeof(PxVec4));
+
+		if (flags & PxDeformableVolumeDataFlag::eSIM_VELOCITY && simVelocitiesPinned)
+			PxMemCopy(deformableVolume.getSimVelocityBufferD(), simVelocitiesPinned, deformableVolume.getSimulationMesh()->getNbVertices() * sizeof(PxVec4));
+	}
 
 	deformableVolume.markDirty(flags);
 }
@@ -464,17 +470,22 @@ void PxDeformableVolumeExt::allocateAndInitializeHostMirror(PxDeformableVolume& 
 	PxU32 nbSimVerts = deformableVolume.getSimulationMesh()->getNbVertices();
 
 #if PX_SUPPORT_GPU_PHYSX
-	simPositionInvMassPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbSimVerts);
-	simVelocityPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbSimVerts);
-	collPositionInvMassPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbCollVerts);
-	restPositionPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbCollVerts);
-#else
-	PX_UNUSED(cudaContextManager);
-	simPositionInvMassPinned = reinterpret_cast<PxVec4*>(PX_ALLOC(sizeof(PxVec4) * nbSimVerts, "PxDeformableVolumeExt::simPositionInvMass"));
-	simVelocityPinned = reinterpret_cast<PxVec4*>(PX_ALLOC(sizeof(PxVec4) * nbSimVerts, "PxDeformableVolumeExt::simVelocity"));
-	collPositionInvMassPinned = reinterpret_cast<PxVec4*>(PX_ALLOC(sizeof(PxVec4) * nbCollVerts, "PxDeformableVolumeExt::collPositionInvMass"));
-	restPositionPinned = reinterpret_cast<PxVec4*>(PX_ALLOC(sizeof(PxVec4) * nbCollVerts, "PxDeformableVolumeExt::restPosition"));
+	if(cudaContextManager)
+	{
+		simPositionInvMassPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbSimVerts);
+		simVelocityPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbSimVerts);
+		collPositionInvMassPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbCollVerts);
+		restPositionPinned = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cudaContextManager, nbCollVerts);
+	}
+	else
 #endif
+	{
+		PX_UNUSED(cudaContextManager);
+		simPositionInvMassPinned = reinterpret_cast<PxVec4*>(PX_ALLOC(sizeof(PxVec4) * nbSimVerts, "PxDeformableVolumeExt::simPositionInvMass"));
+		simVelocityPinned = reinterpret_cast<PxVec4*>(PX_ALLOC(sizeof(PxVec4) * nbSimVerts, "PxDeformableVolumeExt::simVelocity"));
+		collPositionInvMassPinned = reinterpret_cast<PxVec4*>(PX_ALLOC(sizeof(PxVec4) * nbCollVerts, "PxDeformableVolumeExt::collPositionInvMass"));
+		restPositionPinned = reinterpret_cast<PxVec4*>(PX_ALLOC(sizeof(PxVec4) * nbCollVerts, "PxDeformableVolumeExt::restPosition"));
+	}
 
 	// write positionInvMass into CPU part.
 	const PxVec3* positions = deformableVolume.getCollisionMesh()->getVertices();

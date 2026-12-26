@@ -41,6 +41,8 @@
 #include "DySleep.h"
 #include "DyTGS.h"
 #include "DyIslandManager.h"
+#include "PxConstraint.h"
+#include "avbd/DyAvbdEmbeddedBlock.h"
 
 #define PX_USE_BLOCK_SOLVER 1
 #define PX_USE_BLOCK_1D 1
@@ -675,6 +677,8 @@ void DynamicsTGSContext::prepareBodiesAndConstraints(const SolverIslandObjectsSt
 	threadContext.mNumStaticConstraints			= 0;
 	threadContext.numContactConstraintBatches	= 0;
 	threadContext.contactDescArraySize			= 0;
+	if (threadContext.mAvbdEmbedded)
+		threadContext.mAvbdEmbedded->reset();
 
 	threadContext.motionVelocityArray	= objects.motionVelocities;
 	threadContext.mBodyCoreArray		= objects.bodyCoreArray;
@@ -725,9 +729,23 @@ void DynamicsTGSContext::setupDescs(IslandContextStep& mIslandContext, const Sol
 
 				Dy::Constraint* constraint = mIslandManager.getConstraint(edgeId);
 				setDescFromIndices_Constraints(desc, islandSim, edgeId, mBodyRemapTable, mSolverBodyOffset, mSolverBodyVelPool.begin());
-				desc.constraint = reinterpret_cast<PxU8*>(constraint);
-				desc.constraintType = DY_SC_TYPE_RB_1D;
-				contactDescPtr++;
+				const PxU16 disabledMask = PxU16(PxConstraintFlag::eDISABLE_CONSTRAINT) | PxU16(PxConstraintFlag::eBROKEN);
+				const bool useEmbeddedAvbd = constraint && constraint->solverPrep &&
+					!(constraint->flags & disabledMask) &&
+					(constraint->flags & PxU16(PxConstraintFlag::eFORCE_AVBD_SOLVER)) &&
+					!constraint->multiBody && !constraint->elasticFramePrep &&
+					desc.linkIndexA == PxSolverConstraintDesc::RIGID_BODY &&
+					desc.linkIndexB == PxSolverConstraintDesc::RIGID_BODY;
+				if (useEmbeddedAvbd)
+				{
+					threadContext.getOrCreateAvbdEmbedded()->addPendingJoint(constraint, desc.bodyADataIndex, desc.bodyBDataIndex);
+				}
+				else
+				{
+					desc.constraint = reinterpret_cast<PxU8*>(constraint);
+					desc.constraintType = DY_SC_TYPE_RB_1D;
+					contactDescPtr++;
+				}
 
 				GET_NEXT_ISLAND_EDGE
 			}
@@ -2028,6 +2046,7 @@ public:
 			mIslandContext.mBiasCoefficients.articulation,
 			&mIslandContext.mSharedSolverIndex, &mIslandContext.mSharedRigidBodyIndex, &mIslandContext.mSharedArticulationIndex, &mIslandContext.mSharedGravityIndex,
 			&mIslandContext.mSolvedCount, &mIslandContext.mRigidBodyIntegratedCount, &mIslandContext.mArticulationIntegratedCount, &mIslandContext.mGravityIntegratedCount,
+			&mIslandContext.mAvbdSolveClaim, &mIslandContext.mAvbdSolveDone,
 			4, 128);
 	}
 };
@@ -2154,6 +2173,18 @@ public:
 
 		SolverContext cache;
 		cache.deltaV = threadContext.mDeltaV.begin();
+
+		if (threadContext.mAvbdEmbedded && threadContext.mAvbdEmbedded->hasPendingJoints())
+		{
+			threadContext.mAvbdEmbedded->prepareFrameTGS(
+				mContext.mSolverBodyVelPool.begin(),
+				mContext.mSolverBodyTxInertiaPool.begin(),
+				mContext.mSolverBodyDataPool2.begin(),
+				mIslandContext.mStepDt, mTotalDt, mIslandContext.mPosIters,
+				mContext.mIsExternalForcesEveryTgsIterationEnabled,
+				mContext.getLengthScale(),
+				mContext.getAvbdEmbeddedHistory());
+		}
 		
 		if (threadContext.mConstraintsPerPartition.size())
 		{
@@ -2192,6 +2223,8 @@ public:
 				mIslandContext.mArticulationIntegratedCount = 0;
 				mIslandContext.mSharedGravityIndex = 0;
 				mIslandContext.mGravityIntegratedCount = 0;
+				mIslandContext.mAvbdSolveClaim = 0;
+				mIslandContext.mAvbdSolveDone = 0;
 
 				PxU32 nbThreads = PxMin(threadCount, nbIdealThreads);
 
@@ -2360,8 +2393,10 @@ void DynamicsTGSContext::iterativeSolveIsland(const SolverIslandObjectsStep& obj
 
 	const bool externalForcesEveryTgsIterationEnabled = mIsExternalForcesEveryTgsIterationEnabled;
 	const bool solveArticulationContactLast = mSolveArticulationContactLast;
+	AvbdEmbeddedIslandBlock* const avbdEmbedded = (threadContext.mAvbdEmbedded && threadContext.mAvbdEmbedded->hasJoints())
+		? threadContext.mAvbdEmbedded : NULL;
 
-	if (threadContext.numContactConstraintBatches == 0)
+	if (threadContext.numContactConstraintBatches == 0 && !avbdEmbedded)
 	{
 		const ArticulationConstraintProcessingConfigCPU singlePassArticulationConstraintProcessingConfig = ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(solveArticulationContactLast);
 
@@ -2430,6 +2465,12 @@ void DynamicsTGSContext::iterativeSolveIsland(const SolverIslandObjectsStep& obj
 			 threadContext.numContactConstraintBatches, mSolverBodyTxInertiaPool.begin(),
 			 -PX_MAX_F32, cache);
 
+		if (avbdEmbedded)
+		{
+			avbdEmbedded->solveSubstepTGS(mSolverBodyVelPool.begin(), mSolverBodyTxInertiaPool.begin(),
+				stepDt, totalDt, a - 1u, posIters, externalForcesEveryTgsIterationEnabled, mLengthScale);
+		}
+
 		integrateBodies(counts.bodies, mSolverBodyVelPool.begin() + bodyOffset, mSolverBodyTxInertiaPool.begin() + bodyOffset, stepDt);
 		stepArticulations(threadContext, counts, stepDt);
 		elapsedTime += stepDt;
@@ -2453,6 +2494,12 @@ void DynamicsTGSContext::iterativeSolveIsland(const SolverIslandObjectsStep& obj
 			 objects.orderedConstraintDescs, objects.constraintBatchHeaders,
 			 threadContext.numContactConstraintBatches, mSolverBodyTxInertiaPool.begin(),
 			 -PX_MAX_F32, cache);
+
+		if (avbdEmbedded)
+		{
+			avbdEmbedded->solveSubstepTGS(mSolverBodyVelPool.begin(), mSolverBodyTxInertiaPool.begin(),
+				stepDt, totalDt, posIters - 1u, posIters, externalForcesEveryTgsIterationEnabled, mLengthScale);
+		}
 
 		elapsedTime += stepDt;
 			
@@ -2481,11 +2528,17 @@ void DynamicsTGSContext::iterativeSolveIsland(const SolverIslandObjectsStep& obj
 			 threadContext.numContactConstraintBatches, mSolverBodyTxInertiaPool.begin(),
 			 0.0f, cache);
 
+		if (avbdEmbedded)
+		{
+			avbdEmbedded->solveVelIterTGS(mSolverBodyVelPool.begin(), mSolverBodyTxInertiaPool.begin(), stepDt);
+		}
 	}
 
 	writebackConstraintsIteration(objects.constraintBatchHeaders, objects.orderedConstraintDescs, threadContext.numContactConstraintBatches, cache);
 	for (PxU32 i = 0; i < counts.articulations; ++i)
 		threadContext.mArticulationArray[i]->writebackInternalConstraints(true);
+	if (avbdEmbedded)
+		avbdEmbedded->writebackAndSaveHistory(getConstraintWriteBackPool(), totalDt, getAvbdEmbeddedHistory());
 }
 
 void DynamicsTGSContext::applySubstepGravityParallel(const SolverIslandObjectsStep& objects, PxTGSSolverBodyVel* solverVels, const PxU32 bodyOffset, PxReal stepDt,
@@ -2740,8 +2793,34 @@ static void processSolverIterationParallel
  const PxU32 integrationUnrollSize, const PxU32 nbBodies, const PxU32 bodyOffset,
  PxTGSSolverBodyVel* solverVels,
  PxU32& startIntegrateIdx, PxU32& targetIntegrationProgressCount, PxU32& nbIntegrateRemaining,
- PxI32* integrationCounts, PxI32* integrationProgressCount)
+ PxI32* integrationCounts, PxI32* integrationProgressCount,
+ //embedded AVBD block:
+ AvbdEmbeddedIslandBlock* avbdEmbedded, PxU32 substepIdx, PxU32 posIters, PxReal lengthScale,
+ PxI32* avbdSolveClaim, PxI32* avbdSolveDone, PxI32& avbdStepToken)
 {
+	const auto runEmbeddedAvbdBarrier = [&]()
+	{
+		if (!avbdEmbedded)
+			return;
+		const PxI32 nextToken = avbdStepToken + 1;
+		if (PxAtomicCompareExchange(avbdSolveClaim, nextToken, avbdStepToken) == avbdStepToken)
+		{
+			if (!isVelocityIteration)
+			{
+				avbdEmbedded->solveSubstepTGS(solverVels, solverTxInertias, solverDt.stepDt, solverDt.totalDt,
+					substepIdx, posIters, isExternalForcesEveryTgsIterationEnabled, lengthScale);
+			}
+			else
+			{
+				avbdEmbedded->solveVelIterTGS(solverVels, solverTxInertias, solverDt.stepDt);
+			}
+			PxMemoryBarrier();
+			PxAtomicAdd(avbdSolveDone, 1);
+		}
+		WAIT_FOR_PROGRESS(avbdSolveDone, nextToken);
+		avbdStepToken = nextToken;
+	};
+
 	if(solveArticulationContactLast)
 	{
 		const ArticulationConstraintProcessingConfigCPU firstPassArticulationConstraintProcessingConfig = ArticulationConstraintProcessingConfigCPU::getFirstPassConfig();
@@ -2764,6 +2843,8 @@ static void processSolverIterationParallel
 				cache,
 				targetSolverProgressCount, startSolveIdx, nbSolveRemaining,
 				solverProgressCount, solverCounts);
+
+		runEmbeddedAvbdBarrier();
 
 		iterCount++;
 
@@ -2801,6 +2882,8 @@ static void processSolverIterationParallel
 			 targetSolverProgressCount, startSolveIdx, nbSolveRemaining,
 			 solverProgressCount, solverCounts);
 
+		runEmbeddedAvbdBarrier();
+
 		iterCount++;
 
 		if(updateDeltaMotion)
@@ -2830,7 +2913,8 @@ static void processSolverIterationParallel
 void DynamicsTGSContext::iterativeSolveIslandParallel(const SolverIslandObjectsStep& objects, const PxsIslandIndices& counts, ThreadContext& threadContext,
 	PxReal stepDt, PxReal totalDt, PxU32 posIters, PxU32 velIters, PxReal articulationBiasCoefficient, 
 	PxI32* solverCounts, PxI32* integrationCounts, PxI32* articulationIntegrationCounts, PxI32* gravityCounts,
-	PxI32* solverProgressCount, PxI32* integrationProgressCount, PxI32* articulationProgressCount, PxI32* gravityProgressCount, PxU32 solverUnrollSize, PxU32 integrationUnrollSize)
+	PxI32* solverProgressCount, PxI32* integrationProgressCount, PxI32* articulationProgressCount, PxI32* gravityProgressCount,
+	PxI32* avbdSolveClaim, PxI32* avbdSolveDone, PxU32 solverUnrollSize, PxU32 integrationUnrollSize)
 {
 	PX_PROFILE_ZONE("Dynamics:solveIslandParallel", mContextID);
 	Dy::ThreadContext& threadContextLocal = *getThreadContext();
@@ -2881,6 +2965,9 @@ void DynamicsTGSContext::iterativeSolveIslandParallel(const SolverIslandObjectsS
 
 	const bool externalForcesEveryTgsIterationEnabled = mIsExternalForcesEveryTgsIterationEnabled;
 	const bool solveArticulationContactLast = mSolveArticulationContactLast;
+	AvbdEmbeddedIslandBlock* const avbdEmbedded = (threadContext.mAvbdEmbedded && threadContext.mAvbdEmbedded->hasJoints())
+		? threadContext.mAvbdEmbedded : NULL;
+	PxI32 avbdStepToken = 0;
 
 	//Run (posIters-1) position iterations.
 	//We'll run the final pos iter later because we need custom code to conclude constraints when we do that.
@@ -2921,7 +3008,8 @@ void DynamicsTGSContext::iterativeSolveIslandParallel(const SolverIslandObjectsS
 			 integrationUnrollSize, nbBodies, bodyOffset,
 			 solverVels,
 			 startIntegrateIdx, targetIntegrationProgressCount, nbIntegrateRemaining,
-			 integrationCounts, integrationProgressCount);
+			 integrationCounts, integrationProgressCount,
+			 avbdEmbedded, a - 1u, posIters, mLengthScale, avbdSolveClaim, avbdSolveDone, avbdStepToken);
 
 		//Now is the time to wait for the body integration to complete.
 		WAIT_FOR_PROGRESS(integrationProgressCount, PxI32(targetIntegrationProgressCount));
@@ -2966,7 +3054,8 @@ void DynamicsTGSContext::iterativeSolveIslandParallel(const SolverIslandObjectsS
 			 integrationUnrollSize, nbBodies, bodyOffset,
 			 solverVels,
 			 startIntegrateIdx, targetIntegrationProgressCount, nbIntegrateRemaining,
-			 integrationCounts, integrationProgressCount);
+			 integrationCounts, integrationProgressCount,
+			 avbdEmbedded, posIters - 1u, posIters, mLengthScale, avbdSolveClaim, avbdSolveDone, avbdStepToken);
 
 		putThreadContext(&threadContextLocal);
 
@@ -2999,7 +3088,8 @@ void DynamicsTGSContext::iterativeSolveIslandParallel(const SolverIslandObjectsS
 			 integrationUnrollSize, nbBodies, bodyOffset,
 			 solverVels,
 			 startIntegrateIdx, targetIntegrationProgressCount, nbIntegrateRemaining,
-			 integrationCounts, integrationProgressCount);
+			 integrationCounts, integrationProgressCount,
+			 avbdEmbedded, 0u, posIters, mLengthScale, avbdSolveClaim, avbdSolveDone, avbdStepToken);
 	}
 
 	//Last vel iter
@@ -3024,7 +3114,19 @@ void DynamicsTGSContext::iterativeSolveIslandParallel(const SolverIslandObjectsS
 			 integrationUnrollSize, nbBodies, bodyOffset,
 			 solverVels,
 			 startIntegrateIdx, targetIntegrationProgressCount, nbIntegrateRemaining,
-			 integrationCounts, integrationProgressCount);
+			 integrationCounts, integrationProgressCount,
+			 avbdEmbedded, 0u, posIters, mLengthScale, avbdSolveClaim, avbdSolveDone, avbdStepToken);
+	}
+
+	if (avbdEmbedded)
+	{
+		const PxI32 nextToken = avbdStepToken + 1;
+		if (PxAtomicCompareExchange(avbdSolveClaim, nextToken, avbdStepToken) == avbdStepToken)
+		{
+			avbdEmbedded->writebackAndSaveHistory(getConstraintWriteBackPool(), totalDt, getAvbdEmbeddedHistory());
+			PxMemoryBarrier();
+			PxAtomicAdd(avbdSolveDone, 1);
+		}
 	}
 
 	//Write back constraints...

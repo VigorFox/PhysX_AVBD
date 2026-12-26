@@ -1,7 +1,8 @@
-"""Standalone HTTP server for the PhysX 5.9 WebGPU GPU Snippets Demo.
+"""Optional static HTTP server for the PhysX 5.9 WebGPU GPU Snippets Demo.
 
-Serves the directory containing this script with required COOP/COEP isolation
-headers (for SharedArrayBuffer / WASM64 pthreads) and proper .wasm MIME type.
+NOTE: The demo works directly via local double-click (file://index.html) and on
+any static host / CDN with zero backend and zero COOP/COEP headers. This script
+is kept purely as a convenience for local HTTP preview or testing ?cdn=... CORS.
 """
 from __future__ import annotations
 
@@ -39,8 +40,7 @@ class DemoHandler(http.server.SimpleHTTPRequestHandler):
     }
 
     def end_headers(self) -> None:
-        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
-        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
@@ -93,7 +93,8 @@ def main() -> int:
         help="Listen port (default: 8090, auto-fallback 8090..8110 if omitted)",
     )
     parser.add_argument("--open", action="store_true", help="Open the demo URL in default browser")
-    parser.add_argument("--solver", choices=("tgs", "avbd"), default="tgs", help="Initial cloth solver")
+    parser.add_argument("--snippet", default="", help="Initial snippet id (default: gallery index.html)")
+    parser.add_argument("--solver", choices=("tgs", "avbd"), default="", help="Optional initial cloth solver")
     args = parser.parse_args()
 
     register_mime_types()
@@ -101,9 +102,13 @@ def main() -> int:
     srv = bind_server(args.host, args.port, handler)
     actual_port = srv.server_address[1]
     url_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
-    url = f"http://{url_host}:{actual_port}/viewer.html?snippet=deformable_surface"
-    if args.solver == "avbd":
-        url += "&solver=avbd"
+    if args.snippet or args.solver:
+        snip = args.snippet or "deformable_surface"
+        url = f"http://{url_host}:{actual_port}/viewer.html?snippet={snip}"
+        if args.solver == "avbd":
+            url += "&solver=avbd"
+    else:
+        url = f"http://{url_host}:{actual_port}/index.html"
 
     print(f"[SERVE] PhysX WebGPU Demo running at {url}", flush=True)
     print(f"[SERVE] Directory: {ROOT_DIR}", flush=True)

@@ -33,9 +33,7 @@
 #include "DyDeformableVolume.h"
 #include "ScDeformableVolumeCore.h" 
 #include "ScGpuActorSim.h"
-#if !PX_SUPPORT_GPU_PHYSX
 #include "PxsDeformableContact.h"
-#endif
 
 namespace physx
 {
@@ -76,12 +74,11 @@ public:
 				PxTetrahedronMesh*			getCollisionMesh();
 
 				PxU32						getGpuIndex()	const;
+    PxsDeformableNpState* getCpuNpState() const { return mCpuNp; }
 private:
-#if !PX_SUPPORT_GPU_PHYSX
-    PxsDeformableNpState mCpuNp;
-#endif
 				Dy::DeformableVolume*		mLLDeformableVolume;
 				PxU32						mIslandNodeIndex;
+    PxsDeformableNpState* mCpuNp = NULL;
 		
 // PT: as far as I can tell these are never actually called
 //							void			activate();

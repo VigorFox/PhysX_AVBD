@@ -288,11 +288,19 @@ static void upgradeWgslForSubgroups(std::string& wgsl)
 	static const std::regex shfl0SigRe(R"(fn pxgShfl_0\(\s*(\w+)\s*:\s*(?:u32|f32)\s*,\s*(\w+)\s*:\s*u32\s*\)\s*->\s*(?:u32|f32)\s*\{)");
 	static const std::regex shfl1SigRe(R"(fn pxgShfl_1\(\s*(\w+)\s*:\s*(?:u32|f32)\s*,\s*(\w+)\s*:\s*u32\s*\)\s*->\s*(?:u32|f32)\s*\{)");
 	static const std::regex ballotSigRe(R"(fn pxgBallot_0\(\s*(\w+)\s*:\s*bool\s*\)\s*->\s*u32\s*\{)");
+	// Force warp-wide reconvergence before subgroupShuffle: on Dawn/D3D12
+	// (DXC) targeting NVIDIA Independent Thread Scheduling GPUs, a bare
+	// WaveReadLaneAt after a divergent lane-0 atomic branch can execute
+	// before lane 0 rejoins (returning 0 to lanes 1..31). Checking
+	// subgroupBallot(true).x != 0u prevents constant folding while staying
+	// legal inside non-uniform control flow (unlike workgroupBarrier()).
 	replaceWgslFnBody(wgsl, shfl0SigRe, [](const std::smatch& m) {
-		return "return subgroupShuffle(" + m[1].str() + ", (" + m[2].str() + " & u32(31)));";
+		return "let _sync = subgroupBallot(true).x;\n    return select(" + m[1].str() +
+			", subgroupShuffle(" + m[1].str() + ", (" + m[2].str() + " & u32(31))), _sync != u32(0));";
 	});
 	replaceWgslFnBody(wgsl, shfl1SigRe, [](const std::smatch& m) {
-		return "return subgroupShuffle(" + m[1].str() + ", (" + m[2].str() + " & u32(31)));";
+		return "let _sync = subgroupBallot(true).x;\n    return select(" + m[1].str() +
+			", subgroupShuffle(" + m[1].str() + ", (" + m[2].str() + " & u32(31))), _sync != u32(0));";
 	});
 	replaceWgslFnBody(wgsl, ballotSigRe, [](const std::smatch& m) {
 		return "return subgroupBallot(" + m[1].str() + ").x;";
@@ -305,20 +313,20 @@ static bool isWgslIdentChar(char c)
 	return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || c == '_';
 }
 
-static bool callTargetsScratchAtomicOnly(const std::string& s, size_t fnEndPos)
+static bool callTargetsNonArenaOnly(const std::string& fullWgsl, const std::string& scanStr, size_t fnEndPos)
 {
 	size_t p = fnEndPos;
-	const size_t n = s.size();
-	while(p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n'))
+	const size_t n = scanStr.size();
+	while(p < n && (scanStr[p] == ' ' || scanStr[p] == '\t' || scanStr[p] == '\r' || scanStr[p] == '\n'))
 		++p;
-	if(p >= n || s[p] != '(')
+	if(p >= n || scanStr[p] != '(')
 		return false;
 	const size_t openPos = p;
 	int depth = 0;
 	while(p < n)
 	{
-		if(s[p] == '(') ++depth;
-		else if(s[p] == ')')
+		if(scanStr[p] == '(') ++depth;
+		else if(scanStr[p] == ')')
 		{
 			if(--depth == 0) { ++p; break; }
 		}
@@ -326,9 +334,27 @@ static bool callTargetsScratchAtomicOnly(const std::string& s, size_t fnEndPos)
 	}
 	if(depth != 0)
 		return false;
-	const std::string arg = s.substr(openPos, p - openPos);
-	return arg.find("gPxgArenaAtomic_0") != std::string::npos
-		&& arg.find("gPxgArena_0") == std::string::npos;
+	const std::string arg = scanStr.substr(openPos, p - openPos);
+	if(arg.find("gPxgArena_0") != std::string::npos)
+		return false;
+	if(arg.find("gPxgArenaAtomic_0") != std::string::npos)
+		return true;
+	size_t ap = 0;
+	while(ap < arg.size() && (arg[ap] == '(' || arg[ap] == '&' || arg[ap] == ' ' || arg[ap] == '\t' || arg[ap] == '\r' || arg[ap] == '\n'))
+		++ap;
+	size_t ae = ap;
+	while(ae < arg.size() && isWgslIdentChar(arg[ae]))
+		++ae;
+	if(ae <= ap)
+		return false;
+	const std::string ident = arg.substr(ap, ae - ap);
+	const std::string decl = "var<workgroup> " + ident + " :";
+	const size_t dpos = fullWgsl.find(decl);
+	if(dpos == std::string::npos)
+		return false;
+	const size_t semi = fullWgsl.find(';', dpos);
+	const size_t apos = fullWgsl.find("atomic<", dpos);
+	return semi != std::string::npos && apos != std::string::npos && apos < semi;
 }
 
 static bool hasWgslRmwAtomics(const std::string& s)
@@ -352,7 +378,7 @@ static bool hasWgslRmwAtomics(const std::string& s)
 		{
 			const bool leftOk = (pos == 0u) || !isWgslIdentChar(s[pos - 1u]);
 			const bool rightOk = (pos + tokLen >= s.size()) || !isWgslIdentChar(s[pos + tokLen]);
-			if(leftOk && rightOk && !callTargetsScratchAtomicOnly(s, pos + tokLen))
+			if(leftOk && rightOk && !callTargetsNonArenaOnly(s, s, pos + tokLen))
 				return true;
 			pos += tokLen;
 		}
@@ -362,6 +388,8 @@ static bool hasWgslRmwAtomics(const std::string& s)
 
 static bool tryDemoteNonAtomicArena(std::string& wgsl)
 {
+	if(wgsl.find("ptr<storage") != std::string::npos)
+		return false;
 	static const std::string kAtomicDecl = "gPxgArena_0 : array<atomic<u32>>;";
 	static const std::string kPlainDecl = "gPxgArena_0 : array<u32>;";
 	const size_t declPos = wgsl.find(kAtomicDecl);
@@ -449,7 +477,7 @@ static bool tryDemoteNonAtomicArena(std::string& wgsl)
 		size_t idxStart = 0, idxEnd = 0, p = 0;
 		if(!parseArenaPtrPrefix(nextPos + kwLen, idxStart, idxEnd, p))
 		{
-			if(callTargetsScratchAtomicOnly(rest, nextPos + kwLen))
+			if(callTargetsNonArenaOnly(wgsl, rest, nextPos + kwLen))
 			{
 				cand.append(rest, cur, nextPos + kwLen - cur);
 				cur = nextPos + kwLen;
@@ -509,7 +537,7 @@ static bool tryDemoteNonAtomicArena(std::string& wgsl)
 		{
 			const bool leftOk = (pos == 0u) || !isWgslIdentChar(cand[pos - 1u]);
 			const bool rightOk = (pos + tokLen >= cand.size()) || !isWgslIdentChar(cand[pos + tokLen]);
-			if(leftOk && rightOk && !callTargetsScratchAtomicOnly(cand, pos + tokLen))
+			if(leftOk && rightOk && !callTargetsNonArenaOnly(cand, cand, pos + tokLen))
 				return false;
 			pos += tokLen;
 		}
@@ -1600,8 +1628,12 @@ public:
 			if(r.deviceMapped && !r.cpuToGpuOnly)
 				pinnedMetaDirty = true;
 		}
-		if(r.deviceMapped && !r.gpuToCpuOnly && activeBytes > 0u)
-			hostPinnedMayBeDirty = true;
+		if(!r.gpuToCpuOnly && activeBytes > 0u)
+		{
+			r.hostDirty = true;
+			if(r.deviceMapped)
+				hostPinnedMayBeDirty = true;
+		}
 	}
 
 	void setMappedHostGpuToCpuOnly(void* hostBase, bool gpuToCpuOnly) PX_OVERRIDE PX_FINAL

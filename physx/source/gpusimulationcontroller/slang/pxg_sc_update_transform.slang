@@ -111,6 +111,7 @@ uint pxgSearchSortedWgsl(uint data, uint numElements, uint value)
 [numthreads(256, 1, 1)]
 void mergeTransformCacheAndBoundArrayChanges(uint deviceBounds, uint deviceTransforms, uint updateActorDesc,
     uint boundsArray, uint transformsArray, uint changes, uint numChanges,
+    uint bodies, uint instances, uint shapes,
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID)
 {
     const uint idx = groupId.x * pxgBlockDimX(256u) + groupThreadId.x;
@@ -128,6 +129,19 @@ void mergeTransformCacheAndBoundArrayChanges(uint deviceBounds, uint deviceTrans
                 pxgArenaLdUint4(transformsArray + indexFrom * 32u + 0u));
             pxgArenaStUint4(deviceTransforms + indexTo * 32u + 16u,
                 pxgArenaLdUint4(transformsArray + indexFrom * 32u + 16u));
+        }
+        else if (indexTo == indexFrom)
+        {
+            // Resident rigid body gained a new shape; compose from device body2World.
+            const PxgShapeSimWgsl shape = pxgArenaLdShapeSimWgsl(instances + indexTo * 72u);
+            const PxgNodeIndexWgsl node = shape.mBodySimIndex;
+            if (pxgNodeIndexIsStaticBodyWgsl(node) || pxgNodeIndexIsArticulationWgsl(node) != 0u)
+                return;
+            const uint bodyAddr = bodies + pxgNodeIndexIndexWgsl(node) * 224u;
+            const PxgTransform body2World = pxgArenaLdTransform(bodyAddr + 112u);
+            const PxgTransform body2Actor = pxgArenaLdTransform(bodyAddr + 144u);
+            const PxgTransform pose = pxgGetAbsPose(body2World, shape.mTransform, body2Actor);
+            pxgUpdateCacheAndBoundWgsl(pose, shape, indexTo, deviceTransforms, deviceBounds, shapes, true);
         }
         else
         {
@@ -461,7 +475,7 @@ void mergeTransformCacheAndBoundArrayChanges(uint3 dispatchThreadId : SV_Dispatc
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint blockDimX, uint gridDimX,
     PxBounds3Mirror* deviceBounds, PxsCachedTransform* deviceTransforms, PxgUpdateActorDataDesc* updateActorDesc,
     PxBounds3Mirror* boundsArray, PxsCachedTransform* transformsArray, PxgBoundTransformUpdate* changes,
-    uint numChanges)
+    uint numChanges, PxgBodySim* bodies, PxgShapeSim* instances, PxgShape* shapes)
 {
     const int idx = int(groupId.x * blockDimX + groupThreadId.x);
     if (idx < int(numChanges))
@@ -473,6 +487,18 @@ void mergeTransformCacheAndBoundArrayChanges(uint3 dispatchThreadId : SV_Dispatc
         {
             deviceBounds[indexTo] = boundsArray[indexFrom];
             deviceTransforms[indexTo] = transformsArray[indexFrom];
+        }
+        else if (indexTo == indexFrom)
+        {
+            // Resident rigid body gained a new shape; compose from device body2World.
+            const PxgShapeSim shape = instances[indexTo];
+            const PxgNodeIndex node = shape.mBodySimIndex;
+            if (pxgNodeIndexIsStaticBody(node) || pxgNodeIndexIsArticulation(node) != 0u)
+                return;
+            const PxgBodySim body = bodies[pxgNodeIndexIndex(node)];
+            const PxgTransform pose = pxgGetAbsPose(body.body2World, shape.mTransform,
+                body.body2Actor_maxImpulseW);
+            pxgUpdateCacheAndBound(pose, shape, indexTo, deviceTransforms, deviceBounds, shapes, true);
         }
         else
         {

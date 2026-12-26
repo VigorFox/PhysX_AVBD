@@ -31,7 +31,7 @@ extern "C" __global__ void compileNativeSurfaceRows(
         const PxNodeIndex& node = reinterpret_cast<const PxNodeIndex&>(info.pairInd0);
         SurfaceRigidRow row = {};
         rows[i].arity = 0;
-        if (slot >= clothSlots || node.isArticulation())
+        if (slot >= clothSlots)
         {
             atomicAdd(totals + 3, 1u);
             continue;
@@ -43,7 +43,32 @@ extern "C" __global__ void compileNativeSurfaceRows(
         }
         const PxgFEMCloth& cloth = cloths[slot];
         const float4 b = barycentrics[i], n = normals[i], p = points[i];
-        row.body = node.isStaticBody() ? 0 : solverIndices[node.index()];
+        if (node.isArticulation())
+        {
+            const IterativeSolveDataAvbd& iter = shared->iterativeData;
+            if (!iter.useFeatherstoneCoupling || !iter.artiCoreDesc || !iter.artiLinkBase)
+            {
+                atomicAdd(totals + 3, 1u);
+                continue;
+            }
+            const PxU32 artiRemapId = iter.artiCoreDesc->mBodySimBufferDeviceData[node.index()].articulationRemapId;
+            if (artiRemapId >= iter.totalArticulationCapacity)
+            {
+                atomicAdd(totals + 3, 1u);
+                continue;
+            }
+            const PxU32 base = iter.artiLinkBase[artiRemapId];
+            if (base == 0xFFFFFFFFu)
+            {
+                atomicAdd(totals + 3, 1u);
+                continue;
+            }
+            row.body = base + node.articulationLinkId();
+        }
+        else
+        {
+            row.body = node.isStaticBody() ? 0 : solverIndices[node.index()];
+        }
         row.normal = PxVec3(n.x, n.y, n.z);
         row.endPoint = PxVec3(p.x, p.y, p.z);
         row.gap = n.w - p.w;
@@ -87,19 +112,53 @@ extern "C" __global__ void compileNativeSurfaceRows(
             : clothMaterials[cloth.mMaterialIndices[element]].dynamicFriction;
         row.friction = combineScalars(material.dynamicFriction, clothFriction, material.fricCombineMode);
         const auto& body = shared->iterativeData.bodiesCold[row.body];
-        if(body.isDynamic){atomicAdd(totals+3,1u);continue;}
         row.rigidTravel=PxVec3(0);
+        row.isDynamic=0u;
+        row.rigidMobility=0.f;
+        row.localAnchor=PxVec3(0);
+        row.startAnchor=PxVec3(0);
+        PxVec3 anchor=table.state[row.vertices[0]].start;
+        for(PxU32 k=1;k<row.arity;++k)
+            anchor+=(table.state[row.vertices[k]].start-table.state[row.vertices[0]].start)*row.weights[k];
+        // Reconstruct the exact start-of-step rigid surface point from the cloth
+        // contact anchor and signed separation n.w: PhysX GPU convex/box triangle
+        // narrowphase writes the cloth point into points[i] instead of rigidP.
+        row.endPoint=anchor-row.normal*n.w;
+        // A triangle contact plane is a valid half-space for all 3 vertices only
+        // when no vertex already overhangs behind the plane (convex smooth support).
+        // Overhanging box/corner hits use barycentric contact-point projection.
+        PxU32 halfSpace=1u;
+        if(row.arity==3)
+        {
+            const float tol=1.e-3f*(1.f+anchor.abs().maxElement());
+            for(PxU32 k=0;k<3;++k)
+                if(row.normal.dot(table.state[row.vertices[k]].start-anchor)<-tol)
+                    halfSpace=0u;
+        }
+        row.isHalfSpace=halfSpace;
         if(row.body)
         {
-            // The geometric plane travels with the rigid surface. Slip instead
-            // measures the motion of the cloth witness in that same rigid frame.
             const auto pose=shared->iterativeData.livePoses[row.body];
-            PxVec3 anchor=table.state[row.vertices[0]].start;
-            for(PxU32 k=1;k<row.arity;++k)
-                anchor+=(table.state[row.vertices[k]].start-table.state[row.vertices[0]].start)*row.weights[k];
-            row.rigidTravel=pose.p+pose.q.rotate(body.startPose.transformInv(anchor))-anchor;
-            row.endPoint=pose.p+pose.q.rotate(body.startPose.transformInv(row.endPoint));
-            row.normal=pose.q.rotate(body.startPose.q.rotateInv(row.normal));
+            const PxVec3 localA=body.startPose.transformInv(anchor);
+            row.rigidTravel=pose.p+pose.q.rotate(localA)-anchor;
+            if(body.isDynamic)
+            {
+                row.isDynamic=1u;
+                row.localAnchor=localA;
+                row.startAnchor=anchor;
+                row.localNormal=body.startPose.q.rotateInv(row.normal);
+                const PxVec3 rW=anchor-body.startPose.p;
+                const PxVec3 rn=body.startPose.q.rotateInv(rW.cross(row.normal));
+                row.normal=pose.q.rotate(row.localNormal);
+                row.rigidMobility=body.invMass+rn.x*rn.x*body.invInertia.x+rn.y*rn.y*body.invInertia.y+rn.z*rn.z*body.invInertia.z;
+                if(table.dynamicCount) atomicAdd(table.dynamicCount,1u);
+            }
+            else
+            {
+                // The geometric plane travels with the prescribed rigid surface.
+                row.endPoint=pose.p+pose.q.rotate(body.startPose.transformInv(row.endPoint));
+                row.normal=pose.q.rotate(body.startPose.q.rotateInv(row.normal));
+            }
         }
         row.restOffset=p.w;
         if(!seedSurfaceRow(table,row,i,shared->dt))continue;

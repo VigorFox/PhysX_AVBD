@@ -65,8 +65,8 @@ def gpu_state():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sdk-root", type=Path, default=Path("D:/projects/PhysX_official_5_9_baseline"))
-    parser.add_argument("--output", type=Path, default=ROOT / "tools/benchmark-results/official-physx-20261023")
+    parser.add_argument("--sdk-root", type=Path, required=True, help="Clean upstream PhysX 5.9.0 checkout")
+    parser.add_argument("--output", type=Path, default=ROOT / "tools/benchmark-results/official-physx")
     parser.add_argument("--config", choices=("checked", "release"), default="checked")
     parser.add_argument("--backend", choices=("fem-gpu", "rigid-cpu"), default="fem-gpu")
     parser.add_argument("--cases", default="drop,five-cubes,reaction")
@@ -82,8 +82,8 @@ def main():
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--build-sdk", action="store_true")
-    parser.add_argument("--cuda-root", type=Path,
-                        default=Path("D:/projects/PhysX_official_5_9_baseline_tools/cuda-12.8.1"))
+    parser.add_argument("--cuda-root", type=Path, default=os.environ.get("CUDA_PATH"),
+                        help="CUDA 12.8 toolkit directory (defaults to CUDA_PATH)")
     parser.add_argument("--sdk-build-dir", type=Path,
                         help="Existing official SDK CMake directory; default uses the isolated CUDA 12.8 build")
     args = parser.parse_args()
@@ -106,13 +106,14 @@ def main():
     run_dir = output / run_id
     run_dir.mkdir()
     sdk_build = (args.sdk_build_dir or sdk / "physx/compiler/baseline-gpu-cuda128").resolve()
-    cuda_root = args.cuda_root.resolve()
+    cuda_root = args.cuda_root.resolve() if args.cuda_root else None
     if args.build_sdk:
-        if not (cuda_root / "bin/nvcc.exe").is_file():
-            parser.error("Official PhysX 5.9 GPU build requires a CUDA 12.8 toolkit: " + str(cuda_root))
+        if not cuda_root or not (cuda_root / "bin/nvcc.exe").is_file():
+            parser.error("Set --cuda-root or CUDA_PATH to a CUDA 12.8 toolkit for --build-sdk")
         build_env = os.environ.copy()
         build_env["CL"] = "/utf-8"
-        build_env["PM_rapidjson_PATH"] = "D:/packman-repo/chk/rapidjson/1.1.0-67fac85-073453e1_public"
+        if not build_env.get("PM_rapidjson_PATH"):
+            parser.error("Set PM_rapidjson_PATH to the RapidJSON package directory for --build-sdk")
         configure = ["cmake", "--fresh", "-S", (sdk / "physx/compiler/public").as_posix(), "-B", sdk_build.as_posix(),
             "-G", "Visual Studio 17 2022", "-A", "x64", "-T", "cuda=" + cuda_root.as_posix(),
             "-DCUDAToolkit_ROOT=" + cuda_root.as_posix(), "-DPHYSX_ROOT_DIR=" + (sdk / "physx").as_posix(),
@@ -208,13 +209,13 @@ def main():
         provenance["cmakeCacheSha256"] = digest(cache_copy)
     # The SDK binary hashes remain the authority for the loaded build. Toolchain
     # metadata explains its construction and does not replace those checks.
-    nvcc = cuda_root / "bin/nvcc.exe"
-    if nvcc.is_file():
+    nvcc = cuda_root / "bin/nvcc.exe" if cuda_root else None
+    if nvcc and nvcc.is_file():
         version_code, version_text = command([str(nvcc), "--version"])
         provenance["availableCudaToolchain"] = {"root": str(cuda_root), "nvccSha256": digest(nvcc),
                                                "versionExit": version_code, "version": version_text}
-    toolchain_audit = cuda_root / "toolchain-audit.json"
-    if toolchain_audit.is_file():
+    toolchain_audit = cuda_root / "toolchain-audit.json" if cuda_root else None
+    if toolchain_audit and toolchain_audit.is_file():
         (run_dir / "toolchain-audit.json").write_bytes(toolchain_audit.read_bytes())
         provenance["availableCudaToolchainAuditSha256"] = digest(toolchain_audit)
     (run_dir / "provenance.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")

@@ -220,7 +220,7 @@ void launchFrameAssembly(void* args)
 void launchPointResponse(void* args)
 {
     auto& job = *static_cast<AvbdPointResponseArgs*>(args);
-    job.solved = job.patch->evaluate(job.jacobian, job.response);
+    job.solved = job.patch->evaluate(job.jacobian, job.response, job.directions);
 }
 
 void launchLdlt6(void* args)

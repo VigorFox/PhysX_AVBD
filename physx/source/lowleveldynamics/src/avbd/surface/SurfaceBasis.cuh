@@ -7,7 +7,7 @@ AVBD_SHEET_FN void restrictSurfaceBasis(const SurfaceTable& t, const SurfaceView
         PxVec3 g(0), moment(0), centroid(0);
         const PxU32 begin=level.offsets[i],end=level.offsets[i+1];
         const PxVec3 pivot=begin<end?xyz(fc.mPosition_InvMass[level.terms[begin].vertex]):PxVec3(0);
-        float mass=0, second=0;
+        float mass=0, second=0, extraStiff=0;
         for(PxU32 j=level.offsets[i]+lane;j<level.offsets[i+1];j+=width)
         {
             const auto term=level.terms[j];
@@ -22,6 +22,7 @@ AVBD_SHEET_FN void restrictSurfaceBasis(const SurfaceTable& t, const SurfaceView
                 moment+=arm.cross(force);
                 g+=force;
                 mass+=term.weight/inv;
+                extraStiff+=t.snapshot[term.vertex].x*term.weight;
             }
         }
 #if defined(__CUDACC__)
@@ -37,11 +38,12 @@ AVBD_SHEET_FN void restrictSurfaceBasis(const SurfaceTable& t, const SurfaceView
             }
             second+=__shfl_down_sync(0xffffffffu,second,offset);
             mass+=__shfl_down_sync(0xffffffffu,mass,offset);
+            extraStiff+=__shfl_down_sync(0xffffffffu,extraStiff,offset);
         }
 #endif
         if(!lane)
         {
-            const float diagonal=level.stiffness[i]+mass/(dt*dt);
+            const float diagonal=level.stiffness[i]+extraStiff+mass/(dt*dt);
             level.delta[i]=diagonal>0?-g/diagonal:PxVec3(0);
             const PxVec3 center=mass>0?centroid/mass:PxVec3(0);
             const float radius2=mass>0?second/mass-center.magnitudeSquared():0;
@@ -50,11 +52,11 @@ AVBD_SHEET_FN void restrictSurfaceBasis(const SurfaceTable& t, const SurfaceView
         }
 }
 
-AVBD_SHEET_FN void prolongSurfaceBasis(const SurfaceTable& t, SurfaceView& fc,
+AVBD_SHEET_FN PxVec3 prolongSurfaceBasisPos(const SurfaceTable& t, const SurfaceView& fc,
     const SurfaceLevel& level, PxU32 v)
 {
         const auto x=fc.mPosition_InvMass[v];
-        if(x.w==0)return;
+        if(x.w==0)return xyz(x);
         const auto b=level.interpolation[v];
         PxVec3 delta(0);
         for(PxU32 k=0;k<4;++k)
@@ -64,7 +66,7 @@ AVBD_SHEET_FN void prolongSurfaceBasis(const SurfaceTable& t, SurfaceView& fc,
         }
         const auto normal=t.supportNormals[v];
         delta-=normal*normal.dot(delta);
-        fc.mPosition_InvMass[v]=pack(projectSurfaceOgc(t,v,admissibleRigid(t,v,xyz(x)+delta),xyz(x)),x.w);
+        return projectSurfaceOgc(t,fc,v,admissibleRigid(t,fc,v,xyz(x)+delta),xyz(x));
 }
 
 #if defined(__CUDACC__)
@@ -84,8 +86,13 @@ AVBD_SHEET_FN void surfaceBasisPrimal(const SurfaceTable& t,SurfaceView& fc,floa
     avbdGridSync();
     for(PxU32 v=tid;v<t.count;v+=stride)
     {
-        prolongSurfaceBasis(t,fc,level,v);
-
+        t.residual[v]=prolongSurfaceBasisPos(t,fc,level,v);
+    }
+    avbdGridSync();
+    for(PxU32 v=tid;v<t.count;v+=stride)
+    {
+        const auto x=fc.mPosition_InvMass[v];
+        if(x.w!=0) fc.mPosition_InvMass[v]=pack(t.residual[v],x.w);
     }
     avbdGridSync();
 }

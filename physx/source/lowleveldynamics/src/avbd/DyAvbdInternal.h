@@ -928,7 +928,7 @@ PX_FORCE_INLINE PxReal avbdArticPrimalC(const AvbdRowConstRef& row, PxReal C)
 // alpha*gap and make it creep down at 1% per step.
 template<class BodyView>
 PX_FORCE_INLINE PxReal avbdPrimalC(const AvbdRowConstRef& row,
-	const BodyView& bodies, PxReal /*lengthScale*/)
+	const BodyView& bodies, PxReal lengthScale)
 {
 	const PxReal C = avbdEvalC(row, bodies);
 	if(row.header().flags & eAVBD_ROW_SOFT_PAIR)
@@ -938,7 +938,21 @@ PX_FORCE_INLINE PxReal avbdPrimalC(const AvbdRowConstRef& row,
 	if((row.header().flags & eAVBD_ROW_CONTACT) == 0)
 		return C;
 	if(!row.header().supportCount && row.scalar().contactRadius>0) return C;
-	return C - AVBD_ALPHA * PxMin(row.scalar().C0, 0.0f);
+	const PxReal c0Neg = PxMin(row.scalar().C0, 0.0f);
+	if(c0Neg < 0.0f)
+	{
+		const PxU32 a = row.header().bodyA;
+		const PxU32 b = row.header().bodyB;
+		const bool aArtic = (a < bodies.size() && bodies[a].hasArticEffMass);
+		const bool bArtic = (b < bodies.size() && bodies[b].hasArticEffMass);
+		const bool staticOther = (a == PX_MAX_U32 || b == PX_MAX_U32);
+		if((aArtic || bArtic) && staticOther)
+		{
+			const PxReal recover = PxMin(-0.25f * c0Neg, 0.025f * PxMax(lengthScale, 1.0e-3f));
+			return C - (c0Neg + recover);
+		}
+	}
+	return C - AVBD_ALPHA * c0Neg;
 }
 
 } // namespace Dy

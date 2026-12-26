@@ -56,12 +56,20 @@ def discover_targets(selected: list[str]) -> list[tuple[str, Path, str, set[str]
     for mod in selected:
         sdir = ROOT / "physx" / "source" / mod / "slang"
         for tu in sorted(sdir.glob("*_common.slang")):
-            text = tu.read_text(encoding="utf-8", errors="replace")
-            files = [(tu, text)]
-            for inc in INC_RE.findall(text):
-                ip = (tu.parent / inc).resolve()
-                if ip.exists():
-                    files.append((ip, ip.read_text(encoding="utf-8", errors="replace")))
+            files = []
+            visited_inc: set[Path] = set()
+            stack = [tu.resolve()]
+            while stack:
+                p = stack.pop()
+                if p in visited_inc or not p.exists():
+                    continue
+                visited_inc.add(p)
+                body = p.read_text(encoding="utf-8", errors="replace")
+                files.append((p, body))
+                for inc in reversed(INC_RE.findall(body)):
+                    ip = (p.parent / inc).resolve()
+                    if ip.exists() and ip not in visited_inc:
+                        stack.append(ip)
             for _path, body in files:
                 for _wg, entry, args_str in ENTRY_RE.findall(body):
                     bparams = {p.rstrip("_") for p in BOOL_PARAM_RE.findall(args_str)}

@@ -108,6 +108,18 @@ static __device__ void scanRadixes(const PxU32 warpIndexInBlock, const PxU32 thr
 
 //there are 256 threads in a block and therefore 8 warp in a block
 
+__device__ __forceinline__ uint4 readRadixGroup(const uint4* src, PxU32 group, PxU32 count)
+{
+	const PxU32 start = group * 4;
+	if (start >= count)
+		return make_uint4(~0u, ~0u, ~0u, ~0u);
+	if (count - start >= 4)
+		return src[group];
+	const PxU32* words = reinterpret_cast<const PxU32*>(src + group);
+	return make_uint4(words[0], count - start > 1 ? words[1] : ~0u,
+		count - start > 2 ? words[2] : ~0u, ~0u);
+}
+
 __device__ inline PxU32 sanitizeKeys(uint4& keyValue, PxU32 id, const PxU32 count)
 {
 	PxU32 goodVals = count - id;
@@ -144,7 +156,7 @@ __device__ inline void radixSortWarp(const uint4* PX_RESTRICT gInputKeys, const 
 	for(PxU32 i = idx; i < count; i += stride)
 	{
 		const PxU32 gInputIdx = i + startIdx;
-		keyValue = gInputKeys[gInputIdx];
+		keyValue = readRadixGroup(gInputKeys, gInputIdx, totalCount);
 
 		const PxU32 nbVals = sanitizeKeys(keyValue, gInputIdx * 4, totalCount);
 
@@ -307,9 +319,9 @@ __device__ inline void radixSortCalculateRanks(const uint4* PX_RESTRICT gInputKe
 		//read 4 elements at a time
 		if(inputKeyIndex < numKeys)
 		{
-			keyIndex = gInputRanks[inputKeyIndex];
+			keyIndex = readRadixGroup(gInputRanks, inputKeyIndex, gNumOfKeys);
 			
-			keyValue = gInputKeys[inputKeyIndex];
+			keyValue = readRadixGroup(gInputKeys, inputKeyIndex, gNumOfKeys);
 
 			sanitizeKeys(keyValue, inputKeyIndex * 4, gNumOfKeys);
 
@@ -490,9 +502,9 @@ static __device__ void radixSortPassSingleWarp(const uint4* PX_RESTRICT gInputKe
 		//read 4 elements at a time
 		if (inputKeyIndex < numUint4)
 		{
-			keyIndex = gInputRanks[inputKeyIndex];
+			keyIndex = readRadixGroup(gInputRanks, inputKeyIndex, gNumOfKeys);
 
-			keyValue = gInputKeys[inputKeyIndex];
+			keyValue = readRadixGroup(gInputKeys, inputKeyIndex, gNumOfKeys);
 
 			sanitizeKeys(keyValue, inputKeyIndex * 4, gNumOfKeys);
 
@@ -618,7 +630,7 @@ static __device__ void radixSortPassSingleWarpKeysOnly(const uint4* PX_RESTRICT 
 		//read 4 elements at a time
 		if (inputKeyIndex < numUint4)
 		{
-			keyValue = gInputKeys[inputKeyIndex];
+			keyValue = readRadixGroup(gInputKeys, inputKeyIndex, gNumOfKeys);
 
 			sanitizeKeys(keyValue, inputKeyIndex * 4, gNumOfKeys);
 

@@ -113,6 +113,9 @@ static __device__ void solve1DBlock(const PxgBlockConstraintBatch& batch, PxVec3
 	PxReal ref0 = 1.f, PxReal ref1 = 1.f)
 {
 	const PxgBlockSolverConstraint1DHeader* PX_RESTRICT  header = &headers[batch.mConstraintBatchIndex];
+	const PxU32 rowCount = header->rowCounts[threadIndex];
+	if (rowCount == 0)
+		return;
 	PxgBlockSolverConstraint1DCon* PX_RESTRICT baseCon = &rowsCon[batch.startConstraintIndex];
 	PxgBlockSolverConstraint1DMod* PX_RESTRICT baseMod = &rowsMod[batch.startConstraintIndex];
 
@@ -127,7 +130,7 @@ static __device__ void solve1DBlock(const PxgBlockConstraintBatch& batch, PxVec3
 	float invInertiaScale0 = ref0 * header->invInertiaScale0[threadIndex];
 	float invInertiaScale1 = ref1 * header->invInertiaScale1[threadIndex];
 
-	for (PxU32 i = 0; i < header->rowCounts[threadIndex]; ++i)
+	for (PxU32 i = 0; i < rowCount; ++i)
 	{
 		PxgBlockSolverConstraint1DCon& ccon = baseCon[i];
 		PxgBlockSolverConstraint1DMod& cmod = baseMod[i];

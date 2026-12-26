@@ -27,6 +27,7 @@
 // Copyright (c) 2001-2004 NovodeX AG. All rights reserved.
 
 #include "PxgFEMCore.h"
+#include "PxgContext.h"
 #include "PxgSimulationCoreDesc.h"
 #include "PxNodeIndex.h"
 #include "cudamanager/PxCudaContext.h"
@@ -104,6 +105,12 @@ PxgFEMCore::PxgFEMCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, PxCudaCo
 
 	mContactCountsPrevTimestep.resize(ContactCounts::eCOUNT, 0);
 
+	// Slang AVBD cloth consumes unsorted NP rigid/VT/EE streams directly and never
+	// runs XPBD radix-sort, rigid/particle constraint prep, or particle-cloth passes.
+	const bool leanAvbdCloth = (statType == PxsHeapStats::eSHARED_FEMCLOTH) && gpuContext &&
+		(gpuContext->getSolverType() == PxSolverType::eAVBD) && !mCudaContext->isCudaBackend();
+	const PxU32 xpbdContacts = leanAvbdCloth ? 1u : maxContacts;
+
 	//fem vs rigid contact buffer
 	mRigidContactPointBuf.allocateElements(maxContacts, PX_FL);
 	mRigidContactNormalPenBuf.allocateElements(maxContacts, PX_FL);
@@ -113,50 +120,54 @@ PxgFEMCore::PxgFEMCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, PxCudaCo
 	// Initialize rigid contact info buffer to zero (no contacts)
 	mCudaContextManager->getCudaContext()->memsetD8(mRigidContactInfoBuf.getDevicePtr(), static_cast<unsigned char>(0x0), mRigidContactInfoBuf.getSize());
 
-	mRigidSortedContactPointBuf.allocateElements(maxContacts, PX_FL);
-	mRigidSortedContactNormalPenBuf.allocateElements(maxContacts, PX_FL);
-	mRigidSortedContactBarycentricBuf.allocateElements(maxContacts, PX_FL);
-	mRigidSortedContactInfoBuf.allocateElements(maxContacts, PX_FL);
+	mRigidSortedContactPointBuf.allocateElements(xpbdContacts, PX_FL);
+	mRigidSortedContactNormalPenBuf.allocateElements(xpbdContacts, PX_FL);
+	mRigidSortedContactBarycentricBuf.allocateElements(xpbdContacts, PX_FL);
+	mRigidSortedContactInfoBuf.allocateElements(xpbdContacts, PX_FL);
 	
 	//PxNodeIndex is sizeof(PxU64)
-	mRigidSortedRigidIdBuf.allocateElements(maxContacts, PX_FL);
+	mRigidSortedRigidIdBuf.allocateElements(xpbdContacts, PX_FL);
 
 	mRigidTotalContactCountBuf.allocateElements(1, PX_FL);
 	mRigidPrevContactCountBuf.allocateElements(1, PX_FL);
 
 	//fem vs fem contact buffer
-	mFemContactPointBuffer.allocateElements(maxContacts, PX_FL);
-	mFemContactNormalPenBuffer.allocateElements(maxContacts, PX_FL);
-	mFemContactBarycentric0Buffer.allocateElements(maxContacts, PX_FL);
-	mFemContactBarycentric1Buffer.allocateElements(maxContacts, PX_FL);
+	mFemContactPointBuffer.allocateElements(xpbdContacts, PX_FL);
+	mFemContactNormalPenBuffer.allocateElements(xpbdContacts, PX_FL);
+	mFemContactBarycentric0Buffer.allocateElements(xpbdContacts, PX_FL);
+	mFemContactBarycentric1Buffer.allocateElements(xpbdContacts, PX_FL);
 
 	mVolumeContactOrVTContactInfoBuffer.allocateElements(maxContacts, PX_FL);
 	mEEContactInfoBuffer.allocateElements(maxContacts, PX_FL);
 	mVolumeContactOrVTContactCountBuffer.allocateElements(1, PX_FL);
 	mEEContactCountBuffer.allocateElements(1, PX_FL);
+	// The first cloth sort can precede a VT refresh. Volumes never emit
+	// edge-edge pairs, but the shared statistics copy reads both counters.
+	mCudaContext->memsetD32(mVolumeContactOrVTContactCountBuffer.getDevicePtr(), 0, 1);
+	mCudaContext->memsetD32(mEEContactCountBuffer.getDevicePtr(), 0, 1);
 	mPrevFemContactCountBuffer.allocateElements(1, PX_FL);
 
 	//fem vs particle contact buffer
-	mParticleContactPointBuffer.allocateElements(maxContacts, PX_FL);
-	mParticleContactNormalPenBuffer.allocateElements(maxContacts, PX_FL);
-	mParticleContactBarycentricBuffer.allocateElements(maxContacts, PX_FL);
-	mParticleContactInfoBuffer.allocateElements(maxContacts, PX_FL);
+	mParticleContactPointBuffer.allocateElements(xpbdContacts, PX_FL);
+	mParticleContactNormalPenBuffer.allocateElements(xpbdContacts, PX_FL);
+	mParticleContactBarycentricBuffer.allocateElements(xpbdContacts, PX_FL);
+	mParticleContactInfoBuffer.allocateElements(xpbdContacts, PX_FL);
 	mParticleTotalContactCountBuffer.allocateElements(1, PX_FL);
 	mPrevParticleContactCountBuffer.allocateElements(1, PX_FL);
 
-	mParticleSortedContactPointBuffer.allocateElements(maxContacts, PX_FL);
-	mParticleSortedContactNormalPenBuffer.allocateElements(maxContacts, PX_FL);
-	mParticleSortedContactBarycentricBuffer.allocateElements(maxContacts, PX_FL);
-	mParticleSortedContactInfoBuffer.allocateElements(maxContacts, PX_FL);
+	mParticleSortedContactPointBuffer.allocateElements(xpbdContacts, PX_FL);
+	mParticleSortedContactNormalPenBuffer.allocateElements(xpbdContacts, PX_FL);
+	mParticleSortedContactBarycentricBuffer.allocateElements(xpbdContacts, PX_FL);
+	mParticleSortedContactInfoBuffer.allocateElements(xpbdContacts, PX_FL);
 
 	////KS - this will now store an array of 3 floats - normal force + 2* friction force
-	mRigidFEMAppliedForcesBuf.allocateElements(maxContacts, PX_FL);
-	mFemAppliedForcesBuf.allocateElements(maxContacts, PX_FL);
-	mParticleAppliedFEMForcesBuf.allocateElements(maxContacts, PX_FL);
-	mParticleAppliedParticleForcesBuf.allocateElements(maxContacts, PX_FL);
+	mRigidFEMAppliedForcesBuf.allocateElements(xpbdContacts, PX_FL);
+	mFemAppliedForcesBuf.allocateElements(xpbdContacts, PX_FL);
+	mParticleAppliedFEMForcesBuf.allocateElements(xpbdContacts, PX_FL);
+	mParticleAppliedParticleForcesBuf.allocateElements(xpbdContacts, PX_FL);
 
 	//linear and angular delta change for rigid body
-	mRigidDeltaVelBuf.allocateElements(maxContacts * 2, PX_FL);
+	mRigidDeltaVelBuf.allocateElements(xpbdContacts * 2, PX_FL);
 
 	mTempBlockDeltaVelBuf.allocateElements(2 * PxgSoftBodyKernelGridDim::SB_ACCUMULATE_DELTA, PX_FL);
 	mTempBlockRigidIdBuf.allocateElements(PxgSoftBodyKernelGridDim::SB_ACCUMULATE_DELTA, PX_FL);
@@ -166,8 +177,8 @@ PxgFEMCore::PxgFEMCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, PxCudaCo
 	mTempHistogramCountBuf.allocateElements(1, PX_FL);
 
 	//KS - we divide by 32 because this is a block data format
-	mRigidConstraintBuf.allocateElements((maxContacts + 31) / 32, PX_FL);
-	mParticleConstraintBuf.allocateElements((maxContacts + 31) / 32, PX_FL);
+	mRigidConstraintBuf.allocateElements((xpbdContacts + 31) / 32, PX_FL);
+	mParticleConstraintBuf.allocateElements((xpbdContacts + 31) / 32, PX_FL);
 
 	mCudaContext->eventCreate(&mFinalizeEvent, CU_EVENT_DISABLE_TIMING);
 

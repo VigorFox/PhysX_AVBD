@@ -6,3 +6,8 @@
 // either module.
 
 #include "pxg_solver_constraintprep.slang"
+#include "pxg_solver_avbd_embedded.slang"
+#include "pxg_solver_avbd_rigid.slang"
+#include "pxg_solver_avbd_joints.slang"
+#include "pxg_solver_avbd_featherstone.slang"
+#include "pxg_solver_avbd_volume.slang"

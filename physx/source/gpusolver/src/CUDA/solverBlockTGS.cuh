@@ -737,6 +737,11 @@ static __device__ void solve1DBlockTGS(const PxgBlockConstraintBatch& batch, PxV
 	//
 
 	const PxgTGSBlockSolverConstraint1DHeader* PX_RESTRICT  header = &headers[batch.mConstraintBatchIndex];
+	const uchar4 rowCounts_breakable_orthoAxisCount = header->rowCounts_breakable_orthoAxisCount[threadIndex];
+	const PxU32 rowCount = rowCounts_breakable_orthoAxisCount.x;
+	if (rowCount == 0)
+		return;
+
 	PxgTGSBlockSolverConstraint1DCon* PX_RESTRICT baseCon = &rowsCon[batch.startConstraintIndex];
 
 	PxVec3 linVel0(b0LinVel.x, b0LinVel.y, b0LinVel.z);
@@ -761,11 +766,6 @@ static __device__ void solve1DBlockTGS(const PxgBlockConstraintBatch& batch, PxV
 
 	float invInertiaScale0 = ref0 * header->invInertiaScale0[threadIndex];
 	float invInertiaScale1 = ref1 * header->invInertiaScale1[threadIndex];
-
-
-	const uchar4 rowCounts_breakable_orthoAxisCount = header->rowCounts_breakable_orthoAxisCount[threadIndex];
-
-	const PxU32 rowCount = rowCounts_breakable_orthoAxisCount.x;
 
 	const float4 ang0Ortho0_recipResponseW = header->angOrthoAxis0_recipResponseW[0][threadIndex];
 	const float4 ang0Ortho1_recipResponseW = header->angOrthoAxis0_recipResponseW[1][threadIndex];

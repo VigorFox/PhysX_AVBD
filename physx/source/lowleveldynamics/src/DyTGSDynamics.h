@@ -104,6 +104,8 @@ namespace physx
 			PxI32				mArticulationIntegratedCount;
 			PxI32				mSharedGravityIndex;
 			PxI32				mGravityIntegratedCount;
+			PxI32				mAvbdSolveClaim;
+			PxI32				mAvbdSolveDone;
 		};
 
 		class SolverBodyVelDataPool : public PxArray<PxTGSSolverBodyVel, PxAlignedAllocator<128, PxReflectionAllocator<PxTGSSolverBodyVel> > >
@@ -243,7 +245,8 @@ protected:
 			void iterativeSolveIslandParallel(const SolverIslandObjectsStep& objects, const PxsIslandIndices& counts, ThreadContext& mThreadContext,
 				PxReal stepDt, PxReal totalDt, PxU32 posIters, PxU32 velIters, PxReal articulationBiasCoefficient,
 				PxI32* solverCounts, PxI32* integrationCounts, PxI32* articulationIntegrationCounts, PxI32* gravityCounts,
-				PxI32* solverProgressCount, PxI32* integrationProgressCount, PxI32* articulationProgressCount, PxI32* gravityProgressCount, PxU32 solverUnrollSize, PxU32 integrationUnrollSize);
+				PxI32* solverProgressCount, PxI32* integrationProgressCount, PxI32* articulationProgressCount, PxI32* gravityProgressCount,
+				PxI32* avbdSolveClaim, PxI32* avbdSolveDone, PxU32 solverUnrollSize, PxU32 integrationUnrollSize);
 
 			void endIsland(ThreadContext& mThreadContext);
 

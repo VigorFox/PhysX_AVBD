@@ -384,6 +384,10 @@ bool NpAggregate::addArticulation(PxArticulationReducedCoordinate& art)
 
 	PX_CHECK_SCENE_API_WRITE_FORBIDDEN_AND_RETURN_VAL(npScene, "PxAggregate::addArticulation() not allowed while simulation is running. Call will be ignored.", false);
 
+	if(npScene && !npScene->getScScene().supportsReducedCoordinateArticulations())
+		return npScene->rejectUnsupportedReducedCoordinateArticulation(__FILE__, __LINE__,
+			"PxAggregate::addArticulation(): PxArticulationReducedCoordinate is not supported in AVBD solver scenes; use PxMaximalArticulation or a PGS/TGS scene.");
+
 	PX_SIMD_GUARD
 
 	if((mNbActors+art.getNbLinks()) > mMaxNbActors)

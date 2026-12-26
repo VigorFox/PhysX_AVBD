@@ -60,11 +60,12 @@ namespace Sc
 		return type;
 	}
 
-    PX_FORCE_INLINE bool initialOverlapIsTouch(PxActorType::Enum type)
+    PX_FORCE_INLINE bool initialOverlapIsTouch(PxActorType::Enum type, bool gpuDynamics)
     {
-#if !PX_SUPPORT_GPU_PHYSX
-        if(type==PxActorType::eDEFORMABLE_VOLUME || type==PxActorType::eDEFORMABLE_SURFACE)return false;
-#endif
+        // Host deformables wait for the NP witnesses. Device islands retain
+        // the speculative edge until GPU collision processing has run.
+        if(type==PxActorType::eDEFORMABLE_VOLUME || type==PxActorType::eDEFORMABLE_SURFACE)
+            return gpuDynamics;
         return type>PxActorType::eARTICULATION_LINK;
     }
 

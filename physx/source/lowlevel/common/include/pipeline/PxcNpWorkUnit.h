@@ -88,12 +88,8 @@ struct PxcNpWorkUnitStatusFlag
 	};
 };
 
-struct PxsDeformableGeometry;
 struct PxcNpWorkUnit
 {
-#if !PX_SUPPORT_GPU_PHYSX
-    const PxsDeformableGeometry* mDeformable[2];
-#endif
 	const PxsRigidCore*	mRigidCore0;				// INPUT								//8
 	const PxsRigidCore*	mRigidCore1;				// INPUT								//16
 		

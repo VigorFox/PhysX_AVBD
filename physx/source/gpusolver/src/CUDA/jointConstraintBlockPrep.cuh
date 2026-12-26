@@ -358,6 +358,15 @@ static __device__ void setupSolverConstraintBlockGPU(PxgBlockConstraint1DData* c
 													 const PxgSolverConstraintManagerConstants& managerConstants)
 {
 	//distance constraint might have zero number of rows	
+	if (constraintData->mFlags[threadIndex] & PxConstraintFlag::eFORCE_AVBD_SOLVER)
+	{
+		// Solved by iteration-embedded GPU AVBD Block-GS; suppress duplicate PGS 1D rows and writeback.
+		header->rowCounts[threadIndex] = 0;
+		header->writeBackOffset[threadIndex] = 0xFFFFFFFF;
+		header->breakable[threadIndex] = 0;
+		return;
+	}
+
 	header->rowCounts[threadIndex] = PxU8(constraintData->mNumRows[threadIndex]);
 
 	header->writeBackOffset[threadIndex] = managerConstants.mConstraintWriteBackIndex;

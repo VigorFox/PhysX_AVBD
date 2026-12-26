@@ -60,7 +60,8 @@ struct PxConstraintFlag
 		eENABLE_EXTENDED_LIMITS		= 1<<9,		//!< enables extended limit ranges for angular limits (e.g., limit values > PxPi or < -PxPi)
 		eGPU_COMPATIBLE				= 1<<10,	//!< please do not raise this flag as it is for internal use only
 		eALWAYS_UPDATE				= 1<<11,	//!< updates the constraint each frame
-		eDISABLE_CONSTRAINT			= 1<<12		//!< disables the constraint. SolverPrep functions won't be called for this constraint.
+		eDISABLE_CONSTRAINT			= 1<<12,	//!< disables the constraint. SolverPrep functions won't be called for this constraint.
+		eFORCE_AVBD_SOLVER			= 1<<13		//!< solves this constraint with the substep-embedded AVBD Block-GS solver even when the scene uses PGS or TGS
 	};
 };
 

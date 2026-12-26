@@ -4256,7 +4256,8 @@ uint pxgCalculateContacts(float extentX_, float extentY_, PxgVec3 pt, uint verts
 
 // Given a winning edge pair (ua_i of box0, ub_j of box1), emit a single
 // world-space edge-edge contact at the midpoint of the closest points on the two
-// edges. Normal = (ua x ub) normalized, oriented box0 -> box1.
+// edges. Normal = -(ua x ub) normalized, oriented box1 -> box0 to match PhysX's
+// face-face `mtd` convention (impulse separates box0 along +normal).
 //
 // Called only by thread 0 of a 4-thread group; other threads produce 0.
 PxgVec4 pxgComputeEdgeEdgeContactWorld(PxgVec3 box0Extent, PxgVec3 box1Extent, PxgCvxMat34 transform0,
@@ -4266,24 +4267,25 @@ PxgVec4 pxgComputeEdgeEdgeContactWorld(PxgVec3 box0Extent, PxgVec3 box1Extent, P
     const PxgVec3 uaAxis = pxgCvxMat33Get(transform0.m, uaIdx); // unit
     const PxgVec3 ubAxis = pxgCvxMat33Get(transform1.m, ubIdx); // unit
 
-    // Contact normal along ua x ub, oriented box0 -> box1.
-    PxgVec3 n = pxgCross(uaAxis, ubAxis);
-    const float mag2 = pxgMagnitudeSquared(n);
-    if (mag2 < 1e-12f)
+    // Unit axis along ua x ub, oriented box0 -> box1 for closest-edge selection.
+    PxgVec3 dir01 = pxgCross(uaAxis, ubAxis);
+    const float mag2 = pxgMagnitudeSquared(dir01);
+    if (mag2 < 1e-6f)
     {
-        // Edges parallel: degenerate, signal the caller to fall through.
+        // Edges parallel or nearly parallel: degenerate, signal the caller to fall through.
         outNormalWorld = pxgVec3(0.0f, 1.0f, 0.0f);
         return pxgVec4(0.0f, 0.0f, 0.0f, PXG_MAX_REAL);
     }
     // Match the CPU reference (intrinsics::recipSqrt == 1.0f / sqrt(a)); rsqrt() is a lower
     // precision vendor-specific approximation whose ULP error differs between IHVs.
-    n = n * (1.0f / sqrt(mag2));
-    if (pxgDot(n, transform1.p - transform0.p) < 0.0f)
-        n = -n;
-    outNormalWorld = n;
+    dir01 = dir01 * (1.0f / sqrt(mag2));
+    if (pxgDot(dir01, transform1.p - transform0.p) < 0.0f)
+        dir01 = -dir01;
+    // PhysX contact normal convention (matching `mtd` in pxgDoBoxBoxGenerateContacts): box1 -> box0.
+    outNormalWorld = -dir01;
 
-    // Out of box0's 4 edges parallel to uaAxis, pick the one on the +n side
-    // (closest to box1). Analogously for box1, pick the edge on the -n side.
+    // Out of box0's 4 edges parallel to uaAxis, pick the one on the +dir01 side
+    // (closest to box1). Analogously for box1, pick the edge on the -dir01 side.
     const uint ja = (uaIdx == 0u) ? 1u : ((uaIdx == 1u) ? 2u : 0u);
     const uint ka = (uaIdx == 0u) ? 2u : ((uaIdx == 1u) ? 0u : 1u);
     const uint jb = (ubIdx == 0u) ? 1u : ((ubIdx == 1u) ? 2u : 0u);
@@ -4299,10 +4301,10 @@ PxgVec4 pxgComputeEdgeEdgeContactWorld(PxgVec3 box0Extent, PxgVec3 box1Extent, P
     const float exKa = pxgGet(box0Extent, ka);
     const float exJb = pxgGet(box1Extent, jb);
     const float exKb = pxgGet(box1Extent, kb);
-    const float sJa = (pxgDot(n, axJa) >= 0.0f) ? exJa : -exJa;
-    const float sKa = (pxgDot(n, axKa) >= 0.0f) ? exKa : -exKa;
-    const float sJb = (pxgDot(n, axJb) <= 0.0f) ? exJb : -exJb;
-    const float sKb = (pxgDot(n, axKb) <= 0.0f) ? exKb : -exKb;
+    const float sJa = (pxgDot(dir01, axJa) >= 0.0f) ? exJa : -exJa;
+    const float sKa = (pxgDot(dir01, axKa) >= 0.0f) ? exKa : -exKa;
+    const float sJb = (pxgDot(dir01, axJb) <= 0.0f) ? exJb : -exJb;
+    const float sKb = (pxgDot(dir01, axKb) <= 0.0f) ? exKb : -exKb;
 
     const PxgVec3 off0 = axJa * sJa + axKa * sKa;
     const PxgVec3 off1 = axJb * sJb + axKb * sKb;
@@ -4319,7 +4321,10 @@ PxgVec4 pxgComputeEdgeEdgeContactWorld(PxgVec3 box0Extent, PxgVec3 box1Extent, P
     const PxgVec3 c0 = start0 + dir0 * s;
     const PxgVec3 c1 = start1 + dir1 * t;
     const PxgVec3 contactPoint = (c0 + c1) * 0.5f;
-    const float separation = -edgeMargin + contactDist; // < 0 for interpenetration
+    // Exact signed separation along unit dir01 (< 0 for interpenetration, > 0 for gap).
+    const float separation = pxgDot(c1 - c0, dir01);
+    if (separation > contactDist)
+        return pxgVec4(0.0f, 0.0f, 0.0f, PXG_MAX_REAL);
 
     return pxgVec4(contactPoint.x, contactPoint.y, contactPoint.z, separation);
 }
@@ -4433,17 +4438,21 @@ uint pxgDoBoxBoxGenerateContacts(PxgVec3 box0Extent, PxgVec3 box1Extent, PxgCvxM
 
         // A into B's space, ua0Xub0[0, a3, -a2]
         const PxgVec4 abs0 = pxgBoxBoxTempBuff[localContactsBase + 0u];
-        const float vtemp01 = pxgGet(pxgVec3(abs0.x, abs0.y, abs0.z), threadIndexInGroup == 0u ? 1u : 0u) * pxgGet(box1Extent, threadIndexInGroup == 0u ? 1u : 0u);
-        const float vtemp02 = pxgGet(pxgVec3(abs0.x, abs0.y, abs0.z), threadIndexInGroup == 2u ? 1u : 2u) * pxgGet(box1Extent, threadIndexInGroup == 2u ? 1u : 2u);
+        const float vtemp01 = pxgGet(pxgVec3(abs0.x, abs0.y, abs0.z), threadIndexInGroup == 2u ? 1u : 2u) * pxgGet(box1Extent, threadIndexInGroup == 0u ? 1u : 0u);
+        const float vtemp02 = pxgGet(pxgVec3(abs0.x, abs0.y, abs0.z), threadIndexInGroup == 0u ? 1u : 0u) * pxgGet(box1Extent, threadIndexInGroup == 2u ? 1u : 2u);
         rb = vtemp01 + vtemp02;
         radiusSum = ra + rb + contactDist;
 
-        // Block tests ua0 x ub[threadIdx]; keep the smallest edge margin.
-        const float margin = radiusSum - absSign;
-        if (margin < bestEdgeMarginT)
+        // Block tests ua0 x ub[threadIdx]; compare unit-length edge overlap margin.
+        const float lenSq = col.y * col.y + col.z * col.z;
+        if (lenSq > 1e-6f)
         {
-            bestEdgeMarginT = margin;
-            bestEdgeUaIdxT = 0u;
+            const float margin = (ra + rb - absSign) / sqrt(lenSq) + contactDist;
+            if (margin < bestEdgeMarginT)
+            {
+                bestEdgeMarginT = margin;
+                bestEdgeUaIdxT = 0u;
+            }
         }
     }
     if (activePair && pxgCvxAnyInGroup(groupMask, absSign > radiusSum))
@@ -4460,17 +4469,21 @@ uint pxgDoBoxBoxGenerateContacts(PxgVec3 box0Extent, PxgVec3 box1Extent, PxgCvxM
         ra = vtemp0 + vtemp1;
 
         const PxgVec4 abs1 = pxgBoxBoxTempBuff[localContactsBase + 1u];
-        const float vtemp01 = pxgGet(pxgVec3(abs1.x, abs1.y, abs1.z), threadIndexInGroup == 0u ? 1u : 0u) * pxgGet(box1Extent, threadIndexInGroup == 0u ? 1u : 0u);
-        const float vtemp02 = pxgGet(pxgVec3(abs1.x, abs1.y, abs1.z), threadIndexInGroup == 2u ? 1u : 2u) * pxgGet(box1Extent, threadIndexInGroup == 2u ? 1u : 2u);
+        const float vtemp01 = pxgGet(pxgVec3(abs1.x, abs1.y, abs1.z), threadIndexInGroup == 2u ? 1u : 2u) * pxgGet(box1Extent, threadIndexInGroup == 0u ? 1u : 0u);
+        const float vtemp02 = pxgGet(pxgVec3(abs1.x, abs1.y, abs1.z), threadIndexInGroup == 0u ? 1u : 0u) * pxgGet(box1Extent, threadIndexInGroup == 2u ? 1u : 2u);
         rb = vtemp01 + vtemp02;
 
         radiusSum = ra + rb + contactDist;
 
-        const float margin = radiusSum - absSign;
-        if (margin < bestEdgeMarginT)
+        const float lenSq = col.x * col.x + col.z * col.z;
+        if (lenSq > 1e-6f)
         {
-            bestEdgeMarginT = margin;
-            bestEdgeUaIdxT = 1u;
+            const float margin = (ra + rb - absSign) / sqrt(lenSq) + contactDist;
+            if (margin < bestEdgeMarginT)
+            {
+                bestEdgeMarginT = margin;
+                bestEdgeUaIdxT = 1u;
+            }
         }
     }
     if (activePair && pxgCvxAnyInGroup(groupMask, absSign > radiusSum))
@@ -4486,17 +4499,21 @@ uint pxgDoBoxBoxGenerateContacts(PxgVec3 box0Extent, PxgVec3 box1Extent, PxgCvxM
         ra = vtemp0 + vtemp1;
 
         const PxgVec4 abs2 = pxgBoxBoxTempBuff[localContactsBase + 2u];
-        const float vtemp01 = pxgGet(pxgVec3(abs2.x, abs2.y, abs2.z), threadIndexInGroup == 0u ? 1u : 0u) * pxgGet(box1Extent, threadIndexInGroup == 0u ? 1u : 0u);
-        const float vtemp02 = pxgGet(pxgVec3(abs2.x, abs2.y, abs2.z), threadIndexInGroup == 2u ? 1u : 2u) * pxgGet(box1Extent, threadIndexInGroup == 2u ? 1u : 2u);
+        const float vtemp01 = pxgGet(pxgVec3(abs2.x, abs2.y, abs2.z), threadIndexInGroup == 2u ? 1u : 2u) * pxgGet(box1Extent, threadIndexInGroup == 0u ? 1u : 0u);
+        const float vtemp02 = pxgGet(pxgVec3(abs2.x, abs2.y, abs2.z), threadIndexInGroup == 0u ? 1u : 0u) * pxgGet(box1Extent, threadIndexInGroup == 2u ? 1u : 2u);
         rb = vtemp01 + vtemp02;
 
         radiusSum = ra + rb + contactDist;
 
-        const float margin = radiusSum - absSign;
-        if (margin < bestEdgeMarginT)
+        const float lenSq = col.x * col.x + col.y * col.y;
+        if (lenSq > 1e-6f)
         {
-            bestEdgeMarginT = margin;
-            bestEdgeUaIdxT = 2u;
+            const float margin = (ra + rb - absSign) / sqrt(lenSq) + contactDist;
+            if (margin < bestEdgeMarginT)
+            {
+                bestEdgeMarginT = margin;
+                bestEdgeUaIdxT = 2u;
+            }
         }
     }
     if (activePair && pxgCvxAnyInGroup(groupMask, absSign > radiusSum))
@@ -4751,7 +4768,7 @@ uint pxgDoBoxBoxGenerateContacts(PxgVec3 box0Extent, PxgVec3 box1Extent, PxgCvxM
 
             PxgVec4 worldContact = pxgVec4(0.0f, 0.0f, 0.0f, PXG_MAX_REAL);
             PxgVec3 worldNormal = pxgVec3(0.0f, 1.0f, 0.0f);
-            if (threadIndexInGroup == 0u)
+            if (threadIndexInGroup == 0u && winEdgeMargin < PXG_MAX_REAL)
             {
                 worldContact = pxgComputeEdgeEdgeContactWorld(box0Extent, box1Extent, transform0,
                     transform1, winUa, winUb, winEdgeMargin, contactDist, worldNormal);
@@ -5313,14 +5330,18 @@ uint pxgDoBoxBoxGenerateContactsWgsl(PxgVec3 box0Extent, PxgVec3 box1Extent, Pxg
         const PxgVec4 abs0 = pxgBoxBoxTempBuffWgsl[tempBase + 0u];
         const PxgVec3 abs0v = pxgVec3(abs0.x, abs0.y, abs0.z);
         const float rb =
-            pxgGet(abs0v, lane == 0u ? 1u : 0u) * pxgGet(box1Extent, lane == 0u ? 1u : 0u) +
-            pxgGet(abs0v, lane == 2u ? 1u : 2u) * pxgGet(box1Extent, lane == 2u ? 1u : 2u);
+            pxgGet(abs0v, lane == 2u ? 1u : 2u) * pxgGet(box1Extent, lane == 0u ? 1u : 0u) +
+            pxgGet(abs0v, lane == 0u ? 1u : 0u) * pxgGet(box1Extent, lane == 2u ? 1u : 2u);
         radiusSum = ra + rb + contactDist;
-        const float margin = radiusSum - absSign;
-        if (margin < bestEdgeMarginT)
+        const float lenSq = col.y * col.y + col.z * col.z;
+        if (lenSq > 1e-6f)
         {
-            bestEdgeMarginT = margin;
-            bestEdgeUaIdxT = 0u;
+            const float margin = (ra + rb - absSign) / sqrt(lenSq) + contactDist;
+            if (margin < bestEdgeMarginT)
+            {
+                bestEdgeMarginT = margin;
+                bestEdgeUaIdxT = 0u;
+            }
         }
     }
     if (pxgBox4Any(activePair && (absSign > radiusSum), pairSlot, lane))
@@ -5333,14 +5354,18 @@ uint pxgDoBoxBoxGenerateContactsWgsl(PxgVec3 box0Extent, PxgVec3 box1Extent, Pxg
         const PxgVec4 abs1 = pxgBoxBoxTempBuffWgsl[tempBase + 1u];
         const PxgVec3 abs1v = pxgVec3(abs1.x, abs1.y, abs1.z);
         const float rb =
-            pxgGet(abs1v, lane == 0u ? 1u : 0u) * pxgGet(box1Extent, lane == 0u ? 1u : 0u) +
-            pxgGet(abs1v, lane == 2u ? 1u : 2u) * pxgGet(box1Extent, lane == 2u ? 1u : 2u);
+            pxgGet(abs1v, lane == 2u ? 1u : 2u) * pxgGet(box1Extent, lane == 0u ? 1u : 0u) +
+            pxgGet(abs1v, lane == 0u ? 1u : 0u) * pxgGet(box1Extent, lane == 2u ? 1u : 2u);
         radiusSum = ra + rb + contactDist;
-        const float margin = radiusSum - absSign;
-        if (margin < bestEdgeMarginT)
+        const float lenSq = col.x * col.x + col.z * col.z;
+        if (lenSq > 1e-6f)
         {
-            bestEdgeMarginT = margin;
-            bestEdgeUaIdxT = 1u;
+            const float margin = (ra + rb - absSign) / sqrt(lenSq) + contactDist;
+            if (margin < bestEdgeMarginT)
+            {
+                bestEdgeMarginT = margin;
+                bestEdgeUaIdxT = 1u;
+            }
         }
     }
     if (pxgBox4Any(activePair && (absSign > radiusSum), pairSlot, lane))
@@ -5353,14 +5378,18 @@ uint pxgDoBoxBoxGenerateContactsWgsl(PxgVec3 box0Extent, PxgVec3 box1Extent, Pxg
         const PxgVec4 abs2 = pxgBoxBoxTempBuffWgsl[tempBase + 2u];
         const PxgVec3 abs2v = pxgVec3(abs2.x, abs2.y, abs2.z);
         const float rb =
-            pxgGet(abs2v, lane == 0u ? 1u : 0u) * pxgGet(box1Extent, lane == 0u ? 1u : 0u) +
-            pxgGet(abs2v, lane == 2u ? 1u : 2u) * pxgGet(box1Extent, lane == 2u ? 1u : 2u);
+            pxgGet(abs2v, lane == 2u ? 1u : 2u) * pxgGet(box1Extent, lane == 0u ? 1u : 0u) +
+            pxgGet(abs2v, lane == 0u ? 1u : 0u) * pxgGet(box1Extent, lane == 2u ? 1u : 2u);
         radiusSum = ra + rb + contactDist;
-        const float margin = radiusSum - absSign;
-        if (margin < bestEdgeMarginT)
+        const float lenSq = col.x * col.x + col.y * col.y;
+        if (lenSq > 1e-6f)
         {
-            bestEdgeMarginT = margin;
-            bestEdgeUaIdxT = 2u;
+            const float margin = (ra + rb - absSign) / sqrt(lenSq) + contactDist;
+            if (margin < bestEdgeMarginT)
+            {
+                bestEdgeMarginT = margin;
+                bestEdgeUaIdxT = 2u;
+            }
         }
     }
     if (pxgBox4Any(activePair && (absSign > radiusSum), pairSlot, lane))
@@ -5583,7 +5612,7 @@ uint pxgDoBoxBoxGenerateContactsWgsl(PxgVec3 box0Extent, PxgVec3 box1Extent, Pxg
 
         PxgVec4 worldContact = pxgVec4(0.0f, 0.0f, 0.0f, PXG_MAX_REAL);
         PxgVec3 worldNormal = pxgVec3(0.0f, 1.0f, 0.0f);
-        if (activePair && groupContactCount == 0u && lane == 0u)
+        if (activePair && groupContactCount == 0u && lane == 0u && winEdgeMargin < PXG_MAX_REAL)
         {
             worldContact = pxgComputeEdgeEdgeContactWorld(box0Extent, box1Extent, transform0,
                 transform1, winUa, winUb, winEdgeMargin, contactDist, worldNormal);

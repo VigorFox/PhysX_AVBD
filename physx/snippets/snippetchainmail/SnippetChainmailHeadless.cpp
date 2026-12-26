@@ -1,5 +1,6 @@
 #include "SnippetChainmailHeadless.h"
 #include "PxPhysicsAPI.h"
+#include "extensions/PxMaximalArticulation.h"
 #include "../snippetcommon/SnippetHeadless.h"
 #include <cstdio>
 #include <cstring>
@@ -58,6 +59,7 @@ struct Fixture {
 	PxFoundation* foundation; PxPhysics* physics; PxDefaultCpuDispatcher* dispatcher;
 	PxScene* scene; PxMaterial* material; PxRigidDynamic* nodes[BODY_COUNT]; PxRigidDynamic* ball;
 	std::vector<PxJoint*> joints; Callback callback; Metrics metrics; bool extensions;
+	const bool captureGrid = Snippets::isEnabledEnvironmentValue(std::getenv("PHYSX_AVBD_CHAINMAIL_GRID"));
 	Fixture():foundation(NULL),physics(NULL),dispatcher(NULL),scene(NULL),material(NULL),ball(NULL),extensions(false){ std::memset(nodes,0,sizeof(nodes)); callback.metrics=&metrics; }
 	~Fixture(){ cleanup(); }
 	void cleanup(){ for(size_t i=0;i<joints.size();++i) if(joints[i]) joints[i]->release(); joints.clear(); PX_RELEASE(scene); PX_RELEASE(material); PX_RELEASE(dispatcher); if(extensions){PxCloseExtensions();extensions=false;} PX_RELEASE(physics); PX_RELEASE(foundation); }
@@ -76,6 +78,17 @@ struct Fixture {
 		for(PxU32 r=0;r<H;++r)for(PxU32 c=0;c<W;++c){const PxU32 i=r*W+c; if(c+1<W)joints.push_back(PxSphericalJointCreate(*physics,nodes[i],PxTransform(hx),nodes[i+1],PxTransform(-hx))); if(r+1<H)joints.push_back(PxSphericalJointCreate(*physics,nodes[i],PxTransform(hz),nodes[i+W],PxTransform(-hz)));}
 		if(withBall){ball=PxCreateDynamic(*physics,PxTransform(PxVec3(0,projectile?NET_Y+15.0f:70.0f,0)),PxSphereGeometry(projectile?1.0f:2.0f),*material,projectile?100.0f:300.0f); ball->setAngularDamping(0.5f); if(projectile)ball->setLinearVelocity(PxVec3(0,-50,0)); ball->userData=&gBallTag; scene->addActor(*ball);}
 		return extensions&&joints.size()==JOINT_COUNT;
+	}
+	// Optional observation after fetchResults. No file or network access in the snippet.
+	void printGrid() const
+	{
+		std::printf("[CHAINMAIL_GRID] %u %u %u", metrics.completed, W, H);
+		for(PxU32 i = 0; i < BODY_COUNT; ++i)
+		{
+			const PxVec3 p = nodes[i]->getGlobalPose().p;
+			std::printf(" %.6f %.6f %.6f", double(p.x), double(p.y), double(p.z));
+		}
+		std::printf("\n");
 	}
 	void sample(){
 		PxReal frameSpeed=0.0f,frameAngularSpeed=0.0f,frameJointError=0.0f;
@@ -104,12 +117,17 @@ struct Fixture {
 		const auto fetched=std::chrono::steady_clock::now();const double elapsed=std::chrono::duration<double,std::milli>(fetched-begin).count();
 		metrics.stepMs+=elapsed;metrics.maxStepMs=PxMax(metrics.maxStepMs,elapsed);
 		if(metrics.contacts>contacts){metrics.contactMs+=elapsed;++metrics.contactFrames;}
-		++metrics.completed;sample();metrics.observerMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-fetched).count();return true;
+		++metrics.completed;
+		sample();
+		if(captureGrid)
+			printGrid();
+		metrics.observerMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-fetched).count();return true;
 	}
 };
 
 #include "SnippetChainmailVolley.inl"
-static bool supportedCase(const char* c){return Snippets::equalsIgnoreCase(c,"topology")||Snippets::equalsIgnoreCase(c,"sag")||Snippets::equalsIgnoreCase(c,"impact")||Snippets::equalsIgnoreCase(c,"projectile")||Snippets::equalsIgnoreCase(c,"volley");}
+#include "SnippetChainmailMixed.inl"
+static bool supportedCase(const char* c){return Snippets::equalsIgnoreCase(c,"topology")||Snippets::equalsIgnoreCase(c,"sag")||Snippets::equalsIgnoreCase(c,"impact")||Snippets::equalsIgnoreCase(c,"projectile")||Snippets::equalsIgnoreCase(c,"volley")||Snippets::equalsIgnoreCase(c,"mixed")||Snippets::equalsIgnoreCase(c,"multi-island");}
 }
 
 bool snippetChainmailHeadlessShouldRun(int argc,const char*const*argv){if(Snippets::isEnabledEnvironmentValue(std::getenv("PHYSX_SNIPPET_HEADLESS")))return true;for(int i=1;i<argc;++i)if(argv[i]&&std::strcmp(argv[i],"--headless")==0)return true;return false;}
@@ -122,6 +140,8 @@ int snippetChainmailHeadlessMain(int argc,const char*const*argv){
 	if(volley && !o.framesExplicit)o.frames=4200;
 	if(!Snippets::applyExecutionEnvironment(o))return Snippets::eHEADLESS_CONFIG_ERROR; Snippets::printHeadlessConfig("SnippetChainmail",o);
 	if(volley)return runVolley(o);
+	if(Snippets::equalsIgnoreCase(o.caseName.c_str(),"mixed"))return runMixed(o);
+	if(Snippets::equalsIgnoreCase(o.caseName.c_str(),"multi-island"))return runMultiIsland(o);
 	const bool topology=Snippets::equalsIgnoreCase(o.caseName.c_str(),"topology"),sag=Snippets::equalsIgnoreCase(o.caseName.c_str(),"sag"),projectile=Snippets::equalsIgnoreCase(o.caseName.c_str(),"projectile");
 	Fixture f; bool ok=f.init(o,!topology&&!sag,projectile); const PxU32 frames=topology?1:o.frames; for(PxU32 i=0;ok&&i<frames;++i)ok=f.step(o.dt);
 	const Metrics&m=f.metrics;const bool activity=topology||(m.centerMinY<NET_Y-1e-4f); const bool contact=(topology||sag)||(m.contacts>0&&m.contactPoints>0); const bool retained=(topology||sag)||(m.finalBallY>20.0f&&m.ballMinY>20.0f&&m.finalCenterY>20.0f&&m.maxBallPlanarSeparation==0.0f); const bool impactEnergy=topology||sag||(projectile?(m.maxBallSpeed<70.0f&&m.maxNetSpeed<60.0f):(m.maxBallSpeed<35.0f&&m.maxNetSpeed<60.0f));

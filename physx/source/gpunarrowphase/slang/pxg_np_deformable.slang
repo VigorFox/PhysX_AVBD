@@ -7465,6 +7465,8 @@ void pxgDefOgcMidphaseVTTraversal(
 {
     const uint idxInWarp = WaveGetLaneIndex();
     const bool hasRest = (restPtr != (float4*)0);
+    const PxgVec3 rv = hasRest ? pxgFloat4ToVec3(restPtr[vertexIdx]) : pxgVec3(0.0f, 0.0f, 0.0f);
+    const PxgVec3 snapV = useSnapNormal ? pxgFloat4ToVec3(snapPtr[vertexIdx]) : pxgVec3(0.0f, 0.0f, 0.0f);
 
     const float vPadSq = vPad * vPad;
 
@@ -7475,20 +7477,41 @@ void pxgDefOgcMidphaseVTTraversal(
 
     while (haveNode)
     {
-        const PxgBV32DataPacked node = bv32PackedNodes[currentNodeIndex >> 6];
-        const uint parentBase = currentNodeIndex & 0xFFFFFFC0u;
-
-        bool pushed = false;
-        uint pushLane = 0u;
-        uint pushedValue = 0u;
-        uint remMask = 0u;
-
-        if ((currentNodeIndex & 1u) != 0u)
+        PxgBV32DataPacked* node = &bv32PackedNodes[currentNodeIndex];
+        const uint nbChildren = node->mNbNodes;
+        PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
+        PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
+        const bool hasBox = idxInWarp < nbChildren;
+        if (hasBox)
         {
-            const uint leafOffset = (currentNodeIndex >> 1) & 31u;
-            const uint nbPrimitives = pxgDefBv32DataNbPrimitives(node, leafOffset);
-            const uint primStartIndex = pxgDefBv32DataPrimStart(node, leafOffset);
-            const float leafPad1 = useSnapNormal ? node.mMin[leafOffset].w : 0.0f;
+            const PxgVec4 m4 = node->mMin[idxInWarp];
+            const PxgVec4 x4 = node->mMax[idxInWarp];
+            mn = pxgVec3(m4.x, m4.y, m4.z);
+            mx = pxgVec3(x4.x, x4.y, x4.z);
+        }
+
+        bool intersect = false;
+        if (hasBox)
+        {
+            const PxgVec3 closest = pxgMaximum(mn, pxgMinimum(vertex, mx));
+            intersect = pxgMagnitudeSquared(closest - vertex) <= vPadSq;
+        }
+
+        uint childData = 0u;
+        if (intersect)
+            childData = node->mData[idxInWarp];
+        const bool leaf = (childData & 1u) != 0u;
+        uint leaves = pxgBallot(intersect && leaf);
+        uint branches = pxgBallot(intersect && !leaf);
+
+        while (leaves != 0u)
+        {
+            const uint leafOffset = uint(firstbithigh(leaves));
+            leaves &= ~(1u << leafOffset);
+            const uint leafData = pxgShfl(childData, leafOffset);
+            const uint nbPrimitives = (leafData >> 1u) & 63u;
+            const uint primStartIndex = leafData >> 7u;
+            const float leafPad1 = useSnapNormal ? node->mMin[leafOffset].w : 0.0f;
             const float pairQuery = useSnapNormal ? (vPad + leafPad1) : fallbackQuery;
             const float pairQuerySq = pairQuery * pairQuery;
             const bool speculativePair = (pairQuerySq > max(1.96f * filterDistSq, 1.0e-8f));
@@ -7526,7 +7549,6 @@ void pxgDefOgcMidphaseVTTraversal(
                             const float wA = 1.0f - s - t;
                             if (hasRest)
                             {
-                                const PxgVec3 rv = pxgFloat4ToVec3(restPtr[vertexIdx]);
                                 const PxgVec3 rA = pxgFloat4ToVec3(restPtr[triIdx1.x]);
                                 const PxgVec3 rB = pxgFloat4ToVec3(restPtr[triIdx1.y]);
                                 const PxgVec3 rC = pxgFloat4ToVec3(restPtr[triIdx1.z]);
@@ -7543,11 +7565,10 @@ void pxgDefOgcMidphaseVTTraversal(
                                     if (!(distSq < ratioCap * matRestSq))
                                     {
                                         restPass = useSnapNormal && pxgDefOgcSweptRestPass(gapVec,
-                                            pxgFloat4ToVec3(snapPtr[vertexIdx]) - (pxgFloat4ToVec3(snapPtr[triIdx1.x]) * wA +
+                                            snapV - (pxgFloat4ToVec3(snapPtr[triIdx1.x]) * wA +
                                             pxgFloat4ToVec3(snapPtr[triIdx1.y]) * s + pxgFloat4ToVec3(snapPtr[triIdx1.z]) * t), ratioCap * matRestSq);
                                     }
                                 }
-
                             }
 
                             emitHit = restPass;
@@ -7556,10 +7577,10 @@ void pxgDefOgcMidphaseVTTraversal(
                 }
             }
 
-            const uint ogcIdx = pxgDefGlobalScanExclusiveSingleWarp(emitHit, contactCount);
-            if (emitHit)
+            if (pxgBallot(emitHit) != 0u)
             {
-                if (ogcIdx < contactCapacity)
+                const uint ogcIdx = pxgDefGlobalScanExclusiveSingleWarp(emitHit, contactCount);
+                if (emitHit && ogcIdx < contactCapacity)
                 {
                     const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, vertexIdx), asuint(pairQuery),
                         pxgDefEncodeClothIndex(clothId, primitiveIdx), 0u);
@@ -7567,72 +7588,23 @@ void pxgDefOgcMidphaseVTTraversal(
                 }
             }
         }
-        else
+
+        if (branches != 0u)
         {
-            const uint nbChildren = node.mNbNodes;
-            PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
-            PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
-            const bool hasBox = idxInWarp < nbChildren;
-            if (hasBox)
-            {
-                mn = pxgVec3(node.mMin[idxInWarp].x, node.mMin[idxInWarp].y, node.mMin[idxInWarp].z);
-                mx = pxgVec3(node.mMax[idxInWarp].x, node.mMax[idxInWarp].y, node.mMax[idxInWarp].z);
-            }
-
-            bool intersect = false;
-            if (hasBox)
-            {
-                const PxgVec3 closest = pxgMaximum(mn, pxgMinimum(vertex, mx));
-                intersect = pxgMagnitudeSquared(closest - vertex) <= vPadSq;
-            }
-
-            uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
-            bool isValidNode = false;
-            if (idxInWarp < nbChildren)
-            {
-                isValidNode = intersect;
-                if (isValidNode && pxgDefBv32DataIsLeaf(node, idxInWarp) == 0u)
-                    currentIndex = pxgDefBv32DataChildOffset(node, idxInWarp) << 6;
-            }
-
-            const uint resultWarp = pxgBallot(isValidNode);
-            if (resultWarp != 0u)
-            {
-                pushed = true;
-                pushLane = uint(firstbithigh(resultWarp));
-                pushedValue = currentIndex;
-                remMask = resultWarp & ~(1u << (pushLane & 31u));
-            }
+            const uint lane = uint(firstbithigh(branches));
+            const uint remaining = branches & ~(1u << lane);
+            if (remaining != 0u && stackDepth < 16u)
+                dfsStack[stackDepth++] = uint2(currentNodeIndex, remaining);
+            currentNodeIndex = pxgShfl(childData, lane) >> 11u;
         }
-
-        const uint shuffled = pxgShfl(pushedValue, pushLane);
-        if (pushed)
+        else if (stackDepth != 0u)
         {
-            if (remMask != 0u && stackDepth < 16u)
-            {
-                dfsStack[stackDepth] = uint2(parentBase, remMask);
-                stackDepth += 1u;
-            }
-            currentNodeIndex = shuffled;
-        }
-        else if (stackDepth > 0u)
-        {
-            stackDepth -= 1u;
-            const uint2 top = dfsStack[stackDepth];
-            const uint popParentBase = top.x;
-            const uint popMask = top.y;
-            const uint popChild = uint(firstbithigh(popMask));
-            const uint nextRem = popMask & ~(1u << (popChild & 31u));
-            if (nextRem != 0u)
-            {
-                dfsStack[stackDepth] = uint2(popParentBase, nextRem);
-                stackDepth += 1u;
-            }
-            const PxgBV32DataPacked popNode = bv32PackedNodes[popParentBase >> 6];
-            if (pxgDefBv32DataIsLeaf(popNode, popChild) == 0u)
-                currentNodeIndex = pxgDefBv32DataChildOffset(popNode, popChild) << 6;
-            else
-                currentNodeIndex = popParentBase | (popChild << 1) | 1u;
+            const uint2 top = dfsStack[--stackDepth];
+            const uint lane = uint(firstbithigh(top.y));
+            const uint remaining = top.y & ~(1u << lane);
+            if (remaining != 0u)
+                dfsStack[stackDepth++] = uint2(top.x, remaining);
+            currentNodeIndex = bv32PackedNodes[top.x].mData[lane] >> 11u;
         }
         else
         {
@@ -7661,20 +7633,48 @@ void pxgDefOgcMidphaseEETraversal(
 
     while (haveNode)
     {
-        const PxgBV32DataPacked node = bv32PackedNodes[currentNodeIndex >> 6];
-        const uint parentBase = currentNodeIndex & 0xFFFFFFC0u;
-
-        bool pushed = false;
-        uint pushLane = 0u;
-        uint pushedValue = 0u;
-        uint remMask = 0u;
-
-        if ((currentNodeIndex & 1u) != 0u)
+        PxgBV32DataPacked* node = &bv32PackedNodes[currentNodeIndex];
+        const uint nbChildren = node->mNbNodes;
+        PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
+        PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
+        const bool hasBox = idxInWarp < nbChildren;
+        if (hasBox)
         {
-            const uint leafOffset = (currentNodeIndex >> 1) & 31u;
-            const uint nbPrimitives = pxgDefBv32DataNbPrimitives(node, leafOffset);
-            const uint primStartIndex = pxgDefBv32DataPrimStart(node, leafOffset);
-            const float leafPad1 = useSnapNormal ? node.mMin[leafOffset].w : 0.0f;
+            const PxgVec4 m4 = node->mMin[idxInWarp];
+            const PxgVec4 x4 = node->mMax[idxInWarp];
+            mn = pxgVec3(m4.x, m4.y, m4.z);
+            mx = pxgVec3(x4.x, x4.y, x4.z);
+        }
+
+        bool intersect = false;
+        if (hasBox)
+        {
+            PxgBounds3 t1_bounds;
+            t1_bounds.minimum = mn;
+            t1_bounds.maximum = mx;
+            intersect = pxgDefBoundsIntersect(t0Bv32Bounds, t1_bounds);
+        }
+
+        uint childData = 0u;
+        if (intersect)
+            childData = node->mData[idxInWarp];
+        const bool leaf = (childData & 1u) != 0u;
+        if (intersect)
+        {
+            const uint firstTriangle = leaf ? (childData >> 7u) : bv32PackedNodes[childData >> 11u].padding[0];
+            intersect = firstTriangle < t0_index;
+        }
+        uint leaves = pxgBallot(intersect && leaf);
+        uint branches = pxgBallot(intersect && !leaf);
+
+        while (leaves != 0u)
+        {
+            const uint leafOffset = uint(firstbithigh(leaves));
+            leaves &= ~(1u << leafOffset);
+            const uint leafData = pxgShfl(childData, leafOffset);
+            const uint nbPrimitives = (leafData >> 1u) & 63u;
+            const uint primStartIndex = leafData >> 7u;
+            const float leafPad1 = useSnapNormal ? node->mMin[leafOffset].w : 0.0f;
             const float pairQuery = useSnapNormal ? (t0Pad + leafPad1) : fallbackQuery;
             const float pairQuerySq = pairQuery * pairQuery;
             const bool speculativePair = (pairQuerySq > max(1.96f * filterDistSq, 1.0e-8f));
@@ -7780,9 +7780,7 @@ void pxgDefOgcMidphaseEETraversal(
                                             if (!pxgDefOgcSweptRestPass(midGap, startGap, ratioCap * matRestSq)) continue;
                                         }
                                     }
-
                                 }
-
 
                                 edgeHitMask |= (1u << (e0 * 3u + e1));
                             }
@@ -7818,84 +7816,23 @@ void pxgDefOgcMidphaseEETraversal(
                 }
             }
         }
-        else
+
+        if (branches != 0u)
         {
-            const uint nbChildren = node.mNbNodes;
-            PxgVec3 mn = pxgVec3(0.f, 0.f, 0.f);
-            PxgVec3 mx = pxgVec3(0.f, 0.f, 0.f);
-            const bool hasBox = idxInWarp < nbChildren;
-            if (hasBox)
-            {
-                mn = pxgVec3(node.mMin[idxInWarp].x, node.mMin[idxInWarp].y, node.mMin[idxInWarp].z);
-                mx = pxgVec3(node.mMax[idxInWarp].x, node.mMax[idxInWarp].y, node.mMax[idxInWarp].z);
-            }
-
-            bool intersect = false;
-            if (hasBox)
-            {
-                PxgBounds3 t1_bounds;
-                t1_bounds.minimum = mn;
-                t1_bounds.maximum = mx;
-                intersect = pxgDefBoundsIntersect(t0Bv32Bounds, t1_bounds);
-            }
-
-            uint currentIndex = (currentNodeIndex & 0xFFFFFFC0u) | (idxInWarp << 1) | 1u;
-            bool isValidNode = false;
-            if (idxInWarp < nbChildren)
-            {
-                isValidNode = intersect;
-                if (isValidNode)
-                {
-                    if (pxgDefBv32DataIsLeaf(node, idxInWarp) == 0u)
-                    {
-                        const uint child = pxgDefBv32DataChildOffset(node, idxInWarp);
-                        // EE pairs have a strictly smaller target triangle index.
-                        isValidNode = bv32PackedNodes[child].padding[0] < t0_index;
-                        currentIndex = child << 6u;
-                    }
-                    else if (pxgDefBv32DataPrimStart(node, idxInWarp) >= t0_index)
-                        isValidNode = false;
-                }
-            }
-
-            const uint resultWarp = pxgBallot(isValidNode);
-            if (resultWarp != 0u)
-            {
-                pushed = true;
-                pushLane = uint(firstbithigh(resultWarp));
-                pushedValue = currentIndex;
-                remMask = resultWarp & ~(1u << (pushLane & 31u));
-            }
+            const uint lane = uint(firstbithigh(branches));
+            const uint remaining = branches & ~(1u << lane);
+            if (remaining != 0u && stackDepth < 16u)
+                dfsStack[stackDepth++] = uint2(currentNodeIndex, remaining);
+            currentNodeIndex = pxgShfl(childData, lane) >> 11u;
         }
-
-        const uint shuffled = pxgShfl(pushedValue, pushLane);
-        if (pushed)
+        else if (stackDepth != 0u)
         {
-            if (remMask != 0u && stackDepth < 16u)
-            {
-                dfsStack[stackDepth] = uint2(parentBase, remMask);
-                stackDepth += 1u;
-            }
-            currentNodeIndex = shuffled;
-        }
-        else if (stackDepth > 0u)
-        {
-            stackDepth -= 1u;
-            const uint2 top = dfsStack[stackDepth];
-            const uint popParentBase = top.x;
-            const uint popMask = top.y;
-            const uint popChild = uint(firstbithigh(popMask));
-            const uint nextRem = popMask & ~(1u << (popChild & 31u));
-            if (nextRem != 0u)
-            {
-                dfsStack[stackDepth] = uint2(popParentBase, nextRem);
-                stackDepth += 1u;
-            }
-            const PxgBV32DataPacked popNode = bv32PackedNodes[popParentBase >> 6];
-            if (pxgDefBv32DataIsLeaf(popNode, popChild) == 0u)
-                currentNodeIndex = pxgDefBv32DataChildOffset(popNode, popChild) << 6;
-            else
-                currentNodeIndex = popParentBase | (popChild << 1) | 1u;
+            const uint2 top = dfsStack[--stackDepth];
+            const uint lane = uint(firstbithigh(top.y));
+            const uint remaining = top.y & ~(1u << lane);
+            if (remaining != 0u)
+                dfsStack[stackDepth++] = uint2(top.x, remaining);
+            currentNodeIndex = bv32PackedNodes[top.x].mData[lane] >> 11u;
         }
         else
         {
@@ -8034,10 +7971,12 @@ void pxgDefOgcMidphaseVTTraversalWgsl<let singleWarpWorkgroup : bool>(
     uint bv32PackedNodes, uint clothId, uint vertexIdx, PxgVec3 vertex,
     float vPad, float fallbackQuery, bool useSnapNormal, float filterDistSq,
     uint posPtr, uint snapPtr, uint restPtr,
-    uint triIndices, uint numTriangles, uint contactInfos, uint contactCapacity)
+    uint triIndices, uint numTriangles, uint contactCount, uint contactInfos, uint contactCapacity)
 {
     const uint idxInWarp = pxgLaneIndex();
     const bool hasRest = (restPtr != 0u);
+    const PxgVec3 rv = hasRest ? pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + vertexIdx * 16u)) : pxgVec3(0.0f, 0.0f, 0.0f);
+    const PxgVec3 snapV = useSnapNormal ? pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + vertexIdx * 16u)) : pxgVec3(0.0f, 0.0f, 0.0f);
 
     const float vPadSq = vPad * vPad;
 
@@ -8124,7 +8063,6 @@ void pxgDefOgcMidphaseVTTraversalWgsl<let singleWarpWorkgroup : bool>(
                             const float wA = 1.0f - s - t;
                             if (hasRest)
                             {
-                                const PxgVec3 rv = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + vertexIdx * 16u));
                                 const PxgVec3 rA = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.x * 16u));
                                 const PxgVec3 rB = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.y * 16u));
                                 const PxgVec3 rC = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.z * 16u));
@@ -8141,11 +8079,10 @@ void pxgDefOgcMidphaseVTTraversalWgsl<let singleWarpWorkgroup : bool>(
                                     if (!(distSq < ratioCap * matRestSq))
                                     {
                                         restPass = useSnapNormal && pxgDefOgcSweptRestPass(gapVec,
-                                            pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + vertexIdx * 16u)) - (pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.x * 16u)) * wA +
+                                            snapV - (pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.x * 16u)) * wA +
                                             pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.y * 16u)) * s + pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.z * 16u)) * t), ratioCap * matRestSq);
                                     }
                                 }
-
                             }
 
                             emitHit = restPass;
@@ -8154,14 +8091,23 @@ void pxgDefOgcMidphaseVTTraversalWgsl<let singleWarpWorkgroup : bool>(
                 }
             }
 
-            if (emitHit)
+            uint hitMask = pxgBallot(emitHit);
+            if (singleWarpWorkgroup) hitMask = pxgWgUniform(hitMask);
+            if (hitMask != 0u)
             {
-                const uint ogcIdx = pxgScratchAtomicAddU(0u, 1u);
-                if (ogcIdx < contactCapacity)
+                uint base = 0u;
+                if (idxInWarp == 0u)
+                    base = pxgArenaAtomicAddU(contactCount, countbits(hitMask));
+                base = pxgShfl(base, 0u);
+                if (emitHit)
                 {
-                    const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, vertexIdx), asuint(pairQuery),
-                        pxgDefEncodeClothIndex(clothId, primitiveIdx), 0u);
-                    pxgArenaStUint4(contactInfos + ogcIdx * 16u, hit);
+                    const uint ogcIdx = base + countbits(hitMask & ((1u << idxInWarp) - 1u));
+                    if (ogcIdx < contactCapacity)
+                    {
+                        const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, vertexIdx), asuint(pairQuery),
+                            pxgDefEncodeClothIndex(clothId, primitiveIdx), 0u);
+                        pxgArenaStUint4(contactInfos + ogcIdx * 16u, hit);
+                    }
                 }
             }
         }
@@ -8193,7 +8139,7 @@ void pxgDefOgcMidphaseEETraversalWgsl<let singleWarpWorkgroup : bool>(
     PxgVec3 t0p0, PxgVec3 t0p1, PxgVec3 t0p2,
     PxgBounds3 t0RawBounds, PxgBounds3 t0Bv32Bounds, float t0Pad, float fallbackQuery,
     bool useSnapNormal, float filterDistSq, uint posPtr,
-    uint snapPtr, uint restPtr, uint triIndices, uint numTriangles, uint contactInfos, uint contactCapacity)
+    uint snapPtr, uint restPtr, uint triIndices, uint numTriangles, uint contactCount, uint contactInfos, uint contactCapacity)
 {
     const uint idxInWarp = pxgLaneIndex();
     const bool hasRest = (restPtr != 0u);
@@ -8359,9 +8305,7 @@ void pxgDefOgcMidphaseEETraversalWgsl<let singleWarpWorkgroup : bool>(
                                             if (!pxgDefOgcSweptRestPass(midGap, startGap, ratioCap * matRestSq)) continue;
                                         }
                                     }
-
                                 }
-
 
                                 edgeHitMask |= (1u << (e0 * 3u + e1));
                             }
@@ -8374,7 +8318,7 @@ void pxgDefOgcMidphaseEETraversalWgsl<let singleWarpWorkgroup : bool>(
             if (intersectCount != 0u)
             {
                 // Each emitting lane owns one contiguous slice for its edges.
-                const uint baseIndex = pxgScratchAtomicAddU(0u, intersectCount);
+                const uint baseIndex = pxgArenaAtomicAddU(contactCount, intersectCount);
                 uint mask = edgeHitMask;
                 uint outIndex = baseIndex;
                 while (mask != 0u)
@@ -8418,7 +8362,7 @@ void pxgDefOgcMidphaseEETraversalWgsl<let singleWarpWorkgroup : bool>(
 }
 
 void cloth_ogcMidphaseVTLaunch_WarpBodyWgsl<let singleWarpWorkgroup : bool>(
-    uint activeClothes, uint femClothes, uint ogcClothInfo, uint contactInfos, uint contactCapacity,
+    uint activeClothes, uint femClothes, uint ogcClothInfo, uint contactCount, uint contactInfos, uint contactCapacity,
     uint3 groupThreadId, uint3 groupId, uint3 groupDim)
 {
     const uint clothId = pxgArenaU(activeClothes + groupId.y * 4u);
@@ -8452,7 +8396,7 @@ void cloth_ogcMidphaseVTLaunch_WarpBodyWgsl<let singleWarpWorkgroup : bool>(
         vPad, info.z, useSnapNormal, filterDist * filterDist,
         posPtr, snapPtr, cloth.mRestPosition,
         cloth.mTriangleVertexIndices, cloth.mNbTriangles,
-        contactInfos, contactCapacity);
+        contactCount, contactInfos, contactCapacity);
 }
 
 [shader("compute")]
@@ -8476,7 +8420,7 @@ void cloth_ogcMidphaseVTLaunch(
     for (uint warpY = 0u; warpY < effBlockDimY; ++warpY)
     {
         cloth_ogcMidphaseVTLaunch_WarpBodyWgsl<true>(activeClothes, femClothes, ogcClothInfo,
-            contactInfos, contactCapacity,
+            contactCount, contactInfos, contactCapacity,
             uint3(groupThreadId.x, warpY, 0u), groupId, effGroupDim);
     }
 }
@@ -8502,12 +8446,12 @@ void cloth_ogcMidphaseVTLaunchSubgroups(
     // describe two logical warps per workgroup, as on the SPIR-V path.
     const uint warpY = groupThreadId.x >> 5u;
     if (warpY < groupDim.y)
-        cloth_ogcMidphaseVTLaunch_WarpBodyWgsl<false>(activeClothes, femClothes, ogcClothInfo, contactInfos,
+        cloth_ogcMidphaseVTLaunch_WarpBodyWgsl<false>(activeClothes, femClothes, ogcClothInfo, contactCount, contactInfos,
             contactCapacity, uint3(groupThreadId.x & 31u, warpY, 0u), groupId, groupDim);
 }
 
 void cloth_ogcMidphaseEELaunch_WarpBodyWgsl<let singleWarpWorkgroup : bool>(
-    uint activeClothes, uint femClothes, uint ogcClothInfo, uint contactInfos, uint contactCapacity,
+    uint activeClothes, uint femClothes, uint ogcClothInfo, uint contactCount, uint contactInfos, uint contactCapacity,
     uint3 groupThreadId, uint3 groupId, uint3 groupDim)
 {
     const uint clothId = pxgArenaU(activeClothes + groupId.y * 4u);
@@ -8559,7 +8503,7 @@ void cloth_ogcMidphaseEELaunch_WarpBodyWgsl<let singleWarpWorkgroup : bool>(
         t0p0, t0p1, t0p2, t0RawBounds, t0Bv32Bounds, t0Pad, info.z,
         useSnapNormal, filterDist * filterDist,
         posPtr, snapPtr, cloth.mRestPosition,
-        triIndices, cloth.mNbTriangles, contactInfos, contactCapacity);
+        triIndices, cloth.mNbTriangles, contactCount, contactInfos, contactCapacity);
 }
 
 [shader("compute")]
@@ -8583,7 +8527,7 @@ void cloth_ogcMidphaseEELaunch(
     for (uint warpY = 0u; warpY < effBlockDimY; ++warpY)
     {
         cloth_ogcMidphaseEELaunch_WarpBodyWgsl<true>(activeClothes, femClothes, ogcClothInfo,
-            contactInfos, contactCapacity,
+            contactCount, contactInfos, contactCapacity,
             uint3(groupThreadId.x, warpY, 0u), groupId, effGroupDim);
     }
 }
@@ -8609,7 +8553,7 @@ void cloth_ogcMidphaseEELaunchSubgroups(
     // describe two logical warps per workgroup, as on the SPIR-V path.
     const uint warpY = groupThreadId.x >> 5u;
     if (warpY < groupDim.y)
-        cloth_ogcMidphaseEELaunch_WarpBodyWgsl<false>(activeClothes, femClothes, ogcClothInfo, contactInfos,
+        cloth_ogcMidphaseEELaunch_WarpBodyWgsl<false>(activeClothes, femClothes, ogcClothInfo, contactCount, contactInfos,
             contactCapacity, uint3(groupThreadId.x & 31u, warpY, 0u), groupId, groupDim);
 }
 #endif

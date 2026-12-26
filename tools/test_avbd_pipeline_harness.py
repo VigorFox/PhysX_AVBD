@@ -13,7 +13,57 @@ from pathlib import Path
 import avbd_pipeline_harness as h
 
 
-class PipelineGate(unittest.TestCase):
+class RcDevelopment(unittest.TestCase):
+    def test_both_interfaces_and_strict_quality(self):
+        header = ("[GPU_ARTI] case=arti_scissor_lift frames=120 completed=120 safe=1 covered=1 "
+                  "maxTopY=5.7 maxBaseY=0.25 baseTiltDeg=0.1 topTiltDeg=1.2 minCargoY=4.1 ")
+        lines = [header + "direct=0 loopErr=0.001 pass=1", header + "direct=1 loopErr=0.007 pass=0",
+                 "[GPU_ARTI_SUMMARY] passed=1 total=2"]
+        observations = h.scissor_observations(lines, "rc")
+        self.assertEqual(h.development_decision("coverage", observations)["status"], "PASS")
+        self.assertEqual(h.development_decision("quality", observations)["status"], "FAIL")
+        for old, new in [("safe=1", "safe=0"), ("loopErr=0.001", "loopErr=nan")]:
+            bad = h.scissor_observations([r.replace(old, new) for r in lines], "rc")
+            self.assertEqual(h.development_decision("coverage", bad)["status"], "FAIL")
+        for bad in (lines[1:], lines[:-1], [r.replace("direct=1", "direct=0") for r in lines]):
+            with self.assertRaises(ValueError):
+                h.scissor_observations(bad, "rc")
+
+    def test_unknown_evidence_holds_requested_stage(self):
+        sample = dict(source="partial", safety={"finite": True})
+        self.assertEqual(h.development_decision("safety", [sample])["status"], "PASS")
+        self.assertEqual(h.development_decision("coverage", [sample])["status"], "HOLD")
+        with self.assertRaises(ValueError):
+            h.development_decision("coverage", [])
+
+
+class JointGate(unittest.TestCase):
+    def test_joint_requires_both_layouts_and_single_worker_control(self):
+        for backend in ("cpu", "cuda"):
+            p = h.template("joint", backend)
+            p.update(hypothesis="fuse disjoint intervals", environment="fixture")
+            self.assertEqual(set(p["workloads"]), {"jointMixed1024", "jointAxial1024"})
+            for case in h.JOINT:
+                self.assertEqual(h.workers(case, p), (1, 4, 8))
+                p["workloads"][case] = "150 frames"
+                for name in h.PAIR_VALUES:
+                    p["qualityLimits"][case][name]["max"] = h.PAIR_MAXIMA[name]
+            for dim in p["axes"].values():
+                dim["definition"] = "measured"
+            h.validate_plan(p)
+            p["workerCounts"] = dict.fromkeys(h.JOINT, [4, 8])
+            with self.assertRaisesRegex(ValueError, "worker counts"):
+                h.validate_plan(p)
+            del p["workerCounts"]
+            p["qualityLimits"][h.JOINT[0]]["anchorGap"]["max"] = 0.002
+            with self.assertRaisesRegex(ValueError, "relaxed joint"):
+                h.validate_plan(p)
+
+
+class GateFixture(unittest.TestCase):
+    scope = "soft"
+    backend = "cpu"
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -26,14 +76,15 @@ class PipelineGate(unittest.TestCase):
             folder = self.root / arm
             folder.mkdir()
             (folder / "solver.bin").write_bytes(arm.encode())
-        p = h.template("soft", "cpu")
+        p = h.template(self.scope, self.backend)
+        suite = h.cases(self.scope, self.backend)
         p.update(environment="fixture machine", hypothesis="reduced dispatch tail")
-        p["workloads"] = dict.fromkeys(h.SOFT, "fixed fixture and window")
+        p["workloads"] = dict.fromkeys(suite, "fixed fixture and window")
         for dim in p["axes"].values():
             dim["definition"] = "observations over fixed frame window"
         for limits in p["qualityLimits"].values():
-            for bounds in limits.values():
-                bounds["max"] = 2
+            for name, bounds in limits.items():
+                bounds["max"] = h.PAIR_MAXIMA.get(name, 2)
         p["binaries"] = {a: [a + "/solver.bin"] for a in ("production", "candidate")}
         p["binaries"]["anchor"] = "anchor.json"
         h.save(
@@ -49,9 +100,10 @@ class PipelineGate(unittest.TestCase):
             h.freeze(spec, self.plan_path)
         self.plan = h.read(self.plan_path)
         self.records = []
-        for case in h.SOFT:
+        for case in suite:
+            counts = h.workers(case)
             for arm in ("production", "candidate"):
-                for workers in (4, 8):
+                for workers in counts:
                     base = dict(case=case, arm=arm, workers=workers, source=self.source.name)
                     self.records.append(
                         dict(
@@ -72,20 +124,20 @@ class PipelineGate(unittest.TestCase):
                         )
                     for rep in range(6):
                         slot = int((arm == "candidate") ^ bool(rep % 2))
-                        rank = int((workers == 8) ^ bool(rep % 2))
+                        rank = (counts[::-1] if rep % 2 else counts).index(workers)
                         cost = (8 if arm == "candidate" else 10) / workers
                         self.records.append(
                             dict(
                                 base,
                                 phase="timing",
                                 round=rep,
-                                order=4 * rep + 2 * rank + slot,
+                                order=2 * (len(counts) * rep + rank) + slot,
                                 passed=True,
                                 fullP95Ms=cost,
                                 windowP95Ms=cost,
                                 cpuMs=cost * workers,
                                 otherBusyPct=12,
-                                values=dict.fromkeys(h.OBSERVABLES[case], 1),
+                                values=dict.fromkeys(h.OBSERVABLES[case], 0 if case in h.JOINT else 1),
                             )
                         )
 
@@ -104,6 +156,60 @@ class PipelineGate(unittest.TestCase):
         )
         return h.run_gate(self.plan_path, [self.input])
 
+
+class JointDecision(GateFixture):
+    scope = "joint"
+
+    def test_positive_and_missing_evidence(self):
+        result = self.evaluate()
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(len(result["workerScaling"]), 8)
+        del self.records[0]["checks"]["rejectRetry"]
+        self.assertEqual(self.evaluate()["status"], "HOLD")
+
+    def test_fast_solver_with_excess_momentum_error_fails(self):
+        self.records[4]["values"]["angularMomentumPerMass"] = .00201
+        self.assertEqual(self.evaluate()["status"], "FAIL")
+
+    def test_lost_one_to_four_scaling_fails_even_when_four_to_eight_is_preserved(self):
+        for r in self.records:
+            if r["phase"] == "timing" and r["workers"] == 1 and r["arm"] == "candidate":
+                r["windowP95Ms"] *= .9
+        result = self.evaluate()
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn("production/jointMixed1024/1to4/windowScaling",
+                      [x["at"] for x in result["issues"]])
+
+    def test_unpaired_single_worker_load_holds(self):
+        for r in self.records:
+            if r["phase"] == "timing" and r["workers"] == 1:
+                r["otherBusyPct"] += 6
+        self.assertEqual(self.evaluate()["status"], "HOLD")
+
+    def test_control_must_meet_same_physics(self):
+        self.records[0]["checks"]["acceptedLoad"] = False
+        self.assertEqual(self.evaluate()["status"], "FAIL")
+
+
+class JointCudaDecision(GateFixture):
+    scope = "joint"
+    backend = "cuda"
+
+    def test_device_events_alone_cannot_qualify_sdk(self):
+        for r in self.records:
+            if r["phase"] == "quality":
+                r["checks"]["deviceExecuted"] = True
+        held = self.evaluate()
+        self.assertEqual(held["status"], "HOLD")
+        self.assertEqual({x["reason"] for x in held["issues"]},
+                         {"sdkStep", "deviceJointHistory", "deviceWriteback"})
+        for r in self.records:
+            if r["phase"] == "quality":
+                r["checks"].update(sdkStep=True, deviceJointHistory=True, deviceWriteback=True)
+        self.assertEqual(self.evaluate()["status"], "PASS")
+
+
+class PipelineGate(GateFixture):
     def test_paired_improvement(self):
         self.assertEqual(self.evaluate()["status"], "PASS")
 
@@ -171,8 +277,16 @@ class PipelineGate(unittest.TestCase):
             physicalValues=dict.fromkeys(h.OBSERVABLES["five"], 1),
         )
         result = dict(planSha256=h.digest(self.plan_path), runs=[row], profiles=[row])
+        for stage in (*h.DEVELOPMENT_STAGES, "release"):
+            result.update(stage=stage, complete=(stage != "release"))
+            with self.assertRaises(ValueError):
+                h.export_soft(self.root, result, self.plan, "production")
+        result.update(stage="release", complete=True)
         h.export_soft(self.root, result, self.plan, "production")
         evidence = self.root / "evidence.json"
+        quality, = [r for r in h.read(evidence)["records"] if r["phase"] == "quality"]
+        self.assertNotIn("fourSweeps", quality["checks"])
+        self.assertNotIn("singlePublication", quality["checks"])
         obs = h.read(evidence)["records"][0]
         self.assertEqual(obs["values"], row["physicalValues"])
         self.assertEqual(obs["source"], "five-8-0.csv")
@@ -224,10 +338,7 @@ class PipelineGate(unittest.TestCase):
         self.assertIn(1, h.workers("pressure1548"))
 
 
-class RegisteredWorkers(unittest.TestCase):
-    setUp = PipelineGate.setUp
-    evaluate = PipelineGate.evaluate
-
+class RegisteredWorkers(GateFixture):
     def register(self):
         self.plan["workerCounts"] = {case: [1, 4, 8] for case in h.SOFT}
         self.plan_path.unlink()
@@ -322,11 +433,8 @@ class RegisteredWorkers(unittest.TestCase):
         self.assertEqual(h.run_gate(self.plan_path, [out / "evidence.json"])["status"], "HOLD")
 
 
-class DiagnosticCompanions(unittest.TestCase):
+class DiagnosticCompanions(GateFixture):
     """Identity fixtures only; these files do not constitute physics evidence."""
-
-    setUp = PipelineGate.setUp
-    evaluate = PipelineGate.evaluate
 
     def companion(self, arm):
         folder = self.root / ("diagnostic-" + arm)

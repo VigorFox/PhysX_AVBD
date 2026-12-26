@@ -481,7 +481,12 @@ void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
 	mNpDomainUnsupported=mNpDomainPolicyExcluded=mNpDomainUnseparated=0;
 	mNpDomainAxisRecovered=0;
 	const char* domainMode=std::getenv("PHYSX_NP_GEOMETRY_CERTIFICATES");
-	mNpDomainMode=mStep.hasParticleBlocks || (domainMode && domainMode[0]=='2')?2u:(domainMode && domainMode[0]=='1'?1u:0u);
+	// Hybrid Featherstone + deformable scenes couple RC links through native
+	// Featherstone impulses without rigid-rigid OGC line-search clipping, so
+	// rigid-rigid NP contacts use standard Position-AL unless OGC mode=2 is
+	// explicitly requested; nodal cloth/volume contacts remain OGC-validated.
+	const bool explicitDomain2 = domainMode && domainMode[0]=='2';
+	mNpDomainMode=((mStep.hasParticleBlocks && !mStep.featherstoneCoupling) || explicitDomain2)?2u:(domainMode && domainMode[0]=='1'?1u:0u);
 	// Only an accepted ordinary CUDA program leaves plain writable scalar slots.
 	// Refresh every per-step witness, material and warm seed even when the slot survives.
 	mRows.truncate(cudaPath && !mNpDomainMode ? PxMin(mReusableContactRows,mRows.size()) : 0);
@@ -492,7 +497,7 @@ void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
     mNpPackRanges.clear();
 	const PxU32 nb = mContactList.size();
     const bool parallel = !mNpDomainMode && mStep.workers > 1 && nb >= 2*NpPointsPerRange &&
-        (cudaPath ? (mReusableContactRows != 0) : (mStep.continuation && !mStep.hasParticleBlocks && mJoints.empty() && mArticJoints.empty()));
+        (cudaPath ? (mReusableContactRows != 0) : (mStep.continuation && !mStep.hasParticleBlocks));
     if(parallel)
     {
         const PxU32 packNeed = cudaPath ? mReusableContactRows : nb * 2u + 16u;
@@ -771,20 +776,21 @@ void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
 
 void AvbdDynamicsContext::compileNodalContactRows()
 {
-#if !PX_SUPPORT_GPU_PHYSX
     mNodalImpactVotes.clear();
     PxArray<const PxsContactManager*> managers;
     PxArray<const PxsDeformableGeometry*> views;
     PxArray<PxU32> starts;
     PxArray<bool*> touching;
-    const auto collect=[&](const DeformableBodyCore& core,PxU32 first,bool& hasContact)
+    const auto collect=[&](const PxsDeformableNpState* state,PxU32 first,bool& hasContact)
     {
         hasContact=false;touching.pushBack(&hasContact);
-        views.pushBack(&core.cpuGeometry);starts.pushBack(first);
-        for(const auto* cm:core.cpuContactManagers)managers.pushBack(cm);
+        if(!state){PxAtomicExchange(&mLocalDomainFailed,1);return;}
+        views.pushBack(&state->view);starts.pushBack(first);
+        for(const auto* cm:state->managers)managers.pushBack(cm);
     };
-    for(auto& c:mIslandSurfaceCache)if(c.liveStamp==mIslandSurfaceLiveStamp && c.surface)collect(c.surface->getCore(),c.blockStart,c.hasContact);
-    for(auto& c:mIslandSoftCache)if(c.coupled && c.liveStamp==mIslandSoftLiveStamp && c.volume)collect(c.volume->getCore(),c.blockStart,c.hasContact);
+    for(auto& c:mIslandSurfaceCache)if(c.liveStamp==mIslandSurfaceLiveStamp && c.surface && !c.sheetAdmitted)collect(PxsDeformableNpState::get(c.surface->getSim()),c.blockStart,c.hasContact);
+    for(auto& c:mIslandSoftCache)if(c.coupled && c.liveStamp==mIslandSoftLiveStamp && c.volume)collect(PxsDeformableNpState::get(c.volume->getSim()),c.blockStart,c.hasContact);
+    if(mLocalDomainFailed)return;
     std::sort(managers.begin(),managers.end(),std::less<const PxsContactManager*>());
     struct Source { const PxsContactManagerOutput* output; const PxcNpWorkUnit* unit; };
     PxArray<Source> sources;
@@ -845,6 +851,32 @@ void AvbdDynamicsContext::compileNodalContactRows()
         {
             auto& cache=mIslandSoftCache[mBlocks[domain.first[s]].objectIndex];
             const auto& other=facts->shapes[1-s];
+            if(cache.unforced)
+            {
+                // Reuse an acceleration estimate only on the same stationary
+                // boundary. A second load changes the response subspace.
+                if(other.kind!=PxsContactShapeGeometry::ePLANE || !cache.supportNormal.isZero())
+                    cache.multipleSupports=true;
+                if(cache.multipleSupports)
+                {
+                    cache.supportPair=NULL;
+                    cache.carryPlaneResponse=false;
+                }
+                else
+                {
+                    const PxVec3 axis=other.shapeToWorld.q.getBasisVector0();
+                    const PxReal offset=axis.dot(other.shapeToWorld.p)+domain.restDistance;
+                    const PxU64 epoch=facts->deformable[s]->state->epoch;
+                    cache.carryPlaneResponse=cache.supportPair==facts && cache.supportBirth==contacts.birthEpoch &&
+                        epoch>cache.supportEpoch && epoch-cache.supportEpoch==1 &&
+                        cache.planeAxis==axis && cache.planeOffset==offset;
+                    cache.supportPair=facts;
+                    cache.supportBirth=contacts.birthEpoch;
+                    cache.supportEpoch=epoch;
+                    cache.planeAxis=axis;
+                    cache.planeOffset=offset;
+                }
+            }
             if(other.kind!=PxsContactShapeGeometry::ePLANE){cache.planarSupport=false;continue;}
             planeVolume=&cache;
             const PxReal band=PxMax(0.f,facts->contactDistance-domain.restDistance);
@@ -1065,8 +1097,29 @@ void AvbdDynamicsContext::compileNodalContactRows()
                     {prior=slot;break;}
                 }
                 if(prior==PX_MAX_U32)prior=mNodalFrictionOverflow.find(mPreviousNodalFriction,next);
-                if(prior!=PX_MAX_U32 && avbdReadNodalFriction(mPreviousNodalFriction[prior],next,planeVolume,row.scalar()))
+                const bool isSurfaceContact=(facts->deformable[0] && facts->deformable[0]->simulation.arity==3) ||
+                    (facts->deformable[1] && facts->deformable[1]->simulation.arity==3);
+                const bool isSurfacePlane=isSurfaceContact &&
+                    ((facts->deformable[0] && !facts->deformable[1] && facts->shapes[1].kind==PxsContactShapeGeometry::ePLANE) ||
+                     (facts->deformable[1] && !facts->deformable[0] && facts->shapes[0].kind==PxsContactShapeGeometry::ePLANE));
+                if(prior!=PX_MAX_U32 && avbdReadNodalFriction(mPreviousNodalFriction[prior],next,planeVolume!=NULL || isSurfacePlane,row.scalar()))
+                {
+                    const PxReal oldNormal=mPreviousNodalFriction[prior].normalLambda;
+                    if(isSurfacePlane && oldNormal<0.f && row.scalar().contactRadius>0.f)
+                    {
+                        const PxReal warmN=oldNormal*AVBD_GAMMA;
+                        const PxReal warmGap=PxMax(row.scalar().C0,predictedGap);
+                        const PxReal warmResolved=-avbdOGCNormalResolvent(-warmN-inverseResponse*warmGap,
+                            inverseResponse,row.scalar().contactRadius,row.scalar().contactStiffness);
+                        if(warmResolved<row.scalar().lambda)
+                        {
+                            row.scalar().lambda=warmResolved;
+                            row.scalar().rho=avbdOGCLoadedNormalMetric(mobility*mDt*mDt,-row.scalar().lambda,
+                                row.scalar().contactRadius,row.scalar().contactStiffness);
+                        }
+                    }
                     avbdProjectCoulomb(row.scalar().lambda,contacts.friction,row.scalar().lambdaT0,row.scalar().lambdaT1);
+                }
                 for(PxU32 probe=0;probe<8;++probe)
                 {
                     const PxU32 slot=(hash+probe)&(mNodalFrictionCapacity-1);
@@ -1108,7 +1161,4 @@ void AvbdDynamicsContext::compileNodalContactRows()
     }
     for(const auto& source:sources)pack(*source.output,source.unit);
     mNativeMaterialEnd=mRows.size();
-#else
-    PxAtomicExchange(&mLocalDomainFailed,1);
-#endif
 }

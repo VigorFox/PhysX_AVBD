@@ -8,14 +8,12 @@ import os
 import subprocess
 import sys
 
+import avbd_benchmark_host
 import avbd_gate
 
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_BIN_DIR = os.path.join(
-    REPO_ROOT, "physx", "bin", "win.x86_64.vc143.md", "checked"
-)
-EXECUTABLE = "SnippetJointDrive_64.exe"
+DEFAULT_BIN_DIR = avbd_benchmark_host.default_sdk_dir(REPO_ROOT)
 CASES = (
     "velocity-x",
     "velocity-x-frame",
@@ -48,8 +46,7 @@ def parse_fields(line):
     return fields, errors
 
 
-def run_case(bin_dir, solver, execution, case_name, frames, timeout):
-    exe = os.path.join(bin_dir, EXECUTABLE)
+def run_case(exe, solver, execution, case_name, frames, timeout):
     argv = [
         exe,
         "--headless",
@@ -64,7 +61,7 @@ def run_case(bin_dir, solver, execution, case_name, frames, timeout):
     env["PHYSX_SNIPPET_HEADLESS"] = "1"
     proc = subprocess.Popen(
         argv,
-        cwd=bin_dir,
+        cwd=exe.parent,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
@@ -128,9 +125,9 @@ def main():
     parser.add_argument("--cases", default="all")
     args = parser.parse_args()
     bin_dir = os.path.abspath(args.bin_dir)
-    exe = os.path.join(bin_dir, EXECUTABLE)
-    if not os.path.isfile(exe):
-        print("[JOINT_DRIVE_HEADLESS_ERROR] missing executable: %s" % exe)
+    exe = avbd_benchmark_host.find_snippet(bin_dir, "SnippetJointDrive")
+    if exe is None:
+        print("[JOINT_DRIVE_HEADLESS_ERROR] missing SnippetJointDrive in %s" % bin_dir)
         return 2
     error, selected = avbd_gate.resolve_selection(
         args.cases, set(CASES), aliases={"all": None})
@@ -144,7 +141,7 @@ def main():
         return 2
     passed = True
     for case_name in selected:
-        passed = run_case(bin_dir, args.solver, args.execution,
+        passed = run_case(exe, args.solver, args.execution,
                           case_name, args.frames,
                           args.timeout) and passed
     print("[JOINT_DRIVE_HEADLESS_MATRIX] solver=%s execution=%s result=%s" %

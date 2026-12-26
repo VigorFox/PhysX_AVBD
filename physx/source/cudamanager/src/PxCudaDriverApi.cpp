@@ -71,6 +71,12 @@
 #undef cuTexObjectCreate
 #undef cuTexObjectDestroy
 #undef cuMemcpy3DAsync
+#undef cuStreamBeginCapture
+#undef cuStreamEndCapture
+#undef cuGraphInstantiate
+#undef cuGraphDestroy
+#undef cuGraphExecDestroy
+#undef cuGraphLaunch
 
 #include "foundation/PxErrorCallback.h"
 #include "foundation/PxMemory.h"
@@ -200,6 +206,14 @@ PxGpuDriverApi::PxGpuDriverApi()
 	ok &= resolve(cuTexObjectCreate, "cuTexObjectCreate");
 	ok &= resolve(cuTexObjectDestroy, "cuTexObjectDestroy");
 	ok &= resolve(cuMemcpy3DAsync, "cuMemcpy3DAsync_v2", "cuMemcpy3DAsync");
+
+	// Optional CUDA Graph API (CUDA 11.4+ drivers).
+	resolve(cuStreamBeginCapture, "cuStreamBeginCapture_v2");
+	resolve(cuStreamEndCapture, "cuStreamEndCapture");
+	resolve(cuGraphInstantiate, "cuGraphInstantiateWithFlags");
+	resolve(cuGraphDestroy, "cuGraphDestroy");
+	resolve(cuGraphExecDestroy, "cuGraphExecDestroy");
+	resolve(cuGraphLaunch, "cuGraphLaunch");
 
 	loaded = true;
 	available = ok;

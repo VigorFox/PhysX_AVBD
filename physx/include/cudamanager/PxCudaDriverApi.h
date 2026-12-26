@@ -90,6 +90,17 @@ typedef struct CUarray_st* CUarray;
 typedef struct CUtexref_st* CUtexRef;
 typedef unsigned long long CUtexObject;
 
+// CUDA Graph handles and stream capture mode.
+typedef struct CUgraph_st* CUgraph;
+typedef struct CUgraphExec_st* CUgraphExec;
+
+typedef enum CUstreamCaptureMode_enum
+{
+	CU_STREAM_CAPTURE_MODE_GLOBAL = 0,
+	CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1,
+	CU_STREAM_CAPTURE_MODE_RELAXED = 2
+} CUstreamCaptureMode;
+
 // Array element formats used by PxgGeometryManager.
 typedef enum CUarray_format_enum
 {
@@ -309,6 +320,14 @@ struct PxGpuDriverApi
 	CUresult (*cuTexObjectDestroy)(CUtexObject);
 	CUresult (*cuMemcpy3DAsync)(const CUDA_MEMCPY3D*, CUstream);
 
+	// Optional CUDA Graph API (resolved when driver supports it).
+	CUresult (*cuStreamBeginCapture)(CUstream, CUstreamCaptureMode);
+	CUresult (*cuStreamEndCapture)(CUstream, CUgraph*);
+	CUresult (*cuGraphInstantiate)(CUgraphExec*, CUgraph, unsigned long long);
+	CUresult (*cuGraphDestroy)(CUgraph);
+	CUresult (*cuGraphExecDestroy)(CUgraphExec);
+	CUresult (*cuGraphLaunch)(CUgraphExec, CUstream);
+
 	bool loaded;
 	bool available;
 
@@ -386,6 +405,12 @@ private:
 #define cuTexObjectCreate physx::PxGpuDriverApi::get().cuTexObjectCreate
 #define cuTexObjectDestroy physx::PxGpuDriverApi::get().cuTexObjectDestroy
 #define cuMemcpy3DAsync physx::PxGpuDriverApi::get().cuMemcpy3DAsync
+#define cuStreamBeginCapture physx::PxGpuDriverApi::get().cuStreamBeginCapture
+#define cuStreamEndCapture physx::PxGpuDriverApi::get().cuStreamEndCapture
+#define cuGraphInstantiate physx::PxGpuDriverApi::get().cuGraphInstantiate
+#define cuGraphDestroy physx::PxGpuDriverApi::get().cuGraphDestroy
+#define cuGraphExecDestroy physx::PxGpuDriverApi::get().cuGraphExecDestroy
+#define cuGraphLaunch physx::PxGpuDriverApi::get().cuGraphLaunch
 #endif // PX_USE_PORTABLE_CUDA_DRIVER
 
 #endif // !CUDA_VERSION

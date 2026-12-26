@@ -39,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -83,6 +84,7 @@ std::vector<PointCloudBatch> gPointBatches;
 
 // Lines: [x, y, z, r, g, b] (6 floats / vertex, 2 verts per line)
 std::vector<float> gLineVerts;
+std::string gHudText;
 
 // Software-backed SharedGLBuffer registry for PBF / SDF VBO callers.
 struct SoftVboEntry
@@ -114,6 +116,20 @@ EM_JS(void, pxWebConfigureViewer, (const char* titlePtr, float ex, float ey, flo
 	const title = titlePtr ? UTF8ToString(Number(titlePtr)) : 'PhysX WebGPU Snippet';
 	if (typeof g.configure === 'function') {
 		g.configure(title, [ex, ey, ez], [dx, dy, dz], nearClip, farClip, fov);
+	}
+});
+
+EM_JS(void, pxWebSyncCameraPose, (float ex, float ey, float ez, float dx, float dy, float dz), {
+	const g = globalThis.__pxSnippetViewer;
+	if (g && typeof g.setCameraPose === 'function') {
+		g.setCameraPose([ex, ey, ez], [dx, dy, dz]);
+	}
+});
+
+EM_JS(void, pxWebSetHudText, (const char* textPtr), {
+	const g = globalThis.__pxSnippetViewer;
+	if (g && typeof g.setHudText === 'function') {
+		g.setHudText(textPtr ? UTF8ToString(Number(textPtr)) : '');
 	}
 });
 
@@ -524,10 +540,12 @@ void startRender(const Camera*, float nearClip, float farClip, float fov, bool)
 	gPointVerts.clear();
 	gPointBatches.clear();
 	gLineVerts.clear();
+	gHudText.clear();
 }
 
 void finishRender()
 {
+	pxWebSetHudText(gHudText.c_str());
 	pxWebResetPointBatches();
 	for (size_t i = 0; i < gPointBatches.size(); ++i)
 	{
@@ -551,7 +569,14 @@ void finishRender()
 		lineVertCount ? gLineVerts.data() : NULL, lineVertCount);
 }
 
-void print(const char*) {}
+void print(const char* text)
+{
+	if (!text || !text[0])
+		return;
+	if (!gHudText.empty())
+		gHudText.push_back('\n');
+	gHudText.append(text);
+}
 void initFPS() {}
 void showFPS(int, const char*) {}
 
@@ -1007,9 +1032,15 @@ extern "C" void pxSnippetWebMainLoop()
 
 		if (gKbCb && gCamera)
 		{
+			const PxVec3 prevEye = gCamera->getEye();
+			const PxVec3 prevDir = gCamera->getDir();
 			const PxTransform camTm = gCamera->getTransform();
 			for (uint32_t i = 0; i < flags[2]; ++i)
 				gKbCb(static_cast<unsigned char>(keys[i]), camTm);
+			const PxVec3 nextEye = gCamera->getEye();
+			const PxVec3 nextDir = gCamera->getDir();
+			if ((nextEye - prevEye).magnitudeSquared() > 1e-10f || (nextDir - prevDir).magnitudeSquared() > 1e-10f)
+				pxWebSyncCameraPose(nextEye.x, nextEye.y, nextEye.z, nextDir.x, nextDir.y, nextDir.z);
 		}
 
 		double stepMs = 0.0;

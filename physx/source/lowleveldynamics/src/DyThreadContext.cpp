@@ -27,6 +27,7 @@
 // Copyright (c) 2001-2004 NovodeX AG. All rights reserved.  
 
 #include "DyThreadContext.h"
+#include "avbd/DyAvbdEmbeddedBlock.h"
 #include "foundation/PxBitUtils.h"
 
 namespace physx
@@ -71,7 +72,8 @@ ThreadContext::ThreadContext(PxcNpMemBlockPool* memBlockPool) :
 	mMaxSolverPositionIterations	(0),
 	mMaxSolverVelocityIterations	(0),
 	mMaxArticulationLinks			(0),
-	mContactDescPtr					(NULL)
+	mContactDescPtr					(NULL),
+	mAvbdEmbedded					(NULL)
 {
 #if PX_ENABLE_SIM_STATS
 	mThreadSimStats.clear();
@@ -82,6 +84,18 @@ ThreadContext::ThreadContext(PxcNpMemBlockPool* memBlockPool) :
 	//mPartitionNormalizationBitmap.reserve(512); 
 	//Defaulted to have space for 128 partitions (should be more-than-enough)
 	mConstraintsPerPartition.reserve(128);
+}
+
+ThreadContext::~ThreadContext()
+{
+	PX_DELETE(mAvbdEmbedded);
+}
+
+AvbdEmbeddedIslandBlock* ThreadContext::getOrCreateAvbdEmbedded()
+{
+	if (!mAvbdEmbedded)
+		mAvbdEmbedded = PX_NEW(AvbdEmbeddedIslandBlock)();
+	return mAvbdEmbedded;
 }
 
 void ThreadContext::resizeArrays(PxU32 articulationCount)
@@ -105,6 +119,8 @@ void ThreadContext::reset()
 	mNumDifferentBodyConstraints = 0;
 	mNumStaticConstraints = 0;
 	mConstraintSize = 0;
+	if (mAvbdEmbedded)
+		mAvbdEmbedded->reset();
 }
 
 }

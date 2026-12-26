@@ -182,6 +182,8 @@ SET(LLDYNAMICS_SOURCE
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCommonResidual.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCommonResponse.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdDynamics.cpp
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdEmbeddedBlock.h
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdEmbeddedBlock.cpp
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidPrediction.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidContactStep.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdVelocityContact.h
@@ -217,6 +219,7 @@ SOURCE_GROUP("src" FILES ${LLDYNAMICS_SOURCE})
 IF(MSVC)
 	SET_PROPERTY(SOURCE
 		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdDynamics.cpp
+		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdEmbeddedBlock.cpp
 		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdJointPrep.cpp
 		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdSolve.cpp
 		APPEND PROPERTY COMPILE_OPTIONS
@@ -224,6 +227,7 @@ IF(MSVC)
 	)
 	SET_PROPERTY(SOURCE
 		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdDynamics.cpp
+		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdEmbeddedBlock.cpp
 		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdJointPrep.cpp
 		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdSolve.cpp
 		APPEND PROPERTY VS_SETTINGS "BasicRuntimeChecks=Default"

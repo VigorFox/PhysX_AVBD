@@ -727,6 +727,8 @@ void cloth_averageTrianglePairVertsLaunch(uint3 dispatchThreadId : SV_DispatchTh
     const uint groupThreadIdx = groupThreadId.x + groupId.x * blockDimX;
     const uint nbVerts = femCloth.mNbVerts;
 
+    const uint resetMode = motionStride >> 30u;
+    const uint stride = motionStride & 0x3fffffffu;
     if (groupThreadIdx < nbVerts)
     {
         float4* positions = femCloth.mPosition_InvMass;
@@ -767,7 +769,7 @@ void cloth_averageTrianglePairVertsLaunch(uint3 dispatchThreadId : SV_DispatchTh
                 const float triPairScale = 1.0f / float(triPairNbCopies);
                 float4 delta = triPairDiff * triPairScale;
                 delta.w = 0.0f;
-                if (motionStride == 1u && bounds != (uint*)0)
+                if (stride == 1u && bounds != (uint*)0)
                 {
                     const float limitSq = asfloat(bounds[bases[femClothId] + groupThreadIdx]);
                     const float3 motion = velocities[groupThreadIdx].xyz / invDt;
@@ -789,6 +791,22 @@ void cloth_averageTrianglePairVertsLaunch(uint3 dispatchThreadId : SV_DispatchTh
                 positions[groupThreadIdx] = pos;
                 velocities[groupThreadIdx] = vel;
                 accumulatedDeltaPos[groupThreadIdx] = accumDelta;
+            }
+        }
+
+        if (bounds != (uint*)0 && (resetMode == 2u || (resetMode == 1u && femCloth.mNonSharedTriPair_hasActiveBending == 0u)))
+        {
+            const uint gv = bases[femClothId] + groupThreadIdx;
+            if (stride == 1u)
+            {
+                bounds[gv] = 0x7f7fffffu;
+            }
+            else
+            {
+                const uint baseWord = 6u * gv;
+                [unroll]
+                for (uint k = 0u; k < 6u; ++k)
+                    bounds[baseWord + k] = 0xffffffffu;
             }
         }
     }
@@ -3933,6 +3951,8 @@ void cloth_averageTrianglePairVertsLaunch(uint3 groupThreadId : SV_GroupThreadID
     const uint groupThreadIdx = groupThreadId.x + groupId.x * blockDimX;
     const uint nbVerts = femCloth.mNbVerts;
 
+    const uint resetMode = motionStride >> 30u;
+    const uint stride = motionStride & 0x3fffffffu;
     if (groupThreadIdx < nbVerts)
     {
         const uint positions = femCloth.mPosition_InvMass;
@@ -3951,6 +3971,7 @@ void cloth_averageTrianglePairVertsLaunch(uint3 groupThreadId : SV_GroupThreadID
         const uint triPairAccumulatedPoses = triPairPositions + triPairOffset * 16u;
 
         const float4 pos_invMass = pxgArenaLdFloat4(positions + groupThreadIdx * 16u);
+        const uint gv = (bounds != 0u) ? (pxgArenaU(bases + femClothId * 4u) + groupThreadIdx) : 0u;
 
         if (pos_invMass.w != 0.0f && nbTrianglePairs > 0u)
         {
@@ -3974,9 +3995,9 @@ void cloth_averageTrianglePairVertsLaunch(uint3 groupThreadId : SV_GroupThreadID
                 const float triPairScale = 1.0f / float(triPairNbCopies);
                 float4 delta = triPairDiff * triPairScale;
                 delta.w = 0.0f;
-                if (motionStride == 1u && bounds != 0u)
+                if (stride == 1u && bounds != 0u)
                 {
-                    const float limitSq = pxgArenaF(bounds + (pxgArenaU(bases + femClothId * 4u) + groupThreadIdx) * 4u);
+                    const float limitSq = pxgArenaF(bounds + gv * 4u);
                     const float3 motion = pxgArenaLdFloat4(velocities + groupThreadIdx * 16u).xyz / invDt;
                     const float3 trial = motion + delta.xyz;
                     const float trialSq = dot(trial, trial);
@@ -3986,7 +4007,7 @@ void cloth_averageTrianglePairVertsLaunch(uint3 groupThreadId : SV_GroupThreadID
                 {
                     const float3 motion = pxgArenaLdFloat4(velocities + groupThreadIdx * 16u).xyz / invDt;
                     const float3 trial = motion + delta.xyz;
-                    delta.xyz += pxgFoldMotion(bounds, pxgArenaU(bases + femClothId * 4u) + groupThreadIdx, trial) - trial;
+                    delta.xyz += pxgFoldMotion(bounds, gv, trial) - trial;
                 }
 
                 const float4 pos = pos_invMass + delta;
@@ -3996,6 +4017,21 @@ void cloth_averageTrianglePairVertsLaunch(uint3 groupThreadId : SV_GroupThreadID
                 pxgArenaStFloat4(positions + groupThreadIdx * 16u, pos);
                 pxgArenaStFloat4(velocities + groupThreadIdx * 16u, vel);
                 pxgArenaStFloat4(accumulatedDeltaPos + groupThreadIdx * 16u, accumDelta);
+            }
+        }
+
+        if (bounds != 0u && (resetMode == 2u || (resetMode == 1u && femCloth.mNonSharedTriPair_hasActiveBending == 0u)))
+        {
+            if (stride == 1u)
+            {
+                pxgArenaSetU(bounds + gv * 4u, 0x7f7fffffu);
+            }
+            else
+            {
+                const uint baseAddr = bounds + 24u * gv;
+                [unroll]
+                for (uint k = 0u; k < 6u; ++k)
+                    pxgArenaSetU(baseAddr + 4u * k, 0xffffffffu);
             }
         }
     }

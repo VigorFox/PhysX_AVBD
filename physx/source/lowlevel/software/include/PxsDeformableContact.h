@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #ifndef PXS_DEFORMABLE_CONTACT_H
 #define PXS_DEFORMABLE_CONTACT_H
+#include "foundation/PxUserAllocated.h"
 #include "PxsDeformableMesh.h"
 #include "PxsContactGeometry.h"
 #include "PxsContactManagerState.h"
@@ -45,8 +46,17 @@ struct PxsDeformableContactOutput : public PxUserAllocated
 };
 // Lifetime belongs to the registered Host shape. The NP phase fills a single
 // snapshot shared by all CMs. Self contact uses an NP output, not a fake CM.
-struct PxsDeformableNpState
+class PxsContactManager;
+namespace Sc { class DeformableSurfaceSim; class DeformableVolumeSim; }
+struct PxsDeformableNpState : PxUserAllocated
 {
+    // Borrowed overlaps of this DCD epoch. A null manager means the
+    // domain is incomplete. Do not silently turn it into an empty contact set.
+    PxArray<const PxsContactManager*> managers;
+    PxsDeformableGeometry view;
+    static const PxsDeformableNpState* get(const Sc::DeformableSurfaceSim* sim);
+    static const PxsDeformableNpState* get(const Sc::DeformableVolumeSim* sim);
+
     PxsDeformableMesh mesh;
     PxsContactGeometry selfGeometry;
     PxsContactManagerOutput selfOutput;
@@ -54,6 +64,7 @@ struct PxsDeformableNpState
     PxU64 epoch=0,selfEpoch=0;
     PxsDeformableNpState()
     {
+        view.state=this;
         PxMemZero(&selfOutput,sizeof(selfOutput));
         selfGeometry.deformableOutput=&selfContacts;selfOutput.geometry=&selfGeometry;
     }

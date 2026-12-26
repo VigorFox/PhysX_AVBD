@@ -176,6 +176,7 @@ struct CommandBatch
 	VkCommandPool cmdPool = VK_NULL_HANDLE;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	VkFence fence = VK_NULL_HANDLE;
+	VkQueryPool queryPool = VK_NULL_HANDLE;
 	bool recording = false;
 	bool empty = true;
 	bool submitted = false;
@@ -185,6 +186,8 @@ struct CommandBatch
 	VkPipeline boundPipeline = VK_NULL_HANDLE;
 	std::vector<StagingChunk> staging;
 	std::vector<PendingReadback> readbacks;
+	std::vector<const char*> profNames;
+	uint32_t profCount = 0;
 };
 
 struct VkStreamObj
@@ -276,6 +279,11 @@ struct VulkanBackendState
 	PFN_vkResetFences vkResetFences = nullptr;
 	PFN_vkQueueSubmit vkQueueSubmit = nullptr;
 	PFN_vkDeviceWaitIdle vkDeviceWaitIdle = nullptr;
+	PFN_vkCreateQueryPool vkCreateQueryPool = nullptr;
+	PFN_vkDestroyQueryPool vkDestroyQueryPool = nullptr;
+	PFN_vkCmdResetQueryPool vkCmdResetQueryPool = nullptr;
+	PFN_vkCmdWriteTimestamp vkCmdWriteTimestamp = nullptr;
+	PFN_vkGetQueryPoolResults vkGetQueryPoolResults = nullptr;
 #ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
 	PFN_vkGetDeviceFaultInfoEXT vkGetDeviceFaultInfoEXT = nullptr;
 #endif
@@ -320,7 +328,12 @@ struct VulkanBackendState
 
 	bool verbose = false;
 	bool syncEach = false;
+	bool profile = false;
 	bool deviceLost = false;
+	float timestampPeriodNs = 1.0f;
+	static constexpr uint32_t kMaxProfQueries = 2048;
+	struct ProfAccum { uint64_t count = 0; double totalMs = 0.0; };
+	std::map<std::string, ProfAccum> profStats;
 
 	struct RecentDispatch
 	{
@@ -518,6 +531,29 @@ struct VulkanBackendState
 			if(rb.bytes && rb.hostDst && rb.stagingSrc)
 				std::memcpy(rb.hostDst, rb.stagingSrc, rb.bytes);
 		}
+		if(profile && b.queryPool && b.profCount > 0 && vkGetQueryPoolResults)
+		{
+			std::vector<uint64_t> ts(size_t(b.profCount) * 2u, 0ull);
+			if(vkGetQueryPoolResults(device, b.queryPool, 0, b.profCount * 2u,
+				ts.size() * sizeof(uint64_t), ts.data(), sizeof(uint64_t),
+				VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
+			{
+				const double scaleMs = double(timestampPeriodNs) * 1.0e-6;
+				for(uint32_t i = 0; i < b.profCount; ++i)
+				{
+					const uint64_t t0 = ts[size_t(i) * 2u];
+					const uint64_t t1 = ts[size_t(i) * 2u + 1u];
+					if(t1 >= t0 && b.profNames[i])
+					{
+						ProfAccum& acc = profStats[b.profNames[i]];
+						acc.count += 1;
+						acc.totalMs += double(t1 - t0) * scaleMs;
+					}
+				}
+			}
+			b.profCount = 0;
+			b.profNames.clear();
+		}
 		b.readbacks.clear();
 		for(StagingChunk& sc : b.staging)
 			sc.used = 0;
@@ -667,6 +703,10 @@ struct VulkanBackendState
 		b.hasSgMode = false;
 		b.batchForceSg32 = false;
 		b.boundPipeline = VK_NULL_HANDLE;
+		b.profCount = 0;
+		b.profNames.clear();
+		if(profile && b.queryPool && vkCmdResetQueryPool)
+			vkCmdResetQueryPool(b.cmd, b.queryPool, 0, kMaxProfQueries * 2u);
 		dirtyComputeWrite = false;
 		dirtyTransferWrite = false;
 		return true;
@@ -888,6 +928,8 @@ struct VulkanBackendState
 		verbose = envVerbose && envVerbose[0] && envVerbose[0] != '0';
 		const char* envSync = std::getenv("PHYSX_VK_SYNC");
 		syncEach = envSync && envSync[0] && envSync[0] != '0';
+		const char* envProf = std::getenv("PHYSX_VK_PROFILE");
+		profile = envProf && envProf[0] && envProf[0] != '0';
 
 		loader = openVkLoader();
 		if(!loader)
@@ -1147,6 +1189,7 @@ struct VulkanBackendState
 		maxSharedMem = chosen->props2.properties.limits.maxComputeSharedMemorySize;
 		maxWorkgroupInvoc = chosen->props2.properties.limits.maxComputeWorkGroupInvocations;
 		maxPushConstantBytes = PxMin<uint32_t>(256u, chosen->props2.properties.limits.maxPushConstantsSize);
+		timestampPeriodNs = chosen->props2.properties.limits.timestampPeriod;
 
 		totalDeviceMem = 0;
 		for(uint32_t h = 0; h < memProps.memoryHeapCount; ++h)
@@ -1309,6 +1352,11 @@ struct VulkanBackendState
 		LOAD_DEV(vkQueueSubmit)
 		LOAD_DEV(vkDeviceWaitIdle)
 #undef LOAD_DEV
+		vkCreateQueryPool = reinterpret_cast<PFN_vkCreateQueryPool>(vkGetDeviceProcAddr(device, "vkCreateQueryPool"));
+		vkDestroyQueryPool = reinterpret_cast<PFN_vkDestroyQueryPool>(vkGetDeviceProcAddr(device, "vkDestroyQueryPool"));
+		vkCmdResetQueryPool = reinterpret_cast<PFN_vkCmdResetQueryPool>(vkGetDeviceProcAddr(device, "vkCmdResetQueryPool"));
+		vkCmdWriteTimestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(vkGetDeviceProcAddr(device, "vkCmdWriteTimestamp"));
+		vkGetQueryPoolResults = reinterpret_cast<PFN_vkGetQueryPoolResults>(vkGetDeviceProcAddr(device, "vkGetQueryPoolResults"));
 #ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
 		vkGetDeviceFaultInfoEXT = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
 			vkGetDeviceProcAddr(device, "vkGetDeviceFaultInfoEXT"));
@@ -1353,6 +1401,15 @@ struct VulkanBackendState
 			fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
 			if(vkCreateFence(device, &fci, nullptr, &b.fence) != VK_SUCCESS)
 				return false;
+			if(profile && vkCreateQueryPool)
+			{
+				VkQueryPoolCreateInfo qpci = {};
+				qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+				qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+				qpci.queryCount = kMaxProfQueries * 2u;
+				if(vkCreateQueryPool(device, &qpci, nullptr, &b.queryPool) != VK_SUCCESS)
+					b.queryPool = VK_NULL_HANDLE;
+			}
 		}
 
 		if(verbose)
@@ -1385,6 +1442,27 @@ struct VulkanBackendState
 		{
 			waitAll();
 			vkDeviceWaitIdle(device);
+			if(profile && !profStats.empty())
+			{
+				std::vector<std::pair<std::string, ProfAccum>> rows(profStats.begin(), profStats.end());
+				std::sort(rows.begin(), rows.end(), [](const std::pair<std::string, ProfAccum>& a,
+					const std::pair<std::string, ProfAccum>& b) { return a.second.totalMs > b.second.totalMs; });
+				double grandTotal = 0.0;
+				uint64_t grandCalls = 0;
+				for(const auto& r : rows) { grandTotal += r.second.totalMs; grandCalls += r.second.count; }
+				std::fprintf(stderr, "[PXG_VK_PROFILE] totalGpuMs=%.3f totalDispatches=%llu\n",
+					grandTotal, static_cast<unsigned long long>(grandCalls));
+				const size_t limit = PxMin<size_t>(rows.size(), 30u);
+				for(size_t i = 0; i < limit; ++i)
+				{
+					const double pct = grandTotal > 0.0 ? (100.0 * rows[i].second.totalMs / grandTotal) : 0.0;
+					const double avgUs = rows[i].second.count ? (1000.0 * rows[i].second.totalMs / double(rows[i].second.count)) : 0.0;
+					std::fprintf(stderr, "  %6.2f%% %8.3fms (%6llu calls, %6.1fus/call) %s\n",
+						pct, rows[i].second.totalMs, static_cast<unsigned long long>(rows[i].second.count),
+						avgUs, rows[i].first.c_str());
+				}
+				std::fflush(stderr);
+			}
 
 			for(VkSlangModule* m : modules)
 			{
@@ -1424,6 +1502,7 @@ struct VulkanBackendState
 					if(sc.memory) vkFreeMemory(device, sc.memory, nullptr);
 				}
 				b.staging.clear();
+				if(b.queryPool && vkDestroyQueryPool) vkDestroyQueryPool(device, b.queryPool, nullptr);
 				if(b.fence) vkDestroyFence(device, b.fence, nullptr);
 				if(b.cmdPool) vkDestroyCommandPool(device, b.cmdPool, nullptr);
 			}
@@ -1988,7 +2067,20 @@ public:
 			const uint32_t pcSize = static_cast<uint32_t>(alignUpPow2(kf->meta.pushConstantBytes, 4u));
 			mState.vkCmdPushConstants(b.cmd, mState.sharedPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pcSize, pushBuf);
 		}
+		const bool doProf = mState.profile && b.queryPool && mState.vkCmdWriteTimestamp &&
+			b.profCount < VulkanBackendState::kMaxProfQueries;
+		const uint32_t profSlot = doProf ? b.profCount : 0u;
+		if(doProf)
+		{
+			mState.vkCmdWriteTimestamp(b.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, b.queryPool, profSlot * 2u);
+		}
 		mState.vkCmdDispatch(b.cmd, gridDimX, gridDimY, gridDimZ);
+		if(doProf)
+		{
+			mState.vkCmdWriteTimestamp(b.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, b.queryPool, profSlot * 2u + 1u);
+			b.profNames.push_back(kf->name);
+			++b.profCount;
+		}
 
 		const uint64_t seq = mState.nextSeq++;
 		{

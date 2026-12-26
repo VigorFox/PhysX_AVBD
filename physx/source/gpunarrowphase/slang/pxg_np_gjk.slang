@@ -2880,6 +2880,7 @@ void prepareLostFoundPairs_Stage2(uint* inputFlagsArray, uint* tempRunsumArray,
                 compactedOutputManagers[outOffset].nbPatches = allOutputManagers[index].nbPatches;
                 compactedOutputManagers[outOffset].prevPatches = allOutputManagers[index].prevPatches;
                 compactedOutputManagers[outOffset].statusFlag = allOutputManagers[index].statusFlag;
+                compactedOutputManagers[outOffset].unused = 0u;
                 outputManagersPtrs[outOffset] = contactManagerArray[index];
             }
 

@@ -19,6 +19,7 @@ physx/buildtools/emsdk/
 tools/*.csv
 tools/*.exe
 tools/*.obj
+tools/*.pdb
 tools/_c01*.log
 tools/_c01*.json
 tools/__pycache__/
@@ -27,6 +28,9 @@ tools/__pycache__/
 # Local reference checkouts and the independent research project.
 /reference/
 /experiments/avbd_contact_lab/
+/tools/contact_patch_experiment/
+/tools/avbd_live_resident_five/
+/build/avbd-headless/
 tools/jolt_soft_benchmark/build/
 tools/benchmark-results/
 
@@ -37,6 +41,10 @@ tools/benchmark-results/
 # The public architecture contract lives alongside private iteration records.
 /docs/*
 !/docs/AVBD_ARCHITECTURE.md
+!/docs/AVBD_PARALLEL_HARNESS.md
+!/docs/MIGRATION.md
+!/docs/ROADMAP.md
+!/docs/chainmail.svg
 
 # Historical source archives with copies of the private development records.
 /tools/fixtures/*/sources/docs__*

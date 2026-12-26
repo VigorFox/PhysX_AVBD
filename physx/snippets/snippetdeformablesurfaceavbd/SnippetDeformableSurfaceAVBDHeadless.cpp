@@ -152,7 +152,8 @@ double kineticGravityEnergy(const PxVec4* p, const PxVec4* v, PxU32 count)
 bool isRotatingSheetCase(const char* name)
 {
 	return Snippets::equalsIgnoreCase(name, "rotating-sphere") ||
-		Snippets::equalsIgnoreCase(name, "rotating-sphere-reference");
+		Snippets::equalsIgnoreCase(name, "rotating-sphere-reference") ||
+		Snippets::equalsIgnoreCase(name, "rotating-sphere-coexist");
 }
 
 struct Fixture
@@ -191,7 +192,8 @@ struct Fixture
 		pvd.release();
 		PX_RELEASE(foundation);
 	}
-	bool init(const Snippets::HeadlessOptions& options, const char* caseName, const SurfaceAvbdSnippet::DrapeGrid& grid)
+	bool init(const Snippets::HeadlessOptions& options, const char* caseName,
+		const SurfaceAvbdSnippet::DrapeGrid& grid, PxReal membraneDamping)
 	{
 		foundation = PxCreateFoundation(PX_PHYSICS_VERSION, allocator, errors);
 		if(!foundation || !pvd.init(*foundation, false)) return false;
@@ -268,14 +270,17 @@ struct Fixture
 				mesh, material);
 		}
 		else
+		{
+			// Keep the original damped inputs available as separate rejection probes.
 			surface = SurfaceAvbdSnippet::createHangingMembrane(*physics, *scene,
-				mesh, material, kWidth, kHeight,Snippets::equalsIgnoreCase(caseName,"membrane")?0.0f:0.1f);
+				mesh, material, kWidth, kHeight, membraneDamping);
+			if(material)
+				std::printf("[AVBD_MEMBRANE] elasticityDamping=%.9g\n", double(material->getElasticityDamping()));
+		}
         // These are isolated material probes. Contact scenes keep their
         // authored collision flags and must pass the complete NP path.
         if(surface && !groundCase && !boxCase && !rotatingSphereCase)
             surface->setDeformableBodyFlag(PxDeformableBodyFlag::eDISABLE_SELF_COLLISION,true);
-        // Minimal constitutive contract: damping has its own future operator
-        // and is explicitly absent in this authored test, not silently ignored.
 		return extensions && surface && !errors.getFatalCount() &&
 			(rotatingSphereCase || buffers.bind(*surface, mesh->getNbVertices()));
 	}
@@ -489,6 +494,10 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 	for(int i = 1; i < argc; ++i)
 		if(!Snippets::isCommonHeadlessOption(argv[i])) return Snippets::eHEADLESS_CONFIG_ERROR;
 	const char* sceneCase = options.caseName.c_str();
+	const bool dampedStretch = Snippets::equalsIgnoreCase(sceneCase, "stretch-damped");
+	const bool dampedMutation = Snippets::equalsIgnoreCase(sceneCase, "buffer-mutation-damped");
+	if(dampedStretch) sceneCase = "stretch";
+	if(dampedMutation) sceneCase = "buffer-mutation";
 #if defined(SNIPPET_AVBD_NATIVE_CUDA)
 	if(!isRotatingSheetCase(sceneCase))
 	{
@@ -497,6 +506,8 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 	}
 #endif
 	const bool fourSheets = Snippets::equalsIgnoreCase(sceneCase, "static-box-four-sheets");
+	const bool coexistRigids = Snippets::equalsIgnoreCase(sceneCase, "rotating-sphere-coexist");
+	if(coexistRigids) sceneCase = "rotating-sphere";
 	SurfaceAvbdSnippet::DrapeGrid grid = SurfaceAvbdSnippet::kDrapeGrid;
 	if(Snippets::equalsIgnoreCase(sceneCase, "static-box-25"))
 	{
@@ -533,10 +544,25 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 	Snippets::applyExecutionEnvironment(options);
 	Snippets::printHeadlessConfig("SnippetDeformableSurfaceAVBD", options);
 	Fixture fixture;
-	bool ok = fixture.init(options, sceneCase, grid);
+	bool ok = fixture.init(options, sceneCase, grid, (dampedStretch || dampedMutation) ? 0.1f : 0.0f);
 	DrapeReplica replicas[3];
 	for(PxU32 i = 0; ok && fourSheets && i < 3; ++i)
 		ok = replicas[i].init(fixture, grid, PxVec3((i+1)%2 * 8.f, 0.f, (i+1)/2 * 8.f));
+	PxRigidDynamic *coFixA = NULL, *coFixB = NULL;
+	PxFixedJoint* coJoint = NULL;
+	if(ok && coexistRigids)
+	{
+		coFixA = PxCreateDynamic(*fixture.physics, PxTransform(PxVec3(25.0f, 3.0f, 0.0f)), PxBoxGeometry(0.5f, 0.5f, 0.5f), *fixture.rigidMaterial, 1.0f);
+		coFixB = PxCreateDynamic(*fixture.physics, PxTransform(PxVec3(26.2f, 3.0f, 0.0f)), PxBoxGeometry(0.5f, 0.5f, 0.5f), *fixture.rigidMaterial, 1.0f);
+		if(!coFixA || !coFixB) ok = false;
+		else
+		{
+			fixture.scene->addActor(*coFixA);
+			fixture.scene->addActor(*coFixB);
+			coJoint = PxFixedJointCreate(*fixture.physics, coFixA, PxTransform(PxVec3(0.6f, 0, 0)), coFixB, PxTransform(PxVec3(-0.6f, 0, 0)));
+			if(!coJoint) ok = false;
+		}
+	}
 	if(ok && Snippets::equalsIgnoreCase(sceneCase, "static-box"))
 		std::printf("[DRAPE_GRID] width=%u height=%u spacing=%.8g vertices=%u triangles=%u\n",
 			grid.width, grid.height, double(grid.spacing), fixture.mesh->getNbVertices(), fixture.mesh->getNbTriangles());
@@ -552,7 +578,8 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 	const bool freeFlight = Snippets::equalsIgnoreCase(options.caseName.c_str(), "free-flight");
 	const bool freeFallFlat = Snippets::equalsIgnoreCase(options.caseName.c_str(),
 		"free-fall-flat");
-	bool mutationReadback = !Snippets::equalsIgnoreCase(options.caseName.c_str(), "buffer-mutation");
+	const bool mutation = Snippets::equalsIgnoreCase(sceneCase, "buffer-mutation");
+	bool mutationReadback = !mutation;
 	const PxU32 center = bendingCase ? 3 : SurfaceAvbdSnippet::vertexId(
 		fixture.width / 2, fixture.height / 2, fixture.height);
 	const PxU32 pin0 = bendingCase ? 0 : SurfaceAvbdSnippet::vertexId(
@@ -568,7 +595,7 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 		{
 			p[center].z += 0.01f;
 			fixture.surface->markDirty(PxDeformableSurfaceDataFlag::ePOSITION_INVMASS);
-			mutationReadback = PxAbs(p[center].z - 0.01f) < 1.0e-6f;
+			mutationReadback = PxAbs((p[center].z - initialCenter.z) - 0.01f) < 1.0e-6f;
 		}
 		writeTrajectory(trajectory, 0, *fixture.mesh, p);
 	}
@@ -611,6 +638,15 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 		stepMs.push_back(std::chrono::duration<double, std::milli>(
 			std::chrono::steady_clock::now() - start).count());
 		if(!fixture.buffers.read(*fixture.surface, true)) { ok = false; break; }
+		if(mutation && frame == 0)
+		{
+			// A successful write to the host pointer alone says nothing about publication.
+			const PxReal offset = fixture.buffers.positions[center].z - initialCenter.z;
+			const PxReal vz = fixture.buffers.velocities[center].z;
+			std::printf("[AVBD_MEMBRANE_EDIT] authoredZ=0.01 publishedZ=%.9g vz=%.9g\n", double(offset), double(vz));
+			mutationReadback = mutationReadback && PxIsFinite(offset) && offset > 0.0f && offset < 0.01f &&
+				PxIsFinite(vz) && vz < 0.0f;
+		}
 		++completed;
 		if(fixture.sphere) sphereTime += options.dt;
 		if(fourSheets)
@@ -724,16 +760,21 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 				peakSwirlAngle = PxMax(peakSwirlAngle, meanSwirl);
 			}
 		}
-		if(freeFallFlat || drape)
+		if(freeFallFlat || freeFlight || drape)
 		{
-			PxReal meanY = 0.0f;
-			for(PxU32 i = 0; i < fixture.width * fixture.height; ++i)
-				meanY += p[i].y;
-			meanY /= PxReal(fixture.width * fixture.height);
+			// Summing 2,500 identical heights in float can exceed the flatness tolerance.
+			const PxU32 count = fixture.width * fixture.height;
+			PxF64 sumY = 0.0;
+			PxReal low = p[0].y, high = p[0].y;
+			for(PxU32 i = 0; i < count; ++i)
+			{
+				sumY += p[i].y;
+				low = PxMin(low, p[i].y);
+				high = PxMax(high, p[i].y);
+			}
+			const PxF64 meanY = sumY / count;
 			if(freeFallFlat || freeFlight || meanY > 2.6f)
-				for(PxU32 i = 0; i < fixture.width * fixture.height; ++i)
-					maximumPlanarityError = PxMax(maximumPlanarityError,
-						PxAbs(p[i].y - meanY));
+				maximumPlanarityError = PxMax(maximumPlanarityError, PxReal(PxMax(meanY - low, high - meanY)));
 		}
 		if(drape)
 		{
@@ -775,15 +816,15 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 		meanStepMs, stepMs.empty() ? 0.0 : stepMs[(stepMs.size()-1)*95/100],
 		stepMs.empty() ? 0.0 : stepMs.back());
 	PxReal centerY = PX_MAX_F32, pinError = 0.0f, maxStretch = 0.0f;
-	PxReal minY = PX_MAX_F32, minBoxSdf = PX_MAX_F32, averageY = 0.0f;
+	PxReal minY = PX_MAX_F32, minBoxSdf = PX_MAX_F32;
+	PxF64 averageY = 0.0;
 	PxVec3 minBoxPosition(0.0f);
 	if(ok)
 	{
 		const PxVec4* p = fixture.buffers.positions;
 		centerY = p[center].y;
-		if(Snippets::equalsIgnoreCase(options.caseName.c_str(), "stretch") ||
-            Snippets::equalsIgnoreCase(options.caseName.c_str(), "membrane") ||
-			Snippets::equalsIgnoreCase(options.caseName.c_str(), "buffer-mutation"))
+		if(Snippets::equalsIgnoreCase(sceneCase, "stretch") ||
+			Snippets::equalsIgnoreCase(sceneCase, "membrane") || mutation)
 			pinError = PxMax((p[pin0].getXYZ() - initialPin0).magnitude(),
 				(p[pin1].getXYZ() - initialPin1).magnitude());
 		for(PxU32 i = 0; i < fixture.width * fixture.height; ++i)
@@ -802,7 +843,7 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 				minBoxPosition = x;
 			}
 		}
-		averageY /= PxReal(fixture.width * fixture.height);
+		averageY /= fixture.width * fixture.height;
 		const PxVec4* rest = fixture.buffers.rest;
 		for(PxU32 x = 0; x < fixture.width; ++x)
 			for(PxU32 y = 1; y < fixture.height; ++y)
@@ -879,6 +920,17 @@ int snippetDeformableSurfaceAvbdHeadlessMain(int argc, const char* const* argv)
 				i+1, double(r.centerY), double(r.peakStretch), double(r.finalStretch), r.coreHits,
 				r.peakEnergy / r.initialEnergy, r.passed() ? "PASS" : "FAIL");
 		}
+	if(coexistRigids && ok && coFixA && coFixB)
+	{
+		const PxVec3 fa = coFixA->getGlobalPose().transform(PxVec3(0.6f, 0, 0));
+		const PxVec3 fb = coFixB->getGlobalPose().transform(PxVec3(-0.6f, 0, 0));
+		const PxReal fixErr = (fa - fb).magnitude();
+		const PxReal fixY = coFixA->getGlobalPose().p.y;
+		const bool coOk = fa.isFinite() && fb.isFinite() && fixErr < 0.02f && fixY < 2.95f && fixY > 0.35f;
+		physical &= coOk;
+		std::printf("[SURFACE_RIGID_COEXIST] fixY=%.8g fixErr=%.8g status=%s\n", double(fixY), double(fixErr), coOk ? "PASS" : "FAIL");
+	}
+	if(coJoint) coJoint->release();
     const bool pass = ok && nonFinite == 0 && fixture.errors.getFatalCount() == 0 &&
 		mutationReadback && physical;
 	const char* reason = !ok ? "initialization_or_fetch" : nonFinite ? "non_finite" :

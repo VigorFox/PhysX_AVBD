@@ -1512,6 +1512,7 @@ public:
 			mCompactedOutputManagers[outOffset].nbPatches = mAllOutputManagers[index].nbPatches;
 			mCompactedOutputManagers[outOffset].prevPatches = mAllOutputManagers[index].prevPatches;
 			mCompactedOutputManagers[outOffset].statusFlag = mAllOutputManagers[index].statusFlag;
+			mCompactedOutputManagers[outOffset].unused = 0;
 			//mCompactedOutputManagers[outOffset].nbContacts = mAllOutputManagers[index].nbContacts;
 			mContactManagerPtrs[outOffset] = mContactManagerArray[index];
 		}

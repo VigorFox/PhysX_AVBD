@@ -264,7 +264,8 @@ void compressContactStage2(uint inputData,
                 const uint gpPoint = gpuCompressedContactsBase + contactIndex;
                 const uint gpForce = forceIndex != 0xFFFFFFFFu
                     ? (gpuForceBufferBase + forceIndex * 4u) : 0u;
-                const uint gpFric = gpuFrictionPatchesBase + (patchStartIndex / 64u) * 52u;
+                const uint gpFric = gpuFrictionPatchesBase != 0u
+                    ? (gpuFrictionPatchesBase + (patchStartIndex / 64u) * 52u) : 0u;
 
                 pxgArenaStUint2(outAddr + 0u, uint2(gpPatch, gpPatch != 0u ? kTagHi : 0u));
                 pxgArenaStUint2(outAddr + 8u, uint2(gpPoint, gpPoint != 0u ? kTagHi : 0u));
@@ -429,7 +430,8 @@ void compressContactStage2(PxgContactManagerInput* inputData,
                 // The reference offsets the base pointer by a PxU32; the
                 // 0xFFFFFFFF sentinel must stay an unsigned 64-bit offset.
                 contact->contactForces = gpuForceBufferBase + (uint64_t)forceIndex;
-                contact->frictionPatches = gpuFrictionPatchesBase + patchStartIndex / 64u * 52u;
+                contact->frictionPatches = gpuFrictionPatchesBase != (uint8_t*)0
+                    ? (gpuFrictionPatchesBase + patchStartIndex / 64u * 52u) : (uint8_t*)0;
                 contact->contactPatches = gpuCompressedPatchesBase + patchStartIndex;
                 contact->contactPoints = gpuCompressedContactsBase + contactIndex;
                 contact->nbPatches = cmOutput.nbPatches;

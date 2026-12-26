@@ -843,6 +843,7 @@ int main()
 	{
 		std::printf("FAIL island volume create/attach/addActor\n");
 		if(islandVol) islandVol->release();
+		if(volShape) volShape->release();
 		if(islandMesh) islandMesh->release();
 		if(volMat) volMat->release();
 		softScene->release();
@@ -868,10 +869,7 @@ int main()
 	if(!simPos || islandNbVerts == 0)
 	{
 		std::printf("FAIL island volume fetch\n");
-		softScene->removeActor(*islandVol);
-		islandVol->release();
-		islandMesh->release();
-		volMat->release();
+		releaseIslandVolume(islandVol, islandMesh, volMat);
 		softScene->release();
 		dispatcher->release();
 		PxCloseExtensions();
@@ -890,10 +888,7 @@ int main()
 		if(!p.isFinite())
 		{
 			std::printf("FAIL island NaN particle %u\n", i);
-			softScene->removeActor(*islandVol);
-			islandVol->release();
-			islandMesh->release();
-			volMat->release();
+			releaseIslandVolume(islandVol, islandMesh, volMat);
 			softScene->release();
 			dispatcher->release();
 			PxCloseExtensions();
@@ -917,10 +912,7 @@ int main()
 	{
 		std::printf("FAIL island volume settle nodes=%u com=(%.3f,%.3f,%.3f) y=[%.3f,%.3f] volRatio=%.3f\n",
 			softNodes, com.x, com.y, com.z, minY, maxY, volRatio);
-		softScene->removeActor(*islandVol);
-		islandVol->release();
-		islandMesh->release();
-		volMat->release();
+		releaseIslandVolume(islandVol, islandMesh, volMat);
 		softScene->release();
 		dispatcher->release();
 		PxCloseExtensions();
@@ -984,6 +976,7 @@ int main()
 	{
 		std::printf("FAIL island volume on-box create/attach/addActor\n");
 		if(boxVol) boxVol->release();
+		if(boxVolShape) boxVolShape->release();
 		if(boxMesh) boxMesh->release();
 		if(boxVolMat) boxVolMat->release();
 		softBoxScene->release();
@@ -1008,10 +1001,7 @@ int main()
 	if(!boxSimPos || boxNbVerts == 0)
 	{
 		std::printf("FAIL island volume on-box fetch\n");
-		softBoxScene->removeActor(*boxVol);
-		boxVol->release();
-		boxMesh->release();
-		boxVolMat->release();
+		releaseIslandVolume(boxVol, boxMesh, boxVolMat);
 		softBoxScene->release();
 		dispatcher->release();
 		PxCloseExtensions();
@@ -1030,10 +1020,7 @@ int main()
 		if(!p.isFinite())
 		{
 			std::printf("FAIL island-box NaN particle %u\n", i);
-			softBoxScene->removeActor(*boxVol);
-			boxVol->release();
-			boxMesh->release();
-			boxVolMat->release();
+			releaseIslandVolume(boxVol, boxMesh, boxVolMat);
 			softBoxScene->release();
 			dispatcher->release();
 			PxCloseExtensions();
@@ -1058,10 +1045,7 @@ int main()
 	{
 		std::printf("FAIL island-box settle com=(%.3f,%.3f,%.3f) y=[%.3f,%.3f] volRatio=%.3f (want minY>~%.2f)\n",
 			boxCom.x, boxCom.y, boxCom.z, boxMinY, boxMaxY, boxVolRatio, platformTop - 0.2f);
-		softBoxScene->removeActor(*boxVol);
-		boxVol->release();
-		boxMesh->release();
-		boxVolMat->release();
+		releaseIslandVolume(boxVol, boxMesh, boxVolMat);
 		softBoxScene->release();
 		dispatcher->release();
 		PxCloseExtensions();
@@ -1127,6 +1111,7 @@ int main()
 	{
 		std::printf("FAIL island volume on-rotbox create/attach/addActor\n");
 		if(rotVol) rotVol->release();
+		if(rotVolShape) rotVolShape->release();
 		if(rotMesh) rotMesh->release();
 		if(rotVolMat) rotVolMat->release();
 		rotBoxScene->release();
@@ -1151,10 +1136,7 @@ int main()
 	if(!rotSimPos || rotNbVerts == 0)
 	{
 		std::printf("FAIL island volume on-rotbox fetch\n");
-		rotBoxScene->removeActor(*rotVol);
-		rotVol->release();
-		rotMesh->release();
-		rotVolMat->release();
+		releaseIslandVolume(rotVol, rotMesh, rotVolMat);
 		rotBoxScene->release();
 		dispatcher->release();
 		PxCloseExtensions();
@@ -1173,10 +1155,7 @@ int main()
 		if(!p.isFinite())
 		{
 			std::printf("FAIL island-rotbox NaN particle %u\n", i);
-			rotBoxScene->removeActor(*rotVol);
-			rotVol->release();
-			rotMesh->release();
-			rotVolMat->release();
+			releaseIslandVolume(rotVol, rotMesh, rotVolMat);
 			rotBoxScene->release();
 			dispatcher->release();
 			PxCloseExtensions();
@@ -1203,10 +1182,7 @@ int main()
 	{
 		std::printf("FAIL island-rotbox settle com=(%.3f,%.3f,%.3f) y=[%.3f,%.3f] volRatio=%.3f (want ground, not AABB shelf y~1)\n",
 			rotCom.x, rotCom.y, rotCom.z, rotMinY, rotMaxY, rotVolRatio);
-		rotBoxScene->removeActor(*rotVol);
-		rotVol->release();
-		rotMesh->release();
-		rotVolMat->release();
+		releaseIslandVolume(rotVol, rotMesh, rotVolMat);
 		rotBoxScene->release();
 		dispatcher->release();
 		PxCloseExtensions();
@@ -1281,6 +1257,7 @@ int main()
 	{
 		std::printf("FAIL island volume on-dynbox create/attach/addActor\n");
 		if(dynVol) dynVol->release();
+		if(dynVolShape) dynVolShape->release();
 		if(dynMesh) dynMesh->release();
 		if(dynVolMat) dynVolMat->release();
 		dynBoxScene->release();
@@ -1308,10 +1285,7 @@ int main()
 	if(!dynSimPos || dynNbVerts == 0 || !dynPose.isValid())
 	{
 		std::printf("FAIL island volume on-dynbox fetch\n");
-		dynBoxScene->removeActor(*dynVol);
-		dynVol->release();
-		dynMesh->release();
-		dynVolMat->release();
+		releaseIslandVolume(dynVol, dynMesh, dynVolMat);
 		dynBoxScene->release();
 		dispatcher->release();
 		PxCloseExtensions();
@@ -1330,10 +1304,7 @@ int main()
 		if(!p.isFinite())
 		{
 			std::printf("FAIL island-dynbox NaN particle %u\n", i);
-			dynBoxScene->removeActor(*dynVol);
-			dynVol->release();
-			dynMesh->release();
-			dynVolMat->release();
+			releaseIslandVolume(dynVol, dynMesh, dynVolMat);
 			dynBoxScene->release();
 			dispatcher->release();
 			PxCloseExtensions();
@@ -1361,10 +1332,7 @@ int main()
 	{
 		std::printf("FAIL island-dynbox settle boxY=%.3f com=(%.3f,%.3f,%.3f) y=[%.3f,%.3f] volRatio=%.3f (want boxY<1.2 on ground, soft on box)\n",
 			dynPose.p.y, dynCom.x, dynCom.y, dynCom.z, dynMinY, dynMaxY, dynVolRatio);
-		dynBoxScene->removeActor(*dynVol);
-		dynVol->release();
-		dynMesh->release();
-		dynVolMat->release();
+		releaseIslandVolume(dynVol, dynMesh, dynVolMat);
 		dynBoxScene->release();
 		dispatcher->release();
 		PxCloseExtensions();
@@ -1440,6 +1408,7 @@ int main()
 	{
 		std::printf("FAIL overlap-sleep create/attach/addActor\n");
 		if(sleepVol) sleepVol->release();
+		if(sleepVolShape) sleepVolShape->release();
 		if(sleepMesh) sleepMesh->release();
 		if(sleepVolMat) sleepVolMat->release();
 		sleepScene->release();
@@ -1523,6 +1492,7 @@ int main()
 	{
 		std::printf("FAIL island volume pin create/attach/addActor\n");
 		if(pinVol) pinVol->release();
+		if(pinVolShape) pinVolShape->release();
 		if(pinMesh) pinMesh->release();
 		if(pinVolMat) pinVolMat->release();
 		pinScene->release();
@@ -1573,10 +1543,7 @@ int main()
     if(!rejected || nPin == 0 || nPin == pinNbVerts)
     {
         std::printf("FAIL CPU attachment rejection or fixed-vertex fixture\n");
-		pinScene->removeActor(*pinVol);
-		pinVol->release();
-		pinMesh->release();
-		pinVolMat->release();
+		releaseIslandVolume(pinVol, pinMesh, pinVolMat);
 		pinScene->release();
 		dispatcher->release();
 		PxCloseExtensions();
@@ -1596,10 +1563,7 @@ int main()
 	{
 		std::printf("FAIL island volume pin fetch\n");
 
-		pinScene->removeActor(*pinVol);
-		pinVol->release();
-		pinMesh->release();
-		pinVolMat->release();
+		releaseIslandVolume(pinVol, pinMesh, pinVolMat);
 		pinScene->release();
 		dispatcher->release();
 		PxCloseExtensions();
@@ -1618,10 +1582,7 @@ int main()
 		{
 			std::printf("FAIL island-pin NaN particle %u\n", i);
 
-			pinScene->removeActor(*pinVol);
-			pinVol->release();
-			pinMesh->release();
-			pinVolMat->release();
+			releaseIslandVolume(pinVol, pinMesh, pinVolMat);
 			pinScene->release();
 			dispatcher->release();
 			PxCloseExtensions();
@@ -1646,10 +1607,7 @@ int main()
 		std::printf("FAIL island-pin 3s drift=%.3f y=[%.3f,%.3f] volRatio=%.3f (want fixed vertices and downward strain)\n",
 			pinMaxDrift, pinMinY, pinMaxY, pinVolRatio);
 
-		pinScene->removeActor(*pinVol);
-		pinVol->release();
-		pinMesh->release();
-		pinVolMat->release();
+		releaseIslandVolume(pinVol, pinMesh, pinVolMat);
 		pinScene->release();
 		dispatcher->release();
 		PxCloseExtensions();

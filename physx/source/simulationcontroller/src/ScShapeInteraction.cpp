@@ -27,10 +27,8 @@
 // Copyright (c) 2001-2004 NovodeX AG. All rights reserved.  
            
 #include "ScShapeInteraction.h"
-#if !PX_SUPPORT_GPU_PHYSX
 #include "ScDeformableVolumeSim.h"
 #include "ScDeformableSurfaceSim.h"
-#endif
 #if PX_SUPPORT_GPU_PHYSX
 #include "ScParticleSystemSim.h"
 #endif
@@ -112,7 +110,7 @@ Sc::ShapeInteraction::ShapeInteraction(ShapeSimBase& s1, ShapeSimBase& s2, PxPai
 		}
 
 		//If it is a deformable volume or particle overlap, treat it as a contact for now (we can hook up touch found/lost events later maybe)
-		if (initialOverlapIsTouch(actorTypeLargest))
+		if (initialOverlapIsTouch(actorTypeLargest, scene.isUsingGpuDynamics()))
 			simpleIslandManager->setEdgeConnected(mEdgeIndex, type);
 	}
 	else
@@ -1059,21 +1057,6 @@ void Sc::ShapeInteraction::createManager(PxsContactManager* contactManager)
 
 	unit.mRigidCore0			= !bs0.isNonRigid() ? &static_cast<ShapeSim&>(shapeSim0).getPxsRigidCore() : NULL;
 	unit.mRigidCore1			= !bs1.isNonRigid() ? &static_cast<ShapeSim&>(shapeSim1).getPxsRigidCore() : NULL;
-#if !PX_SUPPORT_GPU_PHYSX
-    const auto geometry=[](ActorSim& actor)->const PxsDeformableGeometry*
-    {
-#if PX_SUPPORT_DEFORMABLE_VOLUME
-        if(actor.getActorType()==PxActorType::eDEFORMABLE_VOLUME)
-            return &static_cast<DeformableVolumeSim&>(actor).getLowLevelDeformableVolume()->getCore().cpuGeometry;
-#endif
-#if PX_SUPPORT_DEFORMABLE_SURFACE
-        if(actor.getActorType()==PxActorType::eDEFORMABLE_SURFACE)
-            return &static_cast<DeformableSurfaceSim&>(actor).getLowLevelDeformableSurface()->getCore().cpuGeometry;
-#endif
-        return NULL;
-    };
-    unit.mDeformable[0]=geometry(bs0);unit.mDeformable[1]=geometry(bs1);
-#endif
 
 	unit.mRestDistance			= ScGetRestOffset(shapeSim0) + ScGetRestOffset(shapeSim1);
 	unit.mTransformCache0		= shapeSim0.getTransformCacheID();
@@ -1105,13 +1088,37 @@ void Sc::ShapeInteraction::createManager(PxsContactManager* contactManager)
 
 	if (type1 == PxActorType::eDEFORMABLE_VOLUME)
 		wuflags |= PxcNpWorkUnitFlag::eSOFT_BODY;
-#if !PX_SUPPORT_GPU_PHYSX
-	// CPU deformable surfaces, like CPU volumes, keep a ShapeInteraction only
-	// as the Host broad-phase fact. Their feature contacts are compiled by the
-	// deformable backend, not by the rigid geometry contact dispatcher.
-	if(type0 == PxActorType::eDEFORMABLE_SURFACE || type1 == PxActorType::eDEFORMABLE_SURFACE)
-		wuflags |= PxcNpWorkUnitFlag::eSOFT_BODY;
+    // Bind only Host shapes to the existing CM geometry. Device CMs and
+    // rigid-rigid pairs keep their original layout and flags.
+    if((bs0.isNonRigid() || bs1.isNonRigid()) && !scene.isUsingGpuDynamics())
+    {
+        const auto view=[](ActorSim& actor)->const PxsDeformableGeometry*
+        {
+            switch(actor.getActorType())
+            {
+#if PX_SUPPORT_DEFORMABLE_VOLUME
+            case PxActorType::eDEFORMABLE_VOLUME:
+                return &static_cast<DeformableVolumeSim&>(actor).getCpuNpState()->view;
 #endif
+#if PX_SUPPORT_DEFORMABLE_SURFACE
+            case PxActorType::eDEFORMABLE_SURFACE:
+                return &static_cast<DeformableSurfaceSim&>(actor).getCpuNpState()->view;
+#endif
+            default: return NULL;
+            }
+        };
+        const auto* first = view(bs0);
+        const auto* second = view(bs1);
+        if(first || second)
+        {
+            wuflags |= PxcNpWorkUnitFlag::eSOFT_BODY;
+            if(!manager->mContactGeometry)
+                manager->mContactGeometry = PX_NEW(PxsContactGeometry);
+            manager->mContactGeometry->deformable[0] = first;
+            manager->mContactGeometry->deformable[1] = second;
+        }
+    }
+
 	if(!disableResponse && !contactChangeable)
 		wuflags |= PxcNpWorkUnitFlag::eOUTPUT_CONSTRAINTS;
 

@@ -58,6 +58,7 @@
 #include "PxgConstraintWriteBack.h"
 #include "PxgSolverConstraint1D.h"
 #include "PxgArticulationCoreKernelIndices.h"
+#include "PxgAvbdCudaSolverCore.h"
 #include "PxgArticulationCoreDesc.h"
 #include "DyConstraintPrep.h"
 #include "PxgIslandContext.h"
@@ -705,6 +706,7 @@ void PxgCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& hostAllo
 		activeBodyStartIndex, shapeInteractions, restDistances, torsionalData, 2, numSlabs);
 		
 	constructSolverSharedDesc(*mSharedDesc, cData, deferredZ, articulationDirty, articulationSlabMask);
+	mSharedDesc->lengthScale = lengthScale;
 
 	constructConstraitPrepareDesc(*mPrepareDesc, numConstraintBatchHeader, numStaticConstraintBatchHeader, 
 		numDynamic1DConstraintBatches, data.numStatic1dConstraintBatches, numDynamicContactBatches, data.numStaticContactBatches,
@@ -1320,6 +1322,13 @@ void PxgCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandC
 		const PxReal femClothParticleBiasCoefficient = context.mBiasCoefficients.femClothParticle;
 		const PxReal deformableRigidAttachmentBiasCoefficient = context.mBiasCoefficients.deformableRigidAttachment;
 
+		PxgAvbdCudaSolverCore* embeddedAvbd = mGpuContext->getEmbeddedAvbdSolverCore();
+		if (embeddedAvbd)
+		{
+			embeddedAvbd->prepareEmbeddedFrame(*this, false, context.mBodyStartIndex,
+				context.mBodyStartIndex + context.mBodyCount, dt, dt, mSharedDesc->lengthScale);
+		}
+
 		for (PxI32 b = 0; b < context.mNumPositionIterations; ++b)
 		{
 			bool doFriction = mFrictionEveryIteration ? true : (context.mNumPositionIterations - b) <= 3;
@@ -1420,6 +1429,11 @@ void PxgCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandC
 					if (result != CUDA_SUCCESS)
 						PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU solveStaticBlock fail to launch kernel!!\n");
 				}
+			}
+
+			if (embeddedAvbd)
+			{
+				embeddedAvbd->solveEmbeddedStep(*this, mSolverBodyPool.getDevicePtr(), false, PxU32(b), PxU32(context.mNumPositionIterations));
 			}
 
 			const PxU32 nbBlocksRequired = (context.mBodyCount * 32 + PxgKernelBlockDim::COMPUTE_BODIES_AVERAGE_VELOCITY - 1) / PxgKernelBlockDim::COMPUTE_BODIES_AVERAGE_VELOCITY;
@@ -1585,6 +1599,11 @@ void PxgCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandC
 				}
 			}
 
+			if (embeddedAvbd)
+			{
+				embeddedAvbd->solveEmbeddedVelIter(*this, mSolverBodyPool.getDevicePtr(), false);
+			}
+
 			//Particle system has updated the deltaVelocity buffer, so now we propagate these changes back to the rigid body
 			//solver. Note that this is *not required* for the last velocity iteration
 			if ((context.mNumVelocityIterations - b) != 1)
@@ -1606,6 +1625,11 @@ void PxgCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandC
 		}//end of mNumVelocityIterations
 
 		writeBackBlock(a, context);
+
+		if (embeddedAvbd)
+		{
+			embeddedAvbd->writebackEmbeddedAndSaveHistory(*this);
+		}
 
 		if (softbodyCore)
 		{

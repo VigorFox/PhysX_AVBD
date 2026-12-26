@@ -58,6 +58,7 @@ namespace physx
 
 		void allocate(const PxU64 size, const char* filename, PxI32 line);
 		void allocateCopyOldDataAsync(const PxU64 size, PxCudaContext* cudaContext, CUstream stream, const char* filename, PxI32 line);
+		void allocateCopyOldDataZeroNewAsync(const PxU64 size, PxCudaContext* cudaContext, CUstream stream, const char* filename, PxI32 line);
 
 		void deallocate();
 

@@ -56,6 +56,7 @@ namespace physx
 		~PxgSoftBodyCore();
 
 		//integrate verts position based on gravity
+		bool usesNodalContacts() const;
 		void preIntegrateSystems(PxgSoftBody* softbodies, PxU32* activeSoftbodies, const PxU32 nbActiveSoftbodies,
 			const PxVec3 gravity, const PxReal dt);
 

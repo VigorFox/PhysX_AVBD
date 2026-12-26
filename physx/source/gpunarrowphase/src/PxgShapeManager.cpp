@@ -109,6 +109,10 @@ void PxgShapeManager::initialize(PxCudaContext* cudaContext, CUstream stream)
 	cudaContext->setMappedHostCpuToGpuOnly(mHostTransformCacheIdToActorTableMapped.begin(), true);
 	cudaContext->setMappedHostCpuToGpuOnly(mHostShapeIdTableMapped.begin(), true);
 
+	// Growth copies the full prior capacity, including unoccupied slots.
+	cudaContext->memsetD32Async(mGpuShapesBuffer.getDevicePtr(), 0, mGpuShapesBuffer.getSize() / sizeof(PxU32), stream);
+	cudaContext->memsetD32Async(mGpuTransformCacheIdToActorTableBuffer.getDevicePtr(), 0,
+		mGpuTransformCacheIdToActorTableBuffer.getSize() / sizeof(PxU32), stream);
 	cudaContext->memsetD32Async(mGpuShapesRemapTableBuffer.getDevicePtr(), 0xFFFFFFFF, mGpuShapesRemapTableBuffer.getSize()/sizeof(PxU32), stream);
 	cudaContext->memsetD32Async(mGpuRigidIndiceBuffer.getDevicePtr(), 0xFFFFFFFF, mGpuRigidIndiceBuffer.getSize() / sizeof(PxU32), stream);
 	cudaContext->memsetD32Async(mGpuShapeIndiceBuffer.getDevicePtr(), 0xFFFFFFFF, mGpuShapeIndiceBuffer.getSize() / sizeof(PxU32), stream);
@@ -244,7 +248,7 @@ void PxgShapeManager::scheduleCopyHtoD(PxgCopyManager& copyManager, PxCudaContex
 		if (mResizeRequired)
 		{
 			//Allocate and copy data across
-			mGpuShapesBuffer.allocateCopyOldDataAsync(sizeof(PxgShape)*mHostShapesMapped.capacity(), cudaContext, stream, PX_FL);
+			mGpuShapesBuffer.allocateCopyOldDataZeroNewAsync(sizeof(PxgShape)*mHostShapesMapped.capacity(), cudaContext, stream, PX_FL);
 
 			mResizeRequired = false;
 		}
@@ -344,7 +348,7 @@ void PxgShapeManager::scheduleCopyHtoD(PxgCopyManager& copyManager, PxCudaContex
 
 			oldCapacity = mGpuTransformCacheIdToActorTableBuffer.getSize();
 			mGpuTransformCacheIdToActorTableBuffer.allocateCopyOldDataAsync(sizeof(PxActor*) * mHostTransformCacheIdToActorTableMapped.capacity(), cudaContext, stream, PX_FL);
-			cudaContext->memsetD32Async(mGpuTransformCacheIdToActorTableBuffer.getDevicePtr() + oldCapacity, 0, (mGpuTransformCacheIdToActorTableBuffer.getSize() - oldCapacity) / sizeof(PxActor*), stream);
+			cudaContext->memsetD32Async(mGpuTransformCacheIdToActorTableBuffer.getDevicePtr() + oldCapacity, 0, (mGpuTransformCacheIdToActorTableBuffer.getSize() - oldCapacity) / sizeof(PxU32), stream);
 
 			mTransformCacheResizeRequired = false;
 		}

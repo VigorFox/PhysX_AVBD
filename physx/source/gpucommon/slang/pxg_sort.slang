@@ -104,13 +104,28 @@ uint pxgSanitizeKeys(inout uint4 keyValue, uint id, uint count)
 #if PXG_WGSL
 // WGSL has no pointers: every device pointer is a 32-bit byte offset into
 // `gPxgArena`, so each helper below takes offsets and indexes the arena.
+uint4 pxgReadRadixGroupWgsl(uint src, uint group, uint count)
+{
+    const uint start = group * 4u;
+    if (start >= count)
+        return uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    if (count - start >= 4u)
+        return pxgArenaLdUint4(src + group * 16u);
+    const uint base = src + group * 16u;
+    return uint4(
+        pxgArenaU(base + 0u),
+        (count - start) > 1u ? pxgArenaU(base + 4u) : 0xFFFFFFFFu,
+        (count - start) > 2u ? pxgArenaU(base + 8u) : 0xFFFFFFFFu,
+        0xFFFFFFFFu);
+}
+
 void pxgRadixSortWarp(uint gInputKeys, uint idx, uint count, uint stride,
     uint startBit, uint startIdx, uint totalCount, inout PxgRadixAccum radixAccum)
 {
     for (uint i = idx; i < count; i += stride)
     {
         const uint gInputIdx = i + startIdx;
-        uint4 keyValue = pxgArenaLdUint4(gInputKeys + gInputIdx * 16u);
+        uint4 keyValue = pxgReadRadixGroupWgsl(gInputKeys, gInputIdx, totalCount);
 
         pxgSanitizeKeys(keyValue, gInputIdx * 4u, totalCount);
 
@@ -129,13 +144,28 @@ void pxgRadixSortWarp(uint gInputKeys, uint idx, uint count, uint stride,
     }
 }
 #else
+uint4 pxgReadRadixGroup(uint4* src, uint group, uint count)
+{
+    const uint start = group * 4u;
+    if (start >= count)
+        return uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    if (count - start >= 4u)
+        return src[group];
+    uint* words = (uint*)(src + group);
+    return uint4(
+        words[0],
+        (count - start) > 1u ? words[1] : 0xFFFFFFFFu,
+        (count - start) > 2u ? words[2] : 0xFFFFFFFFu,
+        0xFFFFFFFFu);
+}
+
 void pxgRadixSortWarp(uint4* gInputKeys, uint idx, uint count, uint stride,
     uint startBit, uint startIdx, uint totalCount, inout PxgRadixAccum radixAccum)
 {
     for (uint i = idx; i < count; i += stride)
     {
         const uint gInputIdx = i + startIdx;
-        uint4 keyValue = gInputKeys[gInputIdx];
+        uint4 keyValue = pxgReadRadixGroup(gInputKeys, gInputIdx, totalCount);
 
         pxgSanitizeKeys(keyValue, gInputIdx * 4u, totalCount);
 
@@ -377,8 +407,8 @@ void pxgRadixSortCalculateRanks(uint gInputKeys, uint gInputRanks, uint gNumOfKe
 
         if (inputKeyIndex < numKeys)
         {
-            keyIndex = pxgArenaLdUint4(gInputRanks + inputKeyIndex * 16u);
-            keyValue = pxgArenaLdUint4(gInputKeys + inputKeyIndex * 16u);
+            keyIndex = pxgReadRadixGroupWgsl(gInputRanks, inputKeyIndex, gNumOfKeys);
+            keyValue = pxgReadRadixGroupWgsl(gInputKeys, inputKeyIndex, gNumOfKeys);
 
             pxgSanitizeKeys(keyValue, inputKeyIndex * 4u, gNumOfKeys);
 
@@ -589,8 +619,8 @@ void pxgRadixSortCalculateRanks(uint4* gInputKeys, uint4* gInputRanks, uint gNum
 
         if (inputKeyIndex < numKeys)
         {
-            keyIndex = gInputRanks[inputKeyIndex];
-            keyValue = gInputKeys[inputKeyIndex];
+            keyIndex = pxgReadRadixGroup(gInputRanks, inputKeyIndex, gNumOfKeys);
+            keyValue = pxgReadRadixGroup(gInputKeys, inputKeyIndex, gNumOfKeys);
 
             pxgSanitizeKeys(keyValue, inputKeyIndex * 4u, gNumOfKeys);
 

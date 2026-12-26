@@ -27,9 +27,18 @@ class AvbdBlockColoring
 	};
 	PxArray<Adjacency> mAdjacency;
 	const AvbdRowProgram* mProgram;
+	mutable PxArray<PxU32> mIncidenceOffsets, mCursors, mRefs, mFrontier, mRowFrontier, mColors, mUsed;
 
   public:
 	AvbdBlockColoring() : mProgram(NULL) { mStarts.pushBack(0); }
+	void reset()
+	{
+		mStarts.clear();
+		mStarts.pushBack(0);
+		mBlocks.clear();
+		mAdjacency.clear();
+		mProgram = NULL;
+	}
 	// Borrow the canonical incidence for the duration of this compilation.
 	// Material/OGC scopes below supplement the same graph; row supports are not copied.
 	void addProgram(const AvbdRowProgram& program) { mProgram = &program; }
@@ -49,18 +58,35 @@ class AvbdBlockColoring
 	void build(const PxArray<PxU32> &order, PxU32 blockCount, PxArray<PxU32> &offsets,
 	           PxArray<PxU32> &blocks, PxU32 reorderableCount = 0) const
 	{
-		PxArray<PxU32> incidenceOffsets(blockCount + 1, 0);
-		for (PxU32 i = 0; i < mBlocks.size(); ++i)
-			++incidenceOffsets[mBlocks[i] + 1];
-		for (PxU32 i = 1; i < incidenceOffsets.size(); ++i)
-			incidenceOffsets[i] += incidenceOffsets[i - 1];
-		PxArray<PxU32> cursors(incidenceOffsets), refs(mBlocks.size());
-		for (PxU32 scope = 0; scope + 1 < mStarts.size(); ++scope)
-			for (PxU32 i = mStarts[scope]; i < mStarts[scope + 1]; ++i)
-				refs[cursors[mBlocks[i]]++] = scope;
-		PxArray<PxU32> frontier(mStarts.size(), 0), colors(blockCount, PX_MAX_U32);
-		PxArray<PxU32> rowFrontier(mProgram ? mProgram->rowOffsets.size() : 0, 0);
-		PxArray<PxU32> used(blockCount, PX_MAX_U32);
+		const bool hasScopes = !mBlocks.empty();
+		if (hasScopes)
+		{
+			mIncidenceOffsets.resizeUninitialized(blockCount + 1);
+			PxMemZero(mIncidenceOffsets.begin(), size_t(blockCount + 1) * sizeof(PxU32));
+			for (PxU32 i = 0; i < mBlocks.size(); ++i)
+				++mIncidenceOffsets[mBlocks[i] + 1];
+			for (PxU32 i = 1; i < mIncidenceOffsets.size(); ++i)
+				mIncidenceOffsets[i] += mIncidenceOffsets[i - 1];
+			mCursors.resizeUninitialized(mIncidenceOffsets.size());
+			PxMemCopy(mCursors.begin(), mIncidenceOffsets.begin(), size_t(mIncidenceOffsets.size()) * sizeof(PxU32));
+			mRefs.resizeUninitialized(mBlocks.size());
+			for (PxU32 scope = 0; scope + 1 < mStarts.size(); ++scope)
+				for (PxU32 i = mStarts[scope]; i < mStarts[scope + 1]; ++i)
+					mRefs[mCursors[mBlocks[i]]++] = scope;
+			mFrontier.resizeUninitialized(mStarts.size());
+			PxMemZero(mFrontier.begin(), size_t(mStarts.size()) * sizeof(PxU32));
+		}
+		mColors.resizeUninitialized(blockCount);
+		if (blockCount) PxMemSet(mColors.begin(), 0xff, size_t(blockCount) * sizeof(PxU32));
+		const PxU32 rowCount = mProgram ? mProgram->rowOffsets.size() : 0;
+		const bool trackRowFrontier = mProgram && reorderableCount < order.size();
+		if (trackRowFrontier)
+		{
+			mRowFrontier.resizeUninitialized(rowCount);
+			if (rowCount) PxMemZero(mRowFrontier.begin(), size_t(rowCount) * sizeof(PxU32));
+		}
+		mUsed.resizeUninitialized(blockCount);
+		if (blockCount) PxMemSet(mUsed.begin(), 0xff, size_t(blockCount) * sizeof(PxU32));
 		PxU32 colorCount = 0;
 		for (PxU32 i = 0; i < order.size(); ++i)
 		{
@@ -72,8 +98,8 @@ class AvbdBlockColoring
 					const PxU32 row = mProgram->blockRows[ref];
 					if(i < reorderableCount)
 						mProgram->forEachBlock(row, [&](PxU32 neighbor)
-						{ if(colors[neighbor] != PX_MAX_U32) used[colors[neighbor]] = i; });
-					else color = PxMax(color, rowFrontier[row]);
+						{ if(mColors[neighbor] != PX_MAX_U32) mUsed[mColors[neighbor]] = i; });
+					else color = PxMax(color, mRowFrontier[row]);
 				}
 			// Rest-material edges are compiled with the mesh and borrowed here.
 			// Dynamic contact scopes still participate in the same color decision.
@@ -85,42 +111,47 @@ class AvbdBlockColoring
 				for(PxU32 n=view.offsets[local]; n<view.offsets[local+1]; ++n)
 				{
 					const PxU32 neighbor=view.start+view.neighbors[n];
-					if(neighbor >= blockCount || colors[neighbor] == PX_MAX_U32) continue;
-					if(i < reorderableCount) used[colors[neighbor]]=i;
-					else color=PxMax(color,colors[neighbor]+1);
+					if(neighbor >= blockCount || mColors[neighbor] == PX_MAX_U32) continue;
+					if(i < reorderableCount) mUsed[mColors[neighbor]]=i;
+					else color=PxMax(color,mColors[neighbor]+1);
 				}
 			}
 			if (i < reorderableCount)
 			{
-				for (PxU32 r = incidenceOffsets[block]; r < incidenceOffsets[block + 1]; ++r)
-					for (PxU32 s = mStarts[refs[r]]; s < mStarts[refs[r] + 1]; ++s)
-					{
-						const PxU32 neighborColor = colors[mBlocks[s]];
-						if (neighborColor != PX_MAX_U32) used[neighborColor] = i;
-					}
-				while (color < blockCount && used[color] == i) ++color;
+				if (hasScopes)
+				{
+					for (PxU32 r = mIncidenceOffsets[block]; r < mIncidenceOffsets[block + 1]; ++r)
+						for (PxU32 s = mStarts[mRefs[r]]; s < mStarts[mRefs[r] + 1]; ++s)
+						{
+							const PxU32 neighborColor = mColors[mBlocks[s]];
+							if (neighborColor != PX_MAX_U32) mUsed[neighborColor] = i;
+						}
+				}
+				while (color < blockCount && mUsed[color] == i) ++color;
 			}
-			else
-				for (PxU32 r = incidenceOffsets[block]; r < incidenceOffsets[block + 1]; ++r)
-					color = PxMax(color, frontier[refs[r]]);
-			colors[block] = color;
+			else if (hasScopes)
+				for (PxU32 r = mIncidenceOffsets[block]; r < mIncidenceOffsets[block + 1]; ++r)
+					color = PxMax(color, mFrontier[mRefs[r]]);
+			mColors[block] = color;
 			colorCount = PxMax(colorCount, color + 1);
-			if(mProgram)
+			if(trackRowFrontier)
 				for(PxU32 ref = mProgram->blockOffsets[block]; ref < mProgram->blockOffsets[block + 1]; ++ref)
-					rowFrontier[mProgram->blockRows[ref]] = PxMax(rowFrontier[mProgram->blockRows[ref]], color + 1);
-			for (PxU32 r = incidenceOffsets[block]; r < incidenceOffsets[block + 1]; ++r)
-				frontier[refs[r]] = PxMax(frontier[refs[r]], color + 1);
+					mRowFrontier[mProgram->blockRows[ref]] = PxMax(mRowFrontier[mProgram->blockRows[ref]], color + 1);
+			if (hasScopes)
+				for (PxU32 r = mIncidenceOffsets[block]; r < mIncidenceOffsets[block + 1]; ++r)
+					mFrontier[mRefs[r]] = PxMax(mFrontier[mRefs[r]], color + 1);
 		}
-		offsets.clear();
-		offsets.resize(colorCount + 1, 0);
+		offsets.resizeUninitialized(colorCount + 1);
+		PxMemZero(offsets.begin(), size_t(colorCount + 1) * sizeof(PxU32));
 		for (PxU32 i = 0; i < order.size(); ++i)
-			++offsets[colors[order[i]] + 1];
+			++offsets[mColors[order[i]] + 1];
 		for (PxU32 i = 1; i < offsets.size(); ++i)
 			offsets[i] += offsets[i - 1];
-		cursors = offsets;
-		blocks.resize(order.size());
+		mCursors.resizeUninitialized(offsets.size());
+		PxMemCopy(mCursors.begin(), offsets.begin(), size_t(offsets.size()) * sizeof(PxU32));
+		blocks.resizeUninitialized(order.size());
 		for (PxU32 i = 0; i < order.size(); ++i)
-			blocks[cursors[colors[order[i]]]++] = order[i];
+			blocks[mCursors[mColors[order[i]]]++] = order[i];
 	}
 };
 } // namespace Dy

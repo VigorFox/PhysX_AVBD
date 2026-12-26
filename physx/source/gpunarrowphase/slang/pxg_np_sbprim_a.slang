@@ -302,11 +302,54 @@ void pxgSbPrimWriteContactNoBarycentricFullWarp(PxgFEMContactWriter* writer, boo
 // sbPrimitiveCollision
 
 #if !PXG_WGSL
+bool pxgSbPrimTetBoxFaceContacts(uint warpIndex, PxgTransform pose, PxgVec3 halfExt,
+    uint64_t rigidId, uint softbodyId, uint tetrahedronIdx, float distance, float rest,
+    PxgFEMContactWriter* writer, uint material, uint idxInWarp)
+{
+    const PxgVec3 p = idxInWarp < 4u ? pxgSbPrimTetScratch[warpIndex].vB[idxInWarp] : pxgVec3Zero();
+    const PxgVec3 q = pxgTransformInvPoint(pose, p);
+    const float maxHalf = max(halfExt.x, max(halfExt.y, halfExt.z));
+    const float eps = 16.f * 1.192092896e-07f * (1.f + maxHalf);
+    for (uint axis = 0u; axis < 3u; ++axis)
+    {
+        const uint u = (axis + 1u) % 3u;
+        const uint v = (axis + 2u) % 3u;
+        const float qu = pxgGetVec3Comp(q, u);
+        const float qv = pxgGetVec3Comp(q, v);
+        const float qa = pxgGetVec3Comp(q, axis);
+        const float hu = pxgGetVec3Comp(halfExt, u);
+        const float hv = pxgGetVec3Comp(halfExt, v);
+        const float ha = pxgGetVec3Comp(halfExt, axis);
+        const bool inside = (abs(qu) <= hu) && (abs(qv) <= hv);
+        const float q0 = pxgShfl(qa, 0u);
+        const float side = (q0 >= 0.f) ? 1.f : -1.f;
+        const float gap = side * qa - ha;
+        if (!pxgAll(idxInWarp >= 4u || (inside && gap >= -eps)))
+            continue;
+        const bool active = (idxInWarp < 4u) && (gap <= distance);
+        const uint index = pxgDefGlobalScanExclusiveSingleWarp(active, writer->totalContactCount);
+        if (active && index < writer->maxNumContacts)
+        {
+            PxgVec3 localN = pxgVec3Zero();
+            if (axis == 0u) localN.x = side;
+            else if (axis == 1u) localN.y = side;
+            else localN.z = side;
+            const PxgVec3 n = pxgQuatRotate(pose.q, localN);
+            const uint32_t pairInd1 = pxgCvxEncodeSoftBodyIndex(softbodyId, tetrahedronIdx);
+            pxgFemWriteRigidVsDeformableContactNoBarycentric(writer, index,
+                float4(p.x, p.y, p.z, rest), float4(n.x, n.y, n.z, gap),
+                rigidId, pairInd1, rigidId, material);
+        }
+        return true;
+    }
+    return false;
+}
+
 void pxgSbPrimitiveCollision(uint globalWarpIndex, float toleranceLength,
     PxgContactManagerInput* cmInputs, uint4 curPair, PxsCachedTransform* transformCache,
     float* contactDistance, float* restDistance, PxgShape* gpuShapes, PxgSoftBody* softbodies,
     PxgNodeIndex* shapeToRigidRemapTable, uint warpIndex, PxgRigidFilterPair* pairs,
-    uint nbPairs, PxgFEMContactWriter* writer, uint idxInWarp)
+    uint nbPairs, bool vertexManifold, PxgFEMContactWriter* writer, uint idxInWarp)
 {
     const uint cmIdx = curPair.x;
     const uint tetrahedronIdx = curPair.y;
@@ -367,6 +410,11 @@ void pxgSbPrimitiveCollision(uint globalWarpIndex, float toleranceLength,
         pxgSbPrimTetScratch[warpIndex].vB[idxInWarp] = tetVert;
 
     AllMemoryBarrierWithWaveSync();
+
+    if (vertexManifold && rigidType == PXG_GEOMETRY_BOX && ((rigidId & 0xFFFFFFFFull) == 0xFFFFFFFFull) &&
+        pxgSbPrimTetBoxFaceContacts(warpIndex, rigidTransformCache.transform, rigidShape.scale.scale, rigidId,
+            softbodyId, tetrahedronIdx, cDistance, restDist, writer, rigidShape.materialIndex, idxInWarp))
+        return;
 
     if (pxgWgUniformB(rigidType == PXG_GEOMETRY_PLANE))
     {
@@ -496,6 +544,7 @@ void sb_primitiveContactGenLaunch(
     PxgRigidFilterPair* softBodyRigidPairs,
     uint numSoftBodyRigidPairs,
     uint* stackSizeNeededOnDevice,
+    bool vertexManifold,
     PxgFEMContactWriter writer,
     uint3 groupThreadId : SV_GroupThreadID,
     uint3 groupId : SV_GroupID,
@@ -517,7 +566,7 @@ void sb_primitiveContactGenLaunch(
         const uint4 curPair = pairs[i];
         pxgSbPrimitiveCollision(i, tolerenceLength, cmInputs, curPair, transformCache,
             contactDistance, restDistance, gpuShapes, softbodies, shapeToRigidRemapTable,
-            warpIndex, softBodyRigidPairs, numSoftBodyRigidPairs, &writer, groupThreadId.x);
+            warpIndex, softBodyRigidPairs, numSoftBodyRigidPairs, vertexManifold, &writer, groupThreadId.x);
     }
 
     if (globalWarpIdx == 0u && groupThreadId.x == 0u)
@@ -1059,10 +1108,53 @@ void pxgSbPrimTetPlaneCollideWgsl(uint warpIndex, uint rigidIdLo, uint rigidIdHi
 // ---------------------------------------------------------------------------
 // sbPrimitiveCollision, arena form.
 
+bool pxgSbPrimTetBoxFaceContactsWgsl(uint warpIndex, PxgTransform pose, PxgVec3 halfExt,
+    uint rigidIdLo, uint rigidIdHi, uint softbodyId, uint tetrahedronIdx, float distance, float rest,
+    PxgFEMContactWriterWgsl writer, uint material, uint idxInWarp)
+{
+    const PxgVec3 p = idxInWarp < 4u ? pxgSbPrimTetScratch[warpIndex].vB[idxInWarp] : pxgVec3Zero();
+    const PxgVec3 q = pxgTransformInvPoint(pose, p);
+    const float maxHalf = max(halfExt.x, max(halfExt.y, halfExt.z));
+    const float eps = 16.f * 1.192092896e-07f * (1.f + maxHalf);
+    for (uint axis = 0u; axis < 3u; ++axis)
+    {
+        const uint u = (axis + 1u) % 3u;
+        const uint v = (axis + 2u) % 3u;
+        const float qu = pxgGetVec3Comp(q, u);
+        const float qv = pxgGetVec3Comp(q, v);
+        const float qa = pxgGetVec3Comp(q, axis);
+        const float hu = pxgGetVec3Comp(halfExt, u);
+        const float hv = pxgGetVec3Comp(halfExt, v);
+        const float ha = pxgGetVec3Comp(halfExt, axis);
+        const bool inside = (abs(qu) <= hu) && (abs(qv) <= hv);
+        const float q0 = pxgShfl(qa, 0u);
+        const float side = (q0 >= 0.f) ? 1.f : -1.f;
+        const float gap = side * qa - ha;
+        if (!pxgWgUniformB(pxgAll(idxInWarp >= 4u || (inside && gap >= -eps))))
+            continue;
+        const bool active = (idxInWarp < 4u) && (gap <= distance);
+        const uint index = pxgDefGlobalScanExclusiveSingleWarpWgsl(active ? 1u : 0u, writer.totalContactCount);
+        if (active && index < writer.maxNumContacts)
+        {
+            PxgVec3 localN = pxgVec3Zero();
+            if (axis == 0u) localN.x = side;
+            else if (axis == 1u) localN.y = side;
+            else localN.z = side;
+            const PxgVec3 n = pxgQuatRotate(pose.q, localN);
+            const uint pairInd1 = pxgCvxEncodeSoftBodyIndex(softbodyId, tetrahedronIdx);
+            pxgSbPrimFemWriteRigidVsDeformableWgsl(writer, index,
+                float4(p.x, p.y, p.z, rest), float4(n.x, n.y, n.z, gap),
+                rigidIdLo, rigidIdHi, pairInd1, material);
+        }
+        return true;
+    }
+    return false;
+}
+
 void pxgSbPrimitiveCollisionWgsl(uint globalWarpIndex, float toleranceLength, uint cmInputs,
     uint4 curPair, uint transformCache, uint contactDistance, uint restDistance, uint gpuShapes,
     uint softbodies, uint shapeToRigidRemapTable, uint warpIndex, uint pairs, uint nbPairs,
-    PxgFEMContactWriterWgsl writer, uint idxInWarp)
+    bool vertexManifold, PxgFEMContactWriterWgsl writer, uint idxInWarp)
 {
     const uint cmIdx = curPair.x;
     const uint tetrahedronIdx = curPair.y;
@@ -1126,6 +1218,12 @@ void pxgSbPrimitiveCollisionWgsl(uint globalWarpIndex, float toleranceLength, ui
         pxgSbPrimTetScratch[warpIndex].vB[idxInWarp] = tetVert;
 
     pxgWaveBarrier();
+
+    if (pxgWgUniformB(vertexManifold && rigidType == PXG_GEOMETRY_BOX && rigidIdLo == 0xFFFFFFFFu) &&
+        pxgSbPrimTetBoxFaceContactsWgsl(warpIndex, rigidTransformCache.transform, rigidShape.scale.scale,
+            rigidIdLo, rigidIdHi, softbodyId, tetrahedronIdx, cDistance, restDist, writer,
+            rigidShape.materialIndex, idxInWarp))
+        return;
 
     if (pxgWgUniformB(rigidType == PXG_GEOMETRY_PLANE))
     {
@@ -1235,7 +1333,7 @@ void pxgSbPrimitiveCollisionWgsl(uint globalWarpIndex, float toleranceLength, ui
     }
 }
 
-void sb_primitiveContactGenLaunch_WarpBodyWgsl(float tolerenceLength, uint cmInputs, uint transformCache, uint contactDistance, uint restDistance, uint gpuShapes, uint softbodies, uint shapeToRigidRemapTable, uint stackPtr, uint midphasePairsNum, uint stackSizeBytes, uint softBodyRigidPairs, uint numSoftBodyRigidPairs, uint stackSizeNeededOnDevice, PxgFEMContactWriterWgsl writer, uint3 groupThreadId, uint3 groupId, uint3 groupDim, uint gridBlocks)
+void sb_primitiveContactGenLaunch_WarpBodyWgsl(float tolerenceLength, uint cmInputs, uint transformCache, uint contactDistance, uint restDistance, uint gpuShapes, uint softbodies, uint shapeToRigidRemapTable, uint stackPtr, uint midphasePairsNum, uint stackSizeBytes, uint softBodyRigidPairs, uint numSoftBodyRigidPairs, uint stackSizeNeededOnDevice, uint vertexManifold, PxgFEMContactWriterWgsl writer, uint3 groupThreadId, uint3 groupId, uint3 groupDim, uint gridBlocks)
 {
     const uint warpIndex = pxgWgUniform(groupThreadId.y);
 
@@ -1250,7 +1348,7 @@ void sb_primitiveContactGenLaunch_WarpBodyWgsl(float tolerenceLength, uint cmInp
         const uint4 curPair = pxgArenaLdUint4(stackPtr + i * 16u);
         pxgSbPrimitiveCollisionWgsl(i, tolerenceLength, cmInputs, curPair, transformCache,
             contactDistance, restDistance, gpuShapes, softbodies, shapeToRigidRemapTable, warpIndex,
-            softBodyRigidPairs, numSoftBodyRigidPairs, writer, groupThreadId.x);
+            softBodyRigidPairs, numSoftBodyRigidPairs, vertexManifold != 0u, writer, groupThreadId.x);
     }
 
     if (globalWarpIdx == 0u && groupThreadId.x == 0u)
@@ -1274,6 +1372,7 @@ void sb_primitiveContactGenLaunch(
     uint softBodyRigidPairs,
     uint numSoftBodyRigidPairs,
     uint stackSizeNeededOnDevice,
+    uint vertexManifold,
     PxgFEMContactWriterWgsl writer,
     uint3 groupThreadId : SV_GroupThreadID,
     uint3 groupId : SV_GroupID,
@@ -1284,7 +1383,7 @@ void sb_primitiveContactGenLaunch(
     const uint3 effGroupDim = uint3(32u, effBlockDimY, 1u);
     for (uint warpY = 0u; warpY < effBlockDimY; ++warpY)
     {
-        sb_primitiveContactGenLaunch_WarpBodyWgsl(tolerenceLength, cmInputs, transformCache, contactDistance, restDistance, gpuShapes, softbodies, shapeToRigidRemapTable, stackPtr, midphasePairsNum, stackSizeBytes, softBodyRigidPairs, numSoftBodyRigidPairs, stackSizeNeededOnDevice, writer, uint3(groupThreadId.x, warpY, 0u), groupId, effGroupDim, gridBlocks);
+        sb_primitiveContactGenLaunch_WarpBodyWgsl(tolerenceLength, cmInputs, transformCache, contactDistance, restDistance, gpuShapes, softbodies, shapeToRigidRemapTable, stackPtr, midphasePairsNum, stackSizeBytes, softBodyRigidPairs, numSoftBodyRigidPairs, stackSizeNeededOnDevice, vertexManifold, writer, uint3(groupThreadId.x, warpY, 0u), groupId, effGroupDim, gridBlocks);
     }
 }
 

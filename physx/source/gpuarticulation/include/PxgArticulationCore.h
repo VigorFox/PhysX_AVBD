@@ -78,6 +78,7 @@ namespace physx
 		~PxgArticulationCore();
 
 		void gpuMemDmaUpArticulationDesc(const PxU32 offset, const PxU32 nbArticulations, PxReal dt, const PxVec3& gravity, const PxReal invLengthScale, const bool isExternalForcesEveryTgsIterationEnabled, const bool isSleepingDisabled);
+		void prepareArticulationDesc(const PxU32 offset, const PxU32 nbArticulations, PxReal dt, const PxVec3& gravity, const PxReal invLengthScale, const bool isExternalForcesEveryTgsIterationEnabled, const bool isSleepingDisabled);
 		
 		void createStaticContactAndConstraintsBatch(const PxU32 nbArticulations);
 
@@ -97,6 +98,8 @@ namespace physx
 		//These two methods are for articulation vs soft body interaction
 		void outputVelocity(CUdeviceptr sharedDesc, CUstream solverStream, bool isTGS);
 		void pushImpulse(CUstream solverStream);
+		void solveAvbdInternalAndFlush(const PxReal dt, const PxReal invDt, const PxReal articulationBiasCoefficient,
+			CUdeviceptr sharedDesc, const PxU32 numSweeps, const bool onlyIfDirty, const bool velocityIteration);
 
 		void stepArticulation(const PxReal stepDt);
 		void averageDeltaV(const PxU32 nbSlabs, CUstream stream, float4* velocities, const PxU32 partitionId,

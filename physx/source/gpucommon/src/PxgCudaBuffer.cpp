@@ -129,6 +129,23 @@ void PxgCudaBuffer::allocateCopyOldDataAsync(const PxU64 size, PxCudaContext* cu
 	}
 }
 
+void PxgCudaBuffer::allocateCopyOldDataZeroNewAsync(const PxU64 size, PxCudaContext* cudaContext, CUstream stream, const char* filename, PxI32 line)
+{
+	const PxU64 oldSize = mSize;
+	allocateCopyOldDataAsync(size, cudaContext, stream, filename, line);
+	if (mPtr && mSize > oldSize)
+	{
+		const PxU64 delta = mSize - oldSize;
+		CUresult result;
+		if (((mSize | oldSize) & 3u) == 0u)
+			result = cudaContext->memsetD32Async(getDevicePtr() + oldSize, 0, delta / sizeof(PxU32), stream);
+		else
+			result = cudaContext->memsetD8Async(getDevicePtr() + oldSize, 0, delta, stream);
+		PX_ASSERT(result == CUDA_SUCCESS);
+		PX_UNUSED(result);
+	}
+}
+
 void PxgCudaBuffer::deallocate()
 {
 	if (mSize && mPtr)	

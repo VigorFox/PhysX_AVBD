@@ -106,7 +106,12 @@ struct AvbdPointPatch
     PxU32 count, axisCount;
     PxReal inverseDt;
 
-    bool evaluate(const PxReal (&normalJacobian)[6], PxReal& result) const
+    bool evaluate(const PxReal (&jacobian)[6], PxReal& result) const
+    {
+        return evaluate(&jacobian, &result, 1u);
+    }
+
+    bool evaluate(const PxReal (*jacobians)[6], PxReal* results, PxU32 nbDirections) const
     {
         AvbdPointResponse factor;
         factor.clear(count);
@@ -124,7 +129,10 @@ struct AvbdPointPatch
                                 axis.angularB.x, axis.angularB.y, axis.angularB.z};
             factor.addPointAxis(axis.first, axis.second, count, a, b, axis.penalty);
         }
-        return factor.compliance(count, normalJacobian, result);
+        for (PxU32 d = 0; d < nbDirections; ++d)
+            if (!factor.compliance(count, jacobians[d], results[d]))
+                return false;
+        return true;
     }
 };
 } // namespace Dy

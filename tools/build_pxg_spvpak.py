@@ -522,11 +522,20 @@ def discover_tus(allowed: set[str], consts: dict[str, int]) -> list[tuple[str, P
         sdir = ROOT / "physx" / "source" / mod / "slang"
         for tu in sorted(sdir.glob("*_common.slang")):
             eps = []
-            txts = [tu.read_text(encoding="utf-8", errors="replace")]
-            for inc in INC_RE.findall(txts[0]):
-                ip = (tu.parent / inc).resolve()
-                if ip.exists():
-                    txts.append(ip.read_text(encoding="utf-8", errors="replace"))
+            txts = []
+            visited_inc: set[Path] = set()
+            stack = [tu.resolve()]
+            while stack:
+                p = stack.pop()
+                if p in visited_inc or not p.exists():
+                    continue
+                visited_inc.add(p)
+                body = p.read_text(encoding="utf-8", errors="replace")
+                txts.append(body)
+                for inc in reversed(INC_RE.findall(body)):
+                    ip = (p.parent / inc).resolve()
+                    if ip.exists() and ip not in visited_inc:
+                        stack.append(ip)
             for txt in txts:
                 for nt, name in ENTRY_RE.findall(txt):
                     if name not in allowed or name in seen:

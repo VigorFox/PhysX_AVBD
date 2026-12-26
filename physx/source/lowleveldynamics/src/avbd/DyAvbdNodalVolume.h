@@ -15,12 +15,12 @@ typedef AvbdNodalVolumeRestT<AvbdNodalReal> AvbdNodalVolumeRest;
 
 // Same published determinant domain as the rigid tet path. Already compressed
 // authored states can recover from their starting determinant.
-template<class T> PX_FORCE_INLINE T avbdNodalVolumeLowerBound(T startJ)
+template<class T> PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdNodalVolumeLowerBound(T startJ)
 {
     return PxMin(T(.05),startJ);
 }
 
-template<class T> inline bool avbdNodalVolumePath(const AvbdNodalVolumeRestT<T>& rest,
+template<class T> PX_CUDA_CALLABLE inline bool avbdNodalVolumePath(const AvbdNodalVolumeRestT<T>& rest,
     const PxVec3T<T>* start,const PxVec3T<T>* end)
 {
     const T inverseDet=rest.shape[1].dot(rest.shape[2].cross(rest.shape[3]));
@@ -34,11 +34,26 @@ template<class T> inline bool avbdNodalVolumePath(const AvbdNodalVolumeRestT<T>&
     for(PxU32 a=0;a<2;++a)for(PxU32 b=0;b<2;++b)for(PxU32 c=0;c<2;++c)
         coeff[a+b+c]+=edge[a][0].dot(edge[b][1].cross(edge[c][2]))*inverseDet;
     coeff[1]/=T(3);coeff[2]/=T(3);
-    const T roundoff=T(64)*std::numeric_limits<T>::epsilon()*product*PxAbs(inverseDet);
+    // Device code cannot call the host implementation of numeric_limits.
+    const T epsilon=sizeof(T)==sizeof(PxF32)?T(PX_EPS_F32):T(PX_EPS_F64);
+    const T roundoff=T(64)*epsilon*product*PxAbs(inverseDet);
     const T minimum=avbdNodalVolumeLowerBound(coeff[0]);
     for(PxU32 i=0;i<4;++i)
         if(!PxIsFinite(coeff[i]) || !(coeff[i]>roundoff) || coeff[i]<minimum-roundoff)return false;
     return true;
+}
+
+template<class T> PX_CUDA_CALLABLE inline PxMat33T<T> avbdVolumeGradient(
+    const AvbdNodalVolumeRestT<T>& rest,const PxVec3T<T>* x)
+{
+    const PxVec3T<T> a=x[1]-x[0],b=x[2]-x[0],c=x[3]-x[0];
+    return PxMat33T<T>(a*rest.shape[1].x+b*rest.shape[2].x+c*rest.shape[3].x,
+              a*rest.shape[1].y+b*rest.shape[2].y+c*rest.shape[3].y,
+              a*rest.shape[1].z+b*rest.shape[2].z+c*rest.shape[3].z);
+}
+template<class T> PX_CUDA_CALLABLE inline PxMat33T<T> avbdVolumeCofactor(const PxMat33T<T>& F)
+{
+    return PxMat33T<T>(F.column1.cross(F.column2),F.column2.cross(F.column0),F.column0.cross(F.column1));
 }
 
 // Stable Neo-Hookean density, shifted to zero at rest:
@@ -47,7 +62,7 @@ template<class T> inline bool avbdNodalVolumePath(const AvbdNodalVolumeRestT<T>&
 // With one moving node J is affine, so the 3x3 Hessian below is exact and SPD
 // for physical Lame coefficients. Inverted elements are outside the domain.
 // This kernel consumes only cooked shape gradients and current four supports.
-template<class T> inline AvbdNodalShellSampleT<T> avbdSampleNodalVolume(
+template<class T> PX_CUDA_CALLABLE inline AvbdNodalShellSampleT<T> avbdSampleNodalVolume(
     const AvbdNodalVolumeRestT<T>& rest,const PxVec3T<T>* x,T mu,T lambda,PxU32 corner,const T* weights=NULL,
     const PxMat33T<T>* startMetric=NULL,T viscosity=T(0),AvbdNodalWorkT<T>* work=NULL)
 {
@@ -55,11 +70,7 @@ template<class T> inline AvbdNodalShellSampleT<T> avbdSampleNodalVolume(
     AvbdNodalShellSampleT<T> out;
     if(!(rest.volume>0 && mu>0 && lambda+T(2)*mu/T(3)>0))return out;
     for(PxU32 i=0;i<4;++i)if(!x[i].isFinite())return out;
-    const V a=x[1]-x[0],b=x[2]-x[0],c=x[3]-x[0];
-    const M F(a*rest.shape[1].x+b*rest.shape[2].x+c*rest.shape[3].x,
-              a*rest.shape[1].y+b*rest.shape[2].y+c*rest.shape[3].y,
-              a*rest.shape[1].z+b*rest.shape[2].z+c*rest.shape[3].z);
-    const M cof(F.column1.cross(F.column2),F.column2.cross(F.column0),F.column0.cross(F.column1));
+    const M F=avbdVolumeGradient(rest,x),cof=avbdVolumeCofactor(F);
     const T J=F.column0.dot(cof.column0),d=J-T(1);
     out.areaRatio=J;
     if(!(J>0))return out;
@@ -102,6 +113,133 @@ template<class T> inline AvbdNodalShellSampleT<T> avbdSampleNodalVolume(
         out.metric.column1.isFinite() && out.metric.column2.isFinite();
     return out;
 }
+
+// Symmetric 3x3 compliance matrix stored in 6 scalars to minimize GPU register pressure.
+template<class T> struct AvbdSym3T
+{
+    T xx, xy, xz, yy, yz, zz;
+    PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdSym3T() : xx(0), xy(0), xz(0), yy(0), yz(0), zz(0) {}
+    PX_CUDA_CALLABLE PX_FORCE_INLINE void addOuter(const PxVec3T<T>& v, T s)
+    {
+        const T sx = v.x * s, sy = v.y * s, sz = v.z * s;
+        xx += sx * v.x; xy += sx * v.y; xz += sx * v.z;
+        yy += sy * v.y; yz += sy * v.z; zz += sz * v.z;
+    }
+    PX_CUDA_CALLABLE PX_FORCE_INLINE PxVec3T<T> mul(const PxVec3T<T>& v) const
+    {
+        return PxVec3T<T>(xx * v.x + xy * v.y + xz * v.z,
+                          xy * v.x + yy * v.y + yz * v.z,
+                          xz * v.x + yz * v.y + zz * v.z);
+    }
+    PX_CUDA_CALLABLE PX_FORCE_INLINE PxMat33T<T> rightMul(const PxMat33T<T>& M) const
+    {
+        return PxMat33T<T>(
+            M.column0 * xx + M.column1 * xy + M.column2 * xz,
+            M.column0 * xy + M.column1 * yy + M.column2 * yz,
+            M.column0 * xz + M.column1 * yz + M.column2 * zz);
+    }
+    PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdSym3T<T> operator-(const AvbdSym3T<T>& o) const
+    {
+        AvbdSym3T<T> r;
+        r.xx = xx - o.xx; r.xy = xy - o.xy; r.xz = xz - o.xz;
+        r.yy = yy - o.yy; r.yz = yz - o.yz; r.zz = zz - o.zz;
+        return r;
+    }
+    PX_CUDA_CALLABLE PX_FORCE_INLINE bool invertShifted(T mu, AvbdSym3T<T>& inv) const
+    {
+        const T a00 = T(1) + mu * xx, a01 = mu * xy, a02 = mu * xz;
+        const T a11 = T(1) + mu * yy, a12 = mu * yz, a22 = T(1) + mu * zz;
+        const T c00 = a11 * a22 - a12 * a12;
+        const T c01 = a02 * a12 - a01 * a22;
+        const T c02 = a01 * a12 - a02 * a11;
+        const T det = a00 * c00 + a01 * c01 + a02 * c02;
+        if(!(det > T(0) && PxIsFinite(det))) return false;
+        const T invDet = T(1) / det;
+        inv.xx = c00 * invDet;
+        inv.xy = c01 * invDet;
+        inv.xz = c02 * invDet;
+        inv.yy = (a00 * a22 - a02 * a02) * invDet;
+        inv.yz = (a01 * a02 - a00 * a12) * invDet;
+        inv.zz = (a00 * a11 - a01 * a01) * invDet;
+        return true;
+    }
+};
+
+// One material row, four point masses. Eliminating the three translations
+// per vertex yields dF=-dP A, A=V dt^2 sum_i w_i s_i s_i^T. The same
+// positive material tangent as the nodal diagonal gives
+//   dP (I+mu A) + bulk C (C : dP A) = P(F)-P_old.
+// Three right hand sides share one 3x3 inverse. The determinant term is
+// rank one. The stored stress is this row's contribution to the current
+// primal iterate, never a second contact history or a post-step impulse.
+template<class T> PX_CUDA_CALLABLE inline T avbdVolumeDot(const PxMat33T<T>& a,const PxMat33T<T>& b)
+{
+    return a.column0.dot(b.column0)+a.column1.dot(b.column1)+a.column2.dot(b.column2);
+}
+template<class T> PX_CUDA_CALLABLE inline bool avbdVolumeStressStepMetrics(
+    const AvbdNodalVolumeRestT<T>& e, const PxVec3T<T>* x,
+    T mu, T lambda, const PxMat33T<T>& previous, PxMat33T<T>& change,
+    const AvbdSym3T<T>& At, bool splitNormal, const AvbdSym3T<T>& An, const PxVec3T<T>& normal)
+{
+    typedef PxMat33T<T> M;
+    typedef PxVec3T<T> V;
+    M R=avbdVolumeGradient(e,x);
+    const M C=avbdVolumeCofactor(R);
+    const T J=R.column0.dot(C.column0), bulk=lambda+mu;
+    if(!(J>T(0) && PxIsFinite(J))) return false;
+    AvbdSym3T<T> Bt;
+    if(!At.invertShifted(mu, Bt)) return false;
+    // Reuse R in place for residual P(F) - previous.
+    const T cScale=bulk*(J-T(1))-mu;
+    R.column0=R.column0*mu+C.column0*cScale-previous.column0;
+    R.column1=R.column1*mu+C.column1*cScale-previous.column1;
+    R.column2=R.column2*mu+C.column2*cScale-previous.column2;
+    M D=Bt.rightMul(R), G=Bt.rightMul(C);
+    V dca(T(0));
+    if(splitNormal)
+    {
+        AvbdSym3T<T> Bn;
+        if(!An.invertShifted(mu, Bn)) return false;
+        const AvbdSym3T<T> diff=Bn-Bt;
+        const V cn(C.column0.dot(normal), C.column1.dot(normal), C.column2.dot(normal));
+        const V rn(R.column0.dot(normal), R.column1.dot(normal), R.column2.dot(normal));
+        const V dr=diff.mul(rn), dg=diff.mul(cn);
+        D.column0+=normal*dr.x; D.column1+=normal*dr.y; D.column2+=normal*dr.z;
+        G.column0+=normal*dg.x; G.column1+=normal*dg.y; G.column2+=normal*dg.z;
+        dca=(An-At).mul(cn);
+    }
+    // Stream columns of ca = C*At + outer(normal, dca) without holding a 9-scalar matrix.
+    const V ca0=C.column0*At.xx+C.column1*At.xy+C.column2*At.xz+normal*dca.x;
+    const V ca1=C.column0*At.xy+C.column1*At.yy+C.column2*At.yz+normal*dca.y;
+    const V ca2=C.column0*At.xz+C.column1*At.yz+C.column2*At.zz+normal*dca.z;
+    const T caG=ca0.dot(G.column0)+ca1.dot(G.column1)+ca2.dot(G.column2);
+    const T denom=T(1)+bulk*caG;
+    if(!(denom>T(0) && PxIsFinite(denom))) return false;
+    const T caD=ca0.dot(D.column0)+ca1.dot(D.column1)+ca2.dot(D.column2);
+    const T alpha=bulk*caD/denom;
+    change.column0=D.column0-G.column0*alpha;
+    change.column1=D.column1-G.column1*alpha;
+    change.column2=D.column2-G.column2*alpha;
+    return change.column0.isFinite() && change.column1.isFinite() && change.column2.isFinite();
+}
+template<class T> PX_CUDA_CALLABLE inline bool avbdVolumeStressStep(
+    const AvbdNodalVolumeRestT<T>& e, const PxVec3T<T>* x, const T* weight,
+    T mu,T lambda, const PxMat33T<T>& previous,PxMat33T<T>& change,
+    PxU32 constrained=0,const PxVec3T<T>& normal=PxVec3T<T>(0),PxU32 stickMask=0)
+{
+    AvbdSym3T<T> At;
+    for(PxU32 j=0;j<4;++j)
+        if(!(stickMask & (1u<<j))) At.addOuter(e.shape[j], weight[j]);
+    const PxU32 slideOnly=constrained & ~stickMask;
+    AvbdSym3T<T> An;
+    if(slideOnly)
+    {
+        for(PxU32 j=0;j<4;++j)
+            if(!(constrained & (1u<<j))) An.addOuter(e.shape[j], weight[j]);
+    }
+    return avbdVolumeStressStepMetrics(e, x, mu, lambda, previous, change, At, slideOnly!=0, An, normal);
+}
+
 
 struct AvbdNodalVolumeArgs
 {

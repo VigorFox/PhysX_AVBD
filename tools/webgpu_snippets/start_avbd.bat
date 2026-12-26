@@ -1,4 +1,4 @@
 @echo off
-cd /d "%~dp0"
-python serve.py --open --solver avbd
-if errorlevel 1 pause
+set "DIR=%~dp0"
+set "DIR=%DIR:\=/%"
+start "" "file:///%DIR%index.html?snippet=deformable_surface&solver=avbd"

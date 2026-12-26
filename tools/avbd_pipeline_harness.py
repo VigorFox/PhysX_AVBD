@@ -12,7 +12,12 @@ from pathlib import Path
 
 SOFT = ("five", "cloth", "dense")
 RIGID = ("stack4096", "chain396", "pressure1548")
+JOINT = ("jointMixed1024", "jointAxial1024")
+PAIR_VALUES = ("anchorGap", "centerSpeed", "angularMomentumPerMass", "energyGrowth")
+PAIR_MAXIMA = dict(zip(PAIR_VALUES, (0.001, 0.001, 0.002, 0.005)))
+PAIR_CHECKS = ("pointFreedom", "lockedAxes", "acceptedLoad", "breakRelease", "rejectRetry")
 PHYSICS = {
+    **{case: PAIR_VALUES + PAIR_CHECKS for case in JOINT},
     "five": ("penetration", "firstRebound", "loadedTip", "skinStretch", "finalStrain", "mixedReaction"),
     "cloth": ("drape", "support", "strain"),
     "dense": ("fourSheets", "support", "strain"),
@@ -22,6 +27,7 @@ PHYSICS = {
     "sparse": ("unloadRebound", "sleepWake"),
 }
 OBSERVABLES = {
+    **{case: PAIR_VALUES for case in JOINT},
     "five": ("penetration", "firstRebound", "loadedTip", "skinStretch", "finalStrain"),
     "cloth": ("strain",),
     "dense": ("strain",),
@@ -53,6 +59,53 @@ DEVICE = {
     "submissions": ("launches", "launches/frame"),
 }
 
+DEVELOPMENT_STAGES = ("safety", "coverage", "quality")
+
+
+def development_decision(stage, observations):
+    """Evaluate only the requested development scope. Never authorizes promotion."""
+    require(stage in DEVELOPMENT_STAGES and observations, "missing development stage or observations")
+    issues = []
+    for sample in observations:
+        for level in DEVELOPMENT_STAGES:
+            checks = sample.get(level) or {"evidence": None}
+            for key, value in checks.items():
+                if value is True:
+                    continue
+                require(value is None or value is False, "checks must be boolean or unknown")
+                issues.append(dict(source=sample["source"], stage=level, check=key,
+                                   status="HOLD" if value is None else "FAIL",
+                                   blocking=DEVELOPMENT_STAGES.index(level) <= DEVELOPMENT_STAGES.index(stage)))
+    blockers = {issue["status"] for issue in issues if issue["blocking"]}
+    status = "FAIL" if "FAIL" in blockers else "HOLD" if blockers else "PASS"
+    return dict(stage=stage, status=status, issues=issues, releaseEligible=False)
+
+
+def scissor_observations(lines, source):
+    """Read one strict, two-interface RC run. Old probes omitted Direct loop/cargo evidence."""
+    def rows(tag):
+        return [dict(token.split("=", 1) for token in line.split()[1:] if "=" in token)
+                for line in lines if line.startswith(f"[{tag}] ")]
+
+    cases, totals = rows("GPU_ARTI"), rows("GPU_ARTI_SUMMARY")
+    require(len(cases) == 2 and len(totals) == 1 and totals[0].get("total") == "2" and
+            {r.get("direct") for r in cases} == {"0", "1"} and
+            {r.get("case") for r in cases} == {"arti_scissor_lift"} and
+            len({r["frames"] for r in cases}) == 1 and int(cases[0]["frames"]) in (120, 600),
+            "expected a complete --case arti_scissor_lift or arti_scissor_long log")
+    require(all(r["pass"] in ("0", "1") for r in cases) and
+            int(totals[0]["passed"]) == sum(int(r["pass"]) for r in cases), "inconsistent RC summary")
+    observations = []
+    for r in cases:
+        metrics = {k: float(r[k]) for k in ("maxTopY", "maxBaseY", "baseTiltDeg", "topTiltDeg",
+                                             "loopErr", "minCargoY")}
+        observations.append(dict(source=f"{source}/direct={r['direct']}", frames=int(r["frames"]),
+                                 safety=dict(valid=r.get("safe") == "1",
+                                             finite=all(map(math.isfinite, metrics.values()))),
+                                 coverage=dict(lift=r.get("covered") == "1", complete=r.get("completed") == r["frames"]),
+                                 quality=dict(physicalContract=r["pass"] == "1"), measurements=metrics))
+    return observations
+
 
 def require(condition, message):
     if not condition:
@@ -82,6 +135,10 @@ def number(x):
 
 
 def cases(scope, backend):
+    # This workload is for isolated joint groups. Shared solver changes still
+    # require the existing affected suites. Kernel events cannot qualify an SDK step.
+    if scope == "joint":
+        return JOINT
     base = {"soft": SOFT, "rigid": RIGID, "shared": SOFT + RIGID}[scope]
     return base + (("sparse",) if backend == "cuda" else ())
 
@@ -91,7 +148,7 @@ def axes(backend):
 
 
 def workers(case, plan=None):
-    defaults = (1, 4, 8) if case in RIGID else (4, 8)
+    defaults = (1, 4, 8) if case in RIGID + JOINT else (4, 8)
     return tuple(plan["workerCounts"][case]) if plan is not None and "workerCounts" in plan else defaults
 
 
@@ -151,6 +208,8 @@ def validate_plan(p):
                 and (low is None or high is None or low <= high),
                 "register physical bound for " + name,
             )
+            if case in JOINT:
+                require(number(high) and high <= PAIR_MAXIMA[name], "relaxed joint limit for " + name)
     primary = p["primary"]
     require(
         primary["case"] in suite
@@ -319,8 +378,27 @@ def worker_pair_summary(pairs, load_limit):
     )
 
 
+def workers_interleaved(low, high, rounds):
+    ordered = [
+        [arm[i]["order"] for runs in (low, high) for arm in runs]
+        for i in range(rounds)
+    ]
+    require(
+        all(len(set(g)) == 4 for g in ordered)
+        and all(max(a) < min(b) for a, b in zip(ordered, ordered[1:])),
+        "rounds overlap or duplicate acquisition order",
+    )
+    low_first = [max(g[:2]) < min(g[2:]) for g in ordered]
+    return (
+        all(f or max(g[2:]) < min(g[:2]) for f, g in zip(low_first, ordered))
+        and abs(2 * sum(low_first) - rounds) <= 1
+    )
+
+
 def export_soft(out, result, plan, reference):
     """Export only facts the dense headless runner actually checks or measures."""
+    require(result.get("stage") == "release" and result.get("complete") is True,
+            "only a complete release acquisition can be exported")
     artifacts = {"summary.json": digest(out / "summary.json")}
     records = []
     named = {axis["metric"] for axis in plan["axes"].values()}
@@ -373,11 +451,14 @@ def export_soft(out, result, plan, reference):
                 if metrics:
                     records.append(dict(base, phase=phase, source=log, metrics=metrics))
                 if rep == 0:
-                    checks = dict(
-                        physics=row["gate"]["status"] == "PASS", fourSweeps=True, singlePublication=True
-                    )
+                    checks = dict(physics=row["gate"]["status"] == "PASS")
+                    for key in ("fourSweeps", "singlePublication"):
+                        if key in row:
+                            checks[key] = row[key]
                     if case == "dense":
-                        checks["fourSheets"] = True
+                        replicas = row.get("observation", {}).get("coverage", {}).get("replicas")
+                        if replicas is not None:
+                            checks["fourSheets"] = replicas
                     records.append(dict(base, phase="quality", source=log, checks=checks))
     # Other runners in a shared campaign can have additional preregistered binaries.
     # summary.json retains the exact subset this collector verified at entry and exit.
@@ -471,6 +552,8 @@ def run_gate(plan_path, inputs):
                 quality = COMMON + tuple(k for k in PHYSICS[case] if k not in OBSERVABLES[case])
                 if p["backend"] == "cuda":
                     quality += ("deviceExecuted",)
+                    if case in JOINT:
+                        quality += ("sdkStep", "deviceJointHistory", "deviceWriteback")
                 for arm in arms:
                     record = data.get((ref, case, "quality", arm, w, 0), {}).get("checks", {})
                     for name in quality:
@@ -574,23 +657,28 @@ def run_gate(plan_path, inputs):
                         reference=ref, case=case, arm=arm, workers=[1, 4],
                         **worker_pair_summary(pairs, p["maxLoadDifferencePP"]),
                     ))
+                    if case in JOINT and not worker_scaling[-1]["comparable"]:
+                        note("HOLD", prefix + "/" + arm, "unpaired 1 to 4 worker measurements")
+            if case in JOINT and 1 in time and 4 in time:
+                if not workers_interleaved(time[1], time[4], p["rounds"]):
+                    note("HOLD", prefix + "/1to4", "worker counts were not interleaved in balanced pairs")
+                for name, key in zip(SPEEDUPS, OUTCOMES[:2]):
+                    speeds = [[a[key] / b[key] for a, b in zip(time[1][i], time[4][i])] for i in range(2)]
+                    compare(prefix + "/1to4/" + name,
+                            [math.log(a / b) for a, b in zip(*speeds)], p["uncertaintyPct"],
+                            percent=True, scaling=True)
+                    measurements[-1].update(controlSpeedup=stats.geometric_mean(speeds[0]),
+                                            candidateSpeedup=stats.geometric_mean(speeds[1]))
             if 4 not in time or 8 not in time:
                 continue
-            ordered = [
-                [r["order"] for w in (4, 8) for r in (time[w][0][i], time[w][1][i])]
-                for i in range(p["rounds"])
-            ]
-            require(
-                all(len(set(g)) == 4 for g in ordered)
-                and all(max(a) < min(b) for a, b in zip(ordered, ordered[1:])),
-                "rounds overlap or duplicate acquisition order",
-            )
-            four_first = [max(g[:2]) < min(g[2:]) for g in ordered]
-            if (
-                any(not f and max(g[2:]) >= min(g[:2]) for f, g in zip(four_first, ordered))
-                or abs(2 * sum(four_first) - len(ordered)) > 1
-            ):
+            if not workers_interleaved(time[4], time[8], p["rounds"]):
                 note("HOLD", prefix, "worker counts were not interleaved in balanced pairs")
+            if case in JOINT:
+                for i, arm in enumerate(arms):
+                    pair = worker_pair_summary(list(zip(time[4][i], time[8][i])), p["maxLoadDifferencePP"])
+                    worker_scaling.append(dict(reference=ref, case=case, arm=arm, workers=[4, 8], **pair))
+                    if not pair["comparable"]:
+                        note("HOLD", prefix + "/" + arm, "unpaired 4 to 8 worker measurements")
             for name, key in zip(SPEEDUPS, OUTCOMES[:2]):
                 speeds = [[a[key] / b[key] for a, b in zip(time[4][i], time[8][i])] for i in range(2)]
                 deltas = [math.log(a / b) for a, b in zip(*speeds)]
@@ -617,11 +705,15 @@ def run_gate(plan_path, inputs):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="action", required=True)
+    rc = sub.add_parser("rc", help="Assess completed GPU scissor probe logs without changing their strict result")
+    rc.add_argument("logs", nargs="+", type=Path)
+    rc.add_argument("--stage", choices=DEVELOPMENT_STAGES, default="coverage")
+    rc.add_argument("--out", type=Path)
     anchor = sub.add_parser("anchor", help="Record the accepted baseline once for a series of experiments")
     anchor.add_argument("output", type=Path)
     anchor.add_argument("files", nargs="+", type=Path)
     init = sub.add_parser("template")
-    init.add_argument("scope", choices=("soft", "rigid", "shared"))
+    init.add_argument("scope", choices=("soft", "rigid", "shared", "joint"))
     init.add_argument("backend", choices=("cpu", "cuda"))
     init.add_argument("output", type=Path)
     reg = sub.add_parser("lock")
@@ -633,6 +725,14 @@ def main():
     check.add_argument("--out", type=Path)
     args = cli.parse_args()
     try:
+        if args.action == "rc":
+            observations = [row for log in args.logs
+                            for row in scissor_observations(log.read_text(errors="replace").splitlines(), str(log))]
+            result = development_decision(args.stage, observations)
+            if args.out:
+                save(args.out, dict(result, logs={str(log): digest(log) for log in args.logs}))
+            print(json.dumps(result, ensure_ascii=False))
+            return {"PASS": 0, "FAIL": 1, "HOLD": 2}[result["status"]]
         if args.action == "anchor":
             save(args.output, dict(kind="avbd-pipeline-anchor-v1", identities=runtime_identity(args.files)))
         elif args.action == "template":

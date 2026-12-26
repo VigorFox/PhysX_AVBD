@@ -375,7 +375,11 @@ static void createScissorLift(bool loadCargo)
 	joint->setParentPose(PxTransform(PxVec3(0.0f, 0.0f, 0.0f)));
 	joint->setChildPose(PxTransform(PxVec3(0.0f, -0.15f, -0.9f)));
 
-	gScene->addArticulation(*gArticulation);
+	if(!gScene->addArticulation(*gArticulation))
+	{
+		gInitializationFailed = true;
+		return;
+	}
 	for(PxU32 i = 0; i < gArticulation->getNbLinks(); ++i)
 	{
 		PxArticulationLink* link = NULL;
@@ -715,6 +719,12 @@ static void resetRuntimeState()
 
 static void cleanupHeadlessPhysics()
 {
+	for(size_t i = 0; i < gLoopJoints.size(); ++i)
+	{
+		if(gLoopJoints[i])
+			gLoopJoints[i]->release();
+	}
+	gLoopJoints.clear();
 	if(gArticulation)
 	{
 		gArticulation->release();

@@ -30,13 +30,9 @@
 #include "foundation/PxSimpleTypes.h"
 #include "foundation/PxTransform.h"
 #include "foundation/PxArray.h"
-#if !PX_SUPPORT_GPU_PHYSX
-#include "PxsDeformableGeometry.h"
-#endif
 
 namespace physx
 {
-class PxsContactManager;
 namespace Dy
 {
 
@@ -55,13 +51,6 @@ public:
 
 	PxU16					solverIterationCounts; //vel iters are in low word and pos iters in high word.
 	PxArray<PxU16>			materialHandles;
-#if !PX_SUPPORT_GPU_PHYSX
-    // Borrowed Host overlap managers for the current DCD epoch, including
-    // unsupported geometry and a null manager when NP has not prepared it.
-    // Never infer an empty contact domain from the legacy box-only lists.
-    PxArray<const PxsContactManager*> cpuContactManagers;
-    PxsDeformableGeometry cpuGeometry;
-#endif
 	PxReal					wakeCounter;
 
 	PxDeformableBodyFlags	bodyFlags;

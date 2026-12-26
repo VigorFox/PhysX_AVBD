@@ -300,10 +300,10 @@ void PxgCudaBroadPhaseSap::gpuDMAUp(const Bp::BroadPhaseUpdateData& updateData, 
 		
 	for (PxU32 i = 0; i < 3; ++i)
 	{
-		mBoxSapBox1DBuf[i].allocateCopyOldDataAsync(mUpdateData_BoxesCapacity * sizeof(PxgSapBox1D), mCudaContext, mStream, PX_FL);
+		mBoxSapBox1DBuf[i].allocateCopyOldDataZeroNewAsync(mUpdateData_BoxesCapacity * sizeof(PxgSapBox1D), mCudaContext, mStream, PX_FL);
 		mNewBoxSapBox1DBuf[i].allocate(mUpdateData_BoxesCapacity * sizeof(PxgSapBox1D), PX_FL);
 
-		mBoxPtProjectionsBuf[i].allocateCopyOldDataAsync(paddedProjections * sizeof(int), mCudaContext, mStream, PX_FL);
+		mBoxPtProjectionsBuf[i].allocateCopyOldDataZeroNewAsync(paddedProjections * sizeof(int), mCudaContext, mStream, PX_FL);
 		
 		mBoxProjectionRanksBuf[i].allocate(paddedProjections * sizeof(int), PX_FL);
 		mTempBoxPtProjectionBuf[i].allocate(paddedProjections * sizeof(int), PX_FL);
@@ -313,15 +313,15 @@ void PxgCudaBroadPhaseSap::gpuDMAUp(const Bp::BroadPhaseUpdateData& updateData, 
 		{
 			const PxU32 index = j * 3 + i;
 
-			mBoxPtHandlesBuf[index].allocateCopyOldDataAsync(paddedProjections * sizeof(int), mCudaContext, mStream, PX_FL);
+			mBoxPtHandlesBuf[index].allocateCopyOldDataZeroNewAsync(paddedProjections * sizeof(int), mCudaContext, mStream, PX_FL);
 
-			mEndPtHistogramBuf[index].allocateCopyOldDataAsync(nbProjections * sizeof(int), mCudaContext, mStream, PX_FL);
+			mEndPtHistogramBuf[index].allocateCopyOldDataZeroNewAsync(nbProjections * sizeof(int), mCudaContext, mStream, PX_FL);
 			mBlockEndPtHistogramBuf[index].allocateCopyOldDataAsync(PxgBPKernelGridDim::BP_OUTPUT_ENDPT_HISTOGRAM * sizeof(int), mCudaContext, mStream, PX_FL); // 32 block
-			mEndPtHandleBuf[index].allocateCopyOldDataAsync(mNumOfBoxes*sizeof(int), mCudaContext, mStream, PX_FL);
+			mEndPtHandleBuf[index].allocateCopyOldDataZeroNewAsync(mNumOfBoxes*sizeof(int), mCudaContext, mStream, PX_FL);
 
-			mStartPtHistogramBuf[index].allocateCopyOldDataAsync(nbProjections * sizeof(int), mCudaContext, mStream, PX_FL);
+			mStartPtHistogramBuf[index].allocateCopyOldDataZeroNewAsync(nbProjections * sizeof(int), mCudaContext, mStream, PX_FL);
 			mBlockStartPtHistogramBuf[index].allocateCopyOldDataAsync(PxgBPKernelGridDim::BP_OUTPUT_ENDPT_HISTOGRAM * sizeof(int), mCudaContext, mStream, PX_FL); // 32 block
-			mStartPtHandleBuf[index].allocateCopyOldDataAsync(mNumOfBoxes*sizeof(int), mCudaContext, mStream, PX_FL);
+			mStartPtHandleBuf[index].allocateCopyOldDataZeroNewAsync(mNumOfBoxes*sizeof(int), mCudaContext, mStream, PX_FL);
 		}
 
 		mIncrementalComparisons[i].allocate(nbProjections* sizeof(int), PX_FL);

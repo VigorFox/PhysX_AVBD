@@ -36,6 +36,11 @@
 using namespace physx;
 using namespace Dy;
 
+const PxsDeformableNpState* PxsDeformableNpState::get(const Sc::DeformableSurfaceSim* sim)
+{
+    return sim ? sim->getCpuNpState() : NULL;
+}
+
 Sc::DeformableSurfaceSim::DeformableSurfaceSim(DeformableSurfaceCore& core, Scene& scene) :
 	GPUActorSim(scene, core, NULL)
 {
@@ -46,12 +51,17 @@ Sc::DeformableSurfaceSim::DeformableSurfaceSim(DeformableSurfaceCore& core, Scen
 	scene.getSimpleIslandManager()->activateNode(mNodeIndex);
 
 	mLLDeformableSurface->setElementId(mShapeSim.getElementID());
-#if !PX_SUPPORT_GPU_PHYSX
-    auto& llCore=mLLDeformableSurface->getCore();auto& view=llCore.cpuGeometry;
-    view.state=&mCpuNp;view.flags=&llCore.bodyFlags;view.wakeCounter=&llCore.wakeCounter;
-    view.friction=&llCore.cpuDynamicFriction;view.selfFilterDistance=&llCore.selfCollisionFilterDistance;
-    mScene.getLowLevelContext()->mCpuDeformables.pushBack(&view);
-#endif
+    if(!scene.isUsingGpuDynamics())
+    {
+        mCpuNp=PX_NEW(PxsDeformableNpState)();
+        auto& llCore=mLLDeformableSurface->getCore();
+        auto& view=mCpuNp->view;
+        view.flags=&llCore.bodyFlags;
+        view.wakeCounter=&llCore.wakeCounter;
+        view.friction=&llCore.cpuDynamicFriction;
+        view.selfFilterDistance=&llCore.selfCollisionFilterDistance;
+        mScene.getLowLevelContext()->mCpuDeformables.pushBack(&view);
+    }
 }
 
 Sc::DeformableSurfaceSim::~DeformableSurfaceSim()
@@ -59,11 +69,11 @@ Sc::DeformableSurfaceSim::~DeformableSurfaceSim()
 	if (!mLLDeformableSurface)
 		return;
 
-#if !PX_SUPPORT_GPU_PHYSX
-    auto& views=mScene.getLowLevelContext()->mCpuDeformables;
-    views.findAndReplaceWithLast(&mLLDeformableSurface->getCore().cpuGeometry);
-    mLLDeformableSurface->getCore().cpuGeometry.state=NULL;
-#endif
+    if(mCpuNp)
+    {
+        mScene.getLowLevelContext()->mCpuDeformables.findAndReplaceWithLast(&mCpuNp->view);
+        PX_DELETE(mCpuNp);
+    }
 	mScene.destroyLLDeformableSurface(*mLLDeformableSurface);
 
 	mScene.getSimpleIslandManager()->removeNode(mNodeIndex);
@@ -94,15 +104,16 @@ void Sc::DeformableSurfaceSim::attachShapeCore(ShapeCore* core)
 	// Bounds reads the mesh through the low-level Surface.  Publish the Host
 	// shape fact before the first bounds evaluation.
 	mLLDeformableSurface->setShapeCore(core);
-#if !PX_SUPPORT_GPU_PHYSX
-    auto& llCore=mLLDeformableSurface->getCore();auto& view=llCore.cpuGeometry;
-    view.transformCache=mShapeSim.getTransformCacheID();view.contactOffset=mShapeSim.getContactOffset();
-    const PxTriangleMesh* mesh=mLLDeformableSurface->getTriangleMesh();
-    view.positions=&llCore.positionInvMass;view.velocities=&llCore.velocity;view.restPositions=&llCore.restPosition;
-    view.collision=view.simulation={mesh->getTriangles(),mesh->getNbTriangles(),mesh->getNbVertices(),3,
-        PxU8(mesh->getTriangleMeshFlags()&PxTriangleMeshFlag::e16_BIT_INDICES?2:4)};
-    if(view.state)view.state->mesh.bake(view);
-#endif
+    if(mCpuNp)
+    {
+        auto& llCore=mLLDeformableSurface->getCore();auto& view=mCpuNp->view;
+        view.transformCache=mShapeSim.getTransformCacheID();view.contactOffset=mShapeSim.getContactOffset();
+        const PxTriangleMesh* mesh=mLLDeformableSurface->getTriangleMesh();
+        view.positions=&llCore.positionInvMass;view.velocities=&llCore.velocity;view.restPositions=&llCore.restPosition;
+        view.collision=view.simulation={mesh->getTriangles(),mesh->getNbTriangles(),mesh->getNbVertices(),3,
+            PxU8(mesh->getTriangleMeshFlags()&PxTriangleMeshFlag::e16_BIT_INDICES?2:4)};
+        view.state->mesh.bake(view);
+    }
 	{
 		PX_ASSERT(getWorldBounds().isFinite());
 
@@ -121,11 +132,7 @@ PxBounds3 Sc::DeformableSurfaceSim::getWorldBounds(PxReal* maximumSpeed) const
 		*maximumSpeed = 0;
 	// The native GPU surface stores CUdeviceptr values in the same core fields.
 	// Its initial host bound is the cooked mesh bound; device refit owns subsequent bounds.
-	if(mLLDeformableSurface
-#if PX_SUPPORT_GPU_PHYSX
-		&& static_cast<const PxDeformableSurface*>(getPxActor())->getDeformableSurfaceBackend() == PxDeformableSurfaceBackend::eCPU_AVBD
-#endif
-	)
+	if(mCpuNp && mLLDeformableSurface)
 	{
 		const Dy::DeformableSurfaceCore& core = mLLDeformableSurface->getCore();
 		PxTriangleMesh* mesh = mLLDeformableSurface->getTriangleMesh();

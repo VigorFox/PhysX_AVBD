@@ -175,7 +175,7 @@ bool Sc::ConstraintSim::createLLConstraint()
 
 void Sc::ConstraintSim::destroyLLConstraint()
 {
-    mScene.getDynamicsContext()->invalidateConstraint(&mLowLevelConstraint);
+    mScene.invalidateConstraint(&mLowLevelConstraint);
     PX_FREE(mLowLevelConstraint.multiBody);
 	if(mLowLevelConstraint.constantBlock)
 		mScene.deallocateConstraintBlock(mLowLevelConstraint.constantBlock, mLowLevelConstraint.constantBlockSize);
@@ -184,7 +184,7 @@ void Sc::ConstraintSim::destroyLLConstraint()
 void Sc::ConstraintSim::setBodies(RigidCore* r0, RigidCore* r1)
 {
 	PX_ASSERT(mInteraction);
-	mScene.getDynamicsContext()->invalidateConstraint(&mLowLevelConstraint);
+	mScene.invalidateConstraint(&mLowLevelConstraint);
 
 	mScene.removeConstraintFromMap(*mInteraction);
 

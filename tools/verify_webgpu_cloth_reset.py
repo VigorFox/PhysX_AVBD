@@ -62,11 +62,16 @@ def main() -> int:
     args = ap.parse_args()
     with tempfile.TemporaryDirectory(prefix="pxg_cloth_reset_") as tmp:
         out = Path(tmp)
-        for ext in ("js", "wasm", "data"):
-            shutil.copy2(args.out_dir / f"deformable_surface.{ext}", out)
-        manifest = args.out_dir / "prewarm_manifest.json"
-        if manifest.exists():
-            shutil.copy2(manifest, out)
+        for name in (
+            "deformable_surface.js",
+            "deformable_surface.wasm.js",
+            "pxg_wgsl.data.js",
+            "prewarm_manifest.js",
+            "prewarm_manifest.json",
+        ):
+            src = args.out_dir / name
+            if src.exists():
+                shutil.copy2(src, out / name)
         viewer = (args.out_dir / "viewer.html").read_text(encoding="utf-8")
         (out / "viewer.html").write_text(viewer.replace("</body>", PROBE + "</body>"), encoding="utf-8")
         result = web.verify_one_snippet(args.chrome, out, "deformable_surface", frames=380)

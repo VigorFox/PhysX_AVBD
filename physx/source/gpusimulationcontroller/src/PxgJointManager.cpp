@@ -41,11 +41,13 @@ using namespace physx;
 
 static PX_FORCE_INLINE void resetConstraintPrepPrep(PxgConstraintPrePrep& preData)
 {
+	preData.writebackIndex = PX_MAX_U32;
 	preData.mNodeIndexA = preData.mNodeIndexB = PxNodeIndex(PX_INVALID_NODE);
 }
 
 static PX_FORCE_INLINE void setupConstraintPrepPrep(PxgConstraintPrePrep& preData, const Dy::Constraint* constraint)
 {
+	preData.writebackIndex = constraint->index;
 	preData.mFlags = constraint->flags;
 	preData.mLinBreakForce = constraint->linBreakForce;
 	preData.mAngBreakForce = constraint->angBreakForce;

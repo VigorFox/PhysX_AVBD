@@ -12,9 +12,13 @@ inline PxDeformableVolumeMesh* cookCube(PxPhysics& physics,const PxVec3& center,
 	static const PxU32 cells[5][4]={{0,1,2,4},{1,3,2,7},{1,4,5,7},{2,4,6,7},{1,2,4,7}};PxArray<PxU32> t;for(PxU32 i=0;i<5;++i)for(PxU32 j=0;j<4;++j)t.pushBack(cells[i][j]);
 	PxTetrahedronMeshDesc md(v,t);PxDeformableVolumeSimulationDataDesc sd;PxCookingParams p(physics.getTolerancesScale());return PxCreateDeformableVolumeMesh(p,md,md,sd,physics.getPhysicsInsertionCallback());
 }
-inline PxDeformableVolume* createCube(PxPhysics& physics,PxScene& scene,PxDeformableVolumeMesh*& mesh,const PxVec3& center,PxReal size,PxReal density=100.0f){
+inline PxDeformableVolume* createCube(PxPhysics& physics,PxScene& scene,PxDeformableVolumeMesh*& mesh,const PxVec3& center,PxReal size,
+	PxDeformableVolumeMaterialModel::Enum model, PxReal density=100.0f){
 	mesh=cookCube(physics,center,size);if(!mesh)return NULL;PxDeformableVolume* volume=physics.createDeformableVolume();if(!volume)return NULL;
-	PxDeformableVolumeMaterial* mat=physics.createDeformableVolumeMaterial(2.e5f,0.3f,0.1f);PxTetrahedronMeshGeometry geometry(mesh->getCollisionMesh());PxShape* shape=physics.createShape(geometry,&mat,1,true,PxShapeFlag::eVISUALIZATION|PxShapeFlag::eSCENE_QUERY_SHAPE|PxShapeFlag::eSIMULATION_SHAPE);
+	PxDeformableVolumeMaterial* mat=physics.createDeformableVolumeMaterial(2.e5f,0.3f,0.1f);
+	if(!mat){volume->release();return NULL;}
+	mat->setMaterialModel(model);
+	PxTetrahedronMeshGeometry geometry(mesh->getCollisionMesh());PxShape* shape=physics.createShape(geometry,&mat,1,true,PxShapeFlag::eVISUALIZATION|PxShapeFlag::eSCENE_QUERY_SHAPE|PxShapeFlag::eSIMULATION_SHAPE);
 	const bool attached=shape&&volume->attachShape(*shape)&&volume->attachSimulationMesh(*mesh->getSimulationMesh(),*mesh->getDeformableVolumeAuxData());PX_RELEASE(shape);PX_RELEASE(mat);if(!attached){volume->release();return NULL;}
 	PxVec4 *sp=NULL,*sv=NULL,*cp=NULL,*rp=NULL;PxDeformableVolumeExt::allocateAndInitializeHostMirror(*volume,NULL,sp,sv,cp,rp);PxDeformableVolumeExt::updateMass(*volume,density,50.0f,sp);PxDeformableVolumeExt::copyToDevice(*volume,PxDeformableVolumeDataFlag::eALL,sp,sv,cp,rp);hostFree(sp);hostFree(sv);hostFree(cp);hostFree(rp);
 	if(!scene.addActor(*volume)){volume->release();return NULL;}return volume;

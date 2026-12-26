@@ -56,6 +56,10 @@ namespace physx
 		mWorldTxIData.deltaBody2World = PxTransform(PxIdentity);
 
 		{
+			mHybridKernelWrangler = gpuKernelWrangler;
+			mHybridCudaContextManager = cudaContextManager;
+			mHybridGpuConfig = config;
+
 			mGpuArticulationCore = PX_NEW(PxgArticulationCore)(static_cast<PxgCudaKernelWranglerManager*>(gpuKernelWrangler), cudaContextManager, allocDesc);
 
 			mGpuSolverCore = PX_NEW(PxgCudaSolverCore)(static_cast<PxgCudaKernelWranglerManager*>(gpuKernelWrangler), cudaContextManager, this, allocDesc, config, sceneFlags & PxSceneFlag::eENABLE_FRICTION_EVERY_ITERATION);

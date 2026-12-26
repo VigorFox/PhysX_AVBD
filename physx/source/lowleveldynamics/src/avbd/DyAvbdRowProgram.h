@@ -132,6 +132,8 @@ public:
         {
             rowOffsets.clear();rowBlocks.clear();dualRows.clear();historyRows.clear();
             mParts.clear();
+            rowOffsets.reserve(rows + 1);
+            rowBlocks.reserve(rows * 2);
             PxMemZero(blockOffsets.begin(),size_t(blocks+1)*sizeof(PxU32));
             rowOffsets.pushBack(0);
         }
@@ -184,6 +186,52 @@ public:
             mPrefixDual.copyPrefix(dualRows,prefix);mPrefixHistory.copyPrefix(historyRows,prefix);
             mParts=*fixed;
         }
+        return true;
+    }
+
+    template<class GetPair>
+    bool compileBinary(PxU32 rows, PxU32 blocks, const GetPair& getPair, bool allDual)
+    {
+        mReusedRows = 0;
+        mParts.clear();
+        dualRows.clear(); historyRows.clear();
+        if(allDual && rows)
+        {
+            dualRows.spans.pushBack({0, rows, 0});
+            dualRows.rows = rows;
+        }
+        rowOffsets.resizeUninitialized(rows + 1);
+        rowBlocks.resizeUninitialized(rows * 2);
+        blockOffsets.resizeUninitialized(blocks + 1);
+        PxMemZero(blockOffsets.begin(), size_t(blocks + 1) * sizeof(PxU32));
+        PxU32 out = 0;
+        for(PxU32 r = 0; r < rows; ++r)
+        {
+            rowOffsets[r] = out;
+            PxU32 a = PX_MAX_U32, b = PX_MAX_U32;
+            if(!getPair(r, a, b)) return reject();
+            if(a != PX_MAX_U32)
+            {
+                if(a >= blocks) return reject();
+                rowBlocks[out++] = a;
+                ++blockOffsets[a + 1];
+            }
+            if(b != PX_MAX_U32 && b != a)
+            {
+                if(b >= blocks) return reject();
+                rowBlocks[out++] = b;
+                ++blockOffsets[b + 1];
+            }
+        }
+        rowOffsets[rows] = out;
+        rowBlocks.forceSize_Unsafe(out);
+        for(PxU32 b = 1; b <= blocks; ++b) blockOffsets[b] += blockOffsets[b - 1];
+        mCursors.resizeUninitialized(blocks);
+        if(blocks) PxMemCopy(mCursors.begin(), blockOffsets.begin(), size_t(blocks) * sizeof(PxU32));
+        blockRows.resizeUninitialized(out);
+        for(PxU32 r = 0; r < rows; ++r)
+            for(PxU32 s = rowOffsets[r]; s < rowOffsets[r + 1]; ++s)
+                blockRows[mCursors[rowBlocks[s]]++] = r;
         return true;
     }
 
