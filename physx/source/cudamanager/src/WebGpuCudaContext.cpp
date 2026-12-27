@@ -1177,6 +1177,7 @@ public:
 	gpudevice::WebGpuComputeDevice device;
 	gpudevice::WebGpuBuffer arena;
 	gpudevice::WebGpuBuffer atomicScratch;
+	gpudevice::WebGpuBuffer indirectStageBuf;
 	gpudevice::WebGpuBuffer staging;
 	gpudevice::WebGpuBuffer pinnedShadowBuf;
 	gpudevice::WebGpuBuffer pinnedMetaBuf;
@@ -1245,6 +1246,11 @@ public:
 	static constexpr size_t kUploadRingBytes = 16ull * 1024ull * 1024ull;
 	static constexpr size_t kDefaultCopyScratchBytes = 8ull * 1024ull * 1024ull;
 	static constexpr size_t kAtomicScratchBytes = 16ull * 1024ull * 1024ull;
+	static constexpr size_t kIndirectStageBytes = 64ull * 1024ull;
+	size_t indirectStageCursor = 0;
+	size_t stagedIndirectArenaOff = 0;
+	size_t stagedIndirectBytes = 0;
+	size_t stagedIndirectDstOff = 0;
 	static constexpr size_t kPendingDtoHBufBytes = 8ull * 1024ull * 1024ull;
 	static constexpr size_t kMaxPendingDtoHBufBytes = 64ull * 1024ull * 1024ull;
 	static constexpr uint32_t kMaxDiffRecords = 524287u;
@@ -1326,6 +1332,8 @@ public:
 			device.destroyBuffer(arena);
 		if(atomicScratch.handle)
 			device.destroyBuffer(atomicScratch);
+		if(indirectStageBuf.handle)
+			device.destroyBuffer(indirectStageBuf);
 		if(staging.handle)
 			device.destroyBuffer(staging);
 		device.release();
@@ -1405,6 +1413,14 @@ public:
 		{
 			errorCallback.reportError(PxErrorCode::eOUT_OF_MEMORY,
 				"WebGpuCudaContext: atomic scratch allocation failed", PX_FL);
+			return false;
+		}
+		const uint32_t indirectUsage = gpudevice::WebGpuComputeDevice::eCopyDst
+			| gpudevice::WebGpuComputeDevice::eIndirect;
+		if(!device.createBuffer(indirectStageBuf, kIndirectStageBytes, indirectUsage))
+		{
+			errorCallback.reportError(PxErrorCode::eOUT_OF_MEMORY,
+				"WebGpuCudaContext: indirect stage buffer allocation failed", PX_FL);
 			return false;
 		}
 		const uint32_t stageUsage = gpudevice::WebGpuComputeDevice::eCopyDst
@@ -1826,6 +1842,10 @@ public:
 		currentGlobalDynOff = 0;
 		cachedGlobalDims[0] = 0xFFFFFFFFu;
 		cachedGlobalDims[1] = 0xFFFFFFFFu;
+		indirectStageCursor = 0;
+		stagedIndirectArenaOff = 0;
+		stagedIndirectBytes = 0;
+		stagedIndirectDstOff = 0;
 	}
 
 	bool uploadPendingBatchUniforms()
@@ -3922,9 +3942,10 @@ public:
 	PxCUresult dispatch(WebGpuKernelEntry* e, uint32_t gridDimX, uint32_t gridDimY,
 		uint32_t gridDimZ, uint32_t blockDimX, uint32_t blockDimY, uint32_t blockDimZ,
 		CUstream hStream, const PxCudaKernelParam* typedParams, size_t typedCount, void** rawParams,
-		const char* file, int line)
+		const char* file, int line, CUdeviceptr indirectArgsPtr = 0)
 	{
-		if(!gridDimX || !gridDimY || !gridDimZ)
+		const bool isIndirect = (indirectArgsPtr != 0);
+		if(!isIndirect && (!gridDimX || !gridDimY || !gridDimZ))
 			return CUDA_SUCCESS;
 		if(!e)
 		{
@@ -3935,6 +3956,15 @@ public:
 			return last = CUDA_ERROR_NOT_FOUND;
 		}
 		std::lock_guard<std::recursive_mutex> lock(mutex);
+		size_t indArenaOff = 0u;
+		if(isIndirect)
+		{
+			if(!isWebGpuPtr(indirectArgsPtr))
+				return last = CUDA_ERROR_INVALID_VALUE;
+			indArenaOff = ptrOffset(indirectArgsPtr);
+			if((indArenaOff & 3u) != 0u || indArenaOff + 12u > arenaBytes)
+				return last = CUDA_ERROR_INVALID_VALUE;
+		}
 		drainJsPrewarmQueue();
 		if(!ensurePipeline(*e))
 		{
@@ -4177,11 +4207,38 @@ public:
 
 		if(!ensureBatchRecording())
 			return last = CUDA_ERROR_UNKNOWN;
+		size_t indBufOff = 0u;
+		if(isIndirect)
+		{
+			if(stagedIndirectBytes >= 12u &&
+				indArenaOff >= stagedIndirectArenaOff &&
+				indArenaOff + 12u <= stagedIndirectArenaOff + stagedIndirectBytes)
+			{
+				indBufOff = stagedIndirectDstOff + (indArenaOff - stagedIndirectArenaOff);
+			}
+			else
+			{
+				if(indirectStageCursor + 16u > kIndirectStageBytes)
+				{
+					if(!flushBatchAsync() || !device.waitIdle() || !ensureBatchRecording())
+					{
+						abortMode = true;
+						return last = CUDA_ERROR_UNKNOWN;
+					}
+				}
+				indBufOff = indirectStageCursor;
+				indirectStageCursor += 16u;
+				device.cmdCopyBuffer(arena, indArenaOff, indirectStageBuf, indBufOff, 12u);
+			}
+		}
 		for(uint32_t mi = 0; mi < atomicMirrorCount; ++mi)
 			device.cmdCopyBuffer(arena, atomicMirrors[mi].arenaOff, atomicScratch, size_t(atomicMirrors[mi].slot) * 4u, atomicMirrors[mi].bytes);
 		if(!device.beginComputePass())
 			return last = CUDA_ERROR_UNKNOWN;
-		device.cmdDispatch(e->pipes, 0, gridDimX, gridDimY, gridDimZ, dynOff, currentGlobalDynOff);
+		if(isIndirect)
+			device.cmdDispatchIndirect(e->pipes, 0, indirectStageBuf, static_cast<uint64_t>(indBufOff), dynOff, currentGlobalDynOff);
+		else
+			device.cmdDispatch(e->pipes, 0, gridDimX, gridDimY, gridDimZ, dynOff, currentGlobalDynOff);
 		for(uint32_t mi = 0; mi < atomicMirrorCount; ++mi)
 			device.cmdCopyBuffer(atomicScratch, size_t(atomicMirrors[mi].slot) * 4u, arena, atomicMirrors[mi].arenaOff, atomicMirrors[mi].bytes);
 		++batchSlot;
@@ -4222,6 +4279,51 @@ public:
 		if(abortMode) return last;
 		return dispatch(reinterpret_cast<WebGpuKernelEntry*>(f), gridDimX, gridDimY, gridDimZ,
 			blockDimX, blockDimY, blockDimZ, hStream, nullptr, 0, kernelParams, file, line);
+	}
+
+	bool supportsIndirectDispatch() const PX_OVERRIDE PX_FINAL { return indirectStageBuf.handle != 0; }
+
+	PxCUresult stageIndirectDispatchArgs(CUdeviceptr argsDevicePtr, size_t bytes, CUstream hStream) PX_OVERRIDE PX_FINAL
+	{
+		if(abortMode) return last;
+		if(!argsDevicePtr || bytes == 0u) return CUDA_SUCCESS;
+		std::lock_guard<std::recursive_mutex> lock(mutex);
+		if(!isWebGpuPtr(argsDevicePtr))
+			return last = CUDA_ERROR_INVALID_VALUE;
+		const size_t arenaOff = ptrOffset(argsDevicePtr);
+		const size_t alignedBytes = (bytes + 15u) & ~size_t(15u);
+		if((arenaOff & 3u) != 0u || arenaOff + bytes > arenaBytes || alignedBytes > kIndirectStageBytes)
+			return last = CUDA_ERROR_INVALID_VALUE;
+		if(!syncPinnedHostToArena())
+			return last = CUDA_ERROR_UNKNOWN;
+		if(batchRecording && indirectStageCursor + alignedBytes > kIndirectStageBytes)
+		{
+			if(!flushBatchAsync() || !device.waitIdle())
+			{
+				abortMode = true;
+				return last = CUDA_ERROR_UNKNOWN;
+			}
+		}
+		if(!ensureBatchRecording())
+			return last = CUDA_ERROR_UNKNOWN;
+		const size_t copyBytes = (bytes + 3u) & ~size_t(3u);
+		const size_t dstOff = indirectStageCursor;
+		device.cmdCopyBuffer(arena, arenaOff, indirectStageBuf, dstOff, copyBytes);
+		stagedIndirectArenaOff = arenaOff;
+		stagedIndirectBytes = copyBytes;
+		stagedIndirectDstOff = dstOff;
+		indirectStageCursor += alignedBytes;
+		recordStreamSeq(hStream);
+		return last = CUDA_SUCCESS;
+	}
+
+	PxCUresult launchKernelIndirect(CUfunction f, CUdeviceptr indirectArgsPtr,
+		PxU32 blockDimX, PxU32 blockDimY, PxU32 blockDimZ, PxU32, CUstream hStream,
+		void** kernelParams, const char* file, int line) PX_OVERRIDE PX_FINAL
+	{
+		if(abortMode) return last;
+		return dispatch(reinterpret_cast<WebGpuKernelEntry*>(f), 0u, 1u, 1u,
+			blockDimX, blockDimY, blockDimZ, hStream, nullptr, 0, kernelParams, file, line, indirectArgsPtr);
 	}
 
 	PxCUresult getLastError() PX_OVERRIDE PX_FINAL { return last; }

@@ -534,6 +534,44 @@ EM_JS(uint32_t, pxWebGpuJsSubmitTape, (uint32_t devId, const uint32_t* tapeU32Pt
 			}
 			pass.dispatchWorkgroups(gx, gy, gz);
 			rec.dispatches++;
+		} else if (op === 4) {
+			const pipeId = HEAPU32[uBase + ui++];
+			const bg0Id = HEAPU32[uBase + ui++];
+			const bg1Id = HEAPU32[uBase + ui++];
+			const indBufId = HEAPU32[uBase + ui++];
+			const dynCount = HEAPU32[uBase + ui++];
+			const dyn0 = HEAPU32[uBase + ui++];
+			const dyn1 = HEAPU32[uBase + ui++];
+			const indOff = HEAPF64[fBase + fi++];
+			if (!pass) {
+				pass = enc.beginComputePass();
+				lastPipeId = 0;
+				lastBg1Id = 0;
+			}
+			const pipe = objs[pipeId];
+			const bg0 = objs[bg0Id];
+			const bg1 = objs[bg1Id];
+			const indBuf = objs[indBufId];
+			if (!pipe || !bg0 || !bg1 || !indBuf) continue;
+			if (pipeId !== lastPipeId) {
+				pass.setPipeline(pipe);
+				lastPipeId = pipeId;
+			}
+			if (dynCount === 0) pass.setBindGroup(0, bg0);
+			else if (dynCount === 1) {
+				dynBuf[0] = dyn0;
+				pass.setBindGroup(0, bg0, dynBuf, 0, 1);
+			} else {
+				dynBuf[0] = dyn0;
+				dynBuf[1] = dyn1;
+				pass.setBindGroup(0, bg0, dynBuf, 0, 2);
+			}
+			if (bg1Id !== lastBg1Id) {
+				pass.setBindGroup(1, bg1);
+				lastBg1Id = bg1Id;
+			}
+			pass.dispatchWorkgroupsIndirect(indBuf, indOff);
+			rec.dispatches++;
 		} else if (op === 1) {
 			if (pass) { pass.end(); pass = null; }
 			const src = objs[HEAPU32[uBase + ui++]];
@@ -648,6 +686,7 @@ bool WebGpuComputeDevice::createBuffer(WebGpuBuffer& out, size_t bytes, uint32_t
 	if(usageFlags & eCopySrc) jsUsage |= 0x0004u; // GPUBufferUsage.COPY_SRC
 	if(usageFlags & eCopyDst) jsUsage |= 0x0008u; // GPUBufferUsage.COPY_DST
 	if(usageFlags & eMapRead) jsUsage |= 0x0001u; // GPUBufferUsage.MAP_READ
+	if(usageFlags & eIndirect) jsUsage |= 0x0100u; // GPUBufferUsage.INDIRECT
 	const uint32_t id = pxWebGpuJsCreateBuffer(mImpl->jsDevId, static_cast<double>(allocSize), jsUsage);
 	mErrorCount = pxWebGpuJsGetErrorCount(mImpl->jsDevId);
 	if(!id) return false;
@@ -992,6 +1031,28 @@ void WebGpuComputeDevice::cmdDispatch(const WebGpuPipelineSet& set, uint32_t ent
 	mImpl->tapeU32.push_back(dynOffsets[1]);
 }
 
+void WebGpuComputeDevice::cmdDispatchIndirect(const WebGpuPipelineSet& set, uint32_t entryIndex,
+	const WebGpuBuffer& indirectBuf, uint64_t indirectOffset,
+	uint32_t uniformDynamicOffset, uint32_t globalDynamicOffset)
+{
+	if(!mImpl || !mImpl->recording || !indirectBuf.handle ||
+		entryIndex >= set.entryCount || !set.pipelines[entryIndex])
+		return;
+	uint32_t dynOffsets[2] = {};
+	const uint32_t dynCount = set.bgl0DynamicCount[entryIndex];
+	for(uint32_t d = 0; d < dynCount && d < 2u; ++d)
+		dynOffsets[d] = (set.bgl0DynSlotOrder[entryIndex][d] == 1u) ? globalDynamicOffset : uniformDynamicOffset;
+	mImpl->tapeU32.push_back(4u);
+	mImpl->tapeU32.push_back(static_cast<uint32_t>(set.pipelines[entryIndex]));
+	mImpl->tapeU32.push_back(static_cast<uint32_t>(set.bg0[entryIndex]));
+	mImpl->tapeU32.push_back(static_cast<uint32_t>(set.bg1[entryIndex]));
+	mImpl->tapeU32.push_back(static_cast<uint32_t>(indirectBuf.handle));
+	mImpl->tapeU32.push_back(dynCount);
+	mImpl->tapeU32.push_back(dynOffsets[0]);
+	mImpl->tapeU32.push_back(dynOffsets[1]);
+	mImpl->tapeF64.push_back(static_cast<double>(indirectOffset));
+}
+
 void WebGpuComputeDevice::endComputePass()
 {
 	if(!mImpl) return;
@@ -1332,6 +1393,7 @@ struct WebGpuComputeDevice::Impl
 	WGPUProcComputePassEncoderSetPipeline pComputePassEncoderSetPipeline = nullptr;
 	WGPUProcComputePassEncoderSetBindGroup pComputePassEncoderSetBindGroup = nullptr;
 	WGPUProcComputePassEncoderDispatchWorkgroups pComputePassEncoderDispatchWorkgroups = nullptr;
+	WGPUProcComputePassEncoderDispatchWorkgroupsIndirect pComputePassEncoderDispatchWorkgroupsIndirect = nullptr;
 	WGPUProcComputePassEncoderEnd pComputePassEncoderEnd = nullptr;
 	WGPUProcComputePassEncoderRelease pComputePassEncoderRelease = nullptr;
 	WGPUProcCommandBufferRelease pCommandBufferRelease = nullptr;
@@ -1403,6 +1465,7 @@ bool WebGpuComputeDevice::initialize()
 	LOAD_WGPU(pComputePassEncoderSetPipeline, WGPUProcComputePassEncoderSetPipeline, "wgpuComputePassEncoderSetPipeline")
 	LOAD_WGPU(pComputePassEncoderSetBindGroup, WGPUProcComputePassEncoderSetBindGroup, "wgpuComputePassEncoderSetBindGroup")
 	LOAD_WGPU(pComputePassEncoderDispatchWorkgroups, WGPUProcComputePassEncoderDispatchWorkgroups, "wgpuComputePassEncoderDispatchWorkgroups")
+	LOAD_WGPU(pComputePassEncoderDispatchWorkgroupsIndirect, WGPUProcComputePassEncoderDispatchWorkgroupsIndirect, "wgpuComputePassEncoderDispatchWorkgroupsIndirect")
 	LOAD_WGPU(pComputePassEncoderEnd, WGPUProcComputePassEncoderEnd, "wgpuComputePassEncoderEnd")
 	LOAD_WGPU(pComputePassEncoderRelease, WGPUProcComputePassEncoderRelease, "wgpuComputePassEncoderRelease")
 	LOAD_WGPU(pCommandBufferRelease, WGPUProcCommandBufferRelease, "wgpuCommandBufferRelease")
@@ -1707,6 +1770,7 @@ bool WebGpuComputeDevice::createBuffer(WebGpuBuffer& out, size_t bytes, uint32_t
 	if(usageFlags & eCopySrc) usage |= WGPUBufferUsage_CopySrc;
 	if(usageFlags & eCopyDst) usage |= WGPUBufferUsage_CopyDst;
 	if(usageFlags & eMapRead) usage |= WGPUBufferUsage_MapRead;
+	if(usageFlags & eIndirect) usage |= WGPUBufferUsage_Indirect;
 
 	WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
 	desc.size = static_cast<uint64_t>(allocSize);
@@ -2089,6 +2153,27 @@ void WebGpuComputeDevice::cmdDispatch(const WebGpuPipelineSet& set, uint32_t ent
 	mImpl->pComputePassEncoderDispatchWorkgroups(mImpl->computePass, groupCountX, groupCountY, groupCountZ);
 }
 
+void WebGpuComputeDevice::cmdDispatchIndirect(const WebGpuPipelineSet& set, uint32_t entryIndex,
+	const WebGpuBuffer& indirectBuf, uint64_t indirectOffset,
+	uint32_t uniformDynamicOffset, uint32_t globalDynamicOffset)
+{
+	if(!mImpl || !mImpl->computePass || !indirectBuf.handle ||
+		!mImpl->pComputePassEncoderDispatchWorkgroupsIndirect ||
+		entryIndex >= set.entryCount || !set.pipelines[entryIndex])
+		return;
+	mImpl->pComputePassEncoderSetPipeline(mImpl->computePass, fromU64<WGPUComputePipeline>(set.pipelines[entryIndex]));
+	uint32_t dynOffsets[2] = {};
+	const uint32_t dynCount = set.bgl0DynamicCount[entryIndex];
+	for(uint32_t d = 0; d < dynCount && d < 2u; ++d)
+		dynOffsets[d] = (set.bgl0DynSlotOrder[entryIndex][d] == 1u) ? globalDynamicOffset : uniformDynamicOffset;
+	mImpl->pComputePassEncoderSetBindGroup(mImpl->computePass, 0,
+		fromU64<WGPUBindGroup>(set.bg0[entryIndex]),
+		dynCount, dynCount ? dynOffsets : nullptr);
+	mImpl->pComputePassEncoderSetBindGroup(mImpl->computePass, 1, fromU64<WGPUBindGroup>(set.bg1[entryIndex]), 0, nullptr);
+	mImpl->pComputePassEncoderDispatchWorkgroupsIndirect(
+		mImpl->computePass, fromU64<WGPUBuffer>(indirectBuf.handle), indirectOffset);
+}
+
 void WebGpuComputeDevice::endComputePass()
 {
 	if(!mImpl || !mImpl->computePass) return;
@@ -2227,6 +2312,7 @@ bool WebGpuComputeDevice::beginComputePass() { return false; }
 void WebGpuComputeDevice::cmdDispatch(const WebGpuPipelineSet&, uint32_t, uint32_t, uint32_t) {}
 void WebGpuComputeDevice::cmdDispatch(const WebGpuPipelineSet&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
 void WebGpuComputeDevice::cmdDispatch(const WebGpuPipelineSet&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void WebGpuComputeDevice::cmdDispatchIndirect(const WebGpuPipelineSet&, uint32_t, const WebGpuBuffer&, uint64_t, uint32_t, uint32_t) {}
 void WebGpuComputeDevice::endComputePass() {}
 bool WebGpuComputeDevice::hasPendingWork() const { return false; }
 bool WebGpuComputeDevice::submitAsync() { return false; }

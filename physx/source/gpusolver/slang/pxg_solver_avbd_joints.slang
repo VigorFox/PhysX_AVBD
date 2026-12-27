@@ -3963,6 +3963,1574 @@ void avbdGpuIntegrateArticulationsLaunch(
     }
 }
 
+// ===========================================================================
+// Multi-Workgroup Joint Setup, Mode A, Shared GenGraph & Mode C (SPIR-V 1.2)
+// ===========================================================================
+static const uint AVBD_MULTIWG_GEN_HEAD_CAP = 8u;
+static const uint AVBD_MULTIWG_GEN_TAIL_THRESH = 64u;
+
+uint avbdGenComputeMaxItersSpv(AvbdJointProgram jobs, AvbdIterativeSolveData iter)
+{
+    const bool hasArti = (jobs.artiIntJointCount > 0u || jobs.artiExtJointCount > 0u || iter.nbActiveArticulations > 0u);
+    const bool allPointLock = !hasArti && (jobs.state->genAllPointLock != 0u);
+    const bool hasHardJoint = (jobs.state->genHasHardJoint != 0u);
+    const bool hasContact = (jobs.state->genHasContact != 0u);
+    const uint numRows = iter.counters->words[0];
+    const uint reqIters = clamp(iter.maxPositionIterations * 4u, 32u, 128u);
+    return allPointLock ? (hasContact ? 24u : 16u)
+        : ((hasArti || (hasHardJoint && hasContact && numRows >= 32u)) ? 128u : ((!hasHardJoint && !hasContact) ? 8u : reqIters));
+}
+
+float avbdGenChebyOmega(uint it)
+{
+    const float rhoSq = AVBD_GEN_CHEBYSHEV_RHO_VAL * AVBD_GEN_CHEBYSHEV_RHO_VAL;
+    float w = 2.0f / (2.0f - rhoSq);
+    for (uint k = 3u; k <= it; ++k)
+        w = clamp(1.0f / (1.0f - rhoSq * w * 0.25f), 1.0f, 2.0f);
+    return clamp(w, 1.0f, 2.0f);
+}
+
+void avbdGenReportRejectThread0Spv(AvbdJointProgram p, AvbdIterativeSolveData iter)
+{
+    const uint reason = iter.counters->words[AVBD_CTR_INVALID];
+    if (reason != 0u)
+    {
+        if (reason == 1u)
+            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_MISMATCH);
+        if (uint64_t(p.status) != 0ull)
+            *p.status = reason;
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuJointSetupZeroLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* pPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram p = *pPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint numSolverBodies = iter.totalBodies;
+    const float dt = sharedDesc->dt;
+    const float invDt = sharedDesc->invDtF32;
+    const uint b = gid.x * 128u + gtid.x;
+
+    if (b == 0u)
+    {
+        p.state->mode = 0u;
+        p.state->anyContact = 0u;
+        p.state->anyShared = 0u;
+        p.state->anyGeneral = 0u;
+        p.state->numJointGroups = 0u;
+        p.state->numGroups = 0u;
+        p.state->numNets32 = 0u;
+        p.state->numNets128 = 0u;
+        p.state->numPorts = 0u;
+        p.state->nextGroupCursor = 0u;
+        p.state->numGenActiveBodies = 0u;
+        p.state->numGenColors = 0u;
+        p.state->genOverflowCount = 0u;
+        p.state->genAllPointLock = 0u;
+        p.state->genHasHardJoint = 0u;
+        p.state->genHasContact = 0u;
+        p.state->genConvergedSweeps = 0u;
+        p.state->genStepConverged = 0u;
+
+        const uint expectedRigid = p.pre->numTotalConstraints + p.pre->numTotalStaticConstraints;
+        const uint expectedArtiExt = p.pre->numTotalArtiConstraints +
+            p.pre->numTotalStaticArtiConstraints + p.pre->numTotalSelfArtiConstraints;
+        const bool badDt = !(dt > 0.0f) || !avbdIsFiniteF(dt) || !avbdIsFiniteF(invDt) || !avbdIsFiniteF(invDt * invDt);
+        const bool badCount = (p.rigidJointCount != expectedRigid) ||
+            (p.artiExtJointCount != expectedArtiExt) ||
+            (p.count != p.rigidJointCount + p.artiExtJointCount + p.artiIntJointCount) ||
+            ((p.dense != 0u) && (p.staticCount != 0u || p.artiExtJointCount != 0u || p.artiIntJointCount != 0u || p.count != p.pre->nbD6RigidJoints));
+        if (p.unsupported != 0u || badDt || badCount)
+            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_SCOPE);
+        if (iter.nbActiveArticulations > 0u)
+            p.state->anyGeneral = 1u;
+    }
+    if ((p.count > 0u || iter.nbActiveArticulations > 0u) && b < numSolverBodies)
+    {
+        p.bodyJointCount[b] = 0u;
+        p.bodyGroupId[b] = PXG_MAX_U32;
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuJointSetupWorkLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* pPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram p = *pPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u || p.count == 0u)
+        return;
+
+    const uint id = gid.x * 128u + gtid.x;
+    if (id >= p.count)
+        return;
+
+    const uint numSolverBodies = iter.totalBodies;
+    PxgPrePrepDesc* pre = p.pre;
+    const uint artiExtEnd = p.rigidJointCount + p.artiExtJointCount;
+    uint fault = 0u;
+    if (id >= artiExtEnd)
+    {
+        const uint localIntId = id - artiExtEnd;
+        const uint packed = p.artiJointOwner[localIntId];
+        const uint activeArtiIdx = packed >> 16u;
+        const uint linkId = packed & 0xFFFFu;
+        PxgArticulationCoreDesc* artiDesc = iter.artiCoreDesc;
+        if (uint64_t(artiDesc) == 0ull || activeArtiIdx >= iter.nbActiveArticulations)
+        {
+            fault = AVBD_FAULT_ENDPOINT;
+        }
+        else
+        {
+            const uint nodeIndex = pxgNodeIndexId(artiDesc->islandNodeIndices[activeArtiIdx + artiDesc->articulationOffset]);
+            const uint artiRemapId = artiDesc->mBodySimBufferDeviceData[nodeIndex].articulationRemapId;
+            PxgArticulation* arti = &artiDesc->articulations[artiRemapId];
+            const uint numLinks = avbdSpvLdU16((uint8_t*)arti, 16u);
+            const uint base = iter.artiLinkBase[artiRemapId];
+            if (linkId == 0u || linkId >= numLinks || base == 0xFFFFFFFFu)
+            {
+                fault = AVBD_FAULT_ENDPOINT;
+            }
+            else
+            {
+                const uint parentLinkId = arti->parents[linkId];
+                const uint bA = base + parentLinkId;
+                const uint bB = base + linkId;
+                if (parentLinkId >= numLinks || bA >= numSolverBodies || bB >= numSolverBodies || bA == bB)
+                {
+                    fault = AVBD_FAULT_ENDPOINT;
+                }
+                else
+                {
+                    AvbdJointWork* w = &p.work[id];
+                    w->solver[0] = bA;
+                    w->solver[1] = bB;
+                    w->slot = artiRemapId;
+                    w->wb = linkId;
+                    w->locked = 0u;
+                    w->linBreakForce = PXG_MAX_F32;
+                    w->angBreakForce = PXG_MAX_F32;
+                    w->invMassScale[0] = 1.0f; w->invMassScale[1] = 1.0f; w->invMassScale[2] = 1.0f; w->invMassScale[3] = 1.0f;
+                    const bool dynA = (iter.bodiesCold[bA].isDynamic != 0u);
+                    const bool dynB = (iter.bodiesCold[bB].isDynamic != 0u);
+                    uint wFlags = AVBD_WORK_ARTIC_INTERNAL;
+                    if (!dynA) wFlags |= AVBD_WORK_KIN_A;
+                    if (!dynB) wFlags |= AVBD_WORK_KIN_B;
+                    if (!dynA && !dynB) wFlags |= AVBD_WORK_DISABLED;
+                    w->flags = wFlags;
+                    pxgAtomicExch(&p.state->anyGeneral, 1u);
+                    if ((wFlags & AVBD_WORK_DISABLED) == 0u)
+                    {
+                        if (dynA) { pxgAtomicAdd(&p.bodyJointCount[bA], 1u); pxgAtomicCAS(&iter.bodiesCold[bA].pairLane, 0u, id + 1u); }
+                        if (dynB) { pxgAtomicAdd(&p.bodyJointCount[bB], 1u); pxgAtomicCAS(&iter.bodiesCold[bB].pairLane, 0u, id + 1u); }
+                    }
+                }
+            }
+        }
+        if (fault != 0u) pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], fault);
+        return;
+    }
+
+    const bool isArtiExt = (id >= p.rigidJointCount);
+    const uint uid = isArtiExt
+        ? pre->mArtiConstraintUniqueIndices[id - p.rigidJointCount]
+        : ((p.dense != 0u) ? id : pre->mConstraintUniqueIndices[id]);
+    if ((isArtiExt || p.dense == 0u) && uid >= p.edges)
+        fault = AVBD_FAULT_EDGE;
+    const uint slot = (fault != 0u) ? 0u : ((isArtiExt || p.dense == 0u) ? pre->mNpOutputIndices[uid] : id);
+    const uint nbD6 = isArtiExt ? pre->nbD6ArtiJoints : pre->nbD6RigidJoints;
+    const uint totalSlots = isArtiExt ? p.totalArtiJoints : p.totalRigidJoints;
+    const bool isCpuPrepped = (fault == 0u) && (slot >= nbD6);
+    if (fault == 0u && (slot >= totalSlots || (isCpuPrepped && !isArtiExt && p.dense != 0u)))
+        fault = AVBD_FAULT_DATA;
+
+    if (fault == 0u)
+    {
+        AvbdJointWork* w = &p.work[id];
+        w->slot = slot;
+        if (isCpuPrepped)
+        {
+            w->wb = pre->mContactConstantData[uid].mConstraintWriteBackIndex;
+            if (w->wb >= p.writebacks)
+            {
+                fault = AVBD_FAULT_WRITEBACK;
+            }
+            else
+            {
+                PxgConstraintData* cdArr = (PxgConstraintData*)(isArtiExt ? pre->artiConstraintData : pre->constraintData);
+                const PxgConstraintData cd = cdArr[slot];
+                const uint4 rowMeta = cd.mNumRows_Flags_StartIndex;
+                w->locked = 0u;
+                if (rowMeta.x == 0u)
+                {
+                    w->flags = AVBD_WORK_CPU_PREPPED | AVBD_WORK_DISABLED | (isArtiExt ? AVBD_WORK_ARTIC_EXTERNAL : 0u);
+                    w->linBreakForce = PXG_MAX_F32; w->angBreakForce = PXG_MAX_F32;
+                    w->invMassScale[0] = 1.0f; w->invMassScale[1] = 1.0f; w->invMassScale[2] = 1.0f; w->invMassScale[3] = 1.0f;
+                    w->solver[0] = 0u; w->solver[1] = 0u;
+                    pxgAtomicExch(&p.state->anyGeneral, 1u);
+                }
+                else
+                {
+                    const float4 s = cd.mInvMassScale.lin0X_ang0Y_lin1Z_ang1W;
+                    if (!avbdIsFiniteF(s.x) || !avbdIsFiniteF(s.y) || !avbdIsFiniteF(s.z) || !avbdIsFiniteF(s.w) ||
+                        s.x < 0.0f || s.y < 0.0f || s.z < 0.0f || s.w < 0.0f)
+                    {
+                        fault = AVBD_FAULT_SCOPE;
+                    }
+                    else
+                    {
+                        const uint cFlags = rowMeta.y;
+                        w->linBreakForce = cd.mRaWorld_linBreakForceW.w;
+                        w->angBreakForce = cd.mRbWorld_angBreakForceW.w;
+                        w->invMassScale[0] = s.x; w->invMassScale[1] = s.y; w->invMassScale[2] = s.z; w->invMassScale[3] = s.w;
+                        uint wFlags = AVBD_WORK_CPU_PREPPED | (isArtiExt ? AVBD_WORK_ARTIC_EXTERNAL : 0u);
+                        if ((cFlags & (PXG_CF_eDISABLE_CONSTRAINT | AVBD_CF_eBROKEN)) != 0u) wFlags |= AVBD_WORK_DISABLED;
+                        if ((cFlags & PXG_CF_eENABLE_EXTENDED_LIMITS) != 0u) wFlags |= AVBD_WORK_EXTENDED_LIMITS;
+                        if ((cFlags & PXG_CF_eDRIVE_LIMITS_ARE_FORCES) != 0u) wFlags |= AVBD_WORK_DRIVE_LIMITS_ARE_FORCES;
+                        if (w->linBreakForce != PXG_MAX_F32 || w->angBreakForce != PXG_MAX_F32) wFlags |= AVBD_WORK_HAS_BREAK;
+                        if (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f || s.w != 1.0f) wFlags |= AVBD_WORK_HAS_MASS_SCALE;
+
+                        const PartitionNodeData nd = ((PartitionNodeData*)pre->mPartitionNodeData)[uid];
+                        uint bEnd0 = 0u, bEnd1 = 0u;
+                        bool d0 = false, d1 = false;
+                        avbdResolveAnyEndpointSpv(p, iter, pre, nd.mNodeIndex0, 0u, numSolverBodies, bEnd0, d0, wFlags, fault);
+                        if (fault == 0u)
+                            avbdResolveAnyEndpointSpv(p, iter, pre, nd.mNodeIndex1, 1u, numSolverBodies, bEnd1, d1, wFlags, fault);
+                        if (fault == 0u && (wFlags & (AVBD_WORK_STATIC_A | AVBD_WORK_STATIC_B)) == 0u && bEnd0 == bEnd1)
+                            fault = AVBD_FAULT_ENDPOINT;
+                        if (fault == 0u && !d0 && !d1)
+                            wFlags |= AVBD_WORK_DISABLED;
+                        if (fault == 0u)
+                        {
+                            w->flags = wFlags; w->solver[0] = bEnd0; w->solver[1] = bEnd1;
+                            pxgAtomicExch(&p.state->anyGeneral, 1u);
+                            if ((wFlags & AVBD_WORK_DISABLED) == 0u)
+                            {
+                                if (d0)
+                                {
+                                    pxgAtomicAdd(&p.bodyJointCount[bEnd0], 1u);
+                                    if (iter.bodyRowCounts[bEnd0] > 0u) pxgAtomicExch(&p.state->anyContact, 1u);
+                                    pxgAtomicCAS(&iter.bodiesCold[bEnd0].pairLane, 0u, id + 1u);
+                                }
+                                if (d1)
+                                {
+                                    pxgAtomicAdd(&p.bodyJointCount[bEnd1], 1u);
+                                    if (iter.bodyRowCounts[bEnd1] > 0u) pxgAtomicExch(&p.state->anyContact, 1u);
+                                    pxgAtomicCAS(&iter.bodiesCold[bEnd1].pairLane, 0u, id + 1u);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            PxgConstraintPrePrep* cpArr = (PxgConstraintPrePrep*)(isArtiExt ? pre->artiConstraintPrePrep : pre->rigidConstraintPrePrep);
+            const PxgConstraintPrePrep cp = cpArr[slot];
+            w->wb = cp.writebackIndex;
+            if ((isArtiExt || p.dense == 0u) && w->wb != pre->mContactConstantData[uid].mConstraintWriteBackIndex)
+                fault = AVBD_FAULT_MISMATCH;
+            else if (w->wb >= p.writebacks)
+                fault = AVBD_FAULT_WRITEBACK;
+            else
+            {
+                PxgD6JointData* jArr = (PxgD6JointData*)(isArtiExt ? pre->artiJointData : pre->rigidJointData);
+                const PxgD6JointData j = jArr[slot];
+                const float4 s = j.invMassScale.lin0X_ang0Y_lin1Z_ang1W;
+                if (!avbdIsFiniteF(s.x) || !avbdIsFiniteF(s.y) || !avbdIsFiniteF(s.z) || !avbdIsFiniteF(s.w) ||
+                    s.x < 0.0f || s.y < 0.0f || s.z < 0.0f || s.w < 0.0f)
+                {
+                    fault = AVBD_FAULT_SCOPE;
+                }
+                else
+                {
+                    w->locked = j.locked;
+                    w->linBreakForce = cp.mLinBreakForce;
+                    w->angBreakForce = cp.mAngBreakForce;
+                    w->invMassScale[0] = s.x; w->invMassScale[1] = s.y; w->invMassScale[2] = s.z; w->invMassScale[3] = s.w;
+
+                    uint wFlags = isArtiExt ? AVBD_WORK_ARTIC_EXTERNAL : 0u;
+                    if ((cp.mFlags & (PXG_CF_eDISABLE_CONSTRAINT | AVBD_CF_eBROKEN)) != 0u) wFlags |= AVBD_WORK_DISABLED;
+                    if ((cp.mFlags & PXG_CF_eENABLE_EXTENDED_LIMITS) != 0u) wFlags |= AVBD_WORK_EXTENDED_LIMITS;
+                    if ((cp.mFlags & PXG_CF_eDRIVE_LIMITS_ARE_FORCES) != 0u) wFlags |= AVBD_WORK_DRIVE_LIMITS_ARE_FORCES;
+                    const bool hasBreak = (cp.mLinBreakForce != PXG_MAX_F32 || cp.mAngBreakForce != PXG_MAX_F32);
+                    const bool hasMassScale = (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f || s.w != 1.0f);
+                    if (hasBreak) wFlags |= AVBD_WORK_HAS_BREAK;
+                    if (hasMassScale) wFlags |= AVBD_WORK_HAS_MASS_SCALE;
+
+                    uint bEnd0 = 0u, bEnd1 = 0u;
+                    bool d0 = false, d1 = false;
+                    avbdResolveAnyEndpointSpv(p, iter, pre, cp.mNodeIndexA, 0u, numSolverBodies, bEnd0, d0, wFlags, fault);
+                    if (fault == 0u)
+                        avbdResolveAnyEndpointSpv(p, iter, pre, cp.mNodeIndexB, 1u, numSolverBodies, bEnd1, d1, wFlags, fault);
+                    if (fault == 0u && (wFlags & (AVBD_WORK_STATIC_A | AVBD_WORK_STATIC_B)) == 0u && bEnd0 == bEnd1)
+                        fault = AVBD_FAULT_ENDPOINT;
+                    if (fault == 0u && !d0 && !d1)
+                        wFlags |= AVBD_WORK_DISABLED;
+
+                    if (fault == 0u)
+                    {
+                        const bool disabled = (wFlags & AVBD_WORK_DISABLED) != 0u;
+                        const bool hasStaticOrKin = (wFlags & (AVBD_WORK_STATIC_A | AVBD_WORK_STATIC_B | AVBD_WORK_KIN_A | AVBD_WORK_KIN_B)) != 0u;
+                        const bool modeABLock = (j.locked == 7u || j.locked == 63u);
+                        const bool needsGeneral = isArtiExt || disabled || hasStaticOrKin || !modeABLock ||
+                            j.limited != 0u || j.driving != 0u || hasMassScale || hasBreak;
+                        PxgConstraintData* cdRigid = (PxgConstraintData*)pre->constraintData;
+                        if (!needsGeneral && p.dense == 0u &&
+                            cdRigid[slot].mNumRows_Flags_StartIndex.x != ((j.locked == 7u) ? 3u : 6u))
+                        {
+                            fault = AVBD_FAULT_PREPARATION;
+                        }
+                        else
+                        {
+                            if (!isArtiExt && j.locked == 7u && j.limited == 0u && j.driving == 0u && !disabled)
+                                wFlags |= AVBD_WORK_POINT_LOCK;
+                            w->flags = wFlags; w->solver[0] = bEnd0; w->solver[1] = bEnd1;
+                            if (needsGeneral) pxgAtomicExch(&p.state->anyGeneral, 1u);
+                            if (!disabled && isArtiExt && iter.useFeatherstoneCoupling != 0u && j.locked == 7u &&
+                                j.limited == 0u && j.driving == 0u && !hasMassScale &&
+                                bEnd0 >= iter.numRigidBodies && bEnd1 >= iter.numRigidBodies &&
+                                pxgNodeIndexId(cp.mNodeIndexA) == pxgNodeIndexId(cp.mNodeIndexB))
+                            {
+                                const uint a = iter.artiLinkOwner[bEnd0 - iter.numRigidBodies] >> 16u;
+                                const uint root = iter.numRigidBodies + iter.artiActiveLinkOffsets[a];
+                                w->flags = wFlags | AVBD_WORK_FS_LOOP;
+                                p.genRows[id].nextFsLoop = pxgAtomicExch(&p.bodyGroupId[root], id);
+                                pxgAtomicAdd(&iter.artiProxies[root - iter.numRigidBodies].loopCount, 1u);
+                                return;
+                            }
+                            if (!disabled)
+                            {
+                                if (d0)
+                                {
+                                    const uint deg = pxgAtomicAdd(&p.bodyJointCount[bEnd0], 1u);
+                                    if (!isArtiExt && (deg > 0u || iter.bodiesCold[bEnd0].lockFlags != 0u))
+                                        pxgAtomicExch(&p.state->anyShared, 1u);
+                                    if (iter.bodyRowCounts[bEnd0] > 0u) pxgAtomicExch(&p.state->anyContact, 1u);
+                                    pxgAtomicCAS(&iter.bodiesCold[bEnd0].pairLane, 0u, id + 1u);
+                                }
+                                if (d1)
+                                {
+                                    const uint deg = pxgAtomicAdd(&p.bodyJointCount[bEnd1], 1u);
+                                    if (!isArtiExt && (deg > 0u || iter.bodiesCold[bEnd1].lockFlags != 0u))
+                                        pxgAtomicExch(&p.state->anyShared, 1u);
+                                    if (iter.bodyRowCounts[bEnd1] > 0u) pxgAtomicExch(&p.state->anyContact, 1u);
+                                    pxgAtomicCAS(&iter.bodiesCold[bEnd1].pairLane, 0u, id + 1u);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (fault != 0u)
+        pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], fault);
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void avbdGpuJointSetupFinalizeLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* pPtr,
+    uint3 gtid : SV_GroupThreadID)
+{
+    if (gtid.x != 0u)
+        return;
+    const AvbdJointProgram p = *pPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+    {
+        avbdGenReportRejectThread0Spv(p, iter);
+        return;
+    }
+    if (p.count == 0u)
+    {
+        if (iter.nbActiveArticulations > 0u)
+            p.state->mode = AVBD_JOINT_MODE_GENERAL_COLORED;
+        return;
+    }
+    const bool useGeneral = (p.state->anyGeneral != 0u) || (p.state->anyContact != 0u) || (p.state->anyShared != 0u);
+    p.state->mode = useGeneral ? AVBD_JOINT_MODE_GENERAL_COLORED : AVBD_JOINT_MODE_DISJOINT_PAIRS;
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuActivePairsSweepLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint it,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_DISJOINT_PAIRS || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const uint k = gid.x * 128u + gtid.x;
+    if (k >= jobs.count)
+        return;
+    const uint N = (jobs.work[k].locked == 7u) ? 3u : 6u;
+    if (!avbdSweepDisjointPairSpv(jobs, iter, k, it, N, sharedDesc->dt, sharedDesc->invDtF32))
+        pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void avbdGpuActivePairsContactPrimalLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint colorIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_DISJOINT_PAIRS || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    if (iter.counters->words[AVBD_CTR_NUM_ROWS] == 0u || colorIdx >= iter.counters->words[AVBD_CTR_NUM_VERTEX_COLORS])
+        return;
+    const uint cBegin = iter.colorOffsets[colorIdx];
+    const uint cEnd = iter.colorOffsets[colorIdx + 1u];
+    const uint k = cBegin + gid.x * 64u + gtid.x;
+    if (k < cEnd)
+    {
+        const uint b = iter.colorBodies[k];
+        if (iter.bodiesCold[b].pairLane == 0u)
+            avbdSolvePrimalBodySpv(b, iter.livePoses, iter);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuActivePairsContactTailLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint startFromHead,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_DISJOINT_PAIRS || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    if (iter.counters->words[AVBD_CTR_NUM_ROWS] == 0u)
+        return;
+    const uint tid = gtid.x;
+    const uint startCol = (startFromHead != 0u) ? iter.counters->words[AVBD_CTR_PRIMAL_HEAD_COLORS] : 0u;
+    const uint numColors = iter.counters->words[AVBD_CTR_NUM_VERTEX_COLORS];
+    for (uint c = startCol; c < numColors; ++c)
+    {
+        const uint cBegin = iter.colorOffsets[c];
+        const uint cEnd = iter.colorOffsets[c + 1u];
+        for (uint k = cBegin + tid; k < cEnd; k += 256u)
+        {
+            const uint b = iter.colorBodies[k];
+            if (iter.bodiesCold[b].pairLane == 0u)
+                avbdSolvePrimalBodySpv(b, iter.livePoses, iter);
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u)
+    {
+        const uint overflowCount = iter.counters->words[AVBD_CTR_OVERFLOW_COUNT];
+        for (uint k = 0u; k < overflowCount; ++k)
+        {
+            const uint b = iter.overflowBodies[k];
+            if (iter.bodiesCold[b].pairLane == 0u)
+                avbdSolvePrimalBodySpv(b, iter.livePoses, iter);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuActivePairsDualLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_DISJOINT_PAIRS || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const uint numRows = iter.counters->words[AVBD_CTR_NUM_ROWS];
+    for (uint r = gid.x * 128u + gtid.x; r < numRows; r += totalThreads)
+        avbdUpdateDualRowSpv(r, iter.livePoses, iter, sharedDesc->dt);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuActivePairsCommitLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    if (jobs.state->mode != AVBD_JOINT_MODE_DISJOINT_PAIRS)
+        return;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint k = gid.x * 128u + gtid.x;
+    if (iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    {
+        if (k == 0u)
+            avbdGenReportRejectThread0Spv(jobs, iter);
+        return;
+    }
+    if (k < jobs.count)
+        avbdCommitDisjointPairSpv(jobs, solverCoreDesc, iter, k, sharedDesc->dt);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphScanBlocksLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint nbScanBlocks,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || (iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+    const uint bid = gid.x;
+    const uint tid = gtid.x;
+    const uint n = iter.totalBodies;
+    const uint chunk = (nbScanBlocks > 0u) ? ((n + nbScanBlocks - 1u) / nbScanBlocks) : 0u;
+    const uint bStart = bid * chunk;
+    const uint bEnd = min(n, bStart + chunk);
+    uint localJ = 0u;
+    uint localA = 0u;
+    for (uint b = bStart + tid; b < bEnd; b += 128u)
+    {
+        if (iter.livePoses[b].isDynamic != 0u)
+        {
+            const uint jCnt = jobs.bodyJointCount[b];
+            const uint cCnt = iter.bodyRowCounts[b];
+            localJ += jCnt;
+            localA += (jCnt > 0u || cCnt > 0u) ? 1u : 0u;
+        }
+    }
+    gAvbdEmbedShJ[tid] = localJ;
+    gAvbdEmbedShA[tid] = localA;
+    pxgStorageGroupBarrier();
+    for (uint s = 64u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+        {
+            gAvbdEmbedShJ[tid] += gAvbdEmbedShJ[tid + s];
+            gAvbdEmbedShA[tid] += gAvbdEmbedShA[tid + s];
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && bid < nbScanBlocks)
+    {
+        iter.blockSums[bid] = gAvbdEmbedShJ[0];
+        iter.blockContactCounts[bid] = gAvbdEmbedShA[0];
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphScanPrefixLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint* indirectArgs,
+    uint nbScanBlocks,
+    uint resetExtraFlags,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const uint tid = gtid.x;
+    if (tid < 36u)
+        avbdWriteIndSpv(indirectArgs, AVBD_IND_GEN_COLOR_BASE + tid, 0u);
+    pxgStorageGroupBarrier();
+
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || (iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+    if (tid < AVBD_EMBED_MAX_GEN_COLORS)
+        jobs.genColorCounts[tid] = 0u;
+    if (tid < AVBD_EMBED_MAX_GEN_COLOR_ROUNDS)
+        jobs.genColorRoundCounts[tid] = 0u;
+
+    const uint valJ = (tid < nbScanBlocks) ? iter.blockSums[tid] : 0u;
+    const uint valA = (tid < nbScanBlocks) ? iter.blockContactCounts[tid] : 0u;
+    gAvbdEmbedShJ[tid] = valJ;
+    gAvbdEmbedShA[tid] = valA;
+    pxgStorageGroupBarrier();
+    for (uint s = 1u; s < 128u; s <<= 1u)
+    {
+        const uint addJ = (tid >= s) ? gAvbdEmbedShJ[tid - s] : 0u;
+        const uint addA = (tid >= s) ? gAvbdEmbedShA[tid - s] : 0u;
+        pxgStorageGroupBarrier();
+        if (tid >= s)
+        {
+            gAvbdEmbedShJ[tid] += addJ;
+            gAvbdEmbedShA[tid] += addA;
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (tid < nbScanBlocks)
+    {
+        iter.blockSums[tid] = (tid > 0u) ? gAvbdEmbedShJ[tid - 1u] : 0u;
+        iter.blockContactCounts[tid] = (tid > 0u) ? gAvbdEmbedShA[tid - 1u] : 0u;
+    }
+    if (tid == 0u)
+    {
+        const uint totalJ = gAvbdEmbedShJ[127];
+        const uint totalA = gAvbdEmbedShA[127];
+        const uint numRows = iter.counters->words[0];
+        jobs.genBodyJointOffsets[iter.totalBodies] = totalJ;
+        jobs.state->numGenActiveBodies = totalA;
+        jobs.state->numGenColors = 0u;
+        jobs.state->genOverflowCount = 0u;
+        const bool hasArti = (jobs.artiIntJointCount > 0u || jobs.artiExtJointCount > 0u || iter.nbActiveArticulations > 0u);
+        jobs.state->genAllPointLock = (resetExtraFlags != 0u || hasArti || jobs.count <= 128u) ? 0u : 1u;
+        jobs.state->genHasHardJoint = 0u;
+        jobs.state->genHasContact = (numRows > 0u) ? 1u : 0u;
+        if (totalJ > jobs.maxGenJointRefs)
+        {
+            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_SCOPE);
+            avbdGenReportRejectThread0Spv(jobs, iter);
+            return;
+        }
+        if (totalA > 0u)
+        {
+            const uint actWgs = (totalA + 127u) / 128u;
+            avbdWriteIndSpv(indirectArgs, AVBD_IND_GEN_ACTIVE, actWgs);
+            avbdWriteIndSpv(indirectArgs, AVBD_IND_GEN_COLOR_ACTIVE, actWgs);
+        }
+        if (numRows > 0u)
+            avbdWriteIndSpv(indirectArgs, AVBD_IND_GEN_ROWS, (numRows + 127u) / 128u);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphScanScatterLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint nbScanBlocks,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const uint bid = gid.x;
+    const uint tid = gtid.x;
+    const uint n = iter.totalBodies;
+    const uint chunk = (nbScanBlocks > 0u) ? ((n + nbScanBlocks - 1u) / nbScanBlocks) : 0u;
+    const uint bStart = bid * chunk;
+    const uint bEnd = min(n, bStart + chunk);
+    uint carryJ = iter.blockSums[bid];
+    uint carryA = iter.blockContactCounts[bid];
+    for (uint tile = bStart; tile < bEnd; tile += 128u)
+    {
+        const uint b = tile + tid;
+        const bool dyn = (b < bEnd) && (iter.livePoses[b].isDynamic != 0u);
+        const uint jCnt = dyn ? jobs.bodyJointCount[b] : 0u;
+        const uint cCnt = dyn ? iter.bodyRowCounts[b] : 0u;
+        const uint act = (jCnt > 0u || cCnt > 0u) ? 1u : 0u;
+
+        gAvbdEmbedShJ[tid] = jCnt;
+        gAvbdEmbedShA[tid] = act;
+        pxgStorageGroupBarrier();
+        for (uint s = 1u; s < 128u; s <<= 1u)
+        {
+            const uint addJ = (tid >= s) ? gAvbdEmbedShJ[tid - s] : 0u;
+            const uint addA = (tid >= s) ? gAvbdEmbedShA[tid - s] : 0u;
+            pxgStorageGroupBarrier();
+            if (tid >= s)
+            {
+                gAvbdEmbedShJ[tid] += addJ;
+                gAvbdEmbedShA[tid] += addA;
+            }
+            pxgStorageGroupBarrier();
+        }
+        if (b < bEnd)
+        {
+            const uint exclJ = carryJ + ((tid > 0u) ? gAvbdEmbedShJ[tid - 1u] : 0u);
+            const uint exclA = carryA + ((tid > 0u) ? gAvbdEmbedShA[tid - 1u] : 0u);
+            jobs.genBodyJointOffsets[b] = exclJ;
+            jobs.genBodyJointCursors[b] = exclJ;
+            iter.bodiesCold[b].pairLane = (jCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u;
+            if (act != 0u)
+            {
+                jobs.genActiveBodies[exclA] = b;
+                jobs.genBodyColors[b] = 0xFFFFFFFFu;
+            }
+            else
+            {
+                jobs.genBodyColors[b] = 0xFFFFFFFEu;
+            }
+        }
+        carryJ += gAvbdEmbedShJ[127];
+        carryA += gAvbdEmbedShA[127];
+        pxgStorageGroupBarrier();
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphCsrScatterLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const uint jid = gid.x * 128u + gtid.x;
+    if (jid >= jobs.count)
+        return;
+    const AvbdJointWork w = jobs.work[jid];
+    if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_FS_LOOP)) != 0u)
+        return;
+    if ((w.flags & (AVBD_WORK_STATIC_A | AVBD_WORK_KIN_A)) == 0u)
+    {
+        const uint dst = pxgAtomicAdd(&jobs.genBodyJointCursors[w.solver[0]], 1u);
+        jobs.genBodyJointIds[dst] = jid;
+    }
+    if ((w.flags & (AVBD_WORK_STATIC_B | AVBD_WORK_KIN_B)) == 0u)
+    {
+        const uint dst = pxgAtomicAdd(&jobs.genBodyJointCursors[w.solver[1]], 1u);
+        jobs.genBodyJointIds[dst] = jid;
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphPropSyncLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint passIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u ||
+        iter.counters->words[0] == 0u)
+        return;
+    if (passIdx > 0u && jobs.state->nextGroupCursor == 0u)
+        return;
+    const uint b = gid.x * 128u + gtid.x;
+    if (b < iter.totalBodies)
+    {
+        if (passIdx == 0u)
+            jobs.genBodyJointCursors[b] = iter.bodiesCold[b].pairLane;
+        else
+            iter.bodiesCold[b].pairLane = jobs.genBodyJointCursors[b];
+    }
+    if (b == 0u)
+        jobs.state->nextGroupCursor = 0u;
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphPropStepLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const uint numRows = iter.counters->words[0];
+    const uint r = gid.x * 128u + gtid.x;
+    if (r >= numRows)
+        return;
+    const uint n = iter.totalBodies;
+    const AvbdGpuRowPrimal row = iter.rowsPrimal[r];
+    const uint bA = row.bodyA;
+    const uint bB = row.bodyB;
+    if (bA < n && bB < n && iter.livePoses[bA].isDynamic != 0u && iter.livePoses[bB].isDynamic != 0u)
+    {
+        const uint pA = iter.bodiesCold[bA].pairLane;
+        const uint pB = iter.bodiesCold[bB].pairLane;
+        if (pA != 0u && pB == 0u)
+        {
+            pxgAtomicExch(&jobs.genBodyJointCursors[bB], 1u);
+            pxgAtomicExch(&jobs.state->nextGroupCursor, 1u);
+        }
+        else if (pB != 0u && pA == 0u)
+        {
+            pxgAtomicExch(&jobs.genBodyJointCursors[bA], 1u);
+            pxgAtomicExch(&jobs.state->nextGroupCursor, 1u);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphPropTailLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint startPass,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const uint numRows = iter.counters->words[0];
+    if (numRows == 0u || jobs.state->nextGroupCursor == 0u)
+        return;
+    const uint tid = gtid.x;
+    const uint n = iter.totalBodies;
+    for (uint b = tid; b < n; b += 128u)
+        iter.bodiesCold[b].pairLane = jobs.genBodyJointCursors[b];
+    pxgStorageGroupBarrier();
+    for (uint pass = startPass; pass < 64u; ++pass)
+    {
+        if (tid == 0u)
+            jobs.state->nextGroupCursor = 0u;
+        pxgStorageGroupBarrier();
+        for (uint r = tid; r < numRows; r += 128u)
+        {
+            const AvbdGpuRowPrimal row = iter.rowsPrimal[r];
+            const uint bA = row.bodyA;
+            const uint bB = row.bodyB;
+            if (bA < n && bB < n && iter.livePoses[bA].isDynamic != 0u && iter.livePoses[bB].isDynamic != 0u)
+            {
+                const uint pA = iter.bodiesCold[bA].pairLane;
+                const uint pB = iter.bodiesCold[bB].pairLane;
+                if (pA != 0u && pB == 0u)
+                {
+                    pxgAtomicExch(&jobs.genBodyJointCursors[bB], 1u);
+                    pxgAtomicExch(&jobs.state->nextGroupCursor, 1u);
+                }
+                else if (pB != 0u && pA == 0u)
+                {
+                    pxgAtomicExch(&jobs.genBodyJointCursors[bA], 1u);
+                    pxgAtomicExch(&jobs.state->nextGroupCursor, 1u);
+                }
+            }
+        }
+        pxgStorageGroupBarrier();
+        if (jobs.state->nextGroupCursor == 0u)
+            break;
+        for (uint b = tid; b < n; b += 128u)
+            iter.bodiesCold[b].pairLane = jobs.genBodyJointCursors[b];
+        pxgStorageGroupBarrier();
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphMarkCoupledLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const uint numRows = iter.counters->words[0];
+    const uint r = gid.x * 128u + gtid.x;
+    if (r >= numRows)
+        return;
+    const uint n = iter.totalBodies;
+    const AvbdGpuRowPrimal row = iter.rowsPrimal[r];
+    const uint bA = row.bodyA;
+    const uint bB = row.bodyB;
+    const bool coupledA = (bA < n) && (iter.livePoses[bA].isDynamic != 0u) && (iter.bodiesCold[bA].pairLane != 0u);
+    const bool coupledB = (bB < n) && (iter.livePoses[bB].isDynamic != 0u) && (iter.bodiesCold[bB].pairLane != 0u);
+    if (coupledA || coupledB)
+        iter.rowsPrimal[r].flags |= AVBD_GPU_ROW_COUPLED_JOINT;
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphColorRound0Launch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const uint numActive = jobs.state->numGenActiveBodies;
+    const uint n = iter.totalBodies;
+    const uint tid = gtid.x;
+    const uint k = gid.x * 128u + tid;
+    uint localComm = 0u;
+    if (k < numActive)
+    {
+        const uint b = jobs.genActiveBodies[k];
+        jobs.genBodyJointCursors[b] = 0u;
+        const uint pB = avbdGenColorKeySpv(b, iter.bodyOffsets, jobs.genBodyJointOffsets);
+        bool conflict = false;
+        const uint cBegin = iter.bodyOffsets[b], cEnd = iter.bodyOffsets[b + 1u];
+        for (uint s = cBegin; s < cEnd && !conflict; ++s)
+        {
+            const AvbdGpuRowPrimal row = iter.rowsPrimal[iter.bodyRowIndices[s]];
+            const uint other = (row.bodyA == b) ? row.bodyB : row.bodyA;
+            if (other >= n || iter.livePoses[other].isDynamic == 0u) continue;
+            const uint pO = avbdGenColorKeySpv(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+            if (pO > pB || (pO == pB && other > b)) conflict = true;
+        }
+        const uint jBegin = jobs.genBodyJointOffsets[b], jEnd = jobs.genBodyJointOffsets[b + 1u];
+        for (uint s = jBegin; s < jEnd && !conflict; ++s)
+        {
+            const AvbdJointWork w = jobs.work[jobs.genBodyJointIds[s]];
+            const uint other = (w.solver[0] == b) ? w.solver[1] : w.solver[0];
+            if (other == 0u || other >= n || iter.livePoses[other].isDynamic == 0u) continue;
+            const uint pO = avbdGenColorKeySpv(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+            if (pO > pB || (pO == pB && other > b)) conflict = true;
+        }
+        if (!conflict)
+        {
+            jobs.genBodyColors[b] = 0u;
+            localComm = 1u;
+        }
+    }
+    gAvbdEmbedShJ[tid] = localComm;
+    pxgStorageGroupBarrier();
+    for (uint s = 64u; s > 0u; s >>= 1u)
+    {
+        if (tid < s) gAvbdEmbedShJ[tid] += gAvbdEmbedShJ[tid + s];
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && gAvbdEmbedShJ[0] != 0u)
+    {
+        pxgAtomicAdd(&jobs.genColorCounts[0], gAvbdEmbedShJ[0]);
+        pxgAtomicAdd(&jobs.genColorRoundCounts[0], gAvbdEmbedShJ[0]);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphColorProposeLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint roundIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint numActive = jobs.state->numGenActiveBodies;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u ||
+        jobs.genColorRoundCounts[0] >= numActive)
+        return;
+    const uint k = gid.x * 128u + gtid.x;
+    if (k >= numActive)
+        return;
+    const uint b = jobs.genActiveBodies[k];
+    if (jobs.genBodyColors[b] != 0xFFFFFFFFu)
+        return;
+    const uint n = iter.totalBodies;
+    uint usedMask = 0u;
+    const uint cBegin = iter.bodyOffsets[b], cEnd = iter.bodyOffsets[b + 1u];
+    for (uint s = cBegin; s < cEnd; ++s)
+    {
+        const AvbdGpuRowPrimal row = iter.rowsPrimal[iter.bodyRowIndices[s]];
+        const uint other = (row.bodyA == b) ? row.bodyB : row.bodyA;
+        if (other >= n || iter.livePoses[other].isDynamic == 0u) continue;
+        const uint oc = jobs.genBodyColors[other];
+        if (oc < AVBD_EMBED_MAX_GEN_COLORS) usedMask |= (1u << oc);
+    }
+    const uint jBegin = jobs.genBodyJointOffsets[b], jEnd = jobs.genBodyJointOffsets[b + 1u];
+    for (uint s = jBegin; s < jEnd; ++s)
+    {
+        const AvbdJointWork w = jobs.work[jobs.genBodyJointIds[s]];
+        const uint other = (w.solver[0] == b) ? w.solver[1] : w.solver[0];
+        if (other == 0u || other >= n || iter.livePoses[other].isDynamic == 0u) continue;
+        const uint oc = jobs.genBodyColors[other];
+        if (oc < AVBD_EMBED_MAX_GEN_COLORS) usedMask |= (1u << oc);
+    }
+    const uint freeCol = (usedMask != 0xFFFFFFFFu) ? firstbitlow(~usedMask) : AVBD_EMBED_MAX_GEN_COLORS;
+    jobs.genBodyJointCursors[b] = ((roundIdx + 1u) << 8u) | freeCol;
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphColorCommitLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint roundIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint numActive = jobs.state->numGenActiveBodies;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u ||
+        jobs.genColorRoundCounts[0] >= numActive)
+        return;
+    const uint n = iter.totalBodies;
+    const uint tid = gtid.x;
+    const uint k = gid.x * 128u + tid;
+    uint localComm = 0u;
+    if (k < numActive)
+    {
+        const uint b = jobs.genActiveBodies[k];
+        if (jobs.genBodyColors[b] == 0xFFFFFFFFu)
+        {
+            const uint myTag = jobs.genBodyJointCursors[b];
+            const uint pB = avbdGenColorKeySpv(b, iter.bodyOffsets, jobs.genBodyJointOffsets);
+            bool conflict = false;
+            const uint cBegin = iter.bodyOffsets[b], cEnd = iter.bodyOffsets[b + 1u];
+            for (uint s = cBegin; s < cEnd && !conflict; ++s)
+            {
+                const AvbdGpuRowPrimal row = iter.rowsPrimal[iter.bodyRowIndices[s]];
+                const uint other = (row.bodyA == b) ? row.bodyB : row.bodyA;
+                if (other >= n || iter.livePoses[other].isDynamic == 0u) continue;
+                if (jobs.genBodyJointCursors[other] == myTag)
+                {
+                    const uint pO = avbdGenColorKeySpv(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+                    if (pO > pB || (pO == pB && other > b)) conflict = true;
+                }
+            }
+            const uint jBegin = jobs.genBodyJointOffsets[b], jEnd = jobs.genBodyJointOffsets[b + 1u];
+            for (uint s = jBegin; s < jEnd && !conflict; ++s)
+            {
+                const AvbdJointWork w = jobs.work[jobs.genBodyJointIds[s]];
+                const uint other = (w.solver[0] == b) ? w.solver[1] : w.solver[0];
+                if (other == 0u || other >= n || iter.livePoses[other].isDynamic == 0u) continue;
+                if (jobs.genBodyJointCursors[other] == myTag)
+                {
+                    const uint pO = avbdGenColorKeySpv(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+                    if (pO > pB || (pO == pB && other > b)) conflict = true;
+                }
+            }
+            if (!conflict)
+            {
+                const uint freeCol = myTag & 0xFFu;
+                jobs.genBodyColors[b] = freeCol;
+                if (freeCol < AVBD_EMBED_MAX_GEN_COLORS)
+                    pxgAtomicAdd(&jobs.genColorCounts[freeCol], 1u);
+                localComm = 1u;
+            }
+        }
+    }
+    gAvbdEmbedShJ[tid] = localComm;
+    pxgStorageGroupBarrier();
+    for (uint s = 64u; s > 0u; s >>= 1u)
+    {
+        if (tid < s) gAvbdEmbedShJ[tid] += gAvbdEmbedShJ[tid + s];
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && gAvbdEmbedShJ[0] != 0u)
+        pxgAtomicAdd(&jobs.genColorRoundCounts[0], gAvbdEmbedShJ[0]);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphColorFinalizeLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint* indirectArgs,
+    uint startRound,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const uint numActive = jobs.state->numGenActiveBodies;
+    if (numActive == 0u)
+        return;
+
+    const uint tid = gtid.x;
+    const uint n = iter.totalBodies;
+    if (jobs.genColorRoundCounts[0] < numActive)
+    {
+        if (tid == 0u)
+            jobs.state->genOverflowCount = 0u;
+        pxgStorageGroupBarrier();
+        for (uint k = tid; k < numActive; k += 128u)
+        {
+            const uint b = jobs.genActiveBodies[k];
+            if (jobs.genBodyColors[b] == 0xFFFFFFFFu)
+            {
+                const uint dst = pxgAtomicAdd(&jobs.state->genOverflowCount, 1u);
+                jobs.genOverflowBodies[dst] = b;
+            }
+        }
+        pxgStorageGroupBarrier();
+        const uint remCount = jobs.state->genOverflowCount;
+        for (uint round = startRound; round < AVBD_EMBED_MAX_GEN_COLOR_ROUNDS; ++round)
+        {
+            if (jobs.genColorRoundCounts[0] >= numActive)
+                break;
+            const uint roundTag = (round + 1u) << 8u;
+            for (uint i = tid; i < remCount; i += 128u)
+            {
+                const uint b = jobs.genOverflowBodies[i];
+                if (jobs.genBodyColors[b] != 0xFFFFFFFFu) continue;
+                uint usedMask = 0u;
+                const uint cBegin = iter.bodyOffsets[b], cEnd = iter.bodyOffsets[b + 1u];
+                for (uint s = cBegin; s < cEnd; ++s)
+                {
+                    const AvbdGpuRowPrimal row = iter.rowsPrimal[iter.bodyRowIndices[s]];
+                    const uint other = (row.bodyA == b) ? row.bodyB : row.bodyA;
+                    if (other >= n || iter.livePoses[other].isDynamic == 0u) continue;
+                    const uint oc = jobs.genBodyColors[other];
+                    if (oc < AVBD_EMBED_MAX_GEN_COLORS) usedMask |= (1u << oc);
+                }
+                const uint jBegin = jobs.genBodyJointOffsets[b], jEnd = jobs.genBodyJointOffsets[b + 1u];
+                for (uint s = jBegin; s < jEnd; ++s)
+                {
+                    const AvbdJointWork w = jobs.work[jobs.genBodyJointIds[s]];
+                    const uint other = (w.solver[0] == b) ? w.solver[1] : w.solver[0];
+                    if (other == 0u || other >= n || iter.livePoses[other].isDynamic == 0u) continue;
+                    const uint oc = jobs.genBodyColors[other];
+                    if (oc < AVBD_EMBED_MAX_GEN_COLORS) usedMask |= (1u << oc);
+                }
+                const uint freeCol = (usedMask != 0xFFFFFFFFu) ? firstbitlow(~usedMask) : AVBD_EMBED_MAX_GEN_COLORS;
+                jobs.genBodyJointCursors[b] = roundTag | freeCol;
+            }
+            pxgStorageGroupBarrier();
+            uint localComm = 0u;
+            for (uint i = tid; i < remCount; i += 128u)
+            {
+                const uint b = jobs.genOverflowBodies[i];
+                if (jobs.genBodyColors[b] != 0xFFFFFFFFu) continue;
+                const uint myTag = jobs.genBodyJointCursors[b];
+                const uint pB = avbdGenColorKeySpv(b, iter.bodyOffsets, jobs.genBodyJointOffsets);
+                bool conflict = false;
+                const uint cBegin = iter.bodyOffsets[b], cEnd = iter.bodyOffsets[b + 1u];
+                for (uint s = cBegin; s < cEnd && !conflict; ++s)
+                {
+                    const AvbdGpuRowPrimal row = iter.rowsPrimal[iter.bodyRowIndices[s]];
+                    const uint other = (row.bodyA == b) ? row.bodyB : row.bodyA;
+                    if (other >= n || iter.livePoses[other].isDynamic == 0u) continue;
+                    if (jobs.genBodyJointCursors[other] == myTag)
+                    {
+                        const uint pO = avbdGenColorKeySpv(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+                        if (pO > pB || (pO == pB && other > b)) conflict = true;
+                    }
+                }
+                const uint jBegin = jobs.genBodyJointOffsets[b], jEnd = jobs.genBodyJointOffsets[b + 1u];
+                for (uint s = jBegin; s < jEnd && !conflict; ++s)
+                {
+                    const AvbdJointWork w = jobs.work[jobs.genBodyJointIds[s]];
+                    const uint other = (w.solver[0] == b) ? w.solver[1] : w.solver[0];
+                    if (other == 0u || other >= n || iter.livePoses[other].isDynamic == 0u) continue;
+                    if (jobs.genBodyJointCursors[other] == myTag)
+                    {
+                        const uint pO = avbdGenColorKeySpv(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+                        if (pO > pB || (pO == pB && other > b)) conflict = true;
+                    }
+                }
+                if (!conflict)
+                {
+                    const uint freeCol = myTag & 0xFFu;
+                    jobs.genBodyColors[b] = freeCol;
+                    if (freeCol < AVBD_EMBED_MAX_GEN_COLORS)
+                        pxgAtomicAdd(&jobs.genColorCounts[freeCol], 1u);
+                    ++localComm;
+                }
+            }
+            gAvbdEmbedShJ[tid] = localComm;
+            pxgStorageGroupBarrier();
+            for (uint s = 64u; s > 0u; s >>= 1u)
+            {
+                if (tid < s) gAvbdEmbedShJ[tid] += gAvbdEmbedShJ[tid + s];
+                pxgStorageGroupBarrier();
+            }
+            if (tid == 0u && gAvbdEmbedShJ[0] != 0u)
+                jobs.genColorRoundCounts[0] += gAvbdEmbedShJ[0];
+            pxgStorageGroupBarrier();
+        }
+    }
+
+    if (tid != 0u)
+        return;
+
+    uint nAct = 0u;
+    for (uint c = 0u; c < AVBD_EMBED_MAX_GEN_COLORS; ++c)
+    {
+        jobs.genColorCursors[c] = 0u;
+        if (jobs.genColorCounts[c] > 0u)
+            gAvbdEmbedShJ[nAct++] = c;
+    }
+    for (uint i = 1u; i < nAct; ++i)
+    {
+        const uint key = gAvbdEmbedShJ[i];
+        const uint keyCnt = jobs.genColorCounts[key];
+        uint j = i;
+        while (j > 0u && jobs.genColorCounts[gAvbdEmbedShJ[j - 1u]] < keyCnt)
+        {
+            gAvbdEmbedShJ[j] = gAvbdEmbedShJ[j - 1u];
+            --j;
+        }
+        gAvbdEmbedShJ[j] = key;
+    }
+    uint off = 0u;
+    uint headCols = 0u;
+    for (uint idx = 0u; idx < AVBD_EMBED_MAX_GEN_COLORS; ++idx)
+    {
+        if (idx < nAct)
+        {
+            const uint origC = gAvbdEmbedShJ[idx];
+            const uint cnt = jobs.genColorCounts[origC];
+            jobs.genColorOffsets[idx] = off;
+            jobs.genColorCursors[origC] = off;
+            off += cnt;
+            if (idx < AVBD_MULTIWG_GEN_HEAD_CAP && cnt > AVBD_MULTIWG_GEN_TAIL_THRESH)
+            {
+                headCols = idx + 1u;
+                avbdWriteIndSpv(indirectArgs, AVBD_IND_GEN_COLOR_BASE + idx, (cnt + 63u) / 64u);
+            }
+            else
+            {
+                avbdWriteIndSpv(indirectArgs, AVBD_IND_GEN_COLOR_BASE + idx, 0u);
+            }
+        }
+        else
+        {
+            avbdWriteIndSpv(indirectArgs, AVBD_IND_GEN_COLOR_BASE + idx, 0u);
+        }
+    }
+    jobs.genColorOffsets[nAct] = off;
+    jobs.state->numGenColors = nAct;
+    jobs.state->genOverflowCount = 0u;
+    jobs.genColorRoundCounts[63] = headCols;
+    avbdWriteIndSpv(indirectArgs, AVBD_IND_GEN_OVERFLOW, ((headCols < nAct) || (off < numActive)) ? 1u : 0u);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphColorScatterLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const uint numActive = jobs.state->numGenActiveBodies;
+    const uint k = gid.x * 128u + gtid.x;
+    if (k >= numActive)
+        return;
+    const uint b = jobs.genActiveBodies[k];
+    const uint col = jobs.genBodyColors[b];
+    if (col < AVBD_EMBED_MAX_GEN_COLORS)
+    {
+        const uint dst = pxgAtomicAdd(&jobs.genColorCursors[col], 1u);
+        jobs.genColorBodies[dst] = b;
+    }
+    else
+    {
+        const uint dst = pxgAtomicAdd(&jobs.state->genOverflowCount, 1u);
+        jobs.genOverflowBodies[dst] = b;
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenInitRefreshLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const uint jid = gid.x * 128u + gtid.x;
+    if (jid >= jobs.count)
+        return;
+    const AvbdJointWork w = jobs.work[jid];
+    if ((w.flags & AVBD_WORK_DISABLED) == 0u && (w.flags & AVBD_WORK_POINT_LOCK) == 0u)
+        pxgAtomicExch(&jobs.state->genAllPointLock, 0u);
+    if (!avbdGenRefreshJointSpv(jobs, iter, jid, true, sharedDesc->dt, sharedDesc->invDtF32))
+    {
+        pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+        return;
+    }
+    if ((w.flags & AVBD_WORK_DISABLED) == 0u)
+    {
+        AvbdGeneralJointRows* jr = &jobs.genRows[jid];
+        for (uint r = 0u; r < jr->numRows; ++r)
+        {
+            const uint rf = avbdJrGetRowFlags(jr, r);
+            if ((rf & AVBD_GEN_ROW_ACTIVE) != 0u && (rf & AVBD_GEN_ROW_DRIVE) == 0u)
+            {
+                pxgAtomicExch(&jobs.state->genHasHardJoint, 1u);
+                break;
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenChebyStepLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint mode,
+    uint it,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    const bool hasArti = (jobs.artiIntJointCount > 0u || jobs.artiExtJointCount > 0u || iter.nbActiveArticulations > 0u);
+    if (hasArti || jobs.state->genAllPointLock == 0u || jobs.state->genHasContact != 0u)
+        return;
+    const uint maxIters = avbdGenComputeMaxItersSpv(jobs, iter);
+    if ((mode == 1u && it >= maxIters) || (mode == 2u && (it < 2u || (it + 1u) >= maxIters)))
+        return;
+    const uint numActive = jobs.state->numGenActiveBodies;
+    const uint k = gid.x * 128u + gtid.x;
+    if (k >= numActive)
+        return;
+    const uint b = jobs.genActiveBodies[k];
+    if (mode == 0u)
+    {
+        const AvbdGpuLivePose lp = iter.livePoses[b];
+        jobs.genChebyPrevP[b] = lp.p;
+        jobs.genChebyPrevPrevP[b] = lp.p;
+        jobs.genChebyPrevQ[b] = lp.q;
+        jobs.genChebyPrevPrevQ[b] = lp.q;
+    }
+    else if (mode == 1u)
+    {
+        jobs.genChebyPrevPrevP[b] = jobs.genChebyPrevP[b];
+        jobs.genChebyPrevPrevQ[b] = jobs.genChebyPrevQ[b];
+        const AvbdGpuLivePose lp = iter.livePoses[b];
+        jobs.genChebyPrevP[b] = lp.p;
+        jobs.genChebyPrevQ[b] = lp.q;
+    }
+    else
+    {
+        if (iter.bodiesCold[b].lockFlags != 0u)
+            return;
+        const float chebyOmega = avbdGenChebyOmega(it);
+        const PxgVec3 pPP = jobs.genChebyPrevPrevP[b];
+        const PxgVec3 pNext = pPP + (iter.livePoses[b].p - pPP) * chebyOmega;
+        const PxgQuat qPP = jobs.genChebyPrevPrevQ[b];
+        PxgQuat qCur = iter.livePoses[b].q;
+        if (qPP.x * qCur.x + qPP.y * qCur.y + qPP.z * qCur.z + qPP.w * qCur.w < 0.0f)
+            qCur = -qCur;
+        const PxgQuat qNext = qPP + (qCur - qPP) * chebyOmega;
+        const float qMag = sqrt(pxgQuatMagnitudeSquared(qNext));
+        if (avbdIsFiniteV3(pNext) && qMag > 1.0e-8f && avbdIsFiniteF(qMag))
+        {
+            iter.livePoses[b].p = pNext;
+            iter.livePoses[b].q = qNext * (1.0f / qMag);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void avbdGpuGenPrimalColorLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint colorIdx,
+    uint isFs,
+    uint it,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    if (isFs == 0u && it >= avbdGenComputeMaxItersSpv(jobs, iter))
+        return;
+    if (colorIdx >= jobs.state->numGenColors)
+        return;
+    const uint cBegin = jobs.genColorOffsets[colorIdx];
+    const uint cEnd = jobs.genColorOffsets[colorIdx + 1u];
+    const uint k = cBegin + gid.x * 64u + gtid.x;
+    if (k < cEnd)
+    {
+        const float invH2 = sharedDesc->invDtF32 * sharedDesc->invDtF32;
+        if (!avbdGenSolvePrimalBodySpv(jobs, iter, jobs.genColorBodies[k], iter.livePoses, invH2))
+            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenPrimalTailLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint isFs,
+    uint it,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    if (isFs == 0u && it >= avbdGenComputeMaxItersSpv(jobs, iter))
+        return;
+    const uint tid = gtid.x;
+    const uint headCols = jobs.genColorRoundCounts[63];
+    const uint numColors = jobs.state->numGenColors;
+    const float invH2 = sharedDesc->invDtF32 * sharedDesc->invDtF32;
+    for (uint c = headCols; c < numColors; ++c)
+    {
+        const uint cBegin = jobs.genColorOffsets[c];
+        const uint cEnd = jobs.genColorOffsets[c + 1u];
+        for (uint k = cBegin + tid; k < cEnd; k += 128u)
+        {
+            if (!avbdGenSolvePrimalBodySpv(jobs, iter, jobs.genColorBodies[k], iter.livePoses, invH2))
+                pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u)
+    {
+        const uint overflowCount = jobs.state->genOverflowCount;
+        for (uint k = 0u; k < overflowCount; ++k)
+        {
+            if (!avbdGenSolvePrimalBodySpv(jobs, iter, jobs.genOverflowBodies[k], iter.livePoses, invH2))
+                pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenRefreshJointsLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint isFs,
+    uint it,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    if (isFs == 0u && it >= avbdGenComputeMaxItersSpv(jobs, iter))
+        return;
+    const uint jid = gid.x * 128u + gtid.x;
+    if (jid >= jobs.count)
+        return;
+    if (isFs != 0u && (jobs.work[jid].flags & AVBD_WORK_FS_LOOP) != 0u)
+        return;
+    if (!avbdGenRefreshJointSpv(jobs, iter, jid, false, sharedDesc->dt, sharedDesc->invDtF32))
+        pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenUpdateDualsLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint it,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    if (it >= avbdGenComputeMaxItersSpv(jobs, iter))
+        return;
+    const uint gIdx = gid.x * 128u + gtid.x;
+    const uint numRows = iter.counters->words[0];
+    const float dt = sharedDesc->dt;
+    const float invH2 = sharedDesc->invDtF32 * sharedDesc->invDtF32;
+    for (uint r = gIdx; r < numRows; r += totalThreads)
+        avbdUpdateDualRowSpv(r, iter.livePoses, iter, dt);
+    for (uint jid = gIdx; jid < jobs.count; jid += totalThreads)
+    {
+        if (!avbdGenUpdateJointDualSpv(jobs, iter, jid, invH2))
+            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenCommitLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED)
+        return;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint gIdx = gid.x * 128u + gtid.x;
+    if (iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    {
+        if (gIdx == 0u)
+            avbdGenReportRejectThread0Spv(jobs, iter);
+        return;
+    }
+    const float dt = sharedDesc->dt;
+    const float invDt = sharedDesc->invDtF32;
+    for (uint b = gIdx; b < iter.totalBodies; b += totalThreads)
+    {
+        if (iter.livePoses[b].isDynamic != 0u && iter.bodiesCold[b].pairLane != 0u)
+            avbdGenCommitCoupledBodyVelocitySpv(iter, b, invDt);
+    }
+    for (uint jid = gIdx; jid < jobs.count; jid += totalThreads)
+        avbdGenCommitJointWritebackSpv(jobs, solverCoreDesc, iter, jid, dt);
+}
+
 #else // PXG_WGSL
 // ===========================================================================
 // WebGPU WGSL (arena-offset) implementation
@@ -7084,6 +8652,1641 @@ void avbdGpuIntegrateArticulationsLaunch(
         pxgArenaSetF(sleepBase + 0u, maxWc);
         pxgArenaSetU(sleepBase + 4u, newFlags);
     }
+}
+
+// ===========================================================================
+// Multi-Workgroup Joint Setup, Mode A, Shared GenGraph & Mode C (WGSL)
+// ===========================================================================
+static const uint AVBD_MULTIWG_GEN_HEAD_CAP = 8u;
+static const uint AVBD_MULTIWG_GEN_TAIL_THRESH = 64u;
+
+uint avbdGenComputeMaxItersWgsl(AvbdProgramWgsl jobs, AvbdFullIterWgsl iter)
+{
+    const bool hasArti = (jobs.artiIntJointCount > 0u || jobs.artiExtJointCount > 0u || iter.nbActiveArticulations > 0u);
+    const bool allPointLock = !hasArti && (pxgArenaU(jobs.state + 52u) != 0u);
+    const bool hasHardJoint = (pxgArenaU(jobs.state + 56u) != 0u);
+    const bool hasContact = (pxgArenaU(jobs.state + 60u) != 0u);
+    const uint numRows = pxgArenaU(iter.counters + 0u);
+    const uint reqIters = clamp(iter.maxPositionIterations * 4u, 32u, 128u);
+    return allPointLock ? (hasContact ? 24u : 16u)
+        : ((hasArti || (hasHardJoint && hasContact && numRows >= 32u)) ? 128u : ((!hasHardJoint && !hasContact) ? 8u : reqIters));
+}
+
+float avbdGenChebyOmega(uint it)
+{
+    const float rhoSq = AVBD_GEN_CHEBYSHEV_RHO_VAL * AVBD_GEN_CHEBYSHEV_RHO_VAL;
+    float w = 2.0f / (2.0f - rhoSq);
+    for (uint k = 3u; k <= it; ++k)
+        w = clamp(1.0f / (1.0f - rhoSq * w * 0.25f), 1.0f, 2.0f);
+    return clamp(w, 1.0f, 2.0f);
+}
+
+void avbdGenReportRejectThread0Wgsl(AvbdProgramWgsl p, AvbdFullIterWgsl iter)
+{
+    const uint reason = pxgArenaU(iter.counters + 60u);
+    if (reason != 0u)
+    {
+        if (reason == 1u)
+            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_MISMATCH);
+        if (p.status != 0u)
+            pxgArenaSetU(p.status, reason);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuJointSetupZeroLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint pPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl p = avbdLdProgramWgsl(pPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint b = gid.x * 128u + gtid.x;
+    if (b == 0u)
+    {
+        for (uint k = 0u; k < 18u; ++k)
+            pxgArenaSetU(p.state + k * 4u, 0u);
+        const uint expectedRigid = pxgArenaU(p.pre + 44u) + pxgArenaU(p.pre + 52u);
+        const uint expectedArtiExt = pxgArenaU(p.pre + 60u) + pxgArenaU(p.pre + 68u) + pxgArenaU(p.pre + 76u);
+        const bool badDt = !(iter.dt > 0.0f) || !avbdIsFiniteF(iter.dt) || !avbdIsFiniteF(iter.invDtF32) || !avbdIsFiniteF(iter.invDtF32 * iter.invDtF32);
+        const bool badCount = (p.rigidJointCount != expectedRigid) ||
+            (p.artiExtJointCount != expectedArtiExt) ||
+            (p.count != p.rigidJointCount + p.artiExtJointCount + p.artiIntJointCount) ||
+            ((p.dense != 0u) && (p.staticCount != 0u || p.artiExtJointCount != 0u || p.artiIntJointCount != 0u || p.count != pxgArenaU(p.pre + 28u)));
+        if (p.unsupported != 0u || badDt || badCount)
+            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_SCOPE);
+        if (iter.nbActiveArticulations > 0u)
+            pxgArenaSetU(p.state + 12u, 1u);
+    }
+    if ((p.count > 0u || iter.nbActiveArticulations > 0u) && b < iter.totalBodies)
+    {
+        pxgArenaSetU(p.bodyJointCount + b * 4u, 0u);
+        pxgArenaSetU(p.bodyGroupId + b * 4u, PXG_MAX_U32);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuJointSetupWorkLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint pPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl p = avbdLdProgramWgsl(pPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if ((pxgArenaU(iter.counters + 60u) & ~1u) != 0u || p.count == 0u)
+        return;
+    const uint id = gid.x * 128u + gtid.x;
+    if (id >= p.count)
+        return;
+
+    const uint numSolverBodies = iter.totalBodies;
+    const PxgPrePrepDescWgsl pre = pxgArenaLdPrePrepDescWgsl(p.pre);
+    const uint artiExtEnd = p.rigidJointCount + p.artiExtJointCount;
+    uint fault = 0u;
+    const uint wBase = p.work + id * 328u;
+
+    if (id >= artiExtEnd)
+    {
+        const uint localIntId = id - artiExtEnd;
+        const uint packed = pxgArenaU(p.artiJointOwner + localIntId * 4u);
+        const uint activeArtiIdx = packed >> 16u;
+        const uint linkId = packed & 0xFFFFu;
+        if (iter.artiCoreDesc == 0u || activeArtiIdx >= iter.nbActiveArticulations)
+        {
+            fault = AVBD_FAULT_ENDPOINT;
+        }
+        else
+        {
+            const uint islandNodes = pxgArenaU(iter.artiCoreDesc + 16u);
+            const uint artiOff = pxgArenaU(iter.artiCoreDesc + 40u);
+            const uint nodeIndex = avbdNodeIdWgsl(pxgArenaLdNodeIndexWgsl(islandNodes + (activeArtiIdx + artiOff) * 8u));
+            const uint bodySimArr = pxgArenaU(iter.artiCoreDesc + 0u);
+            const uint artiRemapId = pxgArenaU(bodySimArr + nodeIndex * 224u + 176u);
+            const uint artiBase = pxgArenaU(iter.artiCoreDesc + 32u) + artiRemapId * 496u;
+            const uint numLinks = pxgArenaLdU16(artiBase + 16u);
+            const uint base = pxgArenaU(iter.artiLinkBase + artiRemapId * 4u);
+            if (linkId == 0u || linkId >= numLinks || base == 0xFFFFFFFFu)
+            {
+                fault = AVBD_FAULT_ENDPOINT;
+            }
+            else
+            {
+                const uint parentLinkId = pxgArenaU(pxgArenaU(artiBase + 200u) + linkId * 4u);
+                const uint bA = base + parentLinkId;
+                const uint bB = base + linkId;
+                if (parentLinkId >= numLinks || bA >= numSolverBodies || bB >= numSolverBodies || bA == bB)
+                {
+                    fault = AVBD_FAULT_ENDPOINT;
+                }
+                else
+                {
+                    const bool dynA = (pxgArenaU(iter.bodiesCold + bA * 112u + 96u) != 0u);
+                    const bool dynB = (pxgArenaU(iter.bodiesCold + bB * 112u + 96u) != 0u);
+                    uint wFlags = AVBD_WORK_ARTIC_INTERNAL;
+                    if (!dynA) wFlags |= AVBD_WORK_KIN_A;
+                    if (!dynB) wFlags |= AVBD_WORK_KIN_B;
+                    if (!dynA && !dynB) wFlags |= AVBD_WORK_DISABLED;
+                    AvbdWorkMetaWgsl wm;
+                    wm.solver0 = bA; wm.solver1 = bB; wm.slot = artiRemapId; wm.wb = linkId; wm.locked = 0u; wm.flags = wFlags;
+                    wm.linBreakForce = PXG_MAX_F32; wm.angBreakForce = PXG_MAX_F32;
+                    wm.invMassScale = float4(1.0f, 1.0f, 1.0f, 1.0f);
+                    avbdStWorkMetaWgsl(wBase, wm);
+                    pxgArenaAtomicExchangeU(p.state + 12u, 1u);
+                    if ((wFlags & AVBD_WORK_DISABLED) == 0u)
+                    {
+                        if (dynA) { pxgArenaAtomicAddU(p.bodyJointCount + bA * 4u, 1u); pxgArenaAtomicCompareExchangeU(iter.bodiesCold + bA * 112u + 104u, 0u, id + 1u); }
+                        if (dynB) { pxgArenaAtomicAddU(p.bodyJointCount + bB * 4u, 1u); pxgArenaAtomicCompareExchangeU(iter.bodiesCold + bB * 112u + 104u, 0u, id + 1u); }
+                    }
+                }
+            }
+        }
+        if (fault != 0u) pxgArenaAtomicOr(iter.counters + 60u, fault);
+        return;
+    }
+
+    const bool isArtiExt = (id >= p.rigidJointCount);
+    const uint uid = isArtiExt
+        ? pxgArenaU(pre.mArtiConstraintUniqueIndices + (id - p.rigidJointCount) * 4u)
+        : ((p.dense != 0u) ? id : pxgArenaU(pre.mConstraintUniqueIndices + id * 4u));
+    if ((isArtiExt || p.dense == 0u) && uid >= p.edges)
+        fault = AVBD_FAULT_EDGE;
+    const uint slot = (fault != 0u) ? 0u : ((isArtiExt || p.dense == 0u) ? pxgArenaU(pre.mNpOutputIndices + uid * 4u) : id);
+    const uint nbD6 = isArtiExt ? pre.nbD6ArtiJoints : pre.nbD6RigidJoints;
+    const uint totalSlots = isArtiExt ? p.totalArtiJoints : p.totalRigidJoints;
+    const bool isCpuPrepped = (fault == 0u) && (slot >= nbD6);
+    if (fault == 0u && (slot >= totalSlots || (isCpuPrepped && !isArtiExt && p.dense != 0u)))
+        fault = AVBD_FAULT_DATA;
+
+    if (fault == 0u)
+    {
+        if (isCpuPrepped)
+        {
+            const uint wb = pxgArenaU(pre.mContactConstantData + uid * 8u + 4u);
+            if (wb >= p.writebacks)
+            {
+                fault = AVBD_FAULT_WRITEBACK;
+            }
+            else
+            {
+                const uint cdBase = (isArtiExt ? pre.artiConstraintData : pre.constraintData) + slot * 64u;
+                const uint4 rowMeta = pxgArenaLdUint4(cdBase + 48u);
+                if (rowMeta.x == 0u)
+                {
+                    AvbdWorkMetaWgsl wm;
+                    wm.solver0 = 0u; wm.solver1 = 0u; wm.slot = slot; wm.wb = wb; wm.locked = 0u;
+                    wm.flags = AVBD_WORK_CPU_PREPPED | AVBD_WORK_DISABLED | (isArtiExt ? AVBD_WORK_ARTIC_EXTERNAL : 0u);
+                    wm.linBreakForce = PXG_MAX_F32; wm.angBreakForce = PXG_MAX_F32;
+                    wm.invMassScale = float4(1.0f, 1.0f, 1.0f, 1.0f);
+                    avbdStWorkMetaWgsl(wBase, wm);
+                    pxgArenaAtomicExchangeU(p.state + 12u, 1u);
+                }
+                else
+                {
+                    const float4 s = pxgArenaLdFloat4(cdBase + 0u);
+                    if (!avbdIsFiniteF(s.x) || !avbdIsFiniteF(s.y) || !avbdIsFiniteF(s.z) || !avbdIsFiniteF(s.w) ||
+                        s.x < 0.0f || s.y < 0.0f || s.z < 0.0f || s.w < 0.0f)
+                    {
+                        fault = AVBD_FAULT_SCOPE;
+                    }
+                    else
+                    {
+                        const uint cFlags = rowMeta.y;
+                        const float linBF = pxgArenaF(cdBase + 28u);
+                        const float angBF = pxgArenaF(cdBase + 44u);
+                        uint wFlags = AVBD_WORK_CPU_PREPPED | (isArtiExt ? AVBD_WORK_ARTIC_EXTERNAL : 0u);
+                        if ((cFlags & (PXG_CF_eDISABLE_CONSTRAINT | AVBD_CF_eBROKEN)) != 0u) wFlags |= AVBD_WORK_DISABLED;
+                        if ((cFlags & PXG_CF_eENABLE_EXTENDED_LIMITS) != 0u) wFlags |= AVBD_WORK_EXTENDED_LIMITS;
+                        if ((cFlags & PXG_CF_eDRIVE_LIMITS_ARE_FORCES) != 0u) wFlags |= AVBD_WORK_DRIVE_LIMITS_ARE_FORCES;
+                        if (linBF != PXG_MAX_F32 || angBF != PXG_MAX_F32) wFlags |= AVBD_WORK_HAS_BREAK;
+                        if (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f || s.w != 1.0f) wFlags |= AVBD_WORK_HAS_MASS_SCALE;
+
+                        const uint ndBase = pre.mPartitionNodeData + uid * 24u;
+                        uint bEnd0 = 0u, bEnd1 = 0u;
+                        bool d0 = false, d1 = false;
+                        avbdResolveAnyEndpointWgsl(p, iter, pre.solverBodyIndices, pxgArenaLdNodeIndexWgsl(ndBase + 0u), 0u, numSolverBodies, bEnd0, d0, wFlags, fault);
+                        if (fault == 0u)
+                            avbdResolveAnyEndpointWgsl(p, iter, pre.solverBodyIndices, pxgArenaLdNodeIndexWgsl(ndBase + 8u), 1u, numSolverBodies, bEnd1, d1, wFlags, fault);
+                        if (fault == 0u && (wFlags & (AVBD_WORK_STATIC_A | AVBD_WORK_STATIC_B)) == 0u && bEnd0 == bEnd1)
+                            fault = AVBD_FAULT_ENDPOINT;
+                        if (fault == 0u && !d0 && !d1)
+                            wFlags |= AVBD_WORK_DISABLED;
+                        if (fault == 0u)
+                        {
+                            AvbdWorkMetaWgsl wm;
+                            wm.solver0 = bEnd0; wm.solver1 = bEnd1; wm.slot = slot; wm.wb = wb; wm.locked = 0u; wm.flags = wFlags;
+                            wm.linBreakForce = linBF; wm.angBreakForce = angBF; wm.invMassScale = s;
+                            avbdStWorkMetaWgsl(wBase, wm);
+                            pxgArenaAtomicExchangeU(p.state + 12u, 1u);
+                            if ((wFlags & AVBD_WORK_DISABLED) == 0u)
+                            {
+                                if (d0)
+                                {
+                                    pxgArenaAtomicAddU(p.bodyJointCount + bEnd0 * 4u, 1u);
+                                    if (pxgArenaU(iter.bodyRowCounts + bEnd0 * 4u) > 0u) pxgArenaAtomicExchangeU(p.state + 4u, 1u);
+                                    pxgArenaAtomicCompareExchangeU(iter.bodiesCold + bEnd0 * 112u + 104u, 0u, id + 1u);
+                                }
+                                if (d1)
+                                {
+                                    pxgArenaAtomicAddU(p.bodyJointCount + bEnd1 * 4u, 1u);
+                                    if (pxgArenaU(iter.bodyRowCounts + bEnd1 * 4u) > 0u) pxgArenaAtomicExchangeU(p.state + 4u, 1u);
+                                    pxgArenaAtomicCompareExchangeU(iter.bodiesCold + bEnd1 * 112u + 104u, 0u, id + 1u);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            const uint cpBase = (isArtiExt ? pre.artiConstraintPrePrep : pre.rigidConstraintPrePrep) + slot * 32u;
+            const uint wb = pxgArenaU(cpBase + 28u);
+            if ((isArtiExt || p.dense == 0u) && wb != pxgArenaU(pre.mContactConstantData + uid * 8u + 4u))
+                fault = AVBD_FAULT_MISMATCH;
+            else if (wb >= p.writebacks)
+                fault = AVBD_FAULT_WRITEBACK;
+            else
+            {
+                const uint jBase = (isArtiExt ? pre.artiJointData : pre.rigidJointData) + slot * 448u;
+                const float4 s = pxgArenaLdFloat4(jBase + 0u);
+                if (!avbdIsFiniteF(s.x) || !avbdIsFiniteF(s.y) || !avbdIsFiniteF(s.z) || !avbdIsFiniteF(s.w) ||
+                    s.x < 0.0f || s.y < 0.0f || s.z < 0.0f || s.w < 0.0f)
+                {
+                    fault = AVBD_FAULT_SCOPE;
+                }
+                else
+                {
+                    const uint locked = pxgArenaU(jBase + 424u);
+                    const uint limited = pxgArenaU(jBase + 428u);
+                    const uint driving = pxgArenaU(jBase + 432u);
+                    const uint cpFlags = pxgArenaU(cpBase + 16u);
+                    const float linBF = pxgArenaF(cpBase + 20u);
+                    const float angBF = pxgArenaF(cpBase + 24u);
+                    uint wFlags = isArtiExt ? AVBD_WORK_ARTIC_EXTERNAL : 0u;
+                    if ((cpFlags & (PXG_CF_eDISABLE_CONSTRAINT | AVBD_CF_eBROKEN)) != 0u) wFlags |= AVBD_WORK_DISABLED;
+                    if ((cpFlags & PXG_CF_eENABLE_EXTENDED_LIMITS) != 0u) wFlags |= AVBD_WORK_EXTENDED_LIMITS;
+                    if ((cpFlags & PXG_CF_eDRIVE_LIMITS_ARE_FORCES) != 0u) wFlags |= AVBD_WORK_DRIVE_LIMITS_ARE_FORCES;
+                    const bool hasBreak = (linBF != PXG_MAX_F32 || angBF != PXG_MAX_F32);
+                    const bool hasMassScale = (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f || s.w != 1.0f);
+                    if (hasBreak) wFlags |= AVBD_WORK_HAS_BREAK;
+                    if (hasMassScale) wFlags |= AVBD_WORK_HAS_MASS_SCALE;
+
+                    uint bEnd0 = 0u, bEnd1 = 0u;
+                    bool d0 = false, d1 = false;
+                    avbdResolveAnyEndpointWgsl(p, iter, pre.solverBodyIndices, pxgArenaLdNodeIndexWgsl(cpBase + 0u), 0u, numSolverBodies, bEnd0, d0, wFlags, fault);
+                    if (fault == 0u)
+                        avbdResolveAnyEndpointWgsl(p, iter, pre.solverBodyIndices, pxgArenaLdNodeIndexWgsl(cpBase + 8u), 1u, numSolverBodies, bEnd1, d1, wFlags, fault);
+                    if (fault == 0u && (wFlags & (AVBD_WORK_STATIC_A | AVBD_WORK_STATIC_B)) == 0u && bEnd0 == bEnd1)
+                        fault = AVBD_FAULT_ENDPOINT;
+                    if (fault == 0u && !d0 && !d1)
+                        wFlags |= AVBD_WORK_DISABLED;
+
+                    if (fault == 0u)
+                    {
+                        const bool disabled = (wFlags & AVBD_WORK_DISABLED) != 0u;
+                        const bool hasStaticOrKin = (wFlags & (AVBD_WORK_STATIC_A | AVBD_WORK_STATIC_B | AVBD_WORK_KIN_A | AVBD_WORK_KIN_B)) != 0u;
+                        const bool modeABLock = (locked == 7u || locked == 63u);
+                        const bool needsGeneral = isArtiExt || disabled || hasStaticOrKin || !modeABLock ||
+                            limited != 0u || driving != 0u || hasMassScale || hasBreak;
+                        if (!needsGeneral && p.dense == 0u &&
+                            pxgArenaU(pre.constraintData + slot * 64u + 48u) != ((locked == 7u) ? 3u : 6u))
+                        {
+                            fault = AVBD_FAULT_PREPARATION;
+                        }
+                        else
+                        {
+                            if (!isArtiExt && locked == 7u && limited == 0u && driving == 0u && !disabled)
+                                wFlags |= AVBD_WORK_POINT_LOCK;
+                            const bool isFsLoop = !disabled && isArtiExt && iter.useFeatherstoneCoupling != 0u && locked == 7u &&
+                                limited == 0u && driving == 0u && !hasMassScale &&
+                                bEnd0 >= iter.numRigidBodies && bEnd1 >= iter.numRigidBodies &&
+                                avbdNodeIdWgsl(pxgArenaLdNodeIndexWgsl(cpBase + 0u)) == avbdNodeIdWgsl(pxgArenaLdNodeIndexWgsl(cpBase + 8u));
+                            if (isFsLoop)
+                                wFlags |= AVBD_WORK_FS_LOOP;
+                            AvbdWorkMetaWgsl wm;
+                            wm.solver0 = bEnd0; wm.solver1 = bEnd1; wm.slot = slot; wm.wb = wb; wm.locked = locked; wm.flags = wFlags;
+                            wm.linBreakForce = linBF; wm.angBreakForce = angBF; wm.invMassScale = s;
+                            avbdStWorkMetaWgsl(wBase, wm);
+                            if (needsGeneral) pxgArenaAtomicExchangeU(p.state + 12u, 1u);
+                            if (isFsLoop)
+                            {
+                                const uint a = pxgArenaU(iter.artiLinkOwner + (bEnd0 - iter.numRigidBodies) * 4u) >> 16u;
+                                const uint root = iter.numRigidBodies + pxgArenaU(iter.artiActiveLinkOffsets + a * 4u);
+                                const uint prevHead = pxgArenaAtomicExchangeU(p.bodyGroupId + root * 4u, id);
+                                pxgArenaSetU(p.genRows + id * 1240u + 1212u, prevHead);
+                                pxgArenaAtomicAddU(iter.artiProxies + (root - iter.numRigidBodies) * 784u + 764u, 1u);
+                                return;
+                            }
+                            if (!disabled)
+                            {
+                                if (d0)
+                                {
+                                    const uint deg = pxgArenaAtomicAddU(p.bodyJointCount + bEnd0 * 4u, 1u);
+                                    if (!isArtiExt && (deg > 0u || pxgArenaU(iter.bodiesCold + bEnd0 * 112u + 72u) != 0u))
+                                        pxgArenaAtomicExchangeU(p.state + 8u, 1u);
+                                    if (pxgArenaU(iter.bodyRowCounts + bEnd0 * 4u) > 0u) pxgArenaAtomicExchangeU(p.state + 4u, 1u);
+                                    pxgArenaAtomicCompareExchangeU(iter.bodiesCold + bEnd0 * 112u + 104u, 0u, id + 1u);
+                                }
+                                if (d1)
+                                {
+                                    const uint deg = pxgArenaAtomicAddU(p.bodyJointCount + bEnd1 * 4u, 1u);
+                                    if (!isArtiExt && (deg > 0u || pxgArenaU(iter.bodiesCold + bEnd1 * 112u + 72u) != 0u))
+                                        pxgArenaAtomicExchangeU(p.state + 8u, 1u);
+                                    if (pxgArenaU(iter.bodyRowCounts + bEnd1 * 4u) > 0u) pxgArenaAtomicExchangeU(p.state + 4u, 1u);
+                                    pxgArenaAtomicCompareExchangeU(iter.bodiesCold + bEnd1 * 112u + 104u, 0u, id + 1u);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (fault != 0u)
+        pxgArenaAtomicOr(iter.counters + 60u, fault);
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void avbdGpuJointSetupFinalizeLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint pPtr,
+    uint3 gtid : SV_GroupThreadID)
+{
+    if (gtid.x != 0u)
+        return;
+    const AvbdProgramWgsl p = avbdLdProgramWgsl(pPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if ((pxgArenaU(iter.counters + 60u) & ~1u) != 0u)
+    {
+        avbdGenReportRejectThread0Wgsl(p, iter);
+        return;
+    }
+    if (p.count == 0u)
+    {
+        if (iter.nbActiveArticulations > 0u)
+            pxgArenaSetU(p.state + 0u, AVBD_JOINT_MODE_GENERAL_COLORED);
+        return;
+    }
+    const bool useGeneral = (pxgArenaU(p.state + 12u) != 0u) || (pxgArenaU(p.state + 4u) != 0u) || (pxgArenaU(p.state + 8u) != 0u);
+    pxgArenaSetU(p.state + 0u, useGeneral ? AVBD_JOINT_MODE_GENERAL_COLORED : AVBD_JOINT_MODE_DISJOINT_PAIRS);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuActivePairsSweepLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint it,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_DISJOINT_PAIRS || pxgArenaU(iter.counters + 60u) != 0u)
+        return;
+    const uint k = gid.x * 128u + gtid.x;
+    if (k >= jobs.count)
+        return;
+    const uint N = (pxgArenaU(jobs.work + k * 328u + 16u) == 7u) ? 3u : 6u;
+    if (!avbdSweepDisjointPairWgsl(jobs, iter, k, it, N, iter.dt, iter.invDtF32))
+        pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_NUMERICAL);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void avbdGpuActivePairsContactPrimalLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint colorIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_DISJOINT_PAIRS || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    const uint numRows = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_NUM_ROWS * 4u));
+    const uint numColors = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_NUM_VERTEX_COLORS * 4u));
+    if (numRows == 0u || colorIdx >= numColors)
+        return;
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+    const uint cBegin = pxgArenaU(iter.colorOffsets + colorIdx * 4u);
+    const uint cEnd = pxgArenaU(iter.colorOffsets + (colorIdx + 1u) * 4u);
+    const uint k = cBegin + gid.x * 64u + tid;
+    if (k < cEnd)
+    {
+        const uint b = pxgArenaU(iter.colorBodies + k * 4u);
+        if (pxgArenaU(iter.bodiesCold + b * 112u + 104u) == 0u)
+            avbdSolvePrimalBodyWgsl(b, iter);
+    }
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuActivePairsContactTailLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint startFromHead,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_DISJOINT_PAIRS || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    if (pxgWgUniformB(pxgArenaU(iter.counters + AVBD_CTR_NUM_ROWS * 4u) == 0u))
+        return;
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+    const uint startCol = pxgWgUniform((startFromHead != 0u) ? pxgArenaU(iter.counters + AVBD_CTR_PRIMAL_HEAD_COLORS * 4u) : 0u);
+    const uint numColors = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_NUM_VERTEX_COLORS * 4u));
+    for (uint c = startCol; c < numColors; ++c)
+    {
+        const uint cBegin = pxgArenaU(iter.colorOffsets + c * 4u);
+        const uint cEnd = pxgArenaU(iter.colorOffsets + (c + 1u) * 4u);
+        for (uint k = cBegin + tid; k < cEnd; k += 256u)
+        {
+            const uint b = pxgArenaU(iter.colorBodies + k * 4u);
+            if (pxgArenaU(iter.bodiesCold + b * 112u + 104u) == 0u)
+                avbdSolvePrimalBodyWgsl(b, iter);
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u)
+    {
+        const uint overflowCount = pxgArenaU(iter.counters + AVBD_CTR_OVERFLOW_COUNT * 4u);
+        for (uint k = 0u; k < overflowCount; ++k)
+        {
+            const uint b = pxgArenaU(iter.overflowBodies + k * 4u);
+            if (pxgArenaU(iter.bodiesCold + b * 112u + 104u) == 0u)
+                avbdSolvePrimalBodyWgsl(b, iter);
+        }
+    }
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuActivePairsDualLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_DISJOINT_PAIRS || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    const uint numRows = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_NUM_ROWS * 4u));
+    if (numRows == 0u)
+        return;
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+    for (uint r = gid.x * 128u + tid; r < numRows; r += totalThreads)
+        avbdUpdateDualRowWgsl(r, iter, iter.dt);
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuActivePairsCommitLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_DISJOINT_PAIRS)
+        return;
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint k = gid.x * 128u + gtid.x;
+    if (pxgArenaU(iter.counters + 60u) != 0u)
+    {
+        if (k == 0u)
+            avbdGenReportRejectThread0Wgsl(jobs, iter);
+        return;
+    }
+    if (k < jobs.count)
+        avbdCommitDisjointPairWgsl(jobs, solverCoreDesc, iter, k, iter.dt);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphScanBlocksLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint nbScanBlocks,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || (pxgArenaU(iter.counters + 60u) & ~1u) != 0u))
+        return;
+    const uint bid = gid.x;
+    const uint tid = gtid.x;
+    const uint n = iter.totalBodies;
+    const uint chunk = (nbScanBlocks > 0u) ? ((n + nbScanBlocks - 1u) / nbScanBlocks) : 0u;
+    const uint bStart = bid * chunk;
+    const uint bEnd = min(n, bStart + chunk);
+    uint localJ = 0u;
+    uint localA = 0u;
+    for (uint b = bStart + tid; b < bEnd; b += 128u)
+    {
+        if (pxgArenaU(iter.livePoses + b * 32u + 12u) != 0u)
+        {
+            const uint jCnt = pxgArenaU(jobs.bodyJointCount + b * 4u);
+            const uint cCnt = pxgArenaU(iter.bodyRowCounts + b * 4u);
+            localJ += jCnt;
+            localA += (jCnt > 0u || cCnt > 0u) ? 1u : 0u;
+        }
+    }
+    gAvbdEmbedShJ[tid] = localJ;
+    gAvbdEmbedShA[tid] = localA;
+    pxgStorageGroupBarrier();
+    for (uint s = 64u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+        {
+            gAvbdEmbedShJ[tid] += gAvbdEmbedShJ[tid + s];
+            gAvbdEmbedShA[tid] += gAvbdEmbedShA[tid + s];
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && bid < nbScanBlocks)
+    {
+        pxgArenaSetU(iter.blockSums + bid * 4u, gAvbdEmbedShJ[0]);
+        pxgArenaSetU(iter.blockContactCounts + bid * 4u, gAvbdEmbedShA[0]);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphScanPrefixLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint indirectArgs,
+    uint nbScanBlocks,
+    uint resetExtraFlags,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const uint tid = gtid.x;
+    if (tid < 36u)
+        avbdWriteIndWgsl(indirectArgs, AVBD_IND_GEN_COLOR_BASE + tid, 0u);
+    pxgStorageGroupBarrier();
+
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || (pxgArenaU(iter.counters + 60u) & ~1u) != 0u))
+        return;
+    if (tid < AVBD_EMBED_MAX_GEN_COLORS)
+        pxgArenaSetU(jobs.genColorCounts + tid * 4u, 0u);
+    if (tid < AVBD_EMBED_MAX_GEN_COLOR_ROUNDS)
+        pxgArenaSetU(jobs.genColorRoundCounts + tid * 4u, 0u);
+
+    const uint valJ = (tid < nbScanBlocks) ? pxgArenaU(iter.blockSums + tid * 4u) : 0u;
+    const uint valA = (tid < nbScanBlocks) ? pxgArenaU(iter.blockContactCounts + tid * 4u) : 0u;
+    gAvbdEmbedShJ[tid] = valJ;
+    gAvbdEmbedShA[tid] = valA;
+    pxgStorageGroupBarrier();
+    for (uint s = 1u; s < 128u; s <<= 1u)
+    {
+        const uint addJ = (tid >= s) ? gAvbdEmbedShJ[tid - s] : 0u;
+        const uint addA = (tid >= s) ? gAvbdEmbedShA[tid - s] : 0u;
+        pxgStorageGroupBarrier();
+        if (tid >= s)
+        {
+            gAvbdEmbedShJ[tid] += addJ;
+            gAvbdEmbedShA[tid] += addA;
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (tid < nbScanBlocks)
+    {
+        pxgArenaSetU(iter.blockSums + tid * 4u, (tid > 0u) ? gAvbdEmbedShJ[tid - 1u] : 0u);
+        pxgArenaSetU(iter.blockContactCounts + tid * 4u, (tid > 0u) ? gAvbdEmbedShA[tid - 1u] : 0u);
+    }
+    if (tid == 0u)
+    {
+        const uint totalJ = gAvbdEmbedShJ[127];
+        const uint totalA = gAvbdEmbedShA[127];
+        const uint numRows = pxgArenaU(iter.counters + 0u);
+        pxgArenaSetU(jobs.genBodyJointOffsets + iter.totalBodies * 4u, totalJ);
+        pxgArenaSetU(jobs.state + 40u, totalA);
+        pxgArenaSetU(jobs.state + 44u, 0u);
+        pxgArenaSetU(jobs.state + 48u, 0u);
+        const bool hasArti = (jobs.artiIntJointCount > 0u || jobs.artiExtJointCount > 0u || iter.nbActiveArticulations > 0u);
+        pxgArenaSetU(jobs.state + 52u, (resetExtraFlags != 0u || hasArti || jobs.count <= 128u) ? 0u : 1u);
+        pxgArenaSetU(jobs.state + 56u, 0u);
+        pxgArenaSetU(jobs.state + 60u, (numRows > 0u) ? 1u : 0u);
+        if (totalJ > jobs.maxGenJointRefs)
+        {
+            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_SCOPE);
+            avbdGenReportRejectThread0Wgsl(jobs, iter);
+            return;
+        }
+        if (totalA > 0u)
+        {
+            const uint actWgs = (totalA + 127u) / 128u;
+            avbdWriteIndWgsl(indirectArgs, AVBD_IND_GEN_ACTIVE, actWgs);
+            avbdWriteIndWgsl(indirectArgs, AVBD_IND_GEN_COLOR_ACTIVE, actWgs);
+        }
+        if (numRows > 0u)
+            avbdWriteIndWgsl(indirectArgs, AVBD_IND_GEN_ROWS, (numRows + 127u) / 128u);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphScanScatterLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint nbScanBlocks,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    const uint bid = gid.x;
+    const uint tid = gtid.x;
+    const uint n = pxgWgUniform(iter.totalBodies);
+    const uint chunk = pxgWgUniform((nbScanBlocks > 0u) ? ((n + nbScanBlocks - 1u) / nbScanBlocks) : 0u);
+    const uint bStart = pxgWgUniform(bid * chunk);
+    const uint bEnd = pxgWgUniform(min(n, bStart + chunk));
+    uint carryJ = pxgArenaU(iter.blockSums + bid * 4u);
+    uint carryA = pxgArenaU(iter.blockContactCounts + bid * 4u);
+    for (uint tile = bStart; tile < bEnd; tile += 128u)
+    {
+        const uint b = tile + tid;
+        const bool dyn = (b < bEnd) && (pxgArenaU(iter.livePoses + b * 32u + 12u) != 0u);
+        const uint jCnt = dyn ? pxgArenaU(jobs.bodyJointCount + b * 4u) : 0u;
+        const uint cCnt = dyn ? pxgArenaU(iter.bodyRowCounts + b * 4u) : 0u;
+        const uint act = (jCnt > 0u || cCnt > 0u) ? 1u : 0u;
+
+        gAvbdEmbedShJ[tid] = jCnt;
+        gAvbdEmbedShA[tid] = act;
+        pxgStorageGroupBarrier();
+        for (uint s = 1u; s < 128u; s <<= 1u)
+        {
+            const uint addJ = (tid >= s) ? gAvbdEmbedShJ[tid - s] : 0u;
+            const uint addA = (tid >= s) ? gAvbdEmbedShA[tid - s] : 0u;
+            pxgStorageGroupBarrier();
+            if (tid >= s)
+            {
+                gAvbdEmbedShJ[tid] += addJ;
+                gAvbdEmbedShA[tid] += addA;
+            }
+            pxgStorageGroupBarrier();
+        }
+        if (b < bEnd)
+        {
+            const uint exclJ = carryJ + ((tid > 0u) ? gAvbdEmbedShJ[tid - 1u] : 0u);
+            const uint exclA = carryA + ((tid > 0u) ? gAvbdEmbedShA[tid - 1u] : 0u);
+            pxgArenaSetU(jobs.genBodyJointOffsets + b * 4u, exclJ);
+            pxgArenaSetU(jobs.genBodyJointCursors + b * 4u, exclJ);
+            pxgArenaSetU(iter.bodiesCold + b * 112u + 104u, (jCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u);
+            if (act != 0u)
+            {
+                pxgArenaSetU(jobs.genActiveBodies + exclA * 4u, b);
+                pxgArenaSetU(jobs.genBodyColors + b * 4u, 0xFFFFFFFFu);
+            }
+            else
+            {
+                pxgArenaSetU(jobs.genBodyColors + b * 4u, 0xFFFFFFFEu);
+            }
+        }
+        carryJ += gAvbdEmbedShJ[127];
+        carryA += gAvbdEmbedShA[127];
+        pxgStorageGroupBarrier();
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphCsrScatterLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u)
+        return;
+    const uint jid = gid.x * 128u + gtid.x;
+    if (jid >= jobs.count)
+        return;
+    const uint wBase = jobs.work + jid * 328u;
+    const uint wf = pxgArenaU(wBase + 20u);
+    if ((wf & (AVBD_WORK_DISABLED | AVBD_WORK_FS_LOOP)) != 0u)
+        return;
+    if ((wf & (AVBD_WORK_STATIC_A | AVBD_WORK_KIN_A)) == 0u)
+    {
+        const uint s0 = pxgArenaU(wBase + 0u);
+        const uint dst = pxgArenaAtomicAddU(jobs.genBodyJointCursors + s0 * 4u, 1u);
+        pxgArenaSetU(jobs.genBodyJointIds + dst * 4u, jid);
+    }
+    if ((wf & (AVBD_WORK_STATIC_B | AVBD_WORK_KIN_B)) == 0u)
+    {
+        const uint s1 = pxgArenaU(wBase + 4u);
+        const uint dst = pxgArenaAtomicAddU(jobs.genBodyJointCursors + s1 * 4u, 1u);
+        pxgArenaSetU(jobs.genBodyJointIds + dst * 4u, jid);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphPropSyncLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint passIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u ||
+        pxgArenaU(iter.counters + 0u) == 0u)
+        return;
+    if (passIdx > 0u && pxgArenaU(jobs.state + 36u) == 0u)
+        return;
+    const uint b = gid.x * 128u + gtid.x;
+    if (b < iter.totalBodies)
+    {
+        if (passIdx == 0u)
+            pxgArenaSetU(jobs.genBodyJointCursors + b * 4u, pxgArenaU(iter.bodiesCold + b * 112u + 104u));
+        else
+            pxgArenaSetU(iter.bodiesCold + b * 112u + 104u, pxgArenaU(jobs.genBodyJointCursors + b * 4u));
+    }
+    if (b == 0u)
+        pxgArenaSetU(jobs.state + 36u, 0u);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphPropStepLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u)
+        return;
+    const uint numRows = pxgArenaU(iter.counters + 0u);
+    const uint r = gid.x * 128u + gtid.x;
+    if (r >= numRows)
+        return;
+    const uint n = iter.totalBodies;
+    const uint rBase = iter.rowsPrimal + r * 128u;
+    const uint bA = pxgArenaU(rBase + 64u);
+    const uint bB = pxgArenaU(rBase + 68u);
+    if (bA < n && bB < n && pxgArenaU(iter.livePoses + bA * 32u + 12u) != 0u && pxgArenaU(iter.livePoses + bB * 32u + 12u) != 0u)
+    {
+        const uint pA = pxgArenaU(iter.bodiesCold + bA * 112u + 104u);
+        const uint pB = pxgArenaU(iter.bodiesCold + bB * 112u + 104u);
+        if (pA != 0u && pB == 0u)
+        {
+            pxgArenaAtomicExchangeU(jobs.genBodyJointCursors + bB * 4u, 1u);
+            pxgArenaAtomicExchangeU(jobs.state + 36u, 1u);
+        }
+        else if (pB != 0u && pA == 0u)
+        {
+            pxgArenaAtomicExchangeU(jobs.genBodyJointCursors + bA * 4u, 1u);
+            pxgArenaAtomicExchangeU(jobs.state + 36u, 1u);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphPropTailLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint startPass,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    const uint numRows = pxgWgUniform(pxgArenaU(iter.counters + 0u));
+    if (numRows == 0u || pxgWgUniformB(pxgArenaU(jobs.state + 36u) == 0u))
+        return;
+    const uint tid = gtid.x;
+    const uint n = pxgWgUniform(iter.totalBodies);
+    for (uint b = tid; b < n; b += 128u)
+        pxgArenaSetU(iter.bodiesCold + b * 112u + 104u, pxgArenaU(jobs.genBodyJointCursors + b * 4u));
+    pxgStorageGroupBarrier();
+    for (uint pass = startPass; pass < 64u; ++pass)
+    {
+        if (tid == 0u)
+            pxgArenaSetU(jobs.state + 36u, 0u);
+        pxgStorageGroupBarrier();
+        for (uint r = tid; r < numRows; r += 128u)
+        {
+            const uint rBase = iter.rowsPrimal + r * 128u;
+            const uint bA = pxgArenaU(rBase + 64u);
+            const uint bB = pxgArenaU(rBase + 68u);
+            if (bA < n && bB < n && pxgArenaU(iter.livePoses + bA * 32u + 12u) != 0u && pxgArenaU(iter.livePoses + bB * 32u + 12u) != 0u)
+            {
+                const uint pA = pxgArenaU(iter.bodiesCold + bA * 112u + 104u);
+                const uint pB = pxgArenaU(iter.bodiesCold + bB * 112u + 104u);
+                if (pA != 0u && pB == 0u)
+                {
+                    pxgArenaAtomicExchangeU(jobs.genBodyJointCursors + bB * 4u, 1u);
+                    pxgArenaAtomicExchangeU(jobs.state + 36u, 1u);
+                }
+                else if (pB != 0u && pA == 0u)
+                {
+                    pxgArenaAtomicExchangeU(jobs.genBodyJointCursors + bA * 4u, 1u);
+                    pxgArenaAtomicExchangeU(jobs.state + 36u, 1u);
+                }
+            }
+        }
+        pxgStorageGroupBarrier();
+        if (pxgWgUniformB(pxgArenaU(jobs.state + 36u) == 0u))
+            break;
+        for (uint b = tid; b < n; b += 128u)
+            pxgArenaSetU(iter.bodiesCold + b * 112u + 104u, pxgArenaU(jobs.genBodyJointCursors + b * 4u));
+        pxgStorageGroupBarrier();
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphMarkCoupledLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u)
+        return;
+    const uint numRows = pxgArenaU(iter.counters + 0u);
+    const uint r = gid.x * 128u + gtid.x;
+    if (r >= numRows)
+        return;
+    const uint n = iter.totalBodies;
+    const uint rBase = iter.rowsPrimal + r * 128u;
+    const uint bA = pxgArenaU(rBase + 64u);
+    const uint bB = pxgArenaU(rBase + 68u);
+    const bool coupledA = (bA < n) && (pxgArenaU(iter.livePoses + bA * 32u + 12u) != 0u) && (pxgArenaU(iter.bodiesCold + bA * 112u + 104u) != 0u);
+    const bool coupledB = (bB < n) && (pxgArenaU(iter.livePoses + bB * 32u + 12u) != 0u) && (pxgArenaU(iter.bodiesCold + bB * 112u + 104u) != 0u);
+    if (coupledA || coupledB)
+        pxgArenaSetU(rBase + 72u, pxgArenaU(rBase + 72u) | AVBD_GPU_ROW_COUPLED_JOINT);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphColorRound0Launch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    const uint numActive = pxgWgUniform(pxgArenaU(jobs.state + 40u));
+    const uint n = iter.totalBodies;
+    const uint tid = gtid.x;
+    const uint k = gid.x * 128u + tid;
+    uint localComm = 0u;
+    if (k < numActive)
+    {
+        const uint b = pxgArenaU(jobs.genActiveBodies + k * 4u);
+        pxgArenaSetU(jobs.genBodyJointCursors + b * 4u, 0u);
+        const uint pB = avbdGenColorKeyWgsl(b, iter.bodyOffsets, jobs.genBodyJointOffsets);
+        bool conflict = false;
+        const uint cBegin = pxgArenaU(iter.bodyOffsets + b * 4u);
+        const uint cEnd = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+        for (uint s = cBegin; s < cEnd && !conflict; ++s)
+        {
+            const uint rBase = iter.rowsPrimal + pxgArenaU(iter.bodyRowIndices + s * 4u) * 128u;
+            const uint bA = pxgArenaU(rBase + 64u);
+            const uint bB = pxgArenaU(rBase + 68u);
+            const uint other = (bA == b) ? bB : bA;
+            if (other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u) continue;
+            const uint pO = avbdGenColorKeyWgsl(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+            if (pO > pB || (pO == pB && other > b)) conflict = true;
+        }
+        const uint jBegin = pxgArenaU(jobs.genBodyJointOffsets + b * 4u);
+        const uint jEnd = pxgArenaU(jobs.genBodyJointOffsets + (b + 1u) * 4u);
+        for (uint s = jBegin; s < jEnd && !conflict; ++s)
+        {
+            const uint wBase = jobs.work + pxgArenaU(jobs.genBodyJointIds + s * 4u) * 328u;
+            const uint s0 = pxgArenaU(wBase + 0u);
+            const uint s1 = pxgArenaU(wBase + 4u);
+            const uint other = (s0 == b) ? s1 : s0;
+            if (other == 0u || other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u) continue;
+            const uint pO = avbdGenColorKeyWgsl(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+            if (pO > pB || (pO == pB && other > b)) conflict = true;
+        }
+        if (!conflict)
+        {
+            pxgArenaSetU(jobs.genBodyColors + b * 4u, 0u);
+            localComm = 1u;
+        }
+    }
+    gAvbdEmbedShJ[tid] = localComm;
+    pxgStorageGroupBarrier();
+    for (uint s = 64u; s > 0u; s >>= 1u)
+    {
+        if (tid < s) gAvbdEmbedShJ[tid] += gAvbdEmbedShJ[tid + s];
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && gAvbdEmbedShJ[0] != 0u)
+    {
+        pxgArenaAtomicAddU(jobs.genColorCounts + 0u, gAvbdEmbedShJ[0]);
+        pxgArenaAtomicAddU(jobs.genColorRoundCounts + 0u, gAvbdEmbedShJ[0]);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphColorProposeLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint roundIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint numActive = pxgArenaU(jobs.state + 40u);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u ||
+        pxgArenaU(jobs.genColorRoundCounts + 0u) >= numActive)
+        return;
+    const uint k = gid.x * 128u + gtid.x;
+    if (k >= numActive)
+        return;
+    const uint b = pxgArenaU(jobs.genActiveBodies + k * 4u);
+    if (pxgArenaU(jobs.genBodyColors + b * 4u) != 0xFFFFFFFFu)
+        return;
+    const uint n = iter.totalBodies;
+    uint usedMask = 0u;
+    const uint cBegin = pxgArenaU(iter.bodyOffsets + b * 4u);
+    const uint cEnd = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+    for (uint s = cBegin; s < cEnd; ++s)
+    {
+        const uint rBase = iter.rowsPrimal + pxgArenaU(iter.bodyRowIndices + s * 4u) * 128u;
+        const uint bA = pxgArenaU(rBase + 64u);
+        const uint bB = pxgArenaU(rBase + 68u);
+        const uint other = (bA == b) ? bB : bA;
+        if (other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u) continue;
+        const uint oc = pxgArenaU(jobs.genBodyColors + other * 4u);
+        if (oc < AVBD_EMBED_MAX_GEN_COLORS) usedMask |= (1u << oc);
+    }
+    const uint jBegin = pxgArenaU(jobs.genBodyJointOffsets + b * 4u);
+    const uint jEnd = pxgArenaU(jobs.genBodyJointOffsets + (b + 1u) * 4u);
+    for (uint s = jBegin; s < jEnd; ++s)
+    {
+        const uint wBase = jobs.work + pxgArenaU(jobs.genBodyJointIds + s * 4u) * 328u;
+        const uint s0 = pxgArenaU(wBase + 0u);
+        const uint s1 = pxgArenaU(wBase + 4u);
+        const uint other = (s0 == b) ? s1 : s0;
+        if (other == 0u || other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u) continue;
+        const uint oc = pxgArenaU(jobs.genBodyColors + other * 4u);
+        if (oc < AVBD_EMBED_MAX_GEN_COLORS) usedMask |= (1u << oc);
+    }
+    const uint freeCol = (usedMask != 0xFFFFFFFFu) ? firstbitlow(~usedMask) : AVBD_EMBED_MAX_GEN_COLORS;
+    pxgArenaSetU(jobs.genBodyJointCursors + b * 4u, ((roundIdx + 1u) << 8u) | freeCol);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphColorCommitLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint roundIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint numActive = pxgWgUniform(pxgArenaU(jobs.state + 40u));
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u ||
+        pxgArenaU(jobs.genColorRoundCounts + 0u) >= numActive))
+        return;
+    const uint n = iter.totalBodies;
+    const uint tid = gtid.x;
+    const uint k = gid.x * 128u + tid;
+    uint localComm = 0u;
+    if (k < numActive)
+    {
+        const uint b = pxgArenaU(jobs.genActiveBodies + k * 4u);
+        if (pxgArenaU(jobs.genBodyColors + b * 4u) == 0xFFFFFFFFu)
+        {
+            const uint myTag = pxgArenaU(jobs.genBodyJointCursors + b * 4u);
+            const uint pB = avbdGenColorKeyWgsl(b, iter.bodyOffsets, jobs.genBodyJointOffsets);
+            bool conflict = false;
+            const uint cBegin = pxgArenaU(iter.bodyOffsets + b * 4u);
+            const uint cEnd = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+            for (uint s = cBegin; s < cEnd && !conflict; ++s)
+            {
+                const uint rBase = iter.rowsPrimal + pxgArenaU(iter.bodyRowIndices + s * 4u) * 128u;
+                const uint bA = pxgArenaU(rBase + 64u);
+                const uint bB = pxgArenaU(rBase + 68u);
+                const uint other = (bA == b) ? bB : bA;
+                if (other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u) continue;
+                if (pxgArenaU(jobs.genBodyJointCursors + other * 4u) == myTag)
+                {
+                    const uint pO = avbdGenColorKeyWgsl(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+                    if (pO > pB || (pO == pB && other > b)) conflict = true;
+                }
+            }
+            const uint jBegin = pxgArenaU(jobs.genBodyJointOffsets + b * 4u);
+            const uint jEnd = pxgArenaU(jobs.genBodyJointOffsets + (b + 1u) * 4u);
+            for (uint s = jBegin; s < jEnd && !conflict; ++s)
+            {
+                const uint wBase = jobs.work + pxgArenaU(jobs.genBodyJointIds + s * 4u) * 328u;
+                const uint s0 = pxgArenaU(wBase + 0u);
+                const uint s1 = pxgArenaU(wBase + 4u);
+                const uint other = (s0 == b) ? s1 : s0;
+                if (other == 0u || other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u) continue;
+                if (pxgArenaU(jobs.genBodyJointCursors + other * 4u) == myTag)
+                {
+                    const uint pO = avbdGenColorKeyWgsl(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+                    if (pO > pB || (pO == pB && other > b)) conflict = true;
+                }
+            }
+            if (!conflict)
+            {
+                const uint freeCol = myTag & 0xFFu;
+                pxgArenaSetU(jobs.genBodyColors + b * 4u, freeCol);
+                if (freeCol < AVBD_EMBED_MAX_GEN_COLORS)
+                    pxgArenaAtomicAddU(jobs.genColorCounts + freeCol * 4u, 1u);
+                localComm = 1u;
+            }
+        }
+    }
+    gAvbdEmbedShJ[tid] = localComm;
+    pxgStorageGroupBarrier();
+    for (uint s = 64u; s > 0u; s >>= 1u)
+    {
+        if (tid < s) gAvbdEmbedShJ[tid] += gAvbdEmbedShJ[tid + s];
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && gAvbdEmbedShJ[0] != 0u)
+        pxgArenaAtomicAddU(jobs.genColorRoundCounts + 0u, gAvbdEmbedShJ[0]);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphColorFinalizeLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint indirectArgs,
+    uint startRound,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    const uint numActive = pxgWgUniform(pxgArenaU(jobs.state + 40u));
+    if (numActive == 0u)
+        return;
+
+    const uint tid = gtid.x;
+    const uint n = iter.totalBodies;
+    const uint coloredBefore = pxgWgUniform(pxgArenaU(jobs.genColorRoundCounts + 0u));
+    if (coloredBefore < numActive)
+    {
+        if (tid == 0u)
+            pxgArenaSetU(jobs.state + 48u, 0u);
+        pxgStorageGroupBarrier();
+        for (uint k = tid; k < numActive; k += 128u)
+        {
+            const uint b = pxgArenaU(jobs.genActiveBodies + k * 4u);
+            if (pxgArenaU(jobs.genBodyColors + b * 4u) == 0xFFFFFFFFu)
+            {
+                const uint dst = pxgArenaAtomicAddU(jobs.state + 48u, 1u);
+                pxgArenaSetU(jobs.genOverflowBodies + dst * 4u, b);
+            }
+        }
+        pxgStorageGroupBarrier();
+        const uint remCount = pxgWgUniform(pxgArenaU(jobs.state + 48u));
+        for (uint round = startRound; round < AVBD_EMBED_MAX_GEN_COLOR_ROUNDS; ++round)
+        {
+            if (pxgWgUniform(pxgArenaU(jobs.genColorRoundCounts + 0u)) >= numActive)
+                break;
+            const uint roundTag = (round + 1u) << 8u;
+            for (uint i = tid; i < remCount; i += 128u)
+            {
+                const uint b = pxgArenaU(jobs.genOverflowBodies + i * 4u);
+                if (pxgArenaU(jobs.genBodyColors + b * 4u) != 0xFFFFFFFFu) continue;
+                uint usedMask = 0u;
+                const uint cBegin = pxgArenaU(iter.bodyOffsets + b * 4u);
+                const uint cEnd = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+                for (uint s = cBegin; s < cEnd; ++s)
+                {
+                    const uint rBase = iter.rowsPrimal + pxgArenaU(iter.bodyRowIndices + s * 4u) * 128u;
+                    const uint bA = pxgArenaU(rBase + 64u);
+                    const uint bB = pxgArenaU(rBase + 68u);
+                    const uint other = (bA == b) ? bB : bA;
+                    if (other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u) continue;
+                    const uint oc = pxgArenaU(jobs.genBodyColors + other * 4u);
+                    if (oc < AVBD_EMBED_MAX_GEN_COLORS) usedMask |= (1u << oc);
+                }
+                const uint jBegin = pxgArenaU(jobs.genBodyJointOffsets + b * 4u);
+                const uint jEnd = pxgArenaU(jobs.genBodyJointOffsets + (b + 1u) * 4u);
+                for (uint s = jBegin; s < jEnd; ++s)
+                {
+                    const uint wBase = jobs.work + pxgArenaU(jobs.genBodyJointIds + s * 4u) * 328u;
+                    const uint s0 = pxgArenaU(wBase + 0u);
+                    const uint s1 = pxgArenaU(wBase + 4u);
+                    const uint other = (s0 == b) ? s1 : s0;
+                    if (other == 0u || other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u) continue;
+                    const uint oc = pxgArenaU(jobs.genBodyColors + other * 4u);
+                    if (oc < AVBD_EMBED_MAX_GEN_COLORS) usedMask |= (1u << oc);
+                }
+                const uint freeCol = (usedMask != 0xFFFFFFFFu) ? firstbitlow(~usedMask) : AVBD_EMBED_MAX_GEN_COLORS;
+                pxgArenaSetU(jobs.genBodyJointCursors + b * 4u, roundTag | freeCol);
+            }
+            pxgStorageGroupBarrier();
+            uint localComm = 0u;
+            for (uint i = tid; i < remCount; i += 128u)
+            {
+                const uint b = pxgArenaU(jobs.genOverflowBodies + i * 4u);
+                if (pxgArenaU(jobs.genBodyColors + b * 4u) != 0xFFFFFFFFu) continue;
+                const uint myTag = pxgArenaU(jobs.genBodyJointCursors + b * 4u);
+                const uint pB = avbdGenColorKeyWgsl(b, iter.bodyOffsets, jobs.genBodyJointOffsets);
+                bool conflict = false;
+                const uint cBegin = pxgArenaU(iter.bodyOffsets + b * 4u);
+                const uint cEnd = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+                for (uint s = cBegin; s < cEnd && !conflict; ++s)
+                {
+                    const uint rBase = iter.rowsPrimal + pxgArenaU(iter.bodyRowIndices + s * 4u) * 128u;
+                    const uint bA = pxgArenaU(rBase + 64u);
+                    const uint bB = pxgArenaU(rBase + 68u);
+                    const uint other = (bA == b) ? bB : bA;
+                    if (other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u) continue;
+                    if (pxgArenaU(jobs.genBodyJointCursors + other * 4u) == myTag)
+                    {
+                        const uint pO = avbdGenColorKeyWgsl(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+                        if (pO > pB || (pO == pB && other > b)) conflict = true;
+                    }
+                }
+                const uint jBegin = pxgArenaU(jobs.genBodyJointOffsets + b * 4u);
+                const uint jEnd = pxgArenaU(jobs.genBodyJointOffsets + (b + 1u) * 4u);
+                for (uint s = jBegin; s < jEnd && !conflict; ++s)
+                {
+                    const uint wBase = jobs.work + pxgArenaU(jobs.genBodyJointIds + s * 4u) * 328u;
+                    const uint s0 = pxgArenaU(wBase + 0u);
+                    const uint s1 = pxgArenaU(wBase + 4u);
+                    const uint other = (s0 == b) ? s1 : s0;
+                    if (other == 0u || other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u) continue;
+                    if (pxgArenaU(jobs.genBodyJointCursors + other * 4u) == myTag)
+                    {
+                        const uint pO = avbdGenColorKeyWgsl(other, iter.bodyOffsets, jobs.genBodyJointOffsets);
+                        if (pO > pB || (pO == pB && other > b)) conflict = true;
+                    }
+                }
+                if (!conflict)
+                {
+                    const uint freeCol = myTag & 0xFFu;
+                    pxgArenaSetU(jobs.genBodyColors + b * 4u, freeCol);
+                    if (freeCol < AVBD_EMBED_MAX_GEN_COLORS)
+                        pxgArenaAtomicAddU(jobs.genColorCounts + freeCol * 4u, 1u);
+                    ++localComm;
+                }
+            }
+            gAvbdEmbedShJ[tid] = localComm;
+            pxgStorageGroupBarrier();
+            for (uint s = 64u; s > 0u; s >>= 1u)
+            {
+                if (tid < s) gAvbdEmbedShJ[tid] += gAvbdEmbedShJ[tid + s];
+                pxgStorageGroupBarrier();
+            }
+            if (tid == 0u && gAvbdEmbedShJ[0] != 0u)
+                pxgArenaSetU(jobs.genColorRoundCounts + 0u, pxgArenaU(jobs.genColorRoundCounts + 0u) + gAvbdEmbedShJ[0]);
+            pxgStorageGroupBarrier();
+        }
+    }
+
+    if (tid != 0u)
+        return;
+
+    uint nAct = 0u;
+    for (uint c = 0u; c < AVBD_EMBED_MAX_GEN_COLORS; ++c)
+    {
+        pxgArenaSetU(jobs.genColorCursors + c * 4u, 0u);
+        if (pxgArenaU(jobs.genColorCounts + c * 4u) > 0u)
+            gAvbdEmbedShJ[nAct++] = c;
+    }
+    for (uint i = 1u; i < nAct; ++i)
+    {
+        const uint key = gAvbdEmbedShJ[i];
+        const uint keyCnt = pxgArenaU(jobs.genColorCounts + key * 4u);
+        uint j = i;
+        while (j > 0u && pxgArenaU(jobs.genColorCounts + gAvbdEmbedShJ[j - 1u] * 4u) < keyCnt)
+        {
+            gAvbdEmbedShJ[j] = gAvbdEmbedShJ[j - 1u];
+            --j;
+        }
+        gAvbdEmbedShJ[j] = key;
+    }
+    uint off = 0u;
+    uint headCols = 0u;
+    for (uint idx = 0u; idx < AVBD_EMBED_MAX_GEN_COLORS; ++idx)
+    {
+        if (idx < nAct)
+        {
+            const uint origC = gAvbdEmbedShJ[idx];
+            const uint cnt = pxgArenaU(jobs.genColorCounts + origC * 4u);
+            pxgArenaSetU(jobs.genColorOffsets + idx * 4u, off);
+            pxgArenaSetU(jobs.genColorCursors + origC * 4u, off);
+            off += cnt;
+            if (idx < AVBD_MULTIWG_GEN_HEAD_CAP && cnt > AVBD_MULTIWG_GEN_TAIL_THRESH)
+            {
+                headCols = idx + 1u;
+                avbdWriteIndWgsl(indirectArgs, AVBD_IND_GEN_COLOR_BASE + idx, (cnt + 63u) / 64u);
+            }
+            else
+            {
+                avbdWriteIndWgsl(indirectArgs, AVBD_IND_GEN_COLOR_BASE + idx, 0u);
+            }
+        }
+        else
+        {
+            avbdWriteIndWgsl(indirectArgs, AVBD_IND_GEN_COLOR_BASE + idx, 0u);
+        }
+    }
+    pxgArenaSetU(jobs.genColorOffsets + nAct * 4u, off);
+    pxgArenaSetU(jobs.state + 44u, nAct);
+    pxgArenaSetU(jobs.state + 48u, 0u);
+    pxgArenaSetU(jobs.genColorRoundCounts + 63u * 4u, headCols);
+    avbdWriteIndWgsl(indirectArgs, AVBD_IND_GEN_OVERFLOW, ((headCols < nAct) || (off < numActive)) ? 1u : 0u);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenGraphColorScatterLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u)
+        return;
+    const uint numActive = pxgArenaU(jobs.state + 40u);
+    const uint k = gid.x * 128u + gtid.x;
+    if (k >= numActive)
+        return;
+    const uint b = pxgArenaU(jobs.genActiveBodies + k * 4u);
+    const uint col = pxgArenaU(jobs.genBodyColors + b * 4u);
+    if (col < AVBD_EMBED_MAX_GEN_COLORS)
+    {
+        const uint dst = pxgArenaAtomicAddU(jobs.genColorCursors + col * 4u, 1u);
+        pxgArenaSetU(jobs.genColorBodies + dst * 4u, b);
+    }
+    else
+    {
+        const uint dst = pxgArenaAtomicAddU(jobs.state + 48u, 1u);
+        pxgArenaSetU(jobs.genOverflowBodies + dst * 4u, b);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenInitRefreshLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+    const uint jid = gid.x * 128u + tid;
+    if (jid < jobs.count)
+    {
+        const uint wf = pxgArenaU(jobs.work + jid * 328u + 20u);
+        if ((wf & AVBD_WORK_DISABLED) == 0u && (wf & AVBD_WORK_POINT_LOCK) == 0u)
+            pxgArenaAtomicExchangeU(jobs.state + 52u, 0u);
+        if (!avbdGenRefreshJointWgsl<true, true>(jobs, iter, jid, iter.dt, iter.invDtF32))
+        {
+            avbdWgFaultOr(AVBD_FAULT_NUMERICAL);
+        }
+        else if ((wf & AVBD_WORK_DISABLED) == 0u)
+        {
+            const uint jrBase = jobs.genRows + jid * 1240u;
+            const uint nbR = pxgArenaU(jrBase + 1180u);
+            for (uint r = 0u; r < nbR; ++r)
+            {
+                const uint rf = pxgArenaLdU8(jrBase + 1216u + r);
+                if ((rf & AVBD_GEN_ROW_ACTIVE) != 0u && (rf & AVBD_GEN_ROW_DRIVE) == 0u)
+                {
+                    pxgArenaAtomicExchangeU(jobs.state + 56u, 1u);
+                    break;
+                }
+            }
+        }
+    }
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenChebyStepLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint mode,
+    uint it,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u)
+        return;
+    const bool hasArti = (jobs.artiIntJointCount > 0u || jobs.artiExtJointCount > 0u || iter.nbActiveArticulations > 0u);
+    if (hasArti || pxgArenaU(jobs.state + 52u) == 0u || pxgArenaU(jobs.state + 60u) != 0u)
+        return;
+    const uint maxIters = avbdGenComputeMaxItersWgsl(jobs, iter);
+    if ((mode == 1u && it >= maxIters) || (mode == 2u && (it < 2u || (it + 1u) >= maxIters)))
+        return;
+    const uint numActive = pxgArenaU(jobs.state + 40u);
+    const uint k = gid.x * 128u + gtid.x;
+    if (k >= numActive)
+        return;
+    const uint b = pxgArenaU(jobs.genActiveBodies + k * 4u);
+    const uint lp = iter.livePoses + b * 32u;
+    if (mode == 0u)
+    {
+        const PxgVec3 pp = pxgArenaLdVec3(lp + 0u);
+        const PxgQuat qq = pxgArenaLdQuat(lp + 16u);
+        pxgArenaStVec3(jobs.genChebyPrevP + b * 12u, pp);
+        pxgArenaStVec3(jobs.genChebyPrevPrevP + b * 12u, pp);
+        pxgArenaStQuat(jobs.genChebyPrevQ + b * 16u, qq);
+        pxgArenaStQuat(jobs.genChebyPrevPrevQ + b * 16u, qq);
+    }
+    else if (mode == 1u)
+    {
+        pxgArenaStVec3(jobs.genChebyPrevPrevP + b * 12u, pxgArenaLdVec3(jobs.genChebyPrevP + b * 12u));
+        pxgArenaStQuat(jobs.genChebyPrevPrevQ + b * 16u, pxgArenaLdQuat(jobs.genChebyPrevQ + b * 16u));
+        pxgArenaStVec3(jobs.genChebyPrevP + b * 12u, pxgArenaLdVec3(lp + 0u));
+        pxgArenaStQuat(jobs.genChebyPrevQ + b * 16u, pxgArenaLdQuat(lp + 16u));
+    }
+    else
+    {
+        if (pxgArenaU(iter.bodiesCold + b * 112u + 72u) != 0u)
+            return;
+        const float chebyOmega = avbdGenChebyOmega(it);
+        const PxgVec3 pPP = pxgArenaLdVec3(jobs.genChebyPrevPrevP + b * 12u);
+        const PxgVec3 pNext = pPP + (pxgArenaLdVec3(lp + 0u) - pPP) * chebyOmega;
+        const PxgQuat qPP = pxgArenaLdQuat(jobs.genChebyPrevPrevQ + b * 16u);
+        PxgQuat qCur = pxgArenaLdQuat(lp + 16u);
+        if (qPP.x * qCur.x + qPP.y * qCur.y + qPP.z * qCur.z + qPP.w * qCur.w < 0.0f)
+            qCur = -qCur;
+        const PxgQuat qNext = qPP + (qCur - qPP) * chebyOmega;
+        const float qMag = sqrt(pxgQuatMagnitudeSquared(qNext));
+        if (avbdIsFiniteV3(pNext) && qMag > 1.0e-8f && avbdIsFiniteF(qMag))
+        {
+            pxgArenaStVec3(lp + 0u, pNext);
+            pxgArenaStQuat(lp + 16u, qNext * (1.0f / qMag));
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void avbdGpuGenPrimalColorLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint colorIdx,
+    uint isFs,
+    uint it,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    if (pxgWgUniformB(isFs == 0u && it >= avbdGenComputeMaxItersWgsl(jobs, iter)))
+        return;
+    const uint numColors = pxgWgUniform(pxgArenaU(jobs.state + 44u));
+    if (colorIdx >= numColors)
+        return;
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+    const uint cBegin = pxgArenaU(jobs.genColorOffsets + colorIdx * 4u);
+    const uint cEnd = pxgArenaU(jobs.genColorOffsets + (colorIdx + 1u) * 4u);
+    const uint k = cBegin + gid.x * 64u + tid;
+    if (k < cEnd)
+    {
+        const uint bodyId = pxgArenaU(jobs.genColorBodies + k * 4u);
+        const float invH2 = iter.invDtF32 * iter.invDtF32;
+        const bool ok = (isFs != 0u)
+            ? avbdGenSolvePrimalBodyWgsl<false>(jobs, iter, bodyId, invH2)
+            : avbdGenSolvePrimalBodyWgsl<true>(jobs, iter, bodyId, invH2);
+        if (!ok)
+            avbdWgFaultOr(AVBD_FAULT_NUMERICAL);
+    }
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenPrimalTailLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint isFs,
+    uint it,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    if (pxgWgUniformB(isFs == 0u && it >= avbdGenComputeMaxItersWgsl(jobs, iter)))
+        return;
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+    const uint headCols = pxgWgUniform(pxgArenaU(jobs.genColorRoundCounts + 63u * 4u));
+    const uint numColors = pxgWgUniform(pxgArenaU(jobs.state + 44u));
+    const float invH2 = iter.invDtF32 * iter.invDtF32;
+    for (uint c = headCols; c < numColors; ++c)
+    {
+        const uint cBegin = pxgArenaU(jobs.genColorOffsets + c * 4u);
+        const uint cEnd = pxgArenaU(jobs.genColorOffsets + (c + 1u) * 4u);
+        for (uint k = cBegin + tid; k < cEnd; k += 128u)
+        {
+            const uint bodyId = pxgArenaU(jobs.genColorBodies + k * 4u);
+            const bool ok = (isFs != 0u)
+                ? avbdGenSolvePrimalBodyWgsl<false>(jobs, iter, bodyId, invH2)
+                : avbdGenSolvePrimalBodyWgsl<true>(jobs, iter, bodyId, invH2);
+            if (!ok)
+                avbdWgFaultOr(AVBD_FAULT_NUMERICAL);
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u)
+    {
+        const uint overflowCount = pxgArenaU(jobs.state + 48u);
+        for (uint k = 0u; k < overflowCount; ++k)
+        {
+            const uint bodyId = pxgArenaU(jobs.genOverflowBodies + k * 4u);
+            const bool ok = (isFs != 0u)
+                ? avbdGenSolvePrimalBodyWgsl<false>(jobs, iter, bodyId, invH2)
+                : avbdGenSolvePrimalBodyWgsl<true>(jobs, iter, bodyId, invH2);
+            if (!ok)
+                avbdWgFaultOr(AVBD_FAULT_NUMERICAL);
+        }
+    }
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenRefreshJointsLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint isFs,
+    uint it,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    if (pxgWgUniformB(isFs == 0u && it >= avbdGenComputeMaxItersWgsl(jobs, iter)))
+        return;
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+    const uint jid = gid.x * 128u + tid;
+    if (jid < jobs.count)
+    {
+        if (isFs == 0u)
+        {
+            if (!avbdGenRefreshJointWgsl<true, false>(jobs, iter, jid, iter.dt, iter.invDtF32))
+                avbdWgFaultOr(AVBD_FAULT_NUMERICAL);
+        }
+        else if ((pxgArenaU(jobs.work + jid * 328u + 20u) & AVBD_WORK_FS_LOOP) == 0u)
+        {
+            if (!avbdGenRefreshJointWgsl<false, false>(jobs, iter, jid, iter.dt, iter.invDtF32))
+                avbdWgFaultOr(AVBD_FAULT_NUMERICAL);
+        }
+    }
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenUpdateDualsLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint it,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED || pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+    if (pxgWgUniformB(it >= avbdGenComputeMaxItersWgsl(jobs, iter)))
+        return;
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+    const uint gIdx = gid.x * 128u + tid;
+    const uint numRows = pxgArenaU(iter.counters + 0u);
+    const float invH2 = iter.invDtF32 * iter.invDtF32;
+    for (uint r = gIdx; r < numRows; r += totalThreads)
+        avbdUpdateDualRowWgsl(r, iter, iter.dt);
+    for (uint jid = gIdx; jid < jobs.count; jid += totalThreads)
+    {
+        if (!avbdGenUpdateJointDualWgsl<true>(jobs, iter, jid, invH2))
+            avbdWgFaultOr(AVBD_FAULT_NUMERICAL);
+    }
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuGenCommitLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint jobsPtr,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED)
+        return;
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint gIdx = gid.x * 128u + gtid.x;
+    if (pxgArenaU(iter.counters + 60u) != 0u)
+    {
+        if (gIdx == 0u)
+            avbdGenReportRejectThread0Wgsl(jobs, iter);
+        return;
+    }
+    for (uint b = gIdx; b < iter.totalBodies; b += totalThreads)
+    {
+        if (pxgArenaU(iter.livePoses + b * 32u + 12u) != 0u && pxgArenaU(iter.bodiesCold + b * 112u + 104u) != 0u)
+            avbdGenCommitCoupledBodyVelocityWgsl(iter, b, iter.invDtF32);
+    }
+    for (uint jid = gIdx; jid < jobs.count; jid += totalThreads)
+        avbdGenCommitJointWritebackWgsl(jobs, solverCoreDesc, iter, jid, iter.dt);
 }
 
 #endif // PXG_WGSL

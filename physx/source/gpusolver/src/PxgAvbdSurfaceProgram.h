@@ -43,6 +43,8 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
     PxgTypedCudaBuffer<PxU32> dynamicCount;
     PxgTypedCudaBuffer<AvbdVolumeTable> volumeTableDev;
     AvbdVolumeTable* volumeTableHost = NULL;
+    PxArray<PxU32> volumeColorOffsets;
+    PxU32 volumeCollisionVerts = 0u;
     PxArray<CUdeviceptr> allocations;
     PxU32 epochs = 0, grid = 0, volumeResidentBlocks = 0;
     const PxTriangleMesh* bakedMesh = NULL;
@@ -111,6 +113,8 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
             volume.count=body->getSimulationMesh()->getNbVertices();
             volume.rows=cook.elements.size();
             volume.nbColors=cook.colors.size()-1;
+            volumeColorOffsets.assign(cook.colors.begin(), cook.colors.end());
+            volumeCollisionVerts=body->getCollisionMesh() ? body->getCollisionMesh()->getNbVertices() : volume.count;
             volume.elements=allocate(volume.rows,cook.elements.begin());
             volume.stress=allocate<PxMat33>(volume.rows);
             volume.colors=allocate(cook.colors.size(),cook.colors.begin());
@@ -406,11 +410,182 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
                 *volumeTableHost=volume;
                 solver.mCudaContext->memcpyHtoDAsync(volTabled,volumeTableHost,sizeof(AvbdVolumeTable),solver.mStream);
             }
-            void* args[]={&solver.mSolverCoreDescd,&solver.mSharedDescd,&volTabled,&softBodies};
-            if(solver.launchCoop1D(solve,128u,grid,volumeResidentBlocks,args,"avbdGpuVolumeCoopLaunch"))
-                ++epochs;
+            static const bool forceMultiWg=(std::getenv("PHYSX_AVBD_FORCE_MULTI_WG")!=NULL);
+            const bool useMultiWgVol=!solver.mCudaContext->isCudaBackend() &&
+                (forceMultiWg || PxMax(volume.rows,volume.count)>512u);
+            if(useMultiWgVol)
+            {
+                auto* wrangler=solver.mGpuKernelWranglerManager->getKernelWrangler();
+                const CUfunction beginInitFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_BEGIN_INIT);
+                const CUfunction compP1Fn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_COMPILE_PASS1);
+                const CUfunction compP2Fn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_COMPILE_PASS2);
+                const CUfunction compDedFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_COMPILE_DEDUPE);
+                const CUfunction matColorFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_MATERIAL_COLOR);
+                const CUfunction solveTetColFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_SOLVE_TET_COLOR);
+                const CUfunction solveTetTailFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_SOLVE_TET_TAIL);
+                const CUfunction solveVertFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_SOLVE_VERT_CONTACTS);
+                const CUfunction zeroAccumFn=wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_RIGID_ZERO_ACCUM);
+                const CUfunction accumDynFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_ACCUM_DYN_RIGIDS);
+                const CUfunction solveRigidFn=wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_RIGID_SOLVE);
+                const CUfunction refreshDynFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_REFRESH_DYN_ROWS);
+                const CUfunction pubCheckFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_PUBLISH_CHECK);
+                const CUfunction pubSimFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_PUBLISH_SIM);
+                const CUfunction pubSkinFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_PUBLISH_SKIN);
+                const CUfunction commitRigFn=wrangler->getCuFunction(PxgKernelIds::AVBD_VOL_COMMIT_RIGIDS);
+                const CUfunction markRowsFn=wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_RIGID_MARK_ROWS);
+
+                const PxU32 initWork=PxMax(volume.rows,PxMax(volume.count,volume.numRigidBodies));
+                const PxU32 initBlocks=PxClamp((initWork+127u)/128u,1u,64u);
+                PxU32 initThreads=initBlocks*128u;
+                void* initArgs[]={&solver.mSharedDescd,&volTabled,&softBodies,&initThreads};
+                bool ok=check(solver.mCudaContext->launchKernel(beginInitFn,initBlocks,1,1,128u,1,1,0,solver.mStream,initArgs,NULL,PX_FL),"vol begin init");
+
+                const PxU32 compBlocks=PxClamp((PxMax(volume.rows,volume.count)+127u)/128u,1u,64u);
+                PxU32 compThreads=compBlocks*128u;
+                void* compArgs[]={&solver.mSharedDescd,&volTabled,&softBodies,&compThreads};
+                if(ok) ok=check(solver.mCudaContext->launchKernel(compP1Fn,compBlocks,1,1,128u,1,1,0,solver.mStream,compArgs,NULL,PX_FL),"vol compile pass1");
+                if(ok) ok=check(solver.mCudaContext->launchKernel(compP2Fn,compBlocks,1,1,128u,1,1,0,solver.mStream,compArgs,NULL,PX_FL),"vol compile pass2");
+                if(ok) ok=check(solver.mCudaContext->launchKernel(compDedFn,compBlocks,1,1,128u,1,1,0,solver.mStream,compArgs,NULL,PX_FL),"vol compile dedupe");
+
+                const PxU32 vertBlocks=PxClamp((volume.count+127u)/128u,1u,64u);
+                PxU32 vertThreads=vertBlocks*128u;
+                auto launchSolveContacts=[&](PxU32 tetSweeps,PxU32 gateMode,PxU32 requireTetMask)
+                {
+                    const PxU32 multiSweeps=PxMin(tetSweeps,2u);
+                    for(PxU32 pass=0u;pass<multiSweeps && ok;++pass)
+                    {
+                        PxU32 innerPasses=(pass==0u)?2u:1u;
+                        for(PxU32 col=0u;col<volume.nbColors && ok;++col)
+                        {
+                            const PxU32 cLen=(col+1u<volumeColorOffsets.size())?(volumeColorOffsets[col+1u]-volumeColorOffsets[col]):volume.rows;
+                            if(cLen==0u) continue;
+                            const PxU32 cBlocks=PxClamp((cLen+127u)/128u,1u,32u);
+                            PxU32 cThreads=cBlocks*128u;
+                            PxU32 cArg=col;
+                            PxU32 gArg=gateMode;
+                            void* tcArgs[]={&solver.mSharedDescd,&volTabled,&softBodies,&cArg,&innerPasses,&gArg,&cThreads};
+                            ok=check(solver.mCudaContext->launchKernel(solveTetColFn,cBlocks,1,1,128u,1,1,0,solver.mStream,tcArgs,NULL,PX_FL),"vol tet contact");
+                        }
+                    }
+                    if(ok && tetSweeps>2u)
+                    {
+                        PxU32 remSweeps=tetSweeps-2u;
+                        PxU32 gArg=gateMode;
+                        void* tailArgs[]={&solver.mSharedDescd,&volTabled,&softBodies,&remSweeps,&gArg};
+                        ok=check(solver.mCudaContext->launchKernel(solveTetTailFn,1u,1,1,128u,1,1,0,solver.mStream,tailArgs,NULL,PX_FL),"vol tet tail");
+                    }
+                    if(ok)
+                    {
+                        PxU32 gArg=gateMode;
+                        PxU32 reqArg=requireTetMask;
+                        void* vcArgs[]={&solver.mSharedDescd,&volTabled,&softBodies,&gArg,&reqArg,&vertThreads};
+                        ok=check(solver.mCudaContext->launchKernel(solveVertFn,vertBlocks,1,1,128u,1,1,0,solver.mStream,vcArgs,NULL,PX_FL),"vol vert contact");
+                    }
+                };
+
+                if(ok) launchSolveContacts(2u,0u,1u);
+
+                const bool hasSceneDynRigids=(solver.mGpuContext->mBodyCount+solver.mTotalArtiLinks)>0u;
+                const PxU32 rigidBlocks=PxMax(1u,(volume.numRigidBodies+127u)/128u);
+                CUdeviceptr accumPtr=rigidAccum.getDevicePtr();
+                CUdeviceptr dynGatePtr=dynamicCount.getDevicePtr();
+                PxU32 gateWord0=0u;
+                PxU32 clearTouched0=0u;
+
+                for(PxU32 it=0u;it<4u && ok;++it)
+                {
+                    for(PxU32 col=0u;col<volume.nbColors && ok;++col)
+                    {
+                        const PxU32 cLen=(col+1u<volumeColorOffsets.size())?(volumeColorOffsets[col+1u]-volumeColorOffsets[col]):volume.rows;
+                        if(cLen==0u) continue;
+                        const PxU32 cBlocks=PxMax(1u,(cLen+127u)/128u);
+                        PxU32 cArg=col;
+                        PxU32 itArg=it;
+                        void* mArgs[]={&solver.mSharedDescd,&volTabled,&softBodies,&cArg,&itArg};
+                        ok=check(solver.mCudaContext->launchKernel(matColorFn,cBlocks,1,1,128u,1,1,0,solver.mStream,mArgs,NULL,PX_FL),"vol material");
+                    }
+                    if(!ok) break;
+
+                    if(hasSceneDynRigids)
+                    {
+                        const PxU32 pairs=(it==3u)?8u:4u;
+                        for(PxU32 p=0u;p<pairs && ok;++p)
+                        {
+                            launchSolveContacts(2u,1u,0u);
+                            if(!ok) break;
+                            void* zaArgs[]={&accumPtr,&volume.numRigidBodies,&clearTouched0,&dynGatePtr,&gateWord0};
+                            ok=check(solver.mCudaContext->launchKernel(zeroAccumFn,rigidBlocks,1,1,128u,1,1,0,solver.mStream,zaArgs,NULL,PX_FL),"vol zero accum");
+                            if(ok) ok=check(solver.mCudaContext->launchKernel(accumDynFn,compBlocks,1,1,128u,1,1,0,solver.mStream,compArgs,NULL,PX_FL),"vol accum dyn");
+                            void* srArgs[]={&solver.mSolverCoreDescd,&solver.mSharedDescd,&accumPtr,&volume.numRigidBodies,&dynGatePtr,&gateWord0};
+                            if(ok) ok=check(solver.mCudaContext->launchKernel(solveRigidFn,rigidBlocks,1,1,128u,1,1,0,solver.mStream,srArgs,NULL,PX_FL),"vol solve rigids");
+                            void* rfArgs[]={&solver.mSharedDescd,&volTabled,&compThreads};
+                            if(ok) ok=check(solver.mCudaContext->launchKernel(refreshDynFn,compBlocks,1,1,128u,1,1,0,solver.mStream,rfArgs,NULL,PX_FL),"vol refresh dyn");
+                        }
+                        if(ok) launchSolveContacts(2u,0u,0u);
+                        if(ok && it==3u)
+                        {
+                            PxU32 remSweeps=14u;
+                            PxU32 gArg=2u; // only when dynamicCount == 0
+                            void* tailArgs[]={&solver.mSharedDescd,&volTabled,&softBodies,&remSweeps,&gArg};
+                            ok=check(solver.mCudaContext->launchKernel(solveTetTailFn,1u,1,1,128u,1,1,0,solver.mStream,tailArgs,NULL,PX_FL),"vol tet tail static");
+                            if(ok)
+                            {
+                                PxU32 req0=0u;
+                                void* vcArgs[]={&solver.mSharedDescd,&volTabled,&softBodies,&gArg,&req0,&vertThreads};
+                                ok=check(solver.mCudaContext->launchKernel(solveVertFn,vertBlocks,1,1,128u,1,1,0,solver.mStream,vcArgs,NULL,PX_FL),"vol vert static");
+                            }
+                        }
+                    }
+                    else
+                    {
+                        launchSolveContacts((it==3u)?16u:2u,0u,0u);
+                    }
+                }
+
+                if(ok)
+                {
+                    const PxU32 rowBlocks=PxMax(1u,(volume.rows+127u)/128u);
+                    void* chkArgs[]={&volTabled,&softBodies};
+                    ok=check(solver.mCudaContext->launchKernel(pubCheckFn,rowBlocks,1,1,128u,1,1,0,solver.mStream,chkArgs,NULL,PX_FL),"vol publish check");
+                }
+                if(ok)
+                {
+                    const PxU32 simBlocks=PxMax(1u,(volume.count+127u)/128u);
+                    void* simArgs[]={&solver.mSharedDescd,&volTabled,&softBodies};
+                    ok=check(solver.mCudaContext->launchKernel(pubSimFn,simBlocks,1,1,128u,1,1,0,solver.mStream,simArgs,NULL,PX_FL),"vol publish sim");
+                }
+                if(ok)
+                {
+                    const PxU32 skinBlocks=PxClamp((PxMax(volume.count,volumeCollisionVerts)+127u)/128u,1u,64u);
+                    PxU32 skinThreads=skinBlocks*128u;
+                    void* skinArgs[]={&volTabled,&softBodies,&skinThreads};
+                    ok=check(solver.mCudaContext->launchKernel(pubSkinFn,skinBlocks,1,1,128u,1,1,0,solver.mStream,skinArgs,NULL,PX_FL),"vol publish skin");
+                }
+                if(ok && hasSceneDynRigids)
+                {
+                    void* cmArgs[]={&solver.mSharedDescd,&volTabled};
+                    ok=check(solver.mCudaContext->launchKernel(commitRigFn,rigidBlocks,1,1,128u,1,1,0,solver.mStream,cmArgs,NULL,PX_FL),"vol commit rigids");
+                    if(ok && volume.hasJoints==0u)
+                    {
+                        const PxU32 mrBlocks=PxClamp((PxMax(volume.numRigidBodies*4u,256u)+127u)/128u,1u,64u);
+                        PxU32 mrThreads=mrBlocks*128u;
+                        void* mrArgs[]={&solver.mSharedDescd,&dynGatePtr,&gateWord0,&mrThreads};
+                        ok=check(solver.mCudaContext->launchKernel(markRowsFn,mrBlocks,1,1,128u,1,1,0,solver.mStream,mrArgs,NULL,PX_FL),"vol mark rows");
+                    }
+                }
+                if(ok)
+                    ++epochs;
+                else
+                    failed=true;
+            }
             else
-                failed=true;
+            {
+                void* args[]={&solver.mSolverCoreDescd,&solver.mSharedDescd,&volTabled,&softBodies};
+                if(solver.launchCoop1D(solve,128u,grid,volumeResidentBlocks,args,"avbdGpuVolumeCoopLaunch"))
+                    ++epochs;
+                else
+                    failed=true;
+            }
             synchronizeStreams(solver.mCudaContext,solver.mStream,solver.mGpuContext->getSimulationController()->getSoftBodyCore()->getStream());
             return;
         }

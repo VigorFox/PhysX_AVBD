@@ -99,7 +99,8 @@ public:
 		eUniform = 1u << 1,
 		eCopySrc = 1u << 2,
 		eCopyDst = 1u << 3,
-		eMapRead = 1u << 4
+		eMapRead = 1u << 4,
+		eIndirect = 1u << 5
 	};
 
 	bool createPipelineSet(const WebGpuKernelDesc* kernels, uint32_t entryCount,
@@ -131,6 +132,9 @@ public:
 		uint32_t uniformDynamicOffset);
 	void cmdDispatch(const WebGpuPipelineSet& set, uint32_t entryIndex,
 		uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ,
+		uint32_t uniformDynamicOffset, uint32_t globalDynamicOffset);
+	void cmdDispatchIndirect(const WebGpuPipelineSet& set, uint32_t entryIndex,
+		const WebGpuBuffer& indirectBuf, uint64_t indirectOffset,
 		uint32_t uniformDynamicOffset, uint32_t globalDynamicOffset);
 	void endComputePass();
 	bool hasPendingWork() const;

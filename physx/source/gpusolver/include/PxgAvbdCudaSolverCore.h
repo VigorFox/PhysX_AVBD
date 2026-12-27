@@ -78,6 +78,8 @@ namespace physx
 		bool mUseFeatherstoneCoupling;
 		bool mIsEmbedded;
 		bool mEmbeddedActive;
+		bool mEmbeddedUsedMultiWg;
+		bool mRigidGraphUsedMultiWg;
 
 		PxArray<PxU32> mTruePartitionContactBatchOffsets;
 		PxArray<PxU32> mHostArtiActiveLinkOffsets;
@@ -153,6 +155,7 @@ namespace physx
 		PxgTypedCudaBuffer<AvbdGpuSpan> mAvbdVelPackedPatchSpans;
 		PxgTypedCudaBuffer<PxU32> mAvbdPartitionBatchOffsets;
 		PxgTypedCudaBuffer<AvbdGpuCounters> mAvbdCounters;
+		PxgTypedCudaBuffer<PxU32> mAvbdIndirectArgs;
 
 		// Native GPU joint buffers (Mode A disjoint pairs + Mode B coupled Schur networks).
 		PxgTypedCudaBuffer<nativeJoint::Work> mPairWork;

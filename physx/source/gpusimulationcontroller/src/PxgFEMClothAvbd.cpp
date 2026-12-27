@@ -1774,11 +1774,27 @@ namespace physx
 				lastActiveColor = c;
 		}
 
+		auto* wrangler = mGpuKernelWranglerManager->getKernelWrangler();
 		CUfunction coupledRigidSolveFn = canCoupleRigids
-			? mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_CLOTH_COUPLED_RIGID_SOLVE) : NULL;
+			? wrangler->getCuFunction(PxgKernelIds::AVBD_CLOTH_COUPLED_RIGID_SOLVE) : NULL;
 		CUfunction coupledRigidCommitFn = canCoupleRigids
-			? mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_CLOTH_COUPLED_RIGID_COMMIT) : NULL;
+			? wrangler->getCuFunction(PxgKernelIds::AVBD_CLOTH_COUPLED_RIGID_COMMIT) : NULL;
+		CUfunction softRigidZeroAccumFn = canCoupleRigids
+			? wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_RIGID_ZERO_ACCUM) : NULL;
+		CUfunction clothCoupledAccumFn = canCoupleRigids
+			? wrangler->getCuFunction(PxgKernelIds::AVBD_CLOTH_COUPLED_ACCUM) : NULL;
+		CUfunction softRigidSolveFn = canCoupleRigids
+			? wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_RIGID_SOLVE) : NULL;
+		CUfunction clothCoupledRefreshFn = canCoupleRigids
+			? wrangler->getCuFunction(PxgKernelIds::AVBD_CLOTH_COUPLED_REFRESH) : NULL;
+		CUfunction softRigidMarkRowsFn = canCoupleRigids
+			? wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_RIGID_MARK_ROWS) : NULL;
 		CUdeviceptr softRigidAccumd = canCoupleRigids ? mAvbdSoftRigidAccumBuf.getDevicePtr() : 0ull;
+		CUdeviceptr ogcCountsBufd = mAvbdOgcCountsBuf.getDevicePtr();
+		static const bool forceMultiWgClothCouple = (std::getenv("PHYSX_AVBD_FORCE_MULTI_WG") != NULL);
+		const bool useMultiWgClothCouple = canCoupleRigids && softRigidZeroAccumFn && clothCoupledAccumFn &&
+			softRigidSolveFn && clothCoupledRefreshFn &&
+			(forceMultiWgClothCouple || numSolverBodies > 128u || mAvbdTotalVerts > 512u);
 
 		auto launchSheetRecenter = [&]()
 		{
@@ -1860,7 +1876,52 @@ namespace physx
 				launchBasisLevel(iter % 3u);
 			}
 
-			if (canCoupleRigids && coupledRigidSolveFn)
+			if (canCoupleRigids && useMultiWgClothCouple)
+			{
+				const PxU32 rigidBlocks = PxMax(1u, (numSolverBodies + 127u) / 128u);
+				const PxU32 dynBlocks = PxClamp((PxMax(1u, mAvbdMaxDynRigidRows) + 127u) / 128u, 1u, 64u);
+				const PxU32 dynThreads = dynBlocks * 128u;
+				const PxU32 clearTouched = (iter == 0u) ? 1u : 0u;
+				const PxU32 gateWord5 = 5u;
+				PxCudaKernelParam zaParams[] = {
+					PX_CUDA_KERNEL_PARAM(softRigidAccumd),
+					PX_CUDA_KERNEL_PARAM(numSolverBodies),
+					PX_CUDA_KERNEL_PARAM(clearTouched),
+					PX_CUDA_KERNEL_PARAM(ogcCountsBufd),
+					PX_CUDA_KERNEL_PARAM(gateWord5)
+				};
+				CUresult cRes = mCudaContext->launchKernel(softRigidZeroAccumFn, rigidBlocks, 1, 1, 128u, 1, 1, 0, mStream, zaParams, sizeof(zaParams), 0, PX_FL);
+				PX_ASSERT(cRes == CUDA_SUCCESS);
+				PxCudaKernelParam acParams[] = {
+					PX_CUDA_KERNEL_PARAM(avbdDescd),
+					PX_CUDA_KERNEL_PARAM(sharedDescd),
+					PX_CUDA_KERNEL_PARAM(softRigidAccumd),
+					PX_CUDA_KERNEL_PARAM(numSolverBodies),
+					PX_CUDA_KERNEL_PARAM(dynThreads)
+				};
+				cRes = mCudaContext->launchKernel(clothCoupledAccumFn, dynBlocks, 1, 1, 128u, 1, 1, 0, mStream, acParams, sizeof(acParams), 0, PX_FL);
+				PX_ASSERT(cRes == CUDA_SUCCESS);
+				PxCudaKernelParam srParams[] = {
+					PX_CUDA_KERNEL_PARAM(solverCoreDescd),
+					PX_CUDA_KERNEL_PARAM(sharedDescd),
+					PX_CUDA_KERNEL_PARAM(softRigidAccumd),
+					PX_CUDA_KERNEL_PARAM(numSolverBodies),
+					PX_CUDA_KERNEL_PARAM(ogcCountsBufd),
+					PX_CUDA_KERNEL_PARAM(gateWord5)
+				};
+				cRes = mCudaContext->launchKernel(softRigidSolveFn, rigidBlocks, 1, 1, 128u, 1, 1, 0, mStream, srParams, sizeof(srParams), 0, PX_FL);
+				PX_ASSERT(cRes == CUDA_SUCCESS);
+				PxCudaKernelParam rfParams[] = {
+					PX_CUDA_KERNEL_PARAM(avbdDescd),
+					PX_CUDA_KERNEL_PARAM(sharedDescd),
+					PX_CUDA_KERNEL_PARAM(numSolverBodies),
+					PX_CUDA_KERNEL_PARAM(dynThreads)
+				};
+				cRes = mCudaContext->launchKernel(clothCoupledRefreshFn, dynBlocks, 1, 1, 128u, 1, 1, 0, mStream, rfParams, sizeof(rfParams), 0, PX_FL);
+				PX_ASSERT(cRes == CUDA_SUCCESS);
+				PX_UNUSED(cRes);
+			}
+			else if (canCoupleRigids && coupledRigidSolveFn)
 			{
 				PxCudaKernelParam cParams[] = {
 					PX_CUDA_KERNEL_PARAM(avbdDescd),
@@ -1892,6 +1953,7 @@ namespace physx
 
 		if (canCoupleRigids && coupledRigidCommitFn)
 		{
+			const PxU32 rigidBlocks = PxMax(1u, (numSolverBodies + 127u) / 128u);
 			const PxU32 hasJointsU32 = hasJoints ? 1u : 0u;
 			PxCudaKernelParam commitParams[] = {
 				PX_CUDA_KERNEL_PARAM(avbdDescd),
@@ -1901,8 +1963,22 @@ namespace physx
 				PX_CUDA_KERNEL_PARAM(numSolverBodies),
 				PX_CUDA_KERNEL_PARAM(hasJointsU32)
 			};
-			CUresult cmRes = mCudaContext->launchKernel(coupledRigidCommitFn, 1u, 1, 1, 128u, 1, 1, 0, mStream, commitParams, sizeof(commitParams), 0, PX_FL);
+			CUresult cmRes = mCudaContext->launchKernel(coupledRigidCommitFn, rigidBlocks, 1, 1, 128u, 1, 1, 0, mStream, commitParams, sizeof(commitParams), 0, PX_FL);
 			PX_ASSERT(cmRes == CUDA_SUCCESS);
+			if (!hasJoints && softRigidMarkRowsFn)
+			{
+				const PxU32 mrBlocks = PxClamp((PxMax(numSolverBodies * 4u, 256u) + 127u) / 128u, 1u, 64u);
+				const PxU32 mrThreads = mrBlocks * 128u;
+				const PxU32 gateWord5 = 5u;
+				PxCudaKernelParam mrParams[] = {
+					PX_CUDA_KERNEL_PARAM(sharedDescd),
+					PX_CUDA_KERNEL_PARAM(ogcCountsBufd),
+					PX_CUDA_KERNEL_PARAM(gateWord5),
+					PX_CUDA_KERNEL_PARAM(mrThreads)
+				};
+				cmRes = mCudaContext->launchKernel(softRigidMarkRowsFn, mrBlocks, 1, 1, 128u, 1, 1, 0, mStream, mrParams, sizeof(mrParams), 0, PX_FL);
+				PX_ASSERT(cmRes == CUDA_SUCCESS);
+			}
 			PX_UNUSED(cmRes);
 		}
 

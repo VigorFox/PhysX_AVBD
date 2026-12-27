@@ -91,6 +91,31 @@ static const uint AVBD_CTR_PRIMAL_HEAD_COLORS = 13u;
 static const uint AVBD_CTR_OVERFLOW = 14u;
 static const uint AVBD_CTR_INVALID = 15u;
 
+// Indirect dispatch argument buffer slot indices (each slot = 4 uints = 16 bytes: {gridX, 1, 1, 0}).
+static const uint AVBD_IND_COLOR_BASE = 0u;           // 0..31 (AVBD_GPU_MAX_COLORS)
+static const uint AVBD_IND_OVERFLOW = 32u;
+static const uint AVBD_IND_DUAL = 33u;
+static const uint AVBD_IND_CONTACT_BODIES = 34u;
+static const uint AVBD_IND_CSR_ROWS = 35u;
+static const uint AVBD_IND_COLOR_ACTIVE = 36u;
+static const uint AVBD_IND_VEL_STATIC_ONLY = 40u;
+static const uint AVBD_IND_VEL_STATIC_MIX = 41u;
+static const uint AVBD_IND_VEL_ALL_ROWS = 42u;
+static const uint AVBD_IND_VEL_DYN_COMPACT = 43u;
+static const uint AVBD_IND_VEL_STATIC_COMPACT = 44u;
+static const uint AVBD_IND_VEL_TAIL = 45u;
+static const uint AVBD_IND_VEL_PART_BASE = 48u;       // 48..111 (up to 64 active velocity partitions)
+static const uint AVBD_IND_VEL_MAX_PARTS = 64u;
+static const uint AVBD_MULTIWG_PRIMAL_HEAD_CAP = 8u;
+static const uint AVBD_MULTIWG_PRIMAL_TAIL_THRESH = 64u;
+static const uint AVBD_MULTIWG_VEL_TAIL_THRESH = 128u;
+static const uint AVBD_IND_GEN_COLOR_BASE = 128u;     // 128..159 (32 general/embedded/FS color slots)
+static const uint AVBD_IND_GEN_OVERFLOW = 160u;
+static const uint AVBD_IND_GEN_ACTIVE = 161u;
+static const uint AVBD_IND_GEN_ROWS = 162u;
+static const uint AVBD_IND_GEN_COLOR_ACTIVE = 163u;
+static const uint AVBD_IND_TOTAL_SLOTS = 192u;
+
 static const uint AVBD_BUCKET_eFALLBACK = 0u;
 static const uint AVBD_BUCKET_eCOUNT = 38u;
 static const uint AVBD_GEOM_eSPHERE = 0u;
@@ -3410,6 +3435,1554 @@ void avbdGpuVelocitySolveCoopLaunch(
 }
 
 // ===========================================================================
+// SPIR-V Multi-Workgroup Rigid Graph / Coloring / Primal-Dual / Velocity Solve
+// ===========================================================================
+void avbdWriteIndSpv(uint* ind, uint slot, uint gx)
+{
+    const uint o = slot * 4u;
+    ind[o + 0u] = gx;
+    ind[o + 1u] = 1u;
+    ind[o + 2u] = 1u;
+    ind[o + 3u] = 0u;
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphScanBlocksLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint nbScanBlocks,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+
+    const uint bid = gid.x;
+    const uint tid = gtid.x;
+    const uint totalThreads = nbScanBlocks * 256u;
+    for (uint e = bid * 256u + tid; e < iter.nbTruePartitions; e += totalThreads)
+    {
+        iter.velPartPatchCounts[e] = 0u;
+        iter.velPartRowCounts[e] = 0u;
+    }
+
+    const uint n = iter.totalBodies;
+    const uint chunk = (nbScanBlocks > 0u) ? ((n + nbScanBlocks - 1u) / nbScanBlocks) : 0u;
+    const uint bStart = bid * chunk;
+    const uint bEnd = min(n, bStart + chunk);
+
+    uint localR = 0u;
+    uint localC = 0u;
+    for (uint b = bStart + tid; b < bEnd; b += 256u)
+    {
+        const uint cnt = (iter.livePoses[b].isDynamic != 0u) ? iter.bodyRowCounts[b] : 0u;
+        localR += cnt;
+        localC += (cnt > 0u) ? 1u : 0u;
+    }
+
+    gAvbdRigidShRow[tid] = localR;
+    gAvbdRigidShContact[tid] = localC;
+    pxgStorageGroupBarrier();
+    for (uint s = 128u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+        {
+            gAvbdRigidShRow[tid] += gAvbdRigidShRow[tid + s];
+            gAvbdRigidShContact[tid] += gAvbdRigidShContact[tid + s];
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && bid < nbScanBlocks)
+    {
+        iter.blockSums[bid] = gAvbdRigidShRow[0];
+        iter.blockContactCounts[bid] = gAvbdRigidShContact[0];
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphScanPrefixLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint* indirectArgs,
+    uint nbScanBlocks,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const uint tid = gtid.x;
+    if (tid < 37u)
+        avbdWriteIndSpv(indirectArgs, tid, 0u);
+    pxgStorageGroupBarrier();
+
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+
+    const uint valR = (tid < nbScanBlocks) ? iter.blockSums[tid] : 0u;
+    const uint valC = (tid < nbScanBlocks) ? iter.blockContactCounts[tid] : 0u;
+    gAvbdRigidShRow[tid] = valR;
+    gAvbdRigidShContact[tid] = valC;
+    pxgStorageGroupBarrier();
+
+    for (uint s = 1u; s < 256u; s <<= 1u)
+    {
+        const uint addR = (tid >= s) ? gAvbdRigidShRow[tid - s] : 0u;
+        const uint addC = (tid >= s) ? gAvbdRigidShContact[tid - s] : 0u;
+        pxgStorageGroupBarrier();
+        if (tid >= s)
+        {
+            gAvbdRigidShRow[tid] += addR;
+            gAvbdRigidShContact[tid] += addC;
+        }
+        pxgStorageGroupBarrier();
+    }
+
+    if (tid < nbScanBlocks)
+    {
+        iter.blockSums[tid] = (tid > 0u) ? gAvbdRigidShRow[tid - 1u] : 0u;
+        iter.blockContactCounts[tid] = (tid > 0u) ? gAvbdRigidShContact[tid - 1u] : 0u;
+    }
+
+    if (tid == 0u)
+    {
+        uint numRows = iter.counters->words[AVBD_CTR_NUM_ROWS];
+        if (numRows > iter.maxRows)
+        {
+            numRows = iter.maxRows;
+            iter.counters->words[AVBD_CTR_NUM_ROWS] = numRows;
+        }
+        const uint totalR = gAvbdRigidShRow[255];
+        const uint totalC = gAvbdRigidShContact[255];
+        const uint hasDynPairs = iter.counters->words[AVBD_CTR_HAS_DYNAMIC_PAIRS];
+        iter.bodyOffsets[iter.totalBodies] = totalR;
+        iter.counters->words[AVBD_CTR_TOTAL_CONTACT_BODIES] = totalC;
+        iter.counters->words[AVBD_CTR_COLORED_BODIES] = 0u;
+        iter.counters->words[AVBD_CTR_OVERFLOW_COUNT] = 0u;
+
+        if (totalC > 0u)
+        {
+            const uint contactWgs = (totalC + 255u) / 256u;
+            const uint rowWgs = (numRows > 0u) ? ((numRows + 255u) / 256u) : 0u;
+            avbdWriteIndSpv(indirectArgs, AVBD_IND_CSR_ROWS, rowWgs);
+            avbdWriteIndSpv(indirectArgs, AVBD_IND_CONTACT_BODIES, contactWgs);
+            avbdWriteIndSpv(indirectArgs, AVBD_IND_DUAL, rowWgs);
+            if (hasDynPairs == 0u)
+            {
+                const uint headCols = (totalC > AVBD_MULTIWG_PRIMAL_TAIL_THRESH) ? 1u : 0u;
+                iter.counters->words[AVBD_CTR_NUM_VERTEX_COLORS] = 1u;
+                iter.counters->words[AVBD_CTR_PRIMAL_HEAD_COLORS] = headCols;
+                iter.counters->words[AVBD_CTR_COLORED_BODIES] = totalC;
+                iter.colorOffsets[0] = 0u;
+                iter.colorOffsets[1] = totalC;
+                avbdWriteIndSpv(indirectArgs, AVBD_IND_COLOR_BASE, (headCols > 0u) ? ((totalC + 63u) / 64u) : 0u);
+                avbdWriteIndSpv(indirectArgs, AVBD_IND_OVERFLOW, (headCols == 0u) ? 1u : 0u);
+            }
+            else
+            {
+                avbdWriteIndSpv(indirectArgs, AVBD_IND_COLOR_ACTIVE, contactWgs);
+            }
+        }
+        else if (numRows > 0u)
+        {
+            avbdWriteIndSpv(indirectArgs, AVBD_IND_DUAL, (numRows + 255u) / 256u);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphScanScatterLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint nbScanBlocks,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+
+    const uint bid = gid.x;
+    const uint tid = gtid.x;
+    const uint n = iter.totalBodies;
+    const uint hasDynPairs = iter.counters->words[AVBD_CTR_HAS_DYNAMIC_PAIRS];
+    const uint chunk = (nbScanBlocks > 0u) ? ((n + nbScanBlocks - 1u) / nbScanBlocks) : 0u;
+    const uint bStart = bid * chunk;
+    const uint bEnd = min(n, bStart + chunk);
+
+    uint carryR = iter.blockSums[bid];
+    uint carryC = iter.blockContactCounts[bid];
+    for (uint tile = bStart; tile < bEnd; tile += 256u)
+    {
+        const uint b = tile + tid;
+        const uint cnt = (b < bEnd && iter.livePoses[b].isDynamic != 0u) ? iter.bodyRowCounts[b] : 0u;
+        const uint hasC = (cnt > 0u) ? 1u : 0u;
+
+        gAvbdRigidShRow[tid] = cnt;
+        gAvbdRigidShContact[tid] = hasC;
+        pxgStorageGroupBarrier();
+
+        for (uint s = 1u; s < 256u; s <<= 1u)
+        {
+            const uint addR = (tid >= s) ? gAvbdRigidShRow[tid - s] : 0u;
+            const uint addC = (tid >= s) ? gAvbdRigidShContact[tid - s] : 0u;
+            pxgStorageGroupBarrier();
+            if (tid >= s)
+            {
+                gAvbdRigidShRow[tid] += addR;
+                gAvbdRigidShContact[tid] += addC;
+            }
+            pxgStorageGroupBarrier();
+        }
+
+        if (b < bEnd)
+        {
+            const uint exclR = carryR + ((tid > 0u) ? gAvbdRigidShRow[tid - 1u] : 0u);
+            const uint exclC = carryC + ((tid > 0u) ? gAvbdRigidShContact[tid - 1u] : 0u);
+            iter.bodyOffsets[b] = exclR;
+            iter.bodyWriteCursors[b] = exclR;
+            if (hasC != 0u)
+            {
+                iter.contactBodies[exclC] = b;
+                iter.bodyColors[b] = (hasDynPairs != 0u) ? AVBD_EMBED_MAX_U32 : 0u;
+                if (hasDynPairs == 0u)
+                    iter.colorBodies[exclC] = b;
+            }
+            else
+            {
+                iter.bodyColors[b] = 0xFFFFFFFEu;
+            }
+        }
+
+        carryR += gAvbdRigidShRow[255];
+        carryC += gAvbdRigidShContact[255];
+        pxgStorageGroupBarrier();
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphCsrScatterLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+
+    const uint numRows = iter.counters->words[AVBD_CTR_NUM_ROWS];
+    const uint n = iter.totalBodies;
+    const uint step = max(totalThreads, 256u);
+    for (uint r = gid.x * 256u + gtid.x; r < numRows; r += step)
+    {
+        const AvbdGpuRowPrimal row = iter.rowsPrimal[r];
+        if (row.bodyA < n && iter.livePoses[row.bodyA].isDynamic != 0u)
+        {
+            uint dst = 0u;
+            InterlockedAdd(iter.bodyWriteCursors[row.bodyA], 1u, dst);
+            iter.bodyRowIndices[dst] = r;
+        }
+        if (row.bodyB < n && iter.livePoses[row.bodyB].isDynamic != 0u)
+        {
+            uint dst = 0u;
+            InterlockedAdd(iter.bodyWriteCursors[row.bodyB], 1u, dst);
+            iter.bodyRowIndices[dst] = r;
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphColorRound0Launch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+    const uint totalContactBodies = iter.counters->words[AVBD_CTR_TOTAL_CONTACT_BODIES];
+    if (totalContactBodies == 0u || iter.counters->words[AVBD_CTR_HAS_DYNAMIC_PAIRS] == 0u)
+        return;
+
+    const uint n = iter.totalBodies;
+    const uint tid = gtid.x;
+    const uint step = max(totalThreads, 256u);
+    uint localCommitted = 0u;
+    for (uint k = gid.x * 256u + tid; k < totalContactBodies; k += step)
+    {
+        const uint b = iter.contactBodies[k];
+        iter.bodyWriteCursors[b] = 0u;
+        const uint begin = iter.bodyOffsets[b];
+        const uint end = iter.bodyOffsets[b + 1u];
+        const uint pB = avbdRigidColorKeyFromDeg(b, end - begin);
+        bool conflict = false;
+        for (uint slot = begin; slot < end; ++slot)
+        {
+            const AvbdGpuRowPrimal row = iter.rowsPrimal[iter.bodyRowIndices[slot]];
+            const uint other = (row.bodyA == b) ? row.bodyB : row.bodyA;
+            if (other >= n || iter.livePoses[other].isDynamic == 0u)
+                continue;
+            const uint pO = avbdRigidColorKeyFromDeg(other, iter.bodyOffsets[other + 1u] - iter.bodyOffsets[other]);
+            if (pO > pB || (pO == pB && other > b))
+            {
+                conflict = true;
+                break;
+            }
+        }
+        if (!conflict)
+        {
+            iter.bodyColors[b] = 0u;
+            ++localCommitted;
+        }
+    }
+
+    gAvbdRigidShContact[tid] = localCommitted;
+    pxgStorageGroupBarrier();
+    for (uint s = 128u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+            gAvbdRigidShContact[tid] += gAvbdRigidShContact[tid + s];
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && gAvbdRigidShContact[0] != 0u)
+    {
+        uint prev = 0u;
+        InterlockedAdd(iter.colorCounts[0], gAvbdRigidShContact[0], prev);
+        InterlockedAdd(iter.counters->words[AVBD_CTR_COLORED_BODIES], gAvbdRigidShContact[0], prev);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphColorProposeLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint roundIdx,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint totalContactBodies = iter.counters->words[AVBD_CTR_TOTAL_CONTACT_BODIES];
+    if (totalContactBodies == 0u ||
+        iter.counters->words[AVBD_CTR_HAS_DYNAMIC_PAIRS] == 0u ||
+        iter.counters->words[AVBD_CTR_COLORED_BODIES] >= totalContactBodies)
+        return;
+
+    const uint n = iter.totalBodies;
+    const uint roundTag = (roundIdx + 1u) << 8u;
+    const uint step = max(totalThreads, 256u);
+    for (uint k = gid.x * 256u + gtid.x; k < totalContactBodies; k += step)
+    {
+        const uint b = iter.contactBodies[k];
+        if (iter.bodyColors[b] != AVBD_EMBED_MAX_U32)
+            continue;
+
+        const uint begin = iter.bodyOffsets[b];
+        const uint end = iter.bodyOffsets[b + 1u];
+        uint usedMask = 0u;
+        for (uint slot = begin; slot < end; ++slot)
+        {
+            const AvbdGpuRowPrimal row = iter.rowsPrimal[iter.bodyRowIndices[slot]];
+            const uint other = (row.bodyA == b) ? row.bodyB : row.bodyA;
+            if (other >= n || iter.livePoses[other].isDynamic == 0u)
+                continue;
+            const uint oc = iter.bodyColors[other];
+            if (oc < AVBD_GPU_MAX_COLORS)
+                usedMask |= (1u << oc);
+        }
+        const uint freeCol = (usedMask != AVBD_EMBED_MAX_U32) ? firstbitlow(~usedMask) : AVBD_GPU_MAX_COLORS;
+        iter.bodyWriteCursors[b] = roundTag | freeCol;
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphColorCommitLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint roundIdx,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint totalContactBodies = iter.counters->words[AVBD_CTR_TOTAL_CONTACT_BODIES];
+    if (totalContactBodies == 0u ||
+        iter.counters->words[AVBD_CTR_HAS_DYNAMIC_PAIRS] == 0u ||
+        iter.counters->words[AVBD_CTR_COLORED_BODIES] >= totalContactBodies)
+        return;
+
+    const uint n = iter.totalBodies;
+    const uint tid = gtid.x;
+    const uint step = max(totalThreads, 256u);
+    uint localCommitted = 0u;
+    for (uint k = gid.x * 256u + tid; k < totalContactBodies; k += step)
+    {
+        const uint b = iter.contactBodies[k];
+        if (iter.bodyColors[b] == AVBD_EMBED_MAX_U32)
+        {
+            const uint myTag = iter.bodyWriteCursors[b];
+            const uint begin = iter.bodyOffsets[b];
+            const uint end = iter.bodyOffsets[b + 1u];
+            const uint pB = avbdRigidColorKeyFromDeg(b, end - begin);
+            bool conflict = false;
+            for (uint slot = begin; slot < end; ++slot)
+            {
+                const AvbdGpuRowPrimal row = iter.rowsPrimal[iter.bodyRowIndices[slot]];
+                const uint other = (row.bodyA == b) ? row.bodyB : row.bodyA;
+                if (other >= n || iter.livePoses[other].isDynamic == 0u)
+                    continue;
+                if (iter.bodyWriteCursors[other] == myTag)
+                {
+                    const uint pO = avbdRigidColorKeyFromDeg(other, iter.bodyOffsets[other + 1u] - iter.bodyOffsets[other]);
+                    if (pO > pB || (pO == pB && other > b))
+                    {
+                        conflict = true;
+                        break;
+                    }
+                }
+            }
+            if (!conflict)
+            {
+                const uint freeCol = myTag & 0xFFu;
+                iter.bodyColors[b] = freeCol;
+                if (freeCol < AVBD_GPU_MAX_COLORS)
+                {
+                    uint prev = 0u;
+                    InterlockedAdd(iter.colorCounts[freeCol], 1u, prev);
+                }
+                ++localCommitted;
+            }
+        }
+    }
+
+    gAvbdRigidShContact[tid] = localCommitted;
+    pxgStorageGroupBarrier();
+    for (uint s = 128u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+            gAvbdRigidShContact[tid] += gAvbdRigidShContact[tid + s];
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && gAvbdRigidShContact[0] != 0u)
+    {
+        uint prev = 0u;
+        InterlockedAdd(iter.counters->words[AVBD_CTR_COLORED_BODIES], gAvbdRigidShContact[0], prev);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphColorFinalizeLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint* indirectArgs,
+    uint startRound,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+
+    const uint totalContactBodies = iter.counters->words[AVBD_CTR_TOTAL_CONTACT_BODIES];
+    const uint hasDynPairs = iter.counters->words[AVBD_CTR_HAS_DYNAMIC_PAIRS];
+    if (totalContactBodies == 0u || hasDynPairs == 0u)
+        return;
+
+    const uint tid = gtid.x;
+    const uint n = iter.totalBodies;
+    if (iter.counters->words[AVBD_CTR_COLORED_BODIES] < totalContactBodies)
+    {
+        if (tid == 0u)
+            iter.counters->words[AVBD_CTR_OVERFLOW_COUNT] = 0u;
+        pxgStorageGroupBarrier();
+
+        for (uint k = tid; k < totalContactBodies; k += 256u)
+        {
+            const uint b = iter.contactBodies[k];
+            if (iter.bodyColors[b] == AVBD_EMBED_MAX_U32)
+            {
+                uint dst = 0u;
+                InterlockedAdd(iter.counters->words[AVBD_CTR_OVERFLOW_COUNT], 1u, dst);
+                iter.overflowBodies[dst] = b;
+            }
+        }
+        pxgStorageGroupBarrier();
+
+        const uint remCount = iter.counters->words[AVBD_CTR_OVERFLOW_COUNT];
+        for (uint round = startRound; round < AVBD_GPU_MAX_COLOR_ROUNDS; ++round)
+        {
+            if (iter.counters->words[AVBD_CTR_COLORED_BODIES] >= totalContactBodies)
+                break;
+
+            const uint roundTag = (round + 1u) << 8u;
+            for (uint i = tid; i < remCount; i += 256u)
+            {
+                const uint b = iter.overflowBodies[i];
+                if (iter.bodyColors[b] != AVBD_EMBED_MAX_U32)
+                    continue;
+                const uint begin = iter.bodyOffsets[b];
+                const uint end = iter.bodyOffsets[b + 1u];
+                uint usedMask = 0u;
+                for (uint slot = begin; slot < end; ++slot)
+                {
+                    const AvbdGpuRowPrimal row = iter.rowsPrimal[iter.bodyRowIndices[slot]];
+                    const uint other = (row.bodyA == b) ? row.bodyB : row.bodyA;
+                    if (other >= n || iter.livePoses[other].isDynamic == 0u)
+                        continue;
+                    const uint oc = iter.bodyColors[other];
+                    if (oc < AVBD_GPU_MAX_COLORS)
+                        usedMask |= (1u << oc);
+                }
+                const uint freeCol = (usedMask != AVBD_EMBED_MAX_U32) ? firstbitlow(~usedMask) : AVBD_GPU_MAX_COLORS;
+                iter.bodyWriteCursors[b] = roundTag | freeCol;
+            }
+            pxgStorageGroupBarrier();
+
+            uint localComm = 0u;
+            for (uint i = tid; i < remCount; i += 256u)
+            {
+                const uint b = iter.overflowBodies[i];
+                if (iter.bodyColors[b] != AVBD_EMBED_MAX_U32)
+                    continue;
+                const uint myTag = iter.bodyWriteCursors[b];
+                const uint begin = iter.bodyOffsets[b];
+                const uint end = iter.bodyOffsets[b + 1u];
+                const uint pB = avbdRigidColorKeyFromDeg(b, end - begin);
+                bool conflict = false;
+                for (uint slot = begin; slot < end; ++slot)
+                {
+                    const AvbdGpuRowPrimal row = iter.rowsPrimal[iter.bodyRowIndices[slot]];
+                    const uint other = (row.bodyA == b) ? row.bodyB : row.bodyA;
+                    if (other >= n || iter.livePoses[other].isDynamic == 0u)
+                        continue;
+                    if (iter.bodyWriteCursors[other] == myTag)
+                    {
+                        const uint pO = avbdRigidColorKeyFromDeg(other, iter.bodyOffsets[other + 1u] - iter.bodyOffsets[other]);
+                        if (pO > pB || (pO == pB && other > b))
+                        {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if (!conflict)
+                {
+                    const uint freeCol = myTag & 0xFFu;
+                    iter.bodyColors[b] = freeCol;
+                    if (freeCol < AVBD_GPU_MAX_COLORS)
+                    {
+                        uint prev = 0u;
+                        InterlockedAdd(iter.colorCounts[freeCol], 1u, prev);
+                    }
+                    ++localComm;
+                }
+            }
+
+            gAvbdRigidShContact[tid] = localComm;
+            pxgStorageGroupBarrier();
+            for (uint s = 128u; s > 0u; s >>= 1u)
+            {
+                if (tid < s)
+                    gAvbdRigidShContact[tid] += gAvbdRigidShContact[tid + s];
+                pxgStorageGroupBarrier();
+            }
+            if (tid == 0u && gAvbdRigidShContact[0] != 0u)
+                iter.counters->words[AVBD_CTR_COLORED_BODIES] += gAvbdRigidShContact[0];
+            pxgStorageGroupBarrier();
+        }
+    }
+
+    if (tid != 0u)
+        return;
+
+    uint nAct = 0u;
+    for (uint c = 0u; c < AVBD_GPU_MAX_COLORS; ++c)
+    {
+        iter.colorCursors[c] = 0u;
+        if (iter.colorCounts[c] > 0u)
+        {
+            gAvbdRigidShRow[nAct] = c;
+            ++nAct;
+        }
+    }
+    for (uint i = 1u; i < nAct; ++i)
+    {
+        const uint key = gAvbdRigidShRow[i];
+        const uint keyCnt = iter.colorCounts[key];
+        uint j = i;
+        while (j > 0u && iter.colorCounts[gAvbdRigidShRow[j - 1u]] < keyCnt)
+        {
+            gAvbdRigidShRow[j] = gAvbdRigidShRow[j - 1u];
+            --j;
+        }
+        gAvbdRigidShRow[j] = key;
+    }
+
+    uint off = 0u;
+    uint headCols = 0u;
+    for (uint idx = 0u; idx < AVBD_GPU_MAX_COLORS; ++idx)
+    {
+        if (idx < nAct)
+        {
+            const uint origC = gAvbdRigidShRow[idx];
+            const uint cnt = iter.colorCounts[origC];
+            iter.colorOffsets[idx] = off;
+            iter.colorCursors[origC] = off;
+            off += cnt;
+            if (idx < AVBD_MULTIWG_PRIMAL_HEAD_CAP && cnt > AVBD_MULTIWG_PRIMAL_TAIL_THRESH)
+            {
+                headCols = idx + 1u;
+                avbdWriteIndSpv(indirectArgs, AVBD_IND_COLOR_BASE + idx, (cnt + 63u) / 64u);
+            }
+            else
+            {
+                avbdWriteIndSpv(indirectArgs, AVBD_IND_COLOR_BASE + idx, 0u);
+            }
+        }
+        else
+        {
+            avbdWriteIndSpv(indirectArgs, AVBD_IND_COLOR_BASE + idx, 0u);
+        }
+    }
+    iter.colorOffsets[nAct] = off;
+    iter.counters->words[AVBD_CTR_COLORED_BODIES] = off;
+    iter.counters->words[AVBD_CTR_NUM_VERTEX_COLORS] = nAct;
+    iter.counters->words[AVBD_CTR_PRIMAL_HEAD_COLORS] = headCols;
+    iter.counters->words[AVBD_CTR_OVERFLOW_COUNT] = 0u;
+    avbdWriteIndSpv(indirectArgs, AVBD_IND_OVERFLOW, ((headCols < nAct) || (off < totalContactBodies)) ? 1u : 0u);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphColorScatterLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint totalContactBodies = iter.counters->words[AVBD_CTR_TOTAL_CONTACT_BODIES];
+    if (totalContactBodies == 0u || iter.counters->words[AVBD_CTR_HAS_DYNAMIC_PAIRS] == 0u)
+        return;
+
+    const uint step = max(totalThreads, 256u);
+    for (uint k = gid.x * 256u + gtid.x; k < totalContactBodies; k += step)
+    {
+        const uint b = iter.contactBodies[k];
+        const uint col = iter.bodyColors[b];
+        if (col < AVBD_GPU_MAX_COLORS)
+        {
+            uint dst = 0u;
+            InterlockedAdd(iter.colorCursors[col], 1u, dst);
+            iter.colorBodies[dst] = b;
+        }
+        else
+        {
+            uint dst = 0u;
+            InterlockedAdd(iter.counters->words[AVBD_CTR_OVERFLOW_COUNT], 1u, dst);
+            iter.overflowBodies[dst] = b;
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void avbdGpuPrimalColorLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint colorIdx,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (iter.counters->words[AVBD_CTR_NUM_ROWS] == 0u || colorIdx >= iter.counters->words[AVBD_CTR_PRIMAL_HEAD_COLORS])
+        return;
+
+    const uint cBegin = iter.colorOffsets[colorIdx];
+    const uint cEnd = iter.colorOffsets[colorIdx + 1u];
+    const uint step = max(totalThreads, 64u);
+    for (uint k = cBegin + gid.x * 64u + gtid.x; k < cEnd; k += step)
+        avbdSolvePrimalBodySpv(iter.colorBodies[k], iter.livePoses, iter);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuPrimalOverflowLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (iter.counters->words[AVBD_CTR_NUM_ROWS] == 0u)
+        return;
+
+    const uint headCols = iter.counters->words[AVBD_CTR_PRIMAL_HEAD_COLORS];
+    const uint numColors = iter.counters->words[AVBD_CTR_NUM_VERTEX_COLORS];
+    const uint overflowCount = iter.counters->words[AVBD_CTR_OVERFLOW_COUNT];
+    if (headCols >= numColors && overflowCount == 0u)
+        return;
+
+    const uint tid = gtid.x;
+    for (uint c = headCols; c < numColors; ++c)
+    {
+        const uint cBegin = iter.colorOffsets[c];
+        const uint cEnd = iter.colorOffsets[c + 1u];
+        for (uint k = cBegin + tid; k < cEnd; k += 256u)
+            avbdSolvePrimalBodySpv(iter.colorBodies[k], iter.livePoses, iter);
+        pxgStorageGroupBarrier();
+    }
+
+    if (tid == 0u)
+    {
+        for (uint k = 0u; k < overflowCount; ++k)
+            avbdSolvePrimalBodySpv(iter.overflowBodies[k], iter.livePoses, iter);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuDualUpdateLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint numRows = iter.counters->words[AVBD_CTR_NUM_ROWS];
+    const uint step = max(totalThreads, 256u);
+    for (uint r = gid.x * 256u + gtid.x; r < numRows; r += step)
+        avbdUpdateDualRowSpv(r, iter.livePoses, iter, sharedDesc->dt);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelPrologueCountLaunch(
+    PxgConstraintPrepareDesc* prepareDesc,
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+    if (iter.counters->words[AVBD_CTR_NUM_ROWS] == 0u)
+        return;
+
+    const uint idx = gid.x * 256u + gtid.x;
+    const uint numSolverBodies = iter.totalBodies;
+    if (idx < numSolverBodies && iter.velBodyHasStatic[idx] != 0u)
+    {
+        uint dst = 0u;
+        InterlockedAdd(iter.counters->words[AVBD_CTR_VEL_STATIC_BODY_COUNT], 1u, dst);
+        iter.velStaticBodies[dst] = idx;
+    }
+
+    const uint nbParts = iter.nbTruePartitions;
+    const uint dynPatches = min(iter.maxPatchMeta, prepareDesc->numContactBatches * 32u);
+    if (nbParts > 0u && idx < dynPatches)
+    {
+        const AvbdGpuPatchMeta pm = iter.patchMeta[idx];
+        if (pm.rowCount != 0u && pm.isDynamicPair != 0u && pm.partitionId < nbParts)
+        {
+            uint act = 0u;
+            const uint rEnd = pm.rowStart + pm.rowCount;
+            for (uint r = pm.rowStart; r < rEnd; ++r)
+            {
+                if ((iter.velNormalCoreRO[r].flags & AVBD_VEL_SOLVE_NORMAL) != 0u)
+                    ++act;
+            }
+            if (act > 0u)
+            {
+                uint prev = 0u;
+                InterlockedAdd(iter.velPartPatchCounts[pm.partitionId], 1u, prev);
+                InterlockedAdd(iter.velPartRowCounts[pm.partitionId], act, prev);
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelProloguePrefixLaunch(
+    PxgConstraintPrepareDesc* prepareDesc,
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint* indirectArgs,
+    uint hostHeadPartCap,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const uint tid = gtid.x;
+    if (tid < 72u)
+        avbdWriteIndSpv(indirectArgs, 40u + tid, 0u);
+    pxgStorageGroupBarrier();
+    if (tid != 0u)
+        return;
+
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+    const uint numRows = iter.counters->words[AVBD_CTR_NUM_ROWS];
+    if (numRows == 0u)
+        return;
+
+    const uint nbParts = iter.nbTruePartitions;
+    const uint dynPatches = min(iter.maxPatchMeta, prepareDesc->numContactBatches * 32u);
+    uint activeP = 0u;
+    for (uint p = 0u; p < nbParts; ++p)
+    {
+        iter.velPartPatchCursors[p] = 0u;
+        iter.velPartRowCursors[p] = 0u;
+        AvbdGpuSpan z; z.x = 0u; z.y = 0u;
+        iter.velPartBases[p] = z;
+        if (iter.velPartPatchCounts[p] > 0u && activeP < 256u)
+        {
+            gAvbdRigidShRow[activeP] = p;
+            ++activeP;
+        }
+    }
+    for (uint i = 1u; i < activeP; ++i)
+    {
+        const uint key = gAvbdRigidShRow[i];
+        const uint keyCnt = iter.velPartPatchCounts[key];
+        uint j = i;
+        while (j > 0u && iter.velPartPatchCounts[gAvbdRigidShRow[j - 1u]] < keyCnt)
+        {
+            gAvbdRigidShRow[j] = gAvbdRigidShRow[j - 1u];
+            --j;
+        }
+        gAvbdRigidShRow[j] = key;
+    }
+
+    uint patchOff = 0u;
+    uint rowOff = 0u;
+    uint headP = 0u;
+    for (uint a = 0u; a < activeP; ++a)
+    {
+        const uint p = gAvbdRigidShRow[a];
+        const uint pCnt = iter.velPartPatchCounts[p];
+        const uint rCnt = iter.velPartRowCounts[p];
+        AvbdGpuSpan base;
+        base.x = patchOff;
+        base.y = rowOff;
+        iter.velPartBases[p] = base;
+        iter.velPartPatchOffsets[a] = patchOff;
+        iter.velPartSingleRowBases[a] = (pCnt == rCnt) ? rowOff : AVBD_EMBED_MAX_U32;
+        if (a < hostHeadPartCap && a < AVBD_IND_VEL_MAX_PARTS && pCnt > AVBD_MULTIWG_VEL_TAIL_THRESH)
+        {
+            headP = a + 1u;
+            avbdWriteIndSpv(indirectArgs, AVBD_IND_VEL_PART_BASE + a, (pCnt + 127u) / 128u);
+        }
+        patchOff += pCnt;
+        rowOff += rCnt;
+    }
+    iter.velPartPatchOffsets[activeP] = patchOff;
+    iter.counters->words[AVBD_CTR_VEL_ACTIVE_DYN_PATCHES] = patchOff;
+    iter.counters->words[AVBD_CTR_VEL_ACTIVE_DYN_ROWS] = rowOff;
+    iter.counters->words[AVBD_CTR_VEL_ACTIVE_STATIC_ROWS] = 0u;
+    iter.counters->words[AVBD_CTR_VEL_ACTIVE_PARTS] = activeP;
+    iter.counters->words[AVBD_CTR_VEL_HEAD_PARTS] = headP;
+    iter.counters->words[AVBD_CTR_VEL_PENDING] = (activeP > 0u) ? 1u : 0u;
+
+    const uint numStatic = iter.counters->words[AVBD_CTR_VEL_STATIC_BODY_COUNT];
+    const uint staticWgs = (numStatic > 0u) ? ((numStatic + 255u) / 256u) : 0u;
+    avbdWriteIndSpv(indirectArgs, AVBD_IND_VEL_DYN_COMPACT, (rowOff > 0u && dynPatches > 0u) ? ((dynPatches + 255u) / 256u) : 0u);
+    avbdWriteIndSpv(indirectArgs, AVBD_IND_VEL_STATIC_COMPACT, staticWgs);
+    avbdWriteIndSpv(indirectArgs, AVBD_IND_VEL_STATIC_ONLY, (activeP == 0u) ? staticWgs : 0u);
+    avbdWriteIndSpv(indirectArgs, AVBD_IND_VEL_STATIC_MIX, (activeP > 0u) ? staticWgs : 0u);
+    avbdWriteIndSpv(indirectArgs, AVBD_IND_VEL_TAIL, (headP < activeP) ? 1u : 0u);
+    avbdWriteIndSpv(indirectArgs, AVBD_IND_VEL_ALL_ROWS, (rowOff > 0u || numStatic > 0u) ? ((numRows + 255u) / 256u) : 0u);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelCompactDynLaunch(
+    PxgConstraintPrepareDesc* prepareDesc,
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (iter.counters->words[AVBD_CTR_VEL_ACTIVE_DYN_ROWS] == 0u)
+        return;
+    const uint nbParts = iter.nbTruePartitions;
+    const uint dynPatches = min(iter.maxPatchMeta, prepareDesc->numContactBatches * 32u);
+    const uint step = max(totalThreads, 256u);
+    for (uint slot = gid.x * 256u + gtid.x; slot < dynPatches; slot += step)
+    {
+        const AvbdGpuPatchMeta pm = iter.patchMeta[slot];
+        if (pm.rowCount == 0u || pm.isDynamicPair == 0u || pm.partitionId >= nbParts)
+            continue;
+        uint act = 0u;
+        const uint rEnd = pm.rowStart + pm.rowCount;
+        for (uint r = pm.rowStart; r < rEnd; ++r)
+        {
+            if ((iter.velNormalCoreRO[r].flags & AVBD_VEL_SOLVE_NORMAL) != 0u)
+                ++act;
+        }
+        if (act == 0u)
+            continue;
+
+        const uint partId = pm.partitionId;
+        const AvbdGpuSpan base = iter.velPartBases[partId];
+        uint pLocal = 0u;
+        InterlockedAdd(iter.velPartPatchCursors[partId], 1u, pLocal);
+        const uint pDst = base.x + pLocal;
+        const bool allSingle = (iter.velPartPatchCounts[partId] == iter.velPartRowCounts[partId]);
+        uint rLocal = pLocal;
+        if (!allSingle)
+            InterlockedAdd(iter.velPartRowCursors[partId], act, rLocal);
+        const uint rDst = base.y + rLocal;
+        if (!allSingle)
+        {
+            AvbdGpuSpan sp;
+            sp.x = rDst;
+            sp.y = act;
+            iter.velPackedPatchSpans[pDst] = sp;
+        }
+
+        uint outR = rDst;
+        for (uint r = pm.rowStart; r < rEnd; ++r)
+        {
+            const AvbdGpuVelNormalCoreRO roCore = iter.velNormalCoreRO[r];
+            if ((roCore.flags & AVBD_VEL_SOLVE_NORMAL) != 0u)
+            {
+                iter.velPackedNormalCoreRO[outR] = roCore;
+                iter.velPackedNormalAngRO[outR] = iter.velNormalAngRO[r];
+                if ((roCore.flags & AVBD_VEL_ISO_SPHERE) == 0u)
+                    iter.velPackedTangentRO[outR] = iter.velTangentRO[r];
+                iter.velPackedStateRW[outR] = iter.velStateRW[r];
+                ++outR;
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelCompactStaticLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint numStaticVelBodies = iter.counters->words[AVBD_CTR_VEL_STATIC_BODY_COUNT];
+    if (numStaticVelBodies == 0u)
+        return;
+
+    const uint nbParts = iter.nbTruePartitions;
+    const uint totalActiveDynRows = iter.counters->words[AVBD_CTR_VEL_ACTIVE_DYN_ROWS];
+    const uint step = max(totalThreads, 256u);
+    for (uint k = gid.x * 256u + gtid.x; k < numStaticVelBodies; k += step)
+    {
+        const uint b = iter.velStaticBodies[k];
+        const uint begin = iter.bodyOffsets[b];
+        const uint end = iter.bodyOffsets[b + 1u];
+        uint sAct = 0u;
+        for (uint slot = begin; slot < end; ++slot)
+        {
+            const uint r = iter.bodyRowIndices[slot];
+            if ((iter.velNormalCoreRO[r].flags & AVBD_VEL_SOLVE_NORMAL) != 0u && iter.rowsCold[r].partitionId >= nbParts)
+                ++sAct;
+        }
+        if (sAct == 0u)
+        {
+            AvbdGpuSpan z; z.x = 0u; z.y = 0u;
+            iter.velStaticBodySpans[k] = z;
+            continue;
+        }
+        uint sOff = 0u;
+        InterlockedAdd(iter.counters->words[AVBD_CTR_VEL_ACTIVE_STATIC_ROWS], sAct, sOff);
+        const uint sBase = totalActiveDynRows + sOff;
+        AvbdGpuSpan sp; sp.x = sBase; sp.y = sAct;
+        iter.velStaticBodySpans[k] = sp;
+        uint outR = sBase;
+        for (uint slot = begin; slot < end; ++slot)
+        {
+            const uint r = iter.bodyRowIndices[slot];
+            const AvbdGpuVelNormalCoreRO roCore = iter.velNormalCoreRO[r];
+            if ((roCore.flags & AVBD_VEL_SOLVE_NORMAL) != 0u && iter.rowsCold[r].partitionId >= nbParts)
+            {
+                iter.velPackedNormalCoreRO[outR] = roCore;
+                iter.velPackedNormalAngRO[outR] = iter.velNormalAngRO[r];
+                if ((roCore.flags & AVBD_VEL_ISO_SPHERE) == 0u)
+                    iter.velPackedTangentRO[outR] = iter.velTangentRO[r];
+                iter.velPackedStateRW[outR] = iter.velStateRW[r];
+                ++outR;
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelStaticOnlySolveLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (iter.counters->words[AVBD_CTR_VEL_ACTIVE_PARTS] != 0u)
+        return;
+    const uint numStaticVelBodies = iter.counters->words[AVBD_CTR_VEL_STATIC_BODY_COUNT];
+    const uint step = max(totalThreads, 256u);
+    for (uint k = gid.x * 256u + gtid.x; k < numStaticVelBodies; k += step)
+    {
+        const AvbdGpuSpan span = iter.velStaticBodySpans[k];
+        const uint rBegin = span.x;
+        const uint rEnd = rBegin + span.y;
+        if (rBegin == rEnd)
+            continue;
+
+        AvbdMaterialResidual unused = avbdMaterialResidualInit();
+        bool dummyDirty = false;
+        for (uint r = rBegin; r < rEnd; ++r)
+        {
+            const AvbdGpuVelNormalCoreRO roCore = iter.velPackedNormalCoreRO[r];
+            AvbdGpuVelStateRW st = iter.velPackedStateRW[r];
+            if ((roCore.flags & AVBD_VEL_ISO_SPHERE) != 0u)
+                avbdVisitVelIsoSphereSpv(iter.velocities, roCore, avbdUnpackIsoSpv(iter.velPackedNormalAngRO[r]),
+                    st, unused, dummyDirty, (uint*)0, 0u, 0u, false);
+            else
+                avbdVisitVelFullSpv(iter.velocities, roCore, iter.velPackedNormalAngRO[r], iter.velPackedTangentRO[r],
+                    st, unused, dummyDirty, (uint*)0, 0u, 0u, false);
+        }
+
+        for (uint phase = 1u; phase <= 2u; ++phase)
+        {
+            for (uint sweep = 1u; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+            {
+                bool preDirty = false;
+                for (uint r = rBegin; r < rEnd; ++r)
+                {
+                    const AvbdGpuVelNormalCoreRO roCore = iter.velPackedNormalCoreRO[r];
+                    AvbdGpuVelStateRW st = iter.velPackedStateRW[r];
+                    if (phase == 1u)
+                        avbdVisitVelNormalSpv(iter.velocities, roCore, iter.velPackedNormalAngRO, r,
+                            st, unused, preDirty, (uint*)0, 0u, false, true);
+                    else if ((roCore.flags & AVBD_VEL_ISO_SPHERE) != 0u)
+                        avbdVisitVelIsoSphereSpv(iter.velocities, roCore, avbdUnpackIsoSpv(iter.velPackedNormalAngRO[r]),
+                            st, unused, preDirty, (uint*)0, 0u, 1u, true);
+                    else
+                        avbdVisitVelFullSpv(iter.velocities, roCore, iter.velPackedNormalAngRO[r], iter.velPackedTangentRO[r],
+                            st, unused, preDirty, (uint*)0, 0u, 1u, true);
+                    iter.velPackedStateRW[r] = st;
+                }
+                if (preDirty && sweep < AVBD_MATERIAL_MAX_ITERS)
+                    continue;
+                AvbdMaterialResidual residual = avbdMaterialResidualInit();
+                for (uint r = rBegin; r < rEnd; ++r)
+                {
+                    const AvbdGpuVelNormalCoreRO roCore = iter.velPackedNormalCoreRO[r];
+                    AvbdGpuVelStateRW st = iter.velPackedStateRW[r];
+                    if (phase == 1u)
+                        avbdVisitVelNormalSpv(iter.velocities, roCore, iter.velPackedNormalAngRO, r,
+                            st, residual, dummyDirty, (uint*)0, 0u, true, false);
+                    else if ((roCore.flags & AVBD_VEL_ISO_SPHERE) != 0u)
+                        avbdVisitVelIsoSphereSpv(iter.velocities, roCore, avbdUnpackIsoSpv(iter.velPackedNormalAngRO[r]),
+                            st, residual, dummyDirty, (uint*)0, 0u, 2u, false);
+                    else
+                        avbdVisitVelFullSpv(iter.velocities, roCore, iter.velPackedNormalAngRO[r], iter.velPackedTangentRO[r],
+                            st, residual, dummyDirty, (uint*)0, 0u, 2u, false);
+                }
+                if (avbdMaterialResidualConverged(residual))
+                    break;
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelMixStaticPassLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint phase,
+    uint sweep,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint runBit = (phase > 0u) ? (1u << (sweep - 1u)) : 1u;
+    const uint nextBit = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS) ? (1u << sweep) : 0u;
+    if (phase > 0u && (iter.counters->words[AVBD_CTR_VEL_PENDING] & runBit) == 0u)
+        return;
+
+    const uint numStaticVelBodies = iter.counters->words[AVBD_CTR_VEL_STATIC_BODY_COUNT];
+    if (iter.counters->words[AVBD_CTR_VEL_ACTIVE_PARTS] == 0u || numStaticVelBodies == 0u)
+        return;
+
+    const uint tid = gtid.x;
+    const uint step = max(totalThreads, 256u);
+    const uint phaseBase = (phase == 1u) ? 1u : 64u;
+    const uint sweepTag = (phase > 0u) ? (phaseBase + sweep) : 0u;
+    const bool trackDirty = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS);
+    const bool useEpochSkip = (phase > 0u && sweep >= 2u);
+    bool localDirty = false;
+
+    for (uint k = gid.x * 256u + tid; k < numStaticVelBodies; k += step)
+    {
+        const AvbdGpuSpan span = iter.velStaticBodySpans[k];
+        const uint rEnd = span.x + span.y;
+        for (uint r = span.x; r < rEnd; ++r)
+            avbdVelVisitPackedRowSpv(iter, phase, r, trackDirty, localDirty, sweepTag, useEpochSkip);
+    }
+
+    if (trackDirty)
+    {
+        gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
+        pxgStorageGroupBarrier();
+        for (uint s = 128u; s > 0u; s >>= 1u)
+        {
+            if (tid < s)
+                gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+            pxgStorageGroupBarrier();
+        }
+        if (tid == 0u && gAvbdRigidShRow[0] != 0u)
+        {
+            uint prev = 0u;
+            InterlockedOr(iter.counters->words[AVBD_CTR_VEL_PENDING], nextBit, prev);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuVelMixPartPassLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint partIdx,
+    uint phase,
+    uint sweep,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint runBit = (phase > 0u) ? (1u << (sweep - 1u)) : 1u;
+    const uint nextBit = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS) ? (1u << sweep) : 0u;
+    if (phase > 0u && (iter.counters->words[AVBD_CTR_VEL_PENDING] & runBit) == 0u)
+        return;
+
+    const uint headParts = iter.counters->words[AVBD_CTR_VEL_HEAD_PARTS];
+    if (partIdx >= headParts)
+        return;
+
+    const uint pBegin = iter.velPartPatchOffsets[partIdx];
+    const uint pEnd = iter.velPartPatchOffsets[partIdx + 1u];
+    const uint singleRowBase = iter.velPartSingleRowBases[partIdx];
+    const uint tid = gtid.x;
+    const uint step = max(totalThreads, 128u);
+    const uint phaseBase = (phase == 1u) ? 1u : 64u;
+    const uint sweepTag = (phase > 0u) ? (phaseBase + sweep) : 0u;
+    const bool trackDirty = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS);
+    const bool useEpochSkip = (phase > 0u && sweep >= 2u);
+    bool localDirty = false;
+
+    for (uint pi = pBegin + gid.x * 128u + tid; pi < pEnd; pi += step)
+    {
+        AvbdGpuSpan span;
+        if (singleRowBase != AVBD_EMBED_MAX_U32)
+        {
+            span.x = singleRowBase + (pi - pBegin);
+            span.y = 1u;
+        }
+        else
+            span = iter.velPackedPatchSpans[pi];
+        const uint rEnd = span.x + span.y;
+        for (uint r = span.x; r < rEnd; ++r)
+            avbdVelVisitPackedRowSpv(iter, phase, r, trackDirty, localDirty, sweepTag, useEpochSkip);
+    }
+
+    if (trackDirty)
+    {
+        gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
+        pxgStorageGroupBarrier();
+        for (uint s = 64u; s > 0u; s >>= 1u)
+        {
+            if (tid < s)
+                gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+            pxgStorageGroupBarrier();
+        }
+        if (tid == 0u && gAvbdRigidShRow[0] != 0u)
+        {
+            uint prev = 0u;
+            InterlockedOr(iter.counters->words[AVBD_CTR_VEL_PENDING], nextBit, prev);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelMixTailPartsLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint phase,
+    uint sweep,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint runBit = (phase > 0u) ? (1u << (sweep - 1u)) : 1u;
+    const uint nextBit = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS) ? (1u << sweep) : 0u;
+    if (phase > 0u && (iter.counters->words[AVBD_CTR_VEL_PENDING] & runBit) == 0u)
+        return;
+
+    const uint headParts = iter.counters->words[AVBD_CTR_VEL_HEAD_PARTS];
+    const uint nbActiveParts = iter.counters->words[AVBD_CTR_VEL_ACTIVE_PARTS];
+    if (headParts >= nbActiveParts)
+        return;
+
+    const uint tid = gtid.x;
+    const uint phaseBase = (phase == 1u) ? 1u : 64u;
+    const uint sweepTag = (phase > 0u) ? (phaseBase + sweep) : 0u;
+    const bool trackDirty = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS);
+    const bool useEpochSkip = (phase > 0u && sweep >= 2u);
+    bool localDirty = false;
+
+    for (uint p = headParts; p < nbActiveParts; ++p)
+    {
+        const uint pBegin = iter.velPartPatchOffsets[p];
+        const uint pEnd = iter.velPartPatchOffsets[p + 1u];
+        const uint singleRowBase = iter.velPartSingleRowBases[p];
+        for (uint pi = pBegin + tid; pi < pEnd; pi += 256u)
+        {
+            AvbdGpuSpan span;
+            if (singleRowBase != AVBD_EMBED_MAX_U32)
+            {
+                span.x = singleRowBase + (pi - pBegin);
+                span.y = 1u;
+            }
+            else
+                span = iter.velPackedPatchSpans[pi];
+            const uint rEnd = span.x + span.y;
+            for (uint r = span.x; r < rEnd; ++r)
+                avbdVelVisitPackedRowSpv(iter, phase, r, trackDirty, localDirty, sweepTag, useEpochSkip);
+        }
+        pxgStorageGroupBarrier();
+    }
+
+    if (trackDirty)
+    {
+        gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
+        pxgStorageGroupBarrier();
+        for (uint s = 128u; s > 0u; s >>= 1u)
+        {
+            if (tid < s)
+                gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+            pxgStorageGroupBarrier();
+        }
+        if (tid == 0u && gAvbdRigidShRow[0] != 0u)
+        {
+            uint prev = 0u;
+            InterlockedOr(iter.counters->words[AVBD_CTR_VEL_PENDING], nextBit, prev);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelCheckConvLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint phase,
+    uint sweep,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint runBit = 1u << (sweep - 1u);
+    const uint nextBit = 1u << sweep;
+    const uint pendingWord = iter.counters->words[AVBD_CTR_VEL_PENDING];
+    if ((pendingWord & runBit) == 0u || (pendingWord & nextBit) != 0u)
+        return;
+
+    const uint totalActiveAllRows =
+        iter.counters->words[AVBD_CTR_VEL_ACTIVE_DYN_ROWS] + iter.counters->words[AVBD_CTR_VEL_ACTIVE_STATIC_ROWS];
+    const uint tid = gtid.x;
+    const uint step = max(totalThreads, 256u);
+    bool localPending = false;
+    for (uint r = gid.x * 256u + tid; r < totalActiveAllRows; r += step)
+    {
+        bool dummyDirty = false;
+        AvbdMaterialResidual res = avbdMaterialResidualInit();
+        const AvbdGpuVelNormalCoreRO roCore = iter.velPackedNormalCoreRO[r];
+        AvbdGpuVelStateRW st = iter.velPackedStateRW[r];
+        if (phase == 1u)
+            avbdVisitVelNormalSpv(iter.velocities, roCore, iter.velPackedNormalAngRO, r,
+                st, res, dummyDirty, (uint*)0, 0u, true, false);
+        else if ((roCore.flags & AVBD_VEL_ISO_SPHERE) != 0u)
+            avbdVisitVelIsoSphereSpv(iter.velocities, roCore, avbdUnpackIsoSpv(iter.velPackedNormalAngRO[r]),
+                st, res, dummyDirty, (uint*)0, 0u, 2u, false);
+        else
+            avbdVisitVelFullSpv(iter.velocities, roCore, iter.velPackedNormalAngRO[r], iter.velPackedTangentRO[r],
+                st, res, dummyDirty, (uint*)0, 0u, 2u, false);
+        if (!avbdMaterialResidualConverged(res))
+            localPending = true;
+    }
+
+    gAvbdRigidShRow[tid] = localPending ? 1u : 0u;
+    pxgStorageGroupBarrier();
+    for (uint s = 128u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+            gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && gAvbdRigidShRow[0] != 0u)
+    {
+        uint prev = 0u;
+        InterlockedOr(iter.counters->words[AVBD_CTR_VEL_PENDING], nextBit, prev);
+    }
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void avbdGpuVelSweepAdvanceLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint mode,
+    uint3 gtid : SV_GroupThreadID)
+{
+    if (gtid.x != 0u)
+        return;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+    if (iter.counters->words[AVBD_CTR_VEL_ACTIVE_PARTS] == 0u)
+        return;
+    if (mode == 1u)
+    {
+        iter.counters->words[AVBD_CTR_VEL_PENDING] = 1u;
+    }
+    else
+    {
+        const uint w = iter.counters->words[AVBD_CTR_VEL_PENDING];
+        if ((w & 1u) != 0u)
+            iter.counters->words[AVBD_CTR_VEL_PENDING] = ((w & (2u | 4u)) != 0u) ? 1u : 0u;
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelFinishPhaseLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint phase,
+    uint startSweep,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+    const uint nbActiveParts = iter.counters->words[AVBD_CTR_VEL_ACTIVE_PARTS];
+    if (nbActiveParts == 0u || startSweep > AVBD_MATERIAL_MAX_ITERS)
+        return;
+    const uint startBit = 1u << (startSweep - 1u);
+    if ((iter.counters->words[AVBD_CTR_VEL_PENDING] & startBit) == 0u)
+        return;
+
+    const uint numStaticVelBodies = iter.counters->words[AVBD_CTR_VEL_STATIC_BODY_COUNT];
+    const uint totalActiveAllRows =
+        iter.counters->words[AVBD_CTR_VEL_ACTIVE_DYN_ROWS] + iter.counters->words[AVBD_CTR_VEL_ACTIVE_STATIC_ROWS];
+    const uint tid = gtid.x;
+    const uint phaseBase = (phase == 1u) ? 1u : 64u;
+
+    for (uint sweep = startSweep; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+    {
+        const uint sweepTag = phaseBase + sweep;
+        const bool trackDirty = (sweep < AVBD_MATERIAL_MAX_ITERS);
+        const bool useEpochSkip = (sweep >= 2u);
+        bool localDirty = false;
+
+        if (numStaticVelBodies > 0u)
+        {
+            for (uint k = tid; k < numStaticVelBodies; k += 256u)
+            {
+                const AvbdGpuSpan span = iter.velStaticBodySpans[k];
+                const uint rEnd = span.x + span.y;
+                for (uint r = span.x; r < rEnd; ++r)
+                    avbdVelVisitPackedRowSpv(iter, phase, r, trackDirty, localDirty, sweepTag, useEpochSkip);
+            }
+            pxgStorageGroupBarrier();
+        }
+
+        for (uint p = 0u; p < nbActiveParts; ++p)
+        {
+            const uint pBegin = iter.velPartPatchOffsets[p];
+            const uint pEnd = iter.velPartPatchOffsets[p + 1u];
+            const uint singleRowBase = iter.velPartSingleRowBases[p];
+            for (uint pi = pBegin + tid; pi < pEnd; pi += 256u)
+            {
+                AvbdGpuSpan span;
+                if (singleRowBase != AVBD_EMBED_MAX_U32)
+                {
+                    span.x = singleRowBase + (pi - pBegin);
+                    span.y = 1u;
+                }
+                else
+                    span = iter.velPackedPatchSpans[pi];
+                const uint rEnd = span.x + span.y;
+                for (uint r = span.x; r < rEnd; ++r)
+                    avbdVelVisitPackedRowSpv(iter, phase, r, trackDirty, localDirty, sweepTag, useEpochSkip);
+            }
+            pxgStorageGroupBarrier();
+        }
+
+        if (sweep >= AVBD_MATERIAL_MAX_ITERS)
+            break;
+
+        gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
+        pxgStorageGroupBarrier();
+        for (uint s = 128u; s > 0u; s >>= 1u)
+        {
+            if (tid < s)
+                gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+            pxgStorageGroupBarrier();
+        }
+        if (gAvbdRigidShRow[0] != 0u)
+            continue;
+
+        bool localPending = false;
+        bool dummyDirty = false;
+        for (uint r = tid; r < totalActiveAllRows; r += 256u)
+        {
+            AvbdMaterialResidual res = avbdMaterialResidualInit();
+            const AvbdGpuVelNormalCoreRO roCore = iter.velPackedNormalCoreRO[r];
+            AvbdGpuVelStateRW st = iter.velPackedStateRW[r];
+            if (phase == 1u)
+                avbdVisitVelNormalSpv(iter.velocities, roCore, iter.velPackedNormalAngRO, r,
+                    st, res, dummyDirty, (uint*)0, 0u, true, false);
+            else if ((roCore.flags & AVBD_VEL_ISO_SPHERE) != 0u)
+                avbdVisitVelIsoSphereSpv(iter.velocities, roCore, avbdUnpackIsoSpv(iter.velPackedNormalAngRO[r]),
+                    st, res, dummyDirty, (uint*)0, 0u, 2u, false);
+            else
+                avbdVisitVelFullSpv(iter.velocities, roCore, iter.velPackedNormalAngRO[r], iter.velPackedTangentRO[r],
+                    st, res, dummyDirty, (uint*)0, 0u, 2u, false);
+            if (!avbdMaterialResidualConverged(res))
+                localPending = true;
+        }
+        gAvbdRigidShRow[tid] = localPending ? 1u : 0u;
+        pxgStorageGroupBarrier();
+        for (uint s = 128u; s > 0u; s >>= 1u)
+        {
+            if (tid < s)
+                gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+            pxgStorageGroupBarrier();
+        }
+        if (gAvbdRigidShRow[0] == 0u)
+            break;
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelScatterPackedLaunch(
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    const uint totalActiveAllRows =
+        iter.counters->words[AVBD_CTR_VEL_ACTIVE_DYN_ROWS] + iter.counters->words[AVBD_CTR_VEL_ACTIVE_STATIC_ROWS];
+    const uint step = max(totalThreads, 256u);
+    for (uint r = gid.x * 256u + gtid.x; r < totalActiveAllRows; r += step)
+    {
+        const uint origRowIdx = iter.velPackedNormalCoreRO[r].origRowIdx;
+        iter.velStateRW[origRowIdx] = iter.velPackedStateRW[r];
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelWritebackLaunch(
+    PxgConstraintPrepareDesc* prepareDesc,
+    PxgSolverCoreDesc* solverCoreDesc,
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
+        return;
+    if (iter.counters->words[AVBD_CTR_NUM_ROWS] == 0u)
+        return;
+
+    const uint actualContactBatches = prepareDesc->numContactBatches + prepareDesc->numStaticContactBatches +
+        prepareDesc->numArtiContactBatches + prepareDesc->numArtiStaticContactBatches + prepareDesc->numArtiSelfContactBatches;
+    const uint totalPatches = min(iter.maxPatchMeta, actualContactBatches * 32u);
+    const uint slot = gid.x * 256u + gtid.x;
+    if (slot >= totalPatches)
+        return;
+
+    const AvbdGpuPatchMeta pm = iter.patchMeta[slot];
+    if (pm.rowCount == 0u)
+        return;
+
+    float totalNormalImpulse = 0.0f;
+    const uint rowEnd = pm.rowStart + pm.rowCount;
+    for (uint r = pm.rowStart; r < rowEnd; ++r)
+    {
+        const AvbdGpuVelStateRW st = iter.velStateRW[r];
+        if (!avbdIsFiniteF(st.normalImpulse) || !avbdIsFiniteF(st.tangentImpulse0) || !avbdIsFiniteF(st.tangentImpulse1))
+        {
+            uint prev = 0u;
+            InterlockedOr(iter.counters->words[AVBD_CTR_INVALID], 1u, prev);
+        }
+        const float nImp = st.normalImpulse;
+        totalNormalImpulse += nImp;
+        const uint wbIdx = iter.rowsCold[r].writebackIndex;
+        if (wbIdx != AVBD_EMBED_MAX_U32)
+            solverCoreDesc->forceBuffer[wbIdx] = nImp;
+    }
+
+    if (pm.hasForceThreshold == 0u || totalNormalImpulse == 0.0f ||
+        pm.bodyA >= iter.numRigidBodies || pm.bodyB >= iter.numRigidBodies)
+        return;
+
+    const PxgSolverBodyData bd0 = solverCoreDesc->solverBodyDataPool[pm.bodyA];
+    const PxgSolverBodyData bd1 = solverCoreDesc->solverBodyDataPool[pm.bodyB];
+    const float rt0 = bd0.reportThreshold;
+    const float rt1 = bd1.reportThreshold;
+    if (rt0 < PXG_MAX_F32 || rt1 < PXG_MAX_F32)
+    {
+        PxgThresholdStreamElement elt;
+        elt.shapeInteraction = pm.shapeInteraction;
+        elt.normalForce = totalNormalImpulse;
+        elt.threshold = min(rt0, rt1);
+        elt.nodeIndexA = bd0.islandNodeIndex;
+        elt.nodeIndexB = bd1.islandNodeIndex;
+        elt.accumulatedForce = 0.0f;
+        elt.pad = 0u;
+        pxgOrderNodeIndex(elt.nodeIndexA, elt.nodeIndexB);
+        uint idx = 0u;
+        InterlockedAdd(((uint*)(&solverCoreDesc->sharedThresholdStreamIndex))[0], 1u, idx);
+        solverCoreDesc->thresholdStream[idx] = elt;
+    }
+}
+
+// ===========================================================================
 // SPIR-V Kernel 8: avbdGpuIntegrateCoreParallelLaunch (128)
 // ===========================================================================
 [shader("compute")]
@@ -3579,6 +5152,8 @@ struct AvbdFullIterWgsl
     uint bodyWriteCursors;
     uint bodyRowIndices;
     uint bodyColors;
+    uint blockSums;
+    uint blockContactCounts;
     uint contactBodies;
     uint colorCounts;
     uint colorRoundCounts;
@@ -3665,6 +5240,8 @@ AvbdFullIterWgsl avbdLdFullIterWgsl(uint sharedDesc)
     d.bodyWriteCursors = pxgArenaU(it + 152u);
     d.bodyRowIndices = pxgArenaU(it + 160u);
     d.bodyColors = pxgArenaU(it + 168u);
+    d.blockSums = pxgArenaU(it + 176u);
+    d.blockContactCounts = pxgArenaU(it + 184u);
     d.contactBodies = pxgArenaU(it + 192u);
     d.colorCounts = pxgArenaU(it + 200u);
     d.colorRoundCounts = pxgArenaU(it + 208u);
@@ -4232,8 +5809,7 @@ void avbdWgFaultFlush(uint counters, uint tid)
         const uint bits = gAvbdWgFaultBits.load();
         if (bits != 0u)
         {
-            const uint prev = pxgArenaU(counters + AVBD_CTR_INVALID * 4u);
-            pxgArenaSetU(counters + AVBD_CTR_INVALID * 4u, prev | bits);
+            pxgArenaAtomicOr(counters + AVBD_CTR_INVALID * 4u, bits);
             gAvbdWgFaultBits.store(0u);
         }
     }
@@ -6755,6 +8331,1607 @@ void avbdGpuVelocitySolveCoopLaunch(
             const uint idx = pxgArenaAtomicAddU(solverCoreDesc + 280u, 1u);
             pxgArenaStThresholdStreamElementWgsl(sc.thresholdStream + idx * 40u, elt);
         }
+    }
+}
+
+// ===========================================================================
+// WGSL Multi-Workgroup Rigid Graph / Coloring / Primal-Dual / Velocity Solve
+// ===========================================================================
+void avbdWriteIndWgsl(uint ind, uint slot, uint gx)
+{
+    const uint o = ind + slot * 16u;
+    pxgArenaSetU(o + 0u, gx);
+    pxgArenaSetU(o + 4u, 1u);
+    pxgArenaSetU(o + 8u, 1u);
+    pxgArenaSetU(o + 12u, 0u);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphScanBlocksLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint nbScanBlocks,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB((pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u) & ~1u) != 0u))
+        return;
+
+    const uint bid = gid.x;
+    const uint tid = gtid.x;
+    const uint totalThreads = nbScanBlocks * 256u;
+    for (uint e = bid * 256u + tid; e < iter.nbTruePartitions; e += totalThreads)
+    {
+        pxgArenaSetU(iter.velPartPatchCounts + e * 4u, 0u);
+        pxgArenaSetU(iter.velPartRowCounts + e * 4u, 0u);
+    }
+
+    const uint n = pxgWgUniform(iter.totalBodies);
+    const uint chunk = (nbScanBlocks > 0u) ? ((n + nbScanBlocks - 1u) / nbScanBlocks) : 0u;
+    const uint bStart = bid * chunk;
+    const uint bEnd = min(n, bStart + chunk);
+
+    uint localR = 0u;
+    uint localC = 0u;
+    for (uint b = bStart + tid; b < bEnd; b += 256u)
+    {
+        const uint cnt = (pxgArenaU(iter.livePoses + b * 32u + 12u) != 0u)
+            ? pxgArenaU(iter.bodyRowCounts + b * 4u) : 0u;
+        localR += cnt;
+        localC += (cnt > 0u) ? 1u : 0u;
+    }
+
+    gAvbdRigidShRow[tid] = localR;
+    gAvbdRigidShContact[tid] = localC;
+    pxgStorageGroupBarrier();
+    for (uint s = 128u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+        {
+            gAvbdRigidShRow[tid] += gAvbdRigidShRow[tid + s];
+            gAvbdRigidShContact[tid] += gAvbdRigidShContact[tid + s];
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && bid < nbScanBlocks)
+    {
+        pxgArenaSetU(iter.blockSums + bid * 4u, gAvbdRigidShRow[0]);
+        pxgArenaSetU(iter.blockContactCounts + bid * 4u, gAvbdRigidShContact[0]);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphScanPrefixLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint indirectArgs,
+    uint nbScanBlocks,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const uint tid = gtid.x;
+    if (tid < 37u)
+        avbdWriteIndWgsl(indirectArgs, tid, 0u);
+    pxgStorageGroupBarrier();
+
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB((pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u) & ~1u) != 0u))
+        return;
+
+    const uint valR = (tid < nbScanBlocks) ? pxgArenaU(iter.blockSums + tid * 4u) : 0u;
+    const uint valC = (tid < nbScanBlocks) ? pxgArenaU(iter.blockContactCounts + tid * 4u) : 0u;
+    gAvbdRigidShRow[tid] = valR;
+    gAvbdRigidShContact[tid] = valC;
+    pxgStorageGroupBarrier();
+
+    for (uint s = 1u; s < 256u; s <<= 1u)
+    {
+        const uint addR = (tid >= s) ? gAvbdRigidShRow[tid - s] : 0u;
+        const uint addC = (tid >= s) ? gAvbdRigidShContact[tid - s] : 0u;
+        pxgStorageGroupBarrier();
+        if (tid >= s)
+        {
+            gAvbdRigidShRow[tid] += addR;
+            gAvbdRigidShContact[tid] += addC;
+        }
+        pxgStorageGroupBarrier();
+    }
+
+    if (tid < nbScanBlocks)
+    {
+        pxgArenaSetU(iter.blockSums + tid * 4u, (tid > 0u) ? gAvbdRigidShRow[tid - 1u] : 0u);
+        pxgArenaSetU(iter.blockContactCounts + tid * 4u, (tid > 0u) ? gAvbdRigidShContact[tid - 1u] : 0u);
+    }
+
+    if (tid == 0u)
+    {
+        uint numRows = pxgArenaU(iter.counters + AVBD_CTR_NUM_ROWS * 4u);
+        if (numRows > iter.maxRows)
+        {
+            numRows = iter.maxRows;
+            pxgArenaSetU(iter.counters + AVBD_CTR_NUM_ROWS * 4u, numRows);
+        }
+        const uint totalR = gAvbdRigidShRow[255];
+        const uint totalC = gAvbdRigidShContact[255];
+        const uint hasDynPairs = pxgArenaU(iter.counters + AVBD_CTR_HAS_DYNAMIC_PAIRS * 4u);
+        pxgArenaSetU(iter.bodyOffsets + iter.totalBodies * 4u, totalR);
+        pxgArenaSetU(iter.counters + AVBD_CTR_TOTAL_CONTACT_BODIES * 4u, totalC);
+        pxgArenaSetU(iter.counters + AVBD_CTR_COLORED_BODIES * 4u, 0u);
+        pxgArenaSetU(iter.counters + AVBD_CTR_OVERFLOW_COUNT * 4u, 0u);
+
+        if (totalC > 0u)
+        {
+            const uint contactWgs = (totalC + 255u) / 256u;
+            const uint rowWgs = (numRows > 0u) ? ((numRows + 255u) / 256u) : 0u;
+            avbdWriteIndWgsl(indirectArgs, AVBD_IND_CSR_ROWS, rowWgs);
+            avbdWriteIndWgsl(indirectArgs, AVBD_IND_CONTACT_BODIES, contactWgs);
+            avbdWriteIndWgsl(indirectArgs, AVBD_IND_DUAL, rowWgs);
+            if (hasDynPairs == 0u)
+            {
+                const uint headCols = (totalC > AVBD_MULTIWG_PRIMAL_TAIL_THRESH) ? 1u : 0u;
+                pxgArenaSetU(iter.counters + AVBD_CTR_NUM_VERTEX_COLORS * 4u, 1u);
+                pxgArenaSetU(iter.counters + AVBD_CTR_PRIMAL_HEAD_COLORS * 4u, headCols);
+                pxgArenaSetU(iter.counters + AVBD_CTR_COLORED_BODIES * 4u, totalC);
+                pxgArenaSetU(iter.colorOffsets + 0u, 0u);
+                pxgArenaSetU(iter.colorOffsets + 4u, totalC);
+                avbdWriteIndWgsl(indirectArgs, AVBD_IND_COLOR_BASE, (headCols > 0u) ? ((totalC + 63u) / 64u) : 0u);
+                avbdWriteIndWgsl(indirectArgs, AVBD_IND_OVERFLOW, (headCols == 0u) ? 1u : 0u);
+            }
+            else
+            {
+                avbdWriteIndWgsl(indirectArgs, AVBD_IND_COLOR_ACTIVE, contactWgs);
+            }
+        }
+        else if (numRows > 0u)
+        {
+            avbdWriteIndWgsl(indirectArgs, AVBD_IND_DUAL, (numRows + 255u) / 256u);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphScanScatterLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint nbScanBlocks,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB((pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u) & ~1u) != 0u))
+        return;
+
+    const uint bid = gid.x;
+    const uint tid = gtid.x;
+    const uint n = pxgWgUniform(iter.totalBodies);
+    const uint hasDynPairs = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_HAS_DYNAMIC_PAIRS * 4u));
+    const uint chunk = (nbScanBlocks > 0u) ? ((n + nbScanBlocks - 1u) / nbScanBlocks) : 0u;
+    const uint bStart = bid * chunk;
+    const uint bEnd = min(n, bStart + chunk);
+
+    uint carryR = pxgArenaU(iter.blockSums + bid * 4u);
+    uint carryC = pxgArenaU(iter.blockContactCounts + bid * 4u);
+    for (uint tile = bStart; tile < bEnd; tile += 256u)
+    {
+        const uint b = tile + tid;
+        const uint cnt = (b < bEnd && pxgArenaU(iter.livePoses + b * 32u + 12u) != 0u)
+            ? pxgArenaU(iter.bodyRowCounts + b * 4u) : 0u;
+        const uint hasC = (cnt > 0u) ? 1u : 0u;
+
+        gAvbdRigidShRow[tid] = cnt;
+        gAvbdRigidShContact[tid] = hasC;
+        pxgStorageGroupBarrier();
+
+        for (uint s = 1u; s < 256u; s <<= 1u)
+        {
+            const uint addR = (tid >= s) ? gAvbdRigidShRow[tid - s] : 0u;
+            const uint addC = (tid >= s) ? gAvbdRigidShContact[tid - s] : 0u;
+            pxgStorageGroupBarrier();
+            if (tid >= s)
+            {
+                gAvbdRigidShRow[tid] += addR;
+                gAvbdRigidShContact[tid] += addC;
+            }
+            pxgStorageGroupBarrier();
+        }
+
+        if (b < bEnd)
+        {
+            const uint exclR = carryR + ((tid > 0u) ? gAvbdRigidShRow[tid - 1u] : 0u);
+            const uint exclC = carryC + ((tid > 0u) ? gAvbdRigidShContact[tid - 1u] : 0u);
+            pxgArenaSetU(iter.bodyOffsets + b * 4u, exclR);
+            pxgArenaSetU(iter.bodyWriteCursors + b * 4u, exclR);
+            if (hasC != 0u)
+            {
+                pxgArenaSetU(iter.contactBodies + exclC * 4u, b);
+                pxgArenaSetU(iter.bodyColors + b * 4u, (hasDynPairs != 0u) ? AVBD_EMBED_MAX_U32 : 0u);
+                if (hasDynPairs == 0u)
+                    pxgArenaSetU(iter.colorBodies + exclC * 4u, b);
+            }
+            else
+            {
+                pxgArenaSetU(iter.bodyColors + b * 4u, 0xFFFFFFFEu);
+            }
+        }
+
+        carryR += gAvbdRigidShRow[255];
+        carryC += gAvbdRigidShContact[255];
+        pxgStorageGroupBarrier();
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphCsrScatterLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if ((pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u) & ~1u) != 0u)
+        return;
+
+    const uint numRows = pxgArenaU(iter.counters + AVBD_CTR_NUM_ROWS * 4u);
+    const uint n = iter.totalBodies;
+    const uint step = max(totalThreads, 256u);
+    for (uint r = gid.x * 256u + gtid.x; r < numRows; r += step)
+    {
+        const uint bA = pxgArenaU(iter.rowsPrimal + r * 128u + 64u);
+        const uint bB = pxgArenaU(iter.rowsPrimal + r * 128u + 68u);
+        if (bA < n && pxgArenaU(iter.livePoses + bA * 32u + 12u) != 0u)
+        {
+            const uint dst = pxgArenaAtomicAddU(iter.bodyWriteCursors + bA * 4u, 1u);
+            pxgArenaSetU(iter.bodyRowIndices + dst * 4u, r);
+        }
+        if (bB < n && pxgArenaU(iter.livePoses + bB * 32u + 12u) != 0u)
+        {
+            const uint dst = pxgArenaAtomicAddU(iter.bodyWriteCursors + bB * 4u, 1u);
+            pxgArenaSetU(iter.bodyRowIndices + dst * 4u, r);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphColorRound0Launch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB((pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u) & ~1u) != 0u))
+        return;
+    const uint totalContactBodies = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_TOTAL_CONTACT_BODIES * 4u));
+    const uint hasDynPairs = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_HAS_DYNAMIC_PAIRS * 4u));
+    if (totalContactBodies == 0u || hasDynPairs == 0u)
+        return;
+
+    const uint n = iter.totalBodies;
+    const uint tid = gtid.x;
+    const uint step = max(totalThreads, 256u);
+    uint localCommitted = 0u;
+    for (uint k = gid.x * 256u + tid; k < totalContactBodies; k += step)
+    {
+        const uint b = pxgArenaU(iter.contactBodies + k * 4u);
+        pxgArenaSetU(iter.bodyWriteCursors + b * 4u, 0u);
+        const uint begin = pxgArenaU(iter.bodyOffsets + b * 4u);
+        const uint end = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+        const uint pB = avbdRigidColorKeyFromDeg(b, end - begin);
+        bool conflict = false;
+        for (uint slot = begin; slot < end; ++slot)
+        {
+            const uint rowIdx = pxgArenaU(iter.bodyRowIndices + slot * 4u);
+            const uint rA = pxgArenaU(iter.rowsPrimal + rowIdx * 128u + 64u);
+            const uint rB = pxgArenaU(iter.rowsPrimal + rowIdx * 128u + 68u);
+            const uint other = (rA == b) ? rB : rA;
+            if (other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u)
+                continue;
+            const uint degO = pxgArenaU(iter.bodyOffsets + (other + 1u) * 4u) - pxgArenaU(iter.bodyOffsets + other * 4u);
+            const uint pO = avbdRigidColorKeyFromDeg(other, degO);
+            if (pO > pB || (pO == pB && other > b))
+            {
+                conflict = true;
+                break;
+            }
+        }
+        if (!conflict)
+        {
+            pxgArenaSetU(iter.bodyColors + b * 4u, 0u);
+            ++localCommitted;
+        }
+    }
+
+    gAvbdRigidShContact[tid] = localCommitted;
+    pxgStorageGroupBarrier();
+    for (uint s = 128u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+            gAvbdRigidShContact[tid] += gAvbdRigidShContact[tid + s];
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && gAvbdRigidShContact[0] != 0u)
+    {
+        pxgArenaAtomicAddU(iter.colorCounts + 0u, gAvbdRigidShContact[0]);
+        pxgArenaAtomicAddU(iter.counters + AVBD_CTR_COLORED_BODIES * 4u, gAvbdRigidShContact[0]);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphColorProposeLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint roundIdx,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint totalContactBodies = pxgArenaU(iter.counters + AVBD_CTR_TOTAL_CONTACT_BODIES * 4u);
+    if (totalContactBodies == 0u ||
+        pxgArenaU(iter.counters + AVBD_CTR_HAS_DYNAMIC_PAIRS * 4u) == 0u ||
+        pxgArenaU(iter.counters + AVBD_CTR_COLORED_BODIES * 4u) >= totalContactBodies)
+        return;
+
+    const uint n = iter.totalBodies;
+    const uint roundTag = (roundIdx + 1u) << 8u;
+    const uint step = max(totalThreads, 256u);
+    for (uint k = gid.x * 256u + gtid.x; k < totalContactBodies; k += step)
+    {
+        const uint b = pxgArenaU(iter.contactBodies + k * 4u);
+        if (pxgArenaU(iter.bodyColors + b * 4u) != AVBD_EMBED_MAX_U32)
+            continue;
+
+        const uint begin = pxgArenaU(iter.bodyOffsets + b * 4u);
+        const uint end = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+        uint usedMask = 0u;
+        for (uint slot = begin; slot < end; ++slot)
+        {
+            const uint rowIdx = pxgArenaU(iter.bodyRowIndices + slot * 4u);
+            const uint rA = pxgArenaU(iter.rowsPrimal + rowIdx * 128u + 64u);
+            const uint rB = pxgArenaU(iter.rowsPrimal + rowIdx * 128u + 68u);
+            const uint other = (rA == b) ? rB : rA;
+            if (other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u)
+                continue;
+            const uint oc = pxgArenaU(iter.bodyColors + other * 4u);
+            if (oc < AVBD_GPU_MAX_COLORS)
+                usedMask |= (1u << oc);
+        }
+        const uint freeCol = (usedMask != AVBD_EMBED_MAX_U32) ? firstbitlow(~usedMask) : AVBD_GPU_MAX_COLORS;
+        pxgArenaSetU(iter.bodyWriteCursors + b * 4u, roundTag | freeCol);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphColorCommitLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint roundIdx,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint totalContactBodies = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_TOTAL_CONTACT_BODIES * 4u));
+    const uint hasDynPairs = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_HAS_DYNAMIC_PAIRS * 4u));
+    const uint coloredBefore = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_COLORED_BODIES * 4u));
+    if (totalContactBodies == 0u || hasDynPairs == 0u || coloredBefore >= totalContactBodies)
+        return;
+
+    const uint n = iter.totalBodies;
+    const uint tid = gtid.x;
+    const uint step = max(totalThreads, 256u);
+    uint localCommitted = 0u;
+    for (uint k = gid.x * 256u + tid; k < totalContactBodies; k += step)
+    {
+        const uint b = pxgArenaU(iter.contactBodies + k * 4u);
+        if (pxgArenaU(iter.bodyColors + b * 4u) == AVBD_EMBED_MAX_U32)
+        {
+            const uint myTag = pxgArenaU(iter.bodyWriteCursors + b * 4u);
+            const uint begin = pxgArenaU(iter.bodyOffsets + b * 4u);
+            const uint end = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+            const uint pB = avbdRigidColorKeyFromDeg(b, end - begin);
+            bool conflict = false;
+            for (uint slot = begin; slot < end; ++slot)
+            {
+                const uint rowIdx = pxgArenaU(iter.bodyRowIndices + slot * 4u);
+                const uint rA = pxgArenaU(iter.rowsPrimal + rowIdx * 128u + 64u);
+                const uint rB = pxgArenaU(iter.rowsPrimal + rowIdx * 128u + 68u);
+                const uint other = (rA == b) ? rB : rA;
+                if (other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u)
+                    continue;
+                if (pxgArenaU(iter.bodyWriteCursors + other * 4u) == myTag)
+                {
+                    const uint degO = pxgArenaU(iter.bodyOffsets + (other + 1u) * 4u) - pxgArenaU(iter.bodyOffsets + other * 4u);
+                    const uint pO = avbdRigidColorKeyFromDeg(other, degO);
+                    if (pO > pB || (pO == pB && other > b))
+                    {
+                        conflict = true;
+                        break;
+                    }
+                }
+            }
+            if (!conflict)
+            {
+                const uint freeCol = myTag & 0xFFu;
+                pxgArenaSetU(iter.bodyColors + b * 4u, freeCol);
+                if (freeCol < AVBD_GPU_MAX_COLORS)
+                    pxgArenaAtomicAddU(iter.colorCounts + freeCol * 4u, 1u);
+                ++localCommitted;
+            }
+        }
+    }
+
+    gAvbdRigidShContact[tid] = localCommitted;
+    pxgStorageGroupBarrier();
+    for (uint s = 128u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+            gAvbdRigidShContact[tid] += gAvbdRigidShContact[tid + s];
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && gAvbdRigidShContact[0] != 0u)
+        pxgArenaAtomicAddU(iter.counters + AVBD_CTR_COLORED_BODIES * 4u, gAvbdRigidShContact[0]);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphColorFinalizeLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint indirectArgs,
+    uint startRound,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint invalidWord = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u));
+    const uint totalContactBodies = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_TOTAL_CONTACT_BODIES * 4u));
+    const uint hasDynPairs = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_HAS_DYNAMIC_PAIRS * 4u));
+    if ((invalidWord & ~1u) != 0u || totalContactBodies == 0u || hasDynPairs == 0u)
+        return;
+
+    const uint tid = gtid.x;
+    const uint n = iter.totalBodies;
+    const uint coloredBefore = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_COLORED_BODIES * 4u));
+    if (coloredBefore < totalContactBodies)
+    {
+        if (tid == 0u)
+            pxgArenaSetU(iter.counters + AVBD_CTR_OVERFLOW_COUNT * 4u, 0u);
+        pxgStorageGroupBarrier();
+
+        for (uint k = tid; k < totalContactBodies; k += 256u)
+        {
+            const uint b = pxgArenaU(iter.contactBodies + k * 4u);
+            if (pxgArenaU(iter.bodyColors + b * 4u) == AVBD_EMBED_MAX_U32)
+            {
+                const uint dst = pxgArenaAtomicAddU(iter.counters + AVBD_CTR_OVERFLOW_COUNT * 4u, 1u);
+                pxgArenaSetU(iter.overflowBodies + dst * 4u, b);
+            }
+        }
+        pxgStorageGroupBarrier();
+
+        const uint remCount = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_OVERFLOW_COUNT * 4u));
+        for (uint round = startRound; round < AVBD_GPU_MAX_COLOR_ROUNDS; ++round)
+        {
+            if (pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_COLORED_BODIES * 4u)) >= totalContactBodies)
+                break;
+
+            const uint roundTag = (round + 1u) << 8u;
+            for (uint i = tid; i < remCount; i += 256u)
+            {
+                const uint b = pxgArenaU(iter.overflowBodies + i * 4u);
+                if (pxgArenaU(iter.bodyColors + b * 4u) != AVBD_EMBED_MAX_U32)
+                    continue;
+                const uint begin = pxgArenaU(iter.bodyOffsets + b * 4u);
+                const uint end = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+                uint usedMask = 0u;
+                for (uint slot = begin; slot < end; ++slot)
+                {
+                    const uint rowIdx = pxgArenaU(iter.bodyRowIndices + slot * 4u);
+                    const uint rA = pxgArenaU(iter.rowsPrimal + rowIdx * 128u + 64u);
+                    const uint rB = pxgArenaU(iter.rowsPrimal + rowIdx * 128u + 68u);
+                    const uint other = (rA == b) ? rB : rA;
+                    if (other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u)
+                        continue;
+                    const uint oc = pxgArenaU(iter.bodyColors + other * 4u);
+                    if (oc < AVBD_GPU_MAX_COLORS)
+                        usedMask |= (1u << oc);
+                }
+                const uint freeCol = (usedMask != AVBD_EMBED_MAX_U32) ? firstbitlow(~usedMask) : AVBD_GPU_MAX_COLORS;
+                pxgArenaSetU(iter.bodyWriteCursors + b * 4u, roundTag | freeCol);
+            }
+            pxgStorageGroupBarrier();
+
+            uint localComm = 0u;
+            for (uint i = tid; i < remCount; i += 256u)
+            {
+                const uint b = pxgArenaU(iter.overflowBodies + i * 4u);
+                if (pxgArenaU(iter.bodyColors + b * 4u) != AVBD_EMBED_MAX_U32)
+                    continue;
+                const uint myTag = pxgArenaU(iter.bodyWriteCursors + b * 4u);
+                const uint begin = pxgArenaU(iter.bodyOffsets + b * 4u);
+                const uint end = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+                const uint pB = avbdRigidColorKeyFromDeg(b, end - begin);
+                bool conflict = false;
+                for (uint slot = begin; slot < end; ++slot)
+                {
+                    const uint rowIdx = pxgArenaU(iter.bodyRowIndices + slot * 4u);
+                    const uint rA = pxgArenaU(iter.rowsPrimal + rowIdx * 128u + 64u);
+                    const uint rB = pxgArenaU(iter.rowsPrimal + rowIdx * 128u + 68u);
+                    const uint other = (rA == b) ? rB : rA;
+                    if (other >= n || pxgArenaU(iter.livePoses + other * 32u + 12u) == 0u)
+                        continue;
+                    if (pxgArenaU(iter.bodyWriteCursors + other * 4u) == myTag)
+                    {
+                        const uint degO = pxgArenaU(iter.bodyOffsets + (other + 1u) * 4u) - pxgArenaU(iter.bodyOffsets + other * 4u);
+                        const uint pO = avbdRigidColorKeyFromDeg(other, degO);
+                        if (pO > pB || (pO == pB && other > b))
+                        {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if (!conflict)
+                {
+                    const uint freeCol = myTag & 0xFFu;
+                    pxgArenaSetU(iter.bodyColors + b * 4u, freeCol);
+                    if (freeCol < AVBD_GPU_MAX_COLORS)
+                        pxgArenaAtomicAddU(iter.colorCounts + freeCol * 4u, 1u);
+                    ++localComm;
+                }
+            }
+
+            gAvbdRigidShContact[tid] = localComm;
+            pxgStorageGroupBarrier();
+            for (uint s = 128u; s > 0u; s >>= 1u)
+            {
+                if (tid < s)
+                    gAvbdRigidShContact[tid] += gAvbdRigidShContact[tid + s];
+                pxgStorageGroupBarrier();
+            }
+            if (tid == 0u && gAvbdRigidShContact[0] != 0u)
+            {
+                const uint prevC = pxgArenaU(iter.counters + AVBD_CTR_COLORED_BODIES * 4u);
+                pxgArenaSetU(iter.counters + AVBD_CTR_COLORED_BODIES * 4u, prevC + gAvbdRigidShContact[0]);
+            }
+            pxgStorageGroupBarrier();
+        }
+    }
+
+    if (tid != 0u)
+        return;
+
+    uint nAct = 0u;
+    for (uint c = 0u; c < AVBD_GPU_MAX_COLORS; ++c)
+    {
+        pxgArenaSetU(iter.colorCursors + c * 4u, 0u);
+        if (pxgArenaU(iter.colorCounts + c * 4u) > 0u)
+        {
+            gAvbdRigidShRow[nAct] = c;
+            ++nAct;
+        }
+    }
+    for (uint i = 1u; i < nAct; ++i)
+    {
+        const uint key = gAvbdRigidShRow[i];
+        const uint keyCnt = pxgArenaU(iter.colorCounts + key * 4u);
+        uint j = i;
+        while (j > 0u && pxgArenaU(iter.colorCounts + gAvbdRigidShRow[j - 1u] * 4u) < keyCnt)
+        {
+            gAvbdRigidShRow[j] = gAvbdRigidShRow[j - 1u];
+            --j;
+        }
+        gAvbdRigidShRow[j] = key;
+    }
+
+    uint off = 0u;
+    uint headCols = 0u;
+    for (uint idx = 0u; idx < AVBD_GPU_MAX_COLORS; ++idx)
+    {
+        if (idx < nAct)
+        {
+            const uint origC = gAvbdRigidShRow[idx];
+            const uint cnt = pxgArenaU(iter.colorCounts + origC * 4u);
+            pxgArenaSetU(iter.colorOffsets + idx * 4u, off);
+            pxgArenaSetU(iter.colorCursors + origC * 4u, off);
+            off += cnt;
+            if (idx < AVBD_MULTIWG_PRIMAL_HEAD_CAP && cnt > AVBD_MULTIWG_PRIMAL_TAIL_THRESH)
+            {
+                headCols = idx + 1u;
+                avbdWriteIndWgsl(indirectArgs, AVBD_IND_COLOR_BASE + idx, (cnt + 63u) / 64u);
+            }
+            else
+            {
+                avbdWriteIndWgsl(indirectArgs, AVBD_IND_COLOR_BASE + idx, 0u);
+            }
+        }
+        else
+        {
+            avbdWriteIndWgsl(indirectArgs, AVBD_IND_COLOR_BASE + idx, 0u);
+        }
+    }
+    pxgArenaSetU(iter.colorOffsets + nAct * 4u, off);
+    pxgArenaSetU(iter.counters + AVBD_CTR_COLORED_BODIES * 4u, off);
+    pxgArenaSetU(iter.counters + AVBD_CTR_NUM_VERTEX_COLORS * 4u, nAct);
+    pxgArenaSetU(iter.counters + AVBD_CTR_PRIMAL_HEAD_COLORS * 4u, headCols);
+    pxgArenaSetU(iter.counters + AVBD_CTR_OVERFLOW_COUNT * 4u, 0u);
+    avbdWriteIndWgsl(indirectArgs, AVBD_IND_OVERFLOW, ((headCols < nAct) || (off < totalContactBodies)) ? 1u : 0u);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuGraphColorScatterLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint totalContactBodies = pxgArenaU(iter.counters + AVBD_CTR_TOTAL_CONTACT_BODIES * 4u);
+    if (totalContactBodies == 0u || pxgArenaU(iter.counters + AVBD_CTR_HAS_DYNAMIC_PAIRS * 4u) == 0u)
+        return;
+
+    const uint step = max(totalThreads, 256u);
+    for (uint k = gid.x * 256u + gtid.x; k < totalContactBodies; k += step)
+    {
+        const uint b = pxgArenaU(iter.contactBodies + k * 4u);
+        const uint col = pxgArenaU(iter.bodyColors + b * 4u);
+        if (col < AVBD_GPU_MAX_COLORS)
+        {
+            const uint dst = pxgArenaAtomicAddU(iter.colorCursors + col * 4u, 1u);
+            pxgArenaSetU(iter.colorBodies + dst * 4u, b);
+        }
+        else
+        {
+            const uint dst = pxgArenaAtomicAddU(iter.counters + AVBD_CTR_OVERFLOW_COUNT * 4u, 1u);
+            pxgArenaSetU(iter.overflowBodies + dst * 4u, b);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void avbdGpuPrimalColorLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint colorIdx,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint numRows = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_NUM_ROWS * 4u));
+    const uint headCols = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_PRIMAL_HEAD_COLORS * 4u));
+    if (numRows == 0u || colorIdx >= headCols)
+        return;
+
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+
+    const uint cBegin = pxgArenaU(iter.colorOffsets + colorIdx * 4u);
+    const uint cEnd = pxgArenaU(iter.colorOffsets + (colorIdx + 1u) * 4u);
+    const uint step = max(totalThreads, 64u);
+    for (uint k = cBegin + gid.x * 64u + tid; k < cEnd; k += step)
+        avbdSolvePrimalBodyWgsl(pxgArenaU(iter.colorBodies + k * 4u), iter);
+
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuPrimalOverflowLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint numRows = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_NUM_ROWS * 4u));
+    if (numRows == 0u)
+        return;
+
+    const uint headCols = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_PRIMAL_HEAD_COLORS * 4u));
+    const uint numColors = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_NUM_VERTEX_COLORS * 4u));
+    const uint overflowCount = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_OVERFLOW_COUNT * 4u));
+    if (headCols >= numColors && overflowCount == 0u)
+        return;
+
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+
+    for (uint c = headCols; c < numColors; ++c)
+    {
+        const uint cBegin = pxgArenaU(iter.colorOffsets + c * 4u);
+        const uint cEnd = pxgArenaU(iter.colorOffsets + (c + 1u) * 4u);
+        for (uint k = cBegin + tid; k < cEnd; k += 256u)
+            avbdSolvePrimalBodyWgsl(pxgArenaU(iter.colorBodies + k * 4u), iter);
+        pxgStorageGroupBarrier();
+    }
+
+    if (tid == 0u)
+    {
+        for (uint k = 0u; k < overflowCount; ++k)
+            avbdSolvePrimalBodyWgsl(pxgArenaU(iter.overflowBodies + k * 4u), iter);
+    }
+
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuDualUpdateLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint numRows = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_NUM_ROWS * 4u));
+    if (numRows == 0u)
+        return;
+
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+
+    const uint step = max(totalThreads, 256u);
+    for (uint r = gid.x * 256u + tid; r < numRows; r += step)
+        avbdUpdateDualRowWgsl(r, iter, iter.dt);
+
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelPrologueCountLaunch(
+    uint prepareDesc,
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if ((pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u) & ~1u) != 0u)
+        return;
+    if (pxgArenaU(iter.counters + AVBD_CTR_NUM_ROWS * 4u) == 0u)
+        return;
+
+    const uint idx = gid.x * 256u + gtid.x;
+    if (idx < iter.totalBodies && pxgArenaU(iter.velBodyHasStatic + idx * 4u) != 0u)
+    {
+        const uint dst = pxgArenaAtomicAddU(iter.counters + AVBD_CTR_VEL_STATIC_BODY_COUNT * 4u, 1u);
+        pxgArenaSetU(iter.velStaticBodies + dst * 4u, idx);
+    }
+
+    const uint nbParts = iter.nbTruePartitions;
+    const PxgConstraintPrepareDescWgsl prep = pxgArenaLdConstraintPrepareDescWgsl(prepareDesc);
+    const uint dynPatches = min(iter.maxPatchMeta, prep.numContactBatches * 32u);
+    if (nbParts > 0u && idx < dynPatches)
+    {
+        const uint pmAddr = iter.patchMeta + idx * 40u;
+        const uint rowStart = pxgArenaU(pmAddr + 0u);
+        const uint rowCount = pxgArenaU(pmAddr + 4u);
+        const uint isDynPair = pxgArenaU(pmAddr + 8u);
+        const uint partId = pxgArenaU(pmAddr + 24u);
+        if (rowCount != 0u && isDynPair != 0u && partId < nbParts)
+        {
+            uint act = 0u;
+            const uint rEnd = rowStart + rowCount;
+            for (uint r = rowStart; r < rEnd; ++r)
+            {
+                if ((pxgArenaU(iter.velNormalCoreRO + r * 48u + 40u) & AVBD_VEL_SOLVE_NORMAL) != 0u)
+                    ++act;
+            }
+            if (act > 0u)
+            {
+                pxgArenaAtomicAddU(iter.velPartPatchCounts + partId * 4u, 1u);
+                pxgArenaAtomicAddU(iter.velPartRowCounts + partId * 4u, act);
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelProloguePrefixLaunch(
+    uint prepareDesc,
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint indirectArgs,
+    uint hostHeadPartCap,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const uint tid = gtid.x;
+    if (tid < 72u)
+        avbdWriteIndWgsl(indirectArgs, 40u + tid, 0u);
+    pxgStorageGroupBarrier();
+    if (tid != 0u)
+        return;
+
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if ((pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u) & ~1u) != 0u)
+        return;
+    const uint numRows = pxgArenaU(iter.counters + AVBD_CTR_NUM_ROWS * 4u);
+    if (numRows == 0u)
+        return;
+
+    const uint nbParts = iter.nbTruePartitions;
+    const PxgConstraintPrepareDescWgsl prep = pxgArenaLdConstraintPrepareDescWgsl(prepareDesc);
+    const uint dynPatches = min(iter.maxPatchMeta, prep.numContactBatches * 32u);
+    uint activeP = 0u;
+    for (uint p = 0u; p < nbParts; ++p)
+    {
+        pxgArenaSetU(iter.velPartPatchCursors + p * 4u, 0u);
+        pxgArenaSetU(iter.velPartRowCursors + p * 4u, 0u);
+        pxgArenaSetU(iter.velPartBases + p * 8u, 0u);
+        pxgArenaSetU(iter.velPartBases + p * 8u + 4u, 0u);
+        if (pxgArenaU(iter.velPartPatchCounts + p * 4u) > 0u && activeP < 256u)
+        {
+            gAvbdRigidShRow[activeP] = p;
+            ++activeP;
+        }
+    }
+    for (uint i = 1u; i < activeP; ++i)
+    {
+        const uint key = gAvbdRigidShRow[i];
+        const uint keyCnt = pxgArenaU(iter.velPartPatchCounts + key * 4u);
+        uint j = i;
+        while (j > 0u && pxgArenaU(iter.velPartPatchCounts + gAvbdRigidShRow[j - 1u] * 4u) < keyCnt)
+        {
+            gAvbdRigidShRow[j] = gAvbdRigidShRow[j - 1u];
+            --j;
+        }
+        gAvbdRigidShRow[j] = key;
+    }
+
+    uint patchOff = 0u;
+    uint rowOff = 0u;
+    uint headP = 0u;
+    for (uint a = 0u; a < activeP; ++a)
+    {
+        const uint p = gAvbdRigidShRow[a];
+        const uint pCnt = pxgArenaU(iter.velPartPatchCounts + p * 4u);
+        const uint rCnt = pxgArenaU(iter.velPartRowCounts + p * 4u);
+        pxgArenaSetU(iter.velPartBases + p * 8u, patchOff);
+        pxgArenaSetU(iter.velPartBases + p * 8u + 4u, rowOff);
+        pxgArenaSetU(iter.velPartPatchOffsets + a * 4u, patchOff);
+        pxgArenaSetU(iter.velPartSingleRowBases + a * 4u, (pCnt == rCnt) ? rowOff : AVBD_EMBED_MAX_U32);
+        if (a < hostHeadPartCap && a < AVBD_IND_VEL_MAX_PARTS && pCnt > AVBD_MULTIWG_VEL_TAIL_THRESH)
+        {
+            headP = a + 1u;
+            avbdWriteIndWgsl(indirectArgs, AVBD_IND_VEL_PART_BASE + a, (pCnt + 127u) / 128u);
+        }
+        patchOff += pCnt;
+        rowOff += rCnt;
+    }
+    pxgArenaSetU(iter.velPartPatchOffsets + activeP * 4u, patchOff);
+    pxgArenaSetU(iter.counters + AVBD_CTR_VEL_ACTIVE_DYN_PATCHES * 4u, patchOff);
+    pxgArenaSetU(iter.counters + AVBD_CTR_VEL_ACTIVE_DYN_ROWS * 4u, rowOff);
+    pxgArenaSetU(iter.counters + AVBD_CTR_VEL_ACTIVE_STATIC_ROWS * 4u, 0u);
+    pxgArenaSetU(iter.counters + AVBD_CTR_VEL_ACTIVE_PARTS * 4u, activeP);
+    pxgArenaSetU(iter.counters + AVBD_CTR_VEL_HEAD_PARTS * 4u, headP);
+    pxgArenaSetU(iter.counters + AVBD_CTR_VEL_PENDING * 4u, (activeP > 0u) ? 1u : 0u);
+
+    const uint numStatic = pxgArenaU(iter.counters + AVBD_CTR_VEL_STATIC_BODY_COUNT * 4u);
+    const uint staticWgs = (numStatic > 0u) ? ((numStatic + 255u) / 256u) : 0u;
+    avbdWriteIndWgsl(indirectArgs, AVBD_IND_VEL_DYN_COMPACT, (rowOff > 0u && dynPatches > 0u) ? ((dynPatches + 255u) / 256u) : 0u);
+    avbdWriteIndWgsl(indirectArgs, AVBD_IND_VEL_STATIC_COMPACT, staticWgs);
+    avbdWriteIndWgsl(indirectArgs, AVBD_IND_VEL_STATIC_ONLY, (activeP == 0u) ? staticWgs : 0u);
+    avbdWriteIndWgsl(indirectArgs, AVBD_IND_VEL_STATIC_MIX, (activeP > 0u) ? staticWgs : 0u);
+    avbdWriteIndWgsl(indirectArgs, AVBD_IND_VEL_TAIL, (headP < activeP) ? 1u : 0u);
+    avbdWriteIndWgsl(indirectArgs, AVBD_IND_VEL_ALL_ROWS, (rowOff > 0u || numStatic > 0u) ? ((numRows + 255u) / 256u) : 0u);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelCompactDynLaunch(
+    uint prepareDesc,
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_DYN_ROWS * 4u) == 0u)
+        return;
+    const uint nbParts = iter.nbTruePartitions;
+    const PxgConstraintPrepareDescWgsl prep = pxgArenaLdConstraintPrepareDescWgsl(prepareDesc);
+    const uint dynPatches = min(iter.maxPatchMeta, prep.numContactBatches * 32u);
+    const uint step = max(totalThreads, 256u);
+    for (uint slot = gid.x * 256u + gtid.x; slot < dynPatches; slot += step)
+    {
+        const uint pmAddr = iter.patchMeta + slot * 40u;
+        const uint rowStart = pxgArenaU(pmAddr + 0u);
+        const uint rowCount = pxgArenaU(pmAddr + 4u);
+        const uint isDynPair = pxgArenaU(pmAddr + 8u);
+        const uint partId = pxgArenaU(pmAddr + 24u);
+        if (rowCount == 0u || isDynPair == 0u || partId >= nbParts)
+            continue;
+        uint act = 0u;
+        const uint rEnd = rowStart + rowCount;
+        for (uint r = rowStart; r < rEnd; ++r)
+        {
+            if ((pxgArenaU(iter.velNormalCoreRO + r * 48u + 40u) & AVBD_VEL_SOLVE_NORMAL) != 0u)
+                ++act;
+        }
+        if (act == 0u)
+            continue;
+
+        const uint baseX = pxgArenaU(iter.velPartBases + partId * 8u);
+        const uint baseY = pxgArenaU(iter.velPartBases + partId * 8u + 4u);
+        const uint pLocal = pxgArenaAtomicAddU(iter.velPartPatchCursors + partId * 4u, 1u);
+        const uint pDst = baseX + pLocal;
+        const bool allSingle =
+            (pxgArenaU(iter.velPartPatchCounts + partId * 4u) == pxgArenaU(iter.velPartRowCounts + partId * 4u));
+        const uint rLocal = allSingle ? pLocal : pxgArenaAtomicAddU(iter.velPartRowCursors + partId * 4u, act);
+        const uint rDst = baseY + rLocal;
+        if (!allSingle)
+        {
+            pxgArenaSetU(iter.velPackedPatchSpans + pDst * 8u, rDst);
+            pxgArenaSetU(iter.velPackedPatchSpans + pDst * 8u + 4u, act);
+        }
+
+        uint outR = rDst;
+        for (uint r = rowStart; r < rEnd; ++r)
+        {
+            const uint rFlags = pxgArenaU(iter.velNormalCoreRO + r * 48u + 40u);
+            if ((rFlags & AVBD_VEL_SOLVE_NORMAL) != 0u)
+            {
+                avbdCopyWordsWgsl(iter.velPackedNormalCoreRO + outR * 48u, iter.velNormalCoreRO + r * 48u, 12u);
+                avbdCopyWordsWgsl(iter.velPackedNormalAngRO + outR * 48u, iter.velNormalAngRO + r * 48u, 12u);
+                if ((rFlags & AVBD_VEL_ISO_SPHERE) == 0u)
+                    avbdCopyWordsWgsl(iter.velPackedTangentRO + outR * 96u, iter.velTangentRO + r * 96u, 24u);
+                avbdCopyWordsWgsl(iter.velPackedStateRW + outR * 16u, iter.velStateRW + r * 16u, 4u);
+                ++outR;
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelCompactStaticLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint numStaticVelBodies = pxgArenaU(iter.counters + AVBD_CTR_VEL_STATIC_BODY_COUNT * 4u);
+    if (numStaticVelBodies == 0u)
+        return;
+
+    const uint nbParts = iter.nbTruePartitions;
+    const uint totalActiveDynRows = pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_DYN_ROWS * 4u);
+    const uint step = max(totalThreads, 256u);
+    for (uint k = gid.x * 256u + gtid.x; k < numStaticVelBodies; k += step)
+    {
+        const uint b = pxgArenaU(iter.velStaticBodies + k * 4u);
+        const uint begin = pxgArenaU(iter.bodyOffsets + b * 4u);
+        const uint end = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+        uint sAct = 0u;
+        for (uint slot = begin; slot < end; ++slot)
+        {
+            const uint r = pxgArenaU(iter.bodyRowIndices + slot * 4u);
+            if ((pxgArenaU(iter.velNormalCoreRO + r * 48u + 40u) & AVBD_VEL_SOLVE_NORMAL) != 0u &&
+                pxgArenaU(iter.rowsCold + r * 80u + 56u) >= nbParts)
+                ++sAct;
+        }
+        if (sAct == 0u)
+        {
+            pxgArenaSetU(iter.velStaticBodySpans + k * 8u, 0u);
+            pxgArenaSetU(iter.velStaticBodySpans + k * 8u + 4u, 0u);
+            continue;
+        }
+        const uint sBase = totalActiveDynRows +
+            pxgArenaAtomicAddU(iter.counters + AVBD_CTR_VEL_ACTIVE_STATIC_ROWS * 4u, sAct);
+        pxgArenaSetU(iter.velStaticBodySpans + k * 8u, sBase);
+        pxgArenaSetU(iter.velStaticBodySpans + k * 8u + 4u, sAct);
+        uint outR = sBase;
+        for (uint slot = begin; slot < end; ++slot)
+        {
+            const uint r = pxgArenaU(iter.bodyRowIndices + slot * 4u);
+            const uint rFlags = pxgArenaU(iter.velNormalCoreRO + r * 48u + 40u);
+            if ((rFlags & AVBD_VEL_SOLVE_NORMAL) != 0u && pxgArenaU(iter.rowsCold + r * 80u + 56u) >= nbParts)
+            {
+                avbdCopyWordsWgsl(iter.velPackedNormalCoreRO + outR * 48u, iter.velNormalCoreRO + r * 48u, 12u);
+                avbdCopyWordsWgsl(iter.velPackedNormalAngRO + outR * 48u, iter.velNormalAngRO + r * 48u, 12u);
+                if ((rFlags & AVBD_VEL_ISO_SPHERE) == 0u)
+                    avbdCopyWordsWgsl(iter.velPackedTangentRO + outR * 96u, iter.velTangentRO + r * 96u, 24u);
+                avbdCopyWordsWgsl(iter.velPackedStateRW + outR * 16u, iter.velStateRW + r * 16u, 4u);
+                ++outR;
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelStaticOnlySolveLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_PARTS * 4u) != 0u)
+        return;
+    const uint numStaticVelBodies = pxgArenaU(iter.counters + AVBD_CTR_VEL_STATIC_BODY_COUNT * 4u);
+    const uint step = max(totalThreads, 256u);
+    for (uint k = gid.x * 256u + gtid.x; k < numStaticVelBodies; k += step)
+    {
+        const uint rBegin = pxgArenaU(iter.velStaticBodySpans + k * 8u);
+        const uint rLen = pxgArenaU(iter.velStaticBodySpans + k * 8u + 4u);
+        const uint rEnd = rBegin + rLen;
+        if (rBegin == rEnd)
+            continue;
+
+        AvbdMaterialResidual unused = avbdMaterialResidualInit();
+        bool dummyDirty = false;
+        for (uint r = rBegin; r < rEnd; ++r)
+        {
+            const AvbdVelCoreVal roCore = avbdLdVelCoreWgsl(iter.velPackedNormalCoreRO + r * 48u);
+            AvbdVelStateVal st = avbdLdVelStateWgsl(iter.velPackedStateRW + r * 16u);
+            if ((roCore.flags & AVBD_VEL_ISO_SPHERE) != 0u)
+                avbdVisitVelIsoSphereWgsl(iter.velocities, roCore, avbdLdVelIsoWgsl(iter.velPackedNormalAngRO + r * 48u),
+                    st, unused, dummyDirty, 0u, 0u, 0u, false);
+            else
+                avbdVisitVelFullWgsl(iter.velocities, roCore,
+                    avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
+                    avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
+                    st, unused, dummyDirty, 0u, 0u, 0u, false);
+        }
+
+        for (uint phase = 1u; phase <= 2u; ++phase)
+        {
+            for (uint sweep = 1u; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+            {
+                bool preDirty = false;
+                for (uint r = rBegin; r < rEnd; ++r)
+                {
+                    const AvbdVelCoreVal roCore = avbdLdVelCoreWgsl(iter.velPackedNormalCoreRO + r * 48u);
+                    AvbdVelStateVal st = avbdLdVelStateWgsl(iter.velPackedStateRW + r * 16u);
+                    if (phase == 1u)
+                        avbdVisitVelNormalWgsl(iter.velocities, roCore, iter.velPackedNormalAngRO, r,
+                            st, unused, preDirty, 0u, 0u, false, true);
+                    else if ((roCore.flags & AVBD_VEL_ISO_SPHERE) != 0u)
+                        avbdVisitVelIsoSphereWgsl(iter.velocities, roCore, avbdLdVelIsoWgsl(iter.velPackedNormalAngRO + r * 48u),
+                            st, unused, preDirty, 0u, 0u, 1u, true);
+                    else
+                        avbdVisitVelFullWgsl(iter.velocities, roCore,
+                            avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
+                            avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
+                            st, unused, preDirty, 0u, 0u, 1u, true);
+                    avbdStVelStateWgsl(iter.velPackedStateRW + r * 16u, st);
+                }
+                if (preDirty && sweep < AVBD_MATERIAL_MAX_ITERS)
+                    continue;
+                AvbdMaterialResidual residual = avbdMaterialResidualInit();
+                for (uint r = rBegin; r < rEnd; ++r)
+                {
+                    const AvbdVelCoreVal roCore = avbdLdVelCoreWgsl(iter.velPackedNormalCoreRO + r * 48u);
+                    AvbdVelStateVal st = avbdLdVelStateWgsl(iter.velPackedStateRW + r * 16u);
+                    if (phase == 1u)
+                        avbdVisitVelNormalWgsl(iter.velocities, roCore, iter.velPackedNormalAngRO, r,
+                            st, residual, dummyDirty, 0u, 0u, true, false);
+                    else if ((roCore.flags & AVBD_VEL_ISO_SPHERE) != 0u)
+                        avbdVisitVelIsoSphereWgsl(iter.velocities, roCore, avbdLdVelIsoWgsl(iter.velPackedNormalAngRO + r * 48u),
+                            st, residual, dummyDirty, 0u, 0u, 2u, false);
+                    else
+                        avbdVisitVelFullWgsl(iter.velocities, roCore,
+                            avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
+                            avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
+                            st, residual, dummyDirty, 0u, 0u, 2u, false);
+                }
+                if (avbdMaterialResidualConverged(residual))
+                    break;
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelMixStaticPassLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint phase,
+    uint sweep,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint runBit = (phase > 0u) ? (1u << (sweep - 1u)) : 1u;
+    const uint nextBit = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS) ? (1u << sweep) : 0u;
+    if (phase > 0u && pxgWgUniformB((pxgArenaU(iter.counters + AVBD_CTR_VEL_PENDING * 4u) & runBit) == 0u))
+        return;
+
+    const uint nbActiveParts = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_PARTS * 4u));
+    const uint numStaticVelBodies = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_VEL_STATIC_BODY_COUNT * 4u));
+    if (nbActiveParts == 0u || numStaticVelBodies == 0u)
+        return;
+
+    const uint tid = gtid.x;
+    const uint step = max(totalThreads, 256u);
+    const uint phaseBase = (phase == 1u) ? 1u : 64u;
+    const uint sweepTag = (phase > 0u) ? (phaseBase + sweep) : 0u;
+    const bool trackDirty = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS);
+    const bool useEpochSkip = (phase > 0u && sweep >= 2u);
+    bool localDirty = false;
+
+    for (uint k = gid.x * 256u + tid; k < numStaticVelBodies; k += step)
+    {
+        const uint rBegin = pxgArenaU(iter.velStaticBodySpans + k * 8u);
+        const uint rEnd = rBegin + pxgArenaU(iter.velStaticBodySpans + k * 8u + 4u);
+        for (uint r = rBegin; r < rEnd; ++r)
+            avbdVelVisitPackedRowWgsl(iter, phase, r, trackDirty, localDirty, sweepTag, useEpochSkip);
+    }
+
+    if (trackDirty)
+    {
+        gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
+        pxgStorageGroupBarrier();
+        for (uint s = 128u; s > 0u; s >>= 1u)
+        {
+            if (tid < s)
+                gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+            pxgStorageGroupBarrier();
+        }
+        if (tid == 0u && gAvbdRigidShRow[0] != 0u)
+            pxgArenaAtomicOr(iter.counters + AVBD_CTR_VEL_PENDING * 4u, nextBit);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuVelMixPartPassLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint partIdx,
+    uint phase,
+    uint sweep,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint runBit = (phase > 0u) ? (1u << (sweep - 1u)) : 1u;
+    const uint nextBit = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS) ? (1u << sweep) : 0u;
+    if (phase > 0u && pxgWgUniformB((pxgArenaU(iter.counters + AVBD_CTR_VEL_PENDING * 4u) & runBit) == 0u))
+        return;
+
+    const uint headParts = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_VEL_HEAD_PARTS * 4u));
+    if (partIdx >= headParts)
+        return;
+
+    const uint pBegin = pxgArenaU(iter.velPartPatchOffsets + partIdx * 4u);
+    const uint pEnd = pxgArenaU(iter.velPartPatchOffsets + (partIdx + 1u) * 4u);
+    const uint singleRowBase = pxgArenaU(iter.velPartSingleRowBases + partIdx * 4u);
+    const uint tid = gtid.x;
+    const uint step = max(totalThreads, 128u);
+    const uint phaseBase = (phase == 1u) ? 1u : 64u;
+    const uint sweepTag = (phase > 0u) ? (phaseBase + sweep) : 0u;
+    const bool trackDirty = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS);
+    const bool useEpochSkip = (phase > 0u && sweep >= 2u);
+    bool localDirty = false;
+
+    for (uint pi = pBegin + gid.x * 128u + tid; pi < pEnd; pi += step)
+    {
+        uint rBegin = 0u;
+        uint rLen = 0u;
+        if (singleRowBase != AVBD_EMBED_MAX_U32)
+        {
+            rBegin = singleRowBase + (pi - pBegin);
+            rLen = 1u;
+        }
+        else
+        {
+            rBegin = pxgArenaU(iter.velPackedPatchSpans + pi * 8u);
+            rLen = pxgArenaU(iter.velPackedPatchSpans + pi * 8u + 4u);
+        }
+        const uint rEnd = rBegin + rLen;
+        for (uint r = rBegin; r < rEnd; ++r)
+            avbdVelVisitPackedRowWgsl(iter, phase, r, trackDirty, localDirty, sweepTag, useEpochSkip);
+    }
+
+    if (trackDirty)
+    {
+        gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
+        pxgStorageGroupBarrier();
+        for (uint s = 64u; s > 0u; s >>= 1u)
+        {
+            if (tid < s)
+                gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+            pxgStorageGroupBarrier();
+        }
+        if (tid == 0u && gAvbdRigidShRow[0] != 0u)
+            pxgArenaAtomicOr(iter.counters + AVBD_CTR_VEL_PENDING * 4u, nextBit);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelMixTailPartsLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint phase,
+    uint sweep,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint runBit = (phase > 0u) ? (1u << (sweep - 1u)) : 1u;
+    const uint nextBit = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS) ? (1u << sweep) : 0u;
+    if (phase > 0u && pxgWgUniformB((pxgArenaU(iter.counters + AVBD_CTR_VEL_PENDING * 4u) & runBit) == 0u))
+        return;
+
+    const uint headParts = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_VEL_HEAD_PARTS * 4u));
+    const uint nbActiveParts = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_PARTS * 4u));
+    if (headParts >= nbActiveParts)
+        return;
+
+    const uint tid = gtid.x;
+    const uint phaseBase = (phase == 1u) ? 1u : 64u;
+    const uint sweepTag = (phase > 0u) ? (phaseBase + sweep) : 0u;
+    const bool trackDirty = (phase > 0u && sweep < AVBD_MATERIAL_MAX_ITERS);
+    const bool useEpochSkip = (phase > 0u && sweep >= 2u);
+    bool localDirty = false;
+
+    for (uint p = headParts; p < nbActiveParts; ++p)
+    {
+        const uint pBegin = pxgArenaU(iter.velPartPatchOffsets + p * 4u);
+        const uint pEnd = pxgArenaU(iter.velPartPatchOffsets + (p + 1u) * 4u);
+        const uint singleRowBase = pxgArenaU(iter.velPartSingleRowBases + p * 4u);
+        for (uint pi = pBegin + tid; pi < pEnd; pi += 256u)
+        {
+            uint rBegin = 0u;
+            uint rLen = 0u;
+            if (singleRowBase != AVBD_EMBED_MAX_U32)
+            {
+                rBegin = singleRowBase + (pi - pBegin);
+                rLen = 1u;
+            }
+            else
+            {
+                rBegin = pxgArenaU(iter.velPackedPatchSpans + pi * 8u);
+                rLen = pxgArenaU(iter.velPackedPatchSpans + pi * 8u + 4u);
+            }
+            const uint rEnd = rBegin + rLen;
+            for (uint r = rBegin; r < rEnd; ++r)
+                avbdVelVisitPackedRowWgsl(iter, phase, r, trackDirty, localDirty, sweepTag, useEpochSkip);
+        }
+        pxgStorageGroupBarrier();
+    }
+
+    if (trackDirty)
+    {
+        gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
+        pxgStorageGroupBarrier();
+        for (uint s = 128u; s > 0u; s >>= 1u)
+        {
+            if (tid < s)
+                gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+            pxgStorageGroupBarrier();
+        }
+        if (tid == 0u && gAvbdRigidShRow[0] != 0u)
+            pxgArenaAtomicOr(iter.counters + AVBD_CTR_VEL_PENDING * 4u, nextBit);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelCheckConvLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint phase,
+    uint sweep,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint runBit = 1u << (sweep - 1u);
+    const uint nextBit = 1u << sweep;
+    const uint pendingWord = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_VEL_PENDING * 4u));
+    if ((pendingWord & runBit) == 0u || (pendingWord & nextBit) != 0u)
+        return;
+
+    const uint totalActiveAllRows =
+        pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_DYN_ROWS * 4u) +
+        pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_STATIC_ROWS * 4u);
+    const uint tid = gtid.x;
+    const uint step = max(totalThreads, 256u);
+    bool localPending = false;
+    for (uint r = gid.x * 256u + tid; r < totalActiveAllRows; r += step)
+    {
+        bool dummyDirty = false;
+        AvbdMaterialResidual res = avbdMaterialResidualInit();
+        const AvbdVelCoreVal roCore = avbdLdVelCoreWgsl(iter.velPackedNormalCoreRO + r * 48u);
+        AvbdVelStateVal st = avbdLdVelStateWgsl(iter.velPackedStateRW + r * 16u);
+        if (phase == 1u)
+            avbdVisitVelNormalWgsl(iter.velocities, roCore, iter.velPackedNormalAngRO, r,
+                st, res, dummyDirty, 0u, 0u, true, false);
+        else if ((roCore.flags & AVBD_VEL_ISO_SPHERE) != 0u)
+            avbdVisitVelIsoSphereWgsl(iter.velocities, roCore, avbdLdVelIsoWgsl(iter.velPackedNormalAngRO + r * 48u),
+                st, res, dummyDirty, 0u, 0u, 2u, false);
+        else
+            avbdVisitVelFullWgsl(iter.velocities, roCore,
+                avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
+                avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
+                st, res, dummyDirty, 0u, 0u, 2u, false);
+        if (!avbdMaterialResidualConverged(res))
+            localPending = true;
+    }
+
+    gAvbdRigidShRow[tid] = localPending ? 1u : 0u;
+    pxgStorageGroupBarrier();
+    for (uint s = 128u; s > 0u; s >>= 1u)
+    {
+        if (tid < s)
+            gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+        pxgStorageGroupBarrier();
+    }
+    if (tid == 0u && gAvbdRigidShRow[0] != 0u)
+        pxgArenaAtomicOr(iter.counters + AVBD_CTR_VEL_PENDING * 4u, nextBit);
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void avbdGpuVelSweepAdvanceLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint mode,
+    uint3 gtid : SV_GroupThreadID)
+{
+    if (gtid.x != 0u)
+        return;
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if ((pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u) & ~1u) != 0u)
+        return;
+    if (pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_PARTS * 4u) == 0u)
+        return;
+    if (mode == 1u)
+    {
+        pxgArenaSetU(iter.counters + AVBD_CTR_VEL_PENDING * 4u, 1u);
+    }
+    else
+    {
+        const uint w = pxgArenaU(iter.counters + AVBD_CTR_VEL_PENDING * 4u);
+        if ((w & 1u) != 0u)
+            pxgArenaSetU(iter.counters + AVBD_CTR_VEL_PENDING * 4u, ((w & (2u | 4u)) != 0u) ? 1u : 0u);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelFinishPhaseLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint phase,
+    uint startSweep,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint invalidWord = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u));
+    const uint nbActiveParts = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_PARTS * 4u));
+    if ((invalidWord & ~1u) != 0u || nbActiveParts == 0u || startSweep > AVBD_MATERIAL_MAX_ITERS)
+        return;
+
+    const uint startBit = 1u << (startSweep - 1u);
+    if (pxgWgUniformB((pxgArenaU(iter.counters + AVBD_CTR_VEL_PENDING * 4u) & startBit) == 0u))
+        return;
+
+    const uint numStaticVelBodies = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_VEL_STATIC_BODY_COUNT * 4u));
+    const uint totalActiveAllRows = pxgWgUniform(
+        pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_DYN_ROWS * 4u) +
+        pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_STATIC_ROWS * 4u));
+    const uint tid = gtid.x;
+    const uint phaseBase = (phase == 1u) ? 1u : 64u;
+
+    for (uint sweep = startSweep; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+    {
+        const uint sweepTag = phaseBase + sweep;
+        const bool trackDirty = (sweep < AVBD_MATERIAL_MAX_ITERS);
+        const bool useEpochSkip = (sweep >= 2u);
+        bool localDirty = false;
+
+        if (numStaticVelBodies > 0u)
+        {
+            for (uint k = tid; k < numStaticVelBodies; k += 256u)
+            {
+                const uint rBegin = pxgArenaU(iter.velStaticBodySpans + k * 8u);
+                const uint rEnd = rBegin + pxgArenaU(iter.velStaticBodySpans + k * 8u + 4u);
+                for (uint r = rBegin; r < rEnd; ++r)
+                    avbdVelVisitPackedRowWgsl(iter, phase, r, trackDirty, localDirty, sweepTag, useEpochSkip);
+            }
+            pxgStorageGroupBarrier();
+        }
+
+        for (uint p = 0u; p < nbActiveParts; ++p)
+        {
+            const uint pBegin = pxgArenaU(iter.velPartPatchOffsets + p * 4u);
+            const uint pEnd = pxgArenaU(iter.velPartPatchOffsets + (p + 1u) * 4u);
+            const uint singleRowBase = pxgArenaU(iter.velPartSingleRowBases + p * 4u);
+            for (uint pi = pBegin + tid; pi < pEnd; pi += 256u)
+            {
+                uint rBegin = 0u;
+                uint rLen = 0u;
+                if (singleRowBase != AVBD_EMBED_MAX_U32)
+                {
+                    rBegin = singleRowBase + (pi - pBegin);
+                    rLen = 1u;
+                }
+                else
+                {
+                    rBegin = pxgArenaU(iter.velPackedPatchSpans + pi * 8u);
+                    rLen = pxgArenaU(iter.velPackedPatchSpans + pi * 8u + 4u);
+                }
+                const uint rEnd = rBegin + rLen;
+                for (uint r = rBegin; r < rEnd; ++r)
+                    avbdVelVisitPackedRowWgsl(iter, phase, r, trackDirty, localDirty, sweepTag, useEpochSkip);
+            }
+            pxgStorageGroupBarrier();
+        }
+
+        if (sweep >= AVBD_MATERIAL_MAX_ITERS)
+            break;
+
+        gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
+        pxgStorageGroupBarrier();
+        for (uint s = 128u; s > 0u; s >>= 1u)
+        {
+            if (tid < s)
+                gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+            pxgStorageGroupBarrier();
+        }
+        if (pxgWgUniformB(gAvbdRigidShRow[0] != 0u))
+            continue;
+
+        bool localPending = false;
+        bool dummyDirty = false;
+        for (uint r = tid; r < totalActiveAllRows; r += 256u)
+        {
+            AvbdMaterialResidual res = avbdMaterialResidualInit();
+            const AvbdVelCoreVal roCore = avbdLdVelCoreWgsl(iter.velPackedNormalCoreRO + r * 48u);
+            AvbdVelStateVal st = avbdLdVelStateWgsl(iter.velPackedStateRW + r * 16u);
+            if (phase == 1u)
+                avbdVisitVelNormalWgsl(iter.velocities, roCore, iter.velPackedNormalAngRO, r,
+                    st, res, dummyDirty, 0u, 0u, true, false);
+            else if ((roCore.flags & AVBD_VEL_ISO_SPHERE) != 0u)
+                avbdVisitVelIsoSphereWgsl(iter.velocities, roCore, avbdLdVelIsoWgsl(iter.velPackedNormalAngRO + r * 48u),
+                    st, res, dummyDirty, 0u, 0u, 2u, false);
+            else
+                avbdVisitVelFullWgsl(iter.velocities, roCore,
+                    avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
+                    avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
+                    st, res, dummyDirty, 0u, 0u, 2u, false);
+            if (!avbdMaterialResidualConverged(res))
+                localPending = true;
+        }
+        gAvbdRigidShRow[tid] = localPending ? 1u : 0u;
+        pxgStorageGroupBarrier();
+        for (uint s = 128u; s > 0u; s >>= 1u)
+        {
+            if (tid < s)
+                gAvbdRigidShRow[tid] |= gAvbdRigidShRow[tid + s];
+            pxgStorageGroupBarrier();
+        }
+        if (pxgWgUniformB(gAvbdRigidShRow[0] == 0u))
+            break;
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelScatterPackedLaunch(
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint totalThreads,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const uint totalActiveAllRows =
+        pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_DYN_ROWS * 4u) +
+        pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_STATIC_ROWS * 4u);
+    const uint step = max(totalThreads, 256u);
+    for (uint r = gid.x * 256u + gtid.x; r < totalActiveAllRows; r += step)
+    {
+        const uint origRowIdx = pxgArenaU(iter.velPackedNormalCoreRO + r * 48u + 44u);
+        avbdCopyWordsWgsl(iter.velStateRW + origRowIdx * 16u, iter.velPackedStateRW + r * 16u, 4u);
+    }
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void avbdGpuVelWritebackLaunch(
+    uint prepareDesc,
+    uint solverCoreDesc,
+    uint sharedDesc,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if ((pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u) & ~1u) != 0u)
+        return;
+    if (pxgArenaU(iter.counters + AVBD_CTR_NUM_ROWS * 4u) == 0u)
+        return;
+
+    const PxgConstraintPrepareDescWgsl prep = pxgArenaLdConstraintPrepareDescWgsl(prepareDesc);
+    const PxgSolverCoreDescWgsl sc = pxgArenaLdSolverCoreDescWgsl(solverCoreDesc);
+    const uint actualContactBatches = prep.numContactBatches + prep.numStaticContactBatches +
+        prep.numArtiContactBatches + prep.numArtiStaticContactBatches + prep.numArtiSelfContactBatches;
+    const uint totalPatches = min(iter.maxPatchMeta, actualContactBatches * 32u);
+    const uint slot = gid.x * 256u + gtid.x;
+    if (slot >= totalPatches)
+        return;
+
+    const uint pmAddr = iter.patchMeta + slot * 40u;
+    const uint rowStart = pxgArenaU(pmAddr + 0u);
+    const uint rowCount = pxgArenaU(pmAddr + 4u);
+    if (rowCount == 0u)
+        return;
+
+    float totalNormalImpulse = 0.0f;
+    const uint rowEnd = rowStart + rowCount;
+    for (uint r = rowStart; r < rowEnd; ++r)
+    {
+        const AvbdVelStateVal st = avbdLdVelStateWgsl(iter.velStateRW + r * 16u);
+        if (!avbdIsFiniteF(st.normalImpulse) || !avbdIsFiniteF(st.tangentImpulse0) || !avbdIsFiniteF(st.tangentImpulse1))
+            pxgArenaAtomicOr(iter.counters + AVBD_CTR_INVALID * 4u, 1u);
+        const float nImp = st.normalImpulse;
+        totalNormalImpulse += nImp;
+        const uint wbIdx = pxgArenaU(iter.rowsCold + r * 80u + 68u);
+        if (wbIdx != AVBD_EMBED_MAX_U32)
+            pxgArenaSetF(sc.forceBuffer + wbIdx * 4u, nImp);
+    }
+
+    const uint hasForceThreshold = pxgArenaU(pmAddr + 28u);
+    const uint bodyA = pxgArenaU(pmAddr + 12u);
+    const uint bodyB = pxgArenaU(pmAddr + 16u);
+    if (hasForceThreshold == 0u || totalNormalImpulse == 0.0f ||
+        bodyA >= iter.numRigidBodies || bodyB >= iter.numRigidBodies)
+        return;
+
+    const uint bd0 = sc.solverBodyDataPool + bodyA * 80u;
+    const uint bd1 = sc.solverBodyDataPool + bodyB * 80u;
+    const float rt0 = pxgArenaF(bd0 + 72u);
+    const float rt1 = pxgArenaF(bd1 + 72u);
+    if (rt0 < PXG_MAX_F32 || rt1 < PXG_MAX_F32)
+    {
+        PxgThresholdStreamElementWgsl elt;
+        elt.shapeInteractionLo = pxgArenaU(pmAddr + 32u);
+        elt.shapeInteractionHi = pxgArenaU(pmAddr + 36u);
+        elt.normalForce = totalNormalImpulse;
+        elt.threshold = min(rt0, rt1);
+        elt.nodeIndexA = pxgArenaLdNodeIndexWgsl(bd0 + 64u);
+        elt.nodeIndexB = pxgArenaLdNodeIndexWgsl(bd1 + 64u);
+        elt.accumulatedForce = 0.0f;
+        elt.pad = 0u;
+        if ((elt.nodeIndexB.hi < elt.nodeIndexA.hi) ||
+            (elt.nodeIndexB.hi == elt.nodeIndexA.hi && elt.nodeIndexB.lo < elt.nodeIndexA.lo))
+        {
+            const PxgNodeIndexWgsl t = elt.nodeIndexA;
+            elt.nodeIndexA = elt.nodeIndexB;
+            elt.nodeIndexB = t;
+        }
+        const uint idx = pxgArenaAtomicAddU(solverCoreDesc + 280u, 1u);
+        pxgArenaStThresholdStreamElementWgsl(sc.thresholdStream + idx * 40u, elt);
     }
 }
 

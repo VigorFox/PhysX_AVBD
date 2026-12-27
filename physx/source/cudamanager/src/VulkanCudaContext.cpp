@@ -272,6 +272,7 @@ struct VulkanBackendState
 	PFN_vkCmdBindPipeline vkCmdBindPipeline = nullptr;
 	PFN_vkCmdPushConstants vkCmdPushConstants = nullptr;
 	PFN_vkCmdDispatch vkCmdDispatch = nullptr;
+	PFN_vkCmdDispatchIndirect vkCmdDispatchIndirect = nullptr;
 	PFN_vkCreateFence vkCreateFence = nullptr;
 	PFN_vkDestroyFence vkDestroyFence = nullptr;
 	PFN_vkGetFenceStatus vkGetFenceStatus = nullptr;
@@ -320,6 +321,7 @@ struct VulkanBackendState
 	uint64_t completedSeq = 0;
 	bool dirtyComputeWrite = false;
 	bool dirtyTransferWrite = false;
+	bool indirectArgsStaged = false;
 
 	// Registered Slang modules, streams, events
 	std::vector<VkSlangModule*> modules;
@@ -369,7 +371,8 @@ struct VulkanBackendState
 		binfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 		binfo.size = allocSize;
 		binfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-		              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+		              VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+		              VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 		binfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
 		VkBuffer buf = VK_NULL_HANDLE;
@@ -709,6 +712,7 @@ struct VulkanBackendState
 			vkCmdResetQueryPool(b.cmd, b.queryPool, 0, kMaxProfQueries * 2u);
 		dirtyComputeWrite = false;
 		dirtyTransferWrite = false;
+		indirectArgsStaged = false;
 		return true;
 	}
 
@@ -1344,6 +1348,7 @@ struct VulkanBackendState
 		LOAD_DEV(vkCmdBindPipeline)
 		LOAD_DEV(vkCmdPushConstants)
 		LOAD_DEV(vkCmdDispatch)
+		LOAD_DEV(vkCmdDispatchIndirect)
 		LOAD_DEV(vkCreateFence)
 		LOAD_DEV(vkDestroyFence)
 		LOAD_DEV(vkGetFenceStatus)
@@ -1892,17 +1897,30 @@ public:
 		CUstream hStream,
 		PxCudaKernelParam* typedParams,
 		size_t typedBytes,
-		void** rawParams)
+		void** rawParams,
+		CUdeviceptr indirectArgsPtr = 0)
 	{
 		if(mIsInAbortMode)
 			return mLastResult;
 		if(!f)
 			return mLastResult = CUDA_ERROR_INVALID_VALUE;
-		if(!gridDimX || !gridDimY || !gridDimZ)
+		const bool isIndirect = (indirectArgsPtr != 0);
+		if(!isIndirect && (!gridDimX || !gridDimY || !gridDimZ))
 			return CUDA_SUCCESS;
 
 		VkKernelFunc* kf = reinterpret_cast<VkKernelFunc*>(f);
 		std::lock_guard<std::recursive_mutex> lock(mState.mutex);
+
+		VkBuffer indirectBuf = VK_NULL_HANDLE;
+		size_t indirectOff = 0;
+		if(isIndirect)
+		{
+			VkAllocRecord* indRec = nullptr;
+			if(!mState.vkCmdDispatchIndirect ||
+				!mState.resolveDevicePtr(indirectArgsPtr, indirectBuf, indirectOff, &indRec) ||
+				!indRec || (indirectOff & 3u) != 0u || indirectOff + 12u > indRec->size)
+				return mLastResult = CUDA_ERROR_INVALID_VALUE;
+		}
 
 		if(mState.verbose)
 		{
@@ -2044,8 +2062,19 @@ public:
 		CommandBatch& b = mState.batches[mState.activeBatch];
 		b.hasSgMode = true;
 		b.batchForceSg32 = kf->forceSg32;
-		mState.emitBarrierIfNeeded(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+		if(isIndirect && !mState.indirectArgsStaged)
+		{
+			mState.emitBarrierIfNeeded(
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+		}
+		else
+		{
+			mState.emitBarrierIfNeeded(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+		}
+		if(!isIndirect)
+			mState.indirectArgsStaged = false;
 
 		if(b.boundPipeline != kf->pipeline)
 		{
@@ -2055,8 +2084,8 @@ public:
 		if(mState.verbose)
 		{
 			std::fprintf(stderr,
-				"[PXG_VK_LAUNCH] %s grid=(%u,%u,%u) block=(%u,%u,%u) batch=%u cmd=%p rec=%d pipe=%p bound=%p pc=%u\n",
-				kf->name, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
+				"[PXG_VK_LAUNCH] %s grid=(%u,%u,%u) ind=%d block=(%u,%u,%u) batch=%u cmd=%p rec=%d pipe=%p bound=%p pc=%u\n",
+				kf->name, gridDimX, gridDimY, gridDimZ, isIndirect ? 1 : 0, blockDimX, blockDimY, blockDimZ,
 				mState.activeBatch, static_cast<void*>(b.cmd), b.recording ? 1 : 0,
 				static_cast<void*>(kf->pipeline), static_cast<void*>(b.boundPipeline),
 				kf->meta.pushConstantBytes);
@@ -2074,7 +2103,10 @@ public:
 		{
 			mState.vkCmdWriteTimestamp(b.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, b.queryPool, profSlot * 2u);
 		}
-		mState.vkCmdDispatch(b.cmd, gridDimX, gridDimY, gridDimZ);
+		if(isIndirect)
+			mState.vkCmdDispatchIndirect(b.cmd, indirectBuf, static_cast<VkDeviceSize>(indirectOff));
+		else
+			mState.vkCmdDispatch(b.cmd, gridDimX, gridDimY, gridDimZ);
 		if(doProf)
 		{
 			mState.vkCmdWriteTimestamp(b.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, b.queryPool, profSlot * 2u + 1u);
@@ -2135,6 +2167,40 @@ public:
 	{
 		return launchKernelImpl(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ,
 			sharedMemBytes, hStream, nullptr, 0, kernelParams);
+	}
+
+	bool supportsIndirectDispatch() const PX_OVERRIDE PX_FINAL
+	{
+		return mState.vkCmdDispatchIndirect != nullptr;
+	}
+
+	PxCUresult stageIndirectDispatchArgs(CUdeviceptr /*argsDevicePtr*/, size_t /*bytes*/, CUstream /*hStream*/) PX_OVERRIDE PX_FINAL
+	{
+		if(mIsInAbortMode)
+			return mLastResult;
+		std::lock_guard<std::recursive_mutex> lock(mState.mutex);
+		if((mState.dirtyComputeWrite || mState.dirtyTransferWrite) && mState.ensureRecording())
+		{
+			mState.emitBarrierIfNeeded(
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+		}
+		mState.indirectArgsStaged = true;
+		return CUDA_SUCCESS;
+	}
+
+	PxCUresult launchKernelIndirect(
+		CUfunction f,
+		CUdeviceptr indirectArgsPtr,
+		PxU32 blockDimX, PxU32 blockDimY, PxU32 blockDimZ,
+		PxU32 sharedMemBytes,
+		CUstream hStream,
+		void** kernelParams,
+		const char* /*file*/,
+		int /*line*/) PX_OVERRIDE PX_FINAL
+	{
+		return launchKernelImpl(f, 0u, 1u, 1u, blockDimX, blockDimY, blockDimZ,
+			sharedMemBytes, hStream, nullptr, 0, kernelParams, indirectArgsPtr);
 	}
 
 	PxCUresult memcpyDtoH(void* dstHost, CUdeviceptr srcDevice, size_t ByteCount) PX_OVERRIDE PX_FINAL
@@ -2234,6 +2300,7 @@ public:
 		if(hStream)
 			reinterpret_cast<VkStreamObj*>(hStream)->lastSeq = seq;
 		mState.dirtyTransferWrite = true;
+		mState.indirectArgsStaged = false;
 
 		if(mLaunchSynchronous && !mState.waitSeq(seq))
 			return mLastResult = CUDA_ERROR_UNKNOWN;
@@ -2355,6 +2422,7 @@ public:
 		if(hStream)
 			reinterpret_cast<VkStreamObj*>(hStream)->lastSeq = seq;
 		mState.dirtyTransferWrite = true;
+		mState.indirectArgsStaged = false;
 
 		if(mLaunchSynchronous && !mState.waitSeq(seq))
 			return mLastResult = CUDA_ERROR_UNKNOWN;
@@ -2423,6 +2491,7 @@ public:
 		if(hStream)
 			reinterpret_cast<VkStreamObj*>(hStream)->lastSeq = seq;
 		mState.dirtyTransferWrite = true;
+		mState.indirectArgsStaged = false;
 
 		if(mLaunchSynchronous && !mState.waitSeq(seq))
 			return mLastResult = CUDA_ERROR_UNKNOWN;

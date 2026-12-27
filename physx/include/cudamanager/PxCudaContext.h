@@ -192,6 +192,38 @@ virtual PxCUresult moduleGetGlobal(CUdeviceptr *dptr, size_t *bytesize, CUmodule
 
 		virtual bool isCudaBackend() const { return true; }
 
+		// True when the backend supports GPU-driven indirect compute dispatch.
+		virtual bool supportsIndirectDispatch() const { return false; }
+
+		// Optional hint before a burst of indirect dispatches referencing
+		// [argsDevicePtr, argsDevicePtr + bytes). Backends that cannot bind the same
+		// buffer as both read-write storage and indirect args (WebGPU) stage the table
+		// once into a dedicated indirect buffer so subsequent indirect dispatches stay
+		// inside one compute pass. Vulkan treats this as a no-op.
+		virtual PxCUresult stageIndirectDispatchArgs(CUdeviceptr /*argsDevicePtr*/, size_t /*bytes*/, CUstream /*hStream*/)
+		{
+#ifdef CUDA_VERSION
+			return CUDA_SUCCESS;
+#else
+			return PxCUresult(0);
+#endif
+		}
+
+		// Launch a 1D/3D compute kernel whose workgroup counts {gridX, gridY, gridZ}
+		// are stored as three uint32_t values at indirectArgsPtr in device memory.
+		virtual PxCUresult launchKernelIndirect(
+			CUfunction /*f*/,
+			CUdeviceptr /*indirectArgsPtr*/,
+			PxU32 /*blockDimX*/, PxU32 /*blockDimY*/, PxU32 /*blockDimZ*/,
+			PxU32 /*sharedMemBytes*/,
+			CUstream /*hStream*/,
+			void** /*kernelParams*/,
+			const char* /*file*/,
+			int /*line*/)
+		{
+			return PxCUresult(801);
+		}
+
 		// True when the backend consumes the 32-bit-widened WGSL struct mirrors
 		// (PxgWgslMirror.h) instead of the packed host layouts. Upload paths must
 		// convert before copying when this is set.
