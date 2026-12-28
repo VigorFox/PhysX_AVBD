@@ -2698,6 +2698,14 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuJointSetupCoopLaunch
 
 							if (!fault)
 							{
+								if (!isArtiExt && !(wFlags & nativeJoint::eWORK_DISABLED) && rowMeta.x == 3u)
+								{
+									const PxTransform stA = (wFlags & nativeJoint::eWORK_STATIC_A) ? PxTransform(PxIdentity) : iter.bodiesCold[bEnd[0]].startPose;
+									const PxTransform stB = (wFlags & nativeJoint::eWORK_STATIC_B) ? PxTransform(PxIdentity) : iter.bodiesCold[bEnd[1]].startPose;
+									PxVec3 dummyRA(0.0f);
+									if (nativeJoint::detectCpuPreppedPointLock(cd, pre.constraintRows, stA, stB, wFlags, dummyRA))
+										wFlags |= nativeJoint::eWORK_POINT_LOCK;
+								}
 								w.flags = wFlags;
 								w.solver[0] = bEnd[0];
 								w.solver[1] = bEnd[1];

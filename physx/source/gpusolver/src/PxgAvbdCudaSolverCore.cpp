@@ -939,12 +939,13 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 	mPairs.artiHistory = mArtiHistorySlots ? reinterpret_cast<nativeJoint::ArtiHistory*>(mArtiJointHistory.getDevicePtr()) : NULL;
 	mPairs.artiJointOwner = totalArtiIntJoints ? reinterpret_cast<const PxU32*>(mArtiJointOwner.getDevicePtr()) : NULL;
 	mPairs.unsupported = PxU32(hasUnsupportedConstraints);
-	const PxU32 totalD6History = data.nbGpuRigidJoints + data.nbGpuArtiJoints;
-	if (totalD6History > mHistorySlots)
+	const PxU32 totalJointHistory = data.nbGpuRigidJoints + data.nbGpuArtiJoints + mPairs.writebacks;
+	if (totalJointHistory > mHistorySlots)
 	{
-		mPairHistory.allocateCopyOldDataZeroNewAsync(totalD6History * sizeof(nativeJoint::History), mCudaContext, mStream, PX_FL);
-		mHistorySlots = totalD6History;
+		mPairHistory.allocateCopyOldDataZeroNewAsync(totalJointHistory * sizeof(nativeJoint::History), mCudaContext, mStream, PX_FL);
+		mHistorySlots = totalJointHistory;
 	}
+	mPairs.historySlots = mHistorySlots;
 	const PxU32 totalManagersPreview = pData.numTotalContacts + pData.numTotalStaticContacts +
 		pData.numTotalArtiContacts + pData.numTotalArtiStaticContacts + pData.numTotalArtiSelfContacts;
 	mPairs.state = reinterpret_cast<nativeJoint::DeviceState*>(mPairState.getDevicePtr());

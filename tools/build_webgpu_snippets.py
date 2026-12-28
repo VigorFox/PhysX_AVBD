@@ -74,6 +74,27 @@ SNIPPETS: list[dict] = [
         ],
     },
     {
+        "id": "chainmail",
+        "title": "Chainmail · High-Mass-Ratio Catch Net (AVBD)",
+        "title_zh": "Chainmail · 大质量比锁子甲接球网 (AVBD)",
+        "subtitle": "900 Rigid Links + 1,740 Spherical Joints · GPU / CPU AVBD Live Switch",
+        "subtitle_zh": "900 刚体节点 + 1,740 球铰链 · GPU / CPU AVBD 实时热切换",
+        "desc": "A 30×30 rigid-link chainmail net (900 bodies, 1,740 spherical joints, ~0.06 kg per node) catching a 10-ton wrecking ball (~167,000:1 mass ratio) without tearing or tunneling. Switch live between GPU AVBD (1) and CPU AVBD (2), shoot projectiles (Space), or drop extra heavy balls (B).",
+        "desc_zh": "30×30 刚体锁子甲网格（900 个刚体节点、1,740 个球铰链，单节点约 0.06 kg）在约 167,000:1 极端质量比下稳稳接住 10 吨重球。支持按 1 / 2 实时热切换 GPU AVBD 与 CPU AVBD，按 Space 发射炮弹或按 B 追加投掷重球。",
+        "tags": ["GPU / CPU AVBD", "1,740 Spherical Joints", "167,000:1 Mass Ratio"],
+        "sources": [
+            "snippetchainmail/SnippetChainmail.cpp",
+            "snippetchainmail/SnippetChainmailRender.cpp",
+        ],
+        "actions": [
+            {"key": "1", "label": "1·GPU AVBD", "label_zh": "1·GPU AVBD"},
+            {"key": "2", "label": "2·CPU AVBD", "label_zh": "2·CPU AVBD"},
+            {"key": "R", "label": "R·Reset", "label_zh": "R·重置"},
+            {"key": " ", "label": "Space·Shoot Ball", "label_zh": "Space·发射炮弹"},
+            {"key": "B", "label": "B·Drop Heavy Ball", "label_zh": "B·再投重球"},
+        ],
+    },
+    {
         "id": "hellogrb",
         "title": "HelloGRB · GPU Rigid Body Stacks",
         "title_zh": "HelloGRB · GPU 刚体堆栈",
@@ -1636,6 +1657,14 @@ globalThis.__pxSnippetViewer = {
             if (actionButtons[k]) actionButtons[k].classList.toggle('active', k === activeCam);
           }
         }
+      } else if (snippetId === 'chainmail') {
+        const mSolver = txt.match(/SOLVER:\s*(GPU_AVBD|CPU_AVBD)/);
+        if (mSolver) {
+          const activeKey = mSolver[1] === 'CPU_AVBD' ? '2' : '1';
+          for (const k of ['1', '2']) {
+            if (actionButtons[k]) actionButtons[k].classList.toggle('active', k === activeKey);
+          }
+        }
       } else if (snippetId === 'articulation_direct_gpu') {
         const mPreset = txt.match(/PRESET:\s*([A-Z0-9_]+)/);
         if (mPreset) {
@@ -1823,7 +1852,7 @@ globalThis.__pxSnippetViewer = {
     };
 
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
     gl.depthMask(false);
     drawBuckets(true, false);
     gl.depthMask(true);

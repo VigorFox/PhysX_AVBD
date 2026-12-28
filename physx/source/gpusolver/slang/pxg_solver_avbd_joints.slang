@@ -1098,6 +1098,64 @@ float avbdGenEvalRowCSpv(
     return avbdGenEvalRowCCachedSpv(jr, w, r, jc);
 }
 
+bool avbdDetectCpuPreppedPointLockSpv(
+    PxgConstraintData cd, Px1DConstraint* srcRows,
+    PxgTransform startA, PxgTransform startB, uint wFlags,
+    out PxgVec3 trueRAWorld)
+{
+    const PxgVec3 rAWorld = pxgVec3(cd.mRaWorld_linBreakForceW.x, cd.mRaWorld_linBreakForceW.y, cd.mRaWorld_linBreakForceW.z);
+    const PxgVec3 rBWorld = pxgVec3(cd.mRbWorld_angBreakForceW.x, cd.mRbWorld_angBreakForceW.y, cd.mRbWorld_angBreakForceW.z);
+    trueRAWorld = rAWorld;
+    const uint4 meta = cd.mNumRows_Flags_StartIndex;
+    if (meta.x != 3u || !avbdIsFiniteV3(rAWorld) || !avbdIsFiniteV3(rBWorld))
+        return false;
+    const uint rowStart = meta.z;
+    const bool staticA = (wFlags & AVBD_WORK_STATIC_A) != 0u;
+    const bool staticB = (wFlags & AVBD_WORK_STATIC_B) != 0u;
+    const float angTolA = 1.0e-3f * (1.0f + sqrt(pxgDot(rAWorld, rAWorld)));
+    const float angTolB = 1.0e-3f * (1.0f + sqrt(pxgDot(rBWorld, rBWorld)));
+    const uint excluded = PXG_1D_eSPRING | PXG_1D_eANGULAR_CONSTRAINT;
+
+    PxgVec3 linAxes[3];
+    PxgVec3 errorVec = pxgVec3Zero();
+    for (uint r = 0u; r < 3u; ++r)
+    {
+        const Px1DConstraint c1d = srcRows[rowStart + r];
+        if ((uint(c1d.flags) & excluded) != 0u ||
+            !(c1d.minImpulse < 0.0f && c1d.maxImpulse > 0.0f) ||
+            c1d.velocityTarget != 0.0f ||
+            !avbdIsFiniteF(c1d.geometricError) ||
+            abs(pxgDot(c1d.linear0, c1d.linear0) - 1.0f) >= 1.0e-3f ||
+            pxgDot(c1d.linear0 - c1d.linear1, c1d.linear0 - c1d.linear1) >= 1.0e-6f)
+            return false;
+        const PxgVec3 expAngA = staticA ? pxgVec3Zero() : pxgCross(rAWorld, c1d.linear0);
+        const PxgVec3 expAngB = staticB ? pxgVec3Zero() : pxgCross(rBWorld, c1d.linear1);
+        const PxgVec3 dA = c1d.angular0 - expAngA;
+        const PxgVec3 dB = c1d.angular1 - expAngB;
+        if (sqrt(pxgDot(dA, dA)) > angTolA || sqrt(pxgDot(dB, dB)) > angTolB)
+            return false;
+        linAxes[r] = c1d.linear0;
+        errorVec = errorVec + c1d.linear0 * c1d.geometricError;
+    }
+    if (abs(pxgDot(linAxes[0], linAxes[1])) >= 1.0e-3f ||
+        abs(pxgDot(linAxes[0], linAxes[2])) >= 1.0e-3f ||
+        abs(pxgDot(linAxes[1], linAxes[2])) >= 1.0e-3f)
+        return false;
+
+    const PxgVec3 startPA = staticA ? rAWorld : (startA.p + rAWorld);
+    const PxgVec3 startPB = staticB ? rBWorld : (startB.p + rBWorld);
+    const PxgVec3 rawDiff = startPA - startPB;
+    const float errTol = 1.0e-3f * (1.0f + sqrt(pxgDot(rawDiff, rawDiff)) + sqrt(pxgDot(errorVec, errorVec)));
+    const PxgVec3 diffShifted = rawDiff - errorVec * 2.0f;
+    const PxgVec3 diffDirect = rawDiff - errorVec;
+    const float dShifted = sqrt(pxgDot(diffShifted, diffShifted));
+    const float dDirect = sqrt(pxgDot(diffDirect, diffDirect));
+    if (min(dShifted, dDirect) > errTol)
+        return false;
+    trueRAWorld = (dShifted <= dDirect) ? (rAWorld - errorVec) : rAWorld;
+    return true;
+}
+
 bool avbdGenRefreshJointSpv(
     AvbdJointProgram p, AvbdIterativeSolveData iter, uint jid,
     bool initFromHistory, float dt, float invDt)
@@ -1390,19 +1448,137 @@ bool avbdGenRefreshJointSpv(
         const PxgTransform startB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? avbdTransformIdentity() : iter.bodiesCold[bB].startPose;
         const PxgVec3 rAWorld = pxgVec3(cd.mRaWorld_linBreakForceW.x, cd.mRaWorld_linBreakForceW.y, cd.mRaWorld_linBreakForceW.z);
         const PxgVec3 rBWorld = pxgVec3(cd.mRbWorld_angBreakForceW.x, cd.mRbWorld_angBreakForceW.y, cd.mRbWorld_angBreakForceW.z);
-        const PxgVec3 localA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? rAWorld : pxgQuatRotateInv(startA.q, rAWorld);
+        const uint histSlot = p.pre->nbD6RigidJoints + p.pre->nbD6ArtiJoints + w.wb;
+        const bool hasHist = (uint64_t(p.history) != 0ull) && (histSlot < p.historySlots);
+        const uint nodeA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? PXG_INVALID_NODE : iter.bodiesCold[bA].nodeIndex;
+        const uint nodeB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? PXG_INVALID_NODE : iter.bodiesCold[bB].nodeIndex;
+        const float lamWarm = (iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u) ? 0.5f : (AVBD_JOINT_ALPHA_VAL * AVBD_JOINT_GAMMA_VAL);
+
+        if ((w.flags & AVBD_WORK_POINT_LOCK) != 0u && nbRows == 3u)
+        {
+            const bool useFixedPointPen = (p.state->genAllPointLock != 0u);
+            AvbdJointHistory hist;
+            bool warm = false;
+            if (hasHist)
+            {
+                hist = p.history[histSlot];
+                warm = (hist.mask == 7u) && (hist.revision == p.revision) && (hist.wb == w.wb) &&
+                    (hist.numRows == 3u) && (hist.pointInitialized != 0u) &&
+                    (hist.node[0] == nodeA) && (hist.node[1] == nodeB) &&
+                    avbdIsFiniteV3(hist.pointLocalA) && avbdIsFiniteV3(hist.pointLocalB);
+            }
+
+            PxgVec3 localA = pxgVec3Zero();
+            PxgVec3 localB = pxgVec3Zero();
+            if (warm)
+            {
+                localA = hist.pointLocalA;
+                localB = hist.pointLocalB;
+            }
+            else
+            {
+                PxgVec3 trueRA = rAWorld;
+                avbdDetectCpuPreppedPointLockSpv(cd, srcRows, startA, startB, w.flags, trueRA);
+                localA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? trueRA : pxgQuatRotateInv(startA.q, trueRA);
+                localB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? rBWorld : pxgQuatRotateInv(startB.q, rBWorld);
+            }
+
+            const AvbdGpuLivePose lpA = iter.livePoses[bA];
+            const AvbdGpuLivePose lpB = iter.livePoses[bB];
+            PxgTransform poseA = avbdTransformIdentity();
+            PxgTransform poseB = avbdTransformIdentity();
+            if ((w.flags & AVBD_WORK_STATIC_A) == 0u) { poseA.p = lpA.p; poseA.q = lpA.q; }
+            if ((w.flags & AVBD_WORK_STATIC_B) == 0u) { poseB.p = lpB.p; poseB.q = lpB.q; }
+            if (!avbdTransformIsValid(poseA) || !avbdTransformIsValid(poseB))
+                return false;
+
+            const PxgVec3 armA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : pxgQuatRotate(poseA.q, localA);
+            const PxgVec3 armB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : pxgQuatRotate(poseB.q, localB);
+            const PxgVec3 pA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? localA : (poseA.p + armA);
+            const PxgVec3 pB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? localB : (poseB.p + armB);
+            const PxgVec3 diff = pA - pB;
+
+            jr->pLinA = poseA.p; jr->qLinA = poseA.q;
+            jr->pLinB = poseB.p; jr->qLinB = poseB.q;
+            jr->pointLocalA = localA; jr->pointLocalB = localB;
+            jr->body0WorldOffset = (w.flags & AVBD_WORK_STATIC_A) != 0u ? localA : armA;
+            jr->numRows = 3u;
+
+            bool outForce = false;
+            float sharedMinL = -PXG_MAX_F32;
+            float sharedMaxL = PXG_MAX_F32;
+            for (uint r = 0u; r < 3u; ++r)
+            {
+                const Px1DConstraint c1d = srcRows[rowStart + r];
+                if ((uint(c1d.flags) & PXG_1D_eOUTPUT_FORCE) != 0u)
+                    outForce = true;
+                sharedMinL = max(sharedMinL, -c1d.maxImpulse);
+                sharedMaxL = min(sharedMaxL, -c1d.minImpulse);
+            }
+            const uint rowFlagBits = AVBD_GEN_ROW_ACTIVE | AVBD_GEN_ROW_POINT_LOCK | (outForce ? AVBD_GEN_ROW_OUTPUT_FORCE : 0u);
+            for (uint r = 0u; r < 3u; ++r)
+            {
+                const PxgVec3 axis = pxgVec3(r == 0u ? 1.0f : 0.0f, r == 1u ? 1.0f : 0.0f, r == 2u ? 1.0f : 0.0f);
+                jr->jLinA[r] = axis; jr->jLinB[r] = -axis;
+                jr->jAngA[r] = (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : pxgCross(armA, axis);
+                jr->jAngB[r] = (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : pxgCross(armB, -axis);
+                const float dr = avbdVec3Comp(diff, r);
+                jr->C[r] = dr;
+                jr->C0[r] = dr;
+                jr->minLambda[r] = sharedMinL; jr->maxLambda[r] = sharedMaxL;
+                jr->driveK[r] = 0.0f; jr->driveDOverDt[r] = 0.0f; jr->driveVelTarget[r] = 0.0f;
+                avbdJrSetRowFlags(jr, r, rowFlagBits);
+                jr->lambda[r] = warm ? clamp(hist.lambda[r] * lamWarm, sharedMinL, sharedMaxL) : 0.0f;
+                jr->rho[r] = useFixedPointPen ? AVBD_POINT_LOCK_PENALTY_VAL : (warm ? avbdGenWarmRho(hist.rho[r]) : AVBD_JOINT_RHO_INIT);
+                if (!avbdIsFiniteF(dr))
+                    return false;
+            }
+            avbdGenFinalizeJointCacheSpv(jr, w, iter.bodiesCold);
+            return true;
+        }
+
+        PxgVec3 linErrVec = pxgVec3Zero();
+        for (uint r = 0u; r < nbRows; ++r)
+        {
+            const Px1DConstraint c1d = srcRows[rowStart + r];
+            if ((uint(c1d.flags) & (PXG_1D_eSPRING | PXG_1D_eANGULAR_CONSTRAINT)) == 0u &&
+                c1d.minImpulse < 0.0f && c1d.maxImpulse > 0.0f &&
+                c1d.velocityTarget == 0.0f &&
+                abs(pxgDot(c1d.linear0, c1d.linear0) - 1.0f) < 1.0e-3f &&
+                pxgDot(c1d.linear0 - c1d.linear1, c1d.linear0 - c1d.linear1) < 1.0e-6f)
+            {
+                linErrVec = linErrVec + c1d.linear0 * c1d.geometricError;
+            }
+        }
+        const PxgVec3 rawPA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? rAWorld : (startA.p + rAWorld);
+        const PxgVec3 rawPB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? rBWorld : (startB.p + rBWorld);
+        const PxgVec3 rawDiff = rawPA - rawPB;
+        const PxgVec3 dShiftV = rawDiff - linErrVec * 2.0f;
+        const PxgVec3 dDirV = rawDiff - linErrVec;
+        const PxgVec3 effRA = (pxgDot(dShiftV, dShiftV) < pxgDot(dDirV, dDirV)) ? (rAWorld - linErrVec) : rAWorld;
+        const PxgVec3 localA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? effRA : pxgQuatRotateInv(startA.q, effRA);
         const PxgVec3 localB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? rBWorld : pxgQuatRotateInv(startB.q, rBWorld);
-        const PxgVec3 startPA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? localA : (startA.p + rAWorld);
+        const PxgVec3 startPA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? localA : (startA.p + effRA);
         const PxgVec3 startPB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? localB : (startB.p + rBWorld);
         const PxgVec3 startDiff = startPA - startPB;
         const float angTolA = 1.0e-3f * (1.0f + sqrt(pxgDot(rAWorld, rAWorld)));
         const float angTolB = 1.0e-3f * (1.0f + sqrt(pxgDot(rBWorld, rBWorld)));
         const float errTol = 1.0e-3f * (1.0f + sqrt(pxgDot(startDiff, startDiff)));
 
+        AvbdJointHistory histGen;
+        bool canWarmGen = false;
+        if (hasHist)
+        {
+            histGen = p.history[histSlot];
+            canWarmGen = (histGen.mask == 0u) && (histGen.revision == p.revision) &&
+                (histGen.wb == w.wb) && (histGen.numRows == nbRows) &&
+                (histGen.node[0] == nodeA) && (histGen.node[1] == nodeB);
+        }
+
         jr->pLinA = startA.p; jr->qLinA = startA.q;
         jr->pLinB = startB.p; jr->qLinB = startB.q;
         jr->pointLocalA = localA; jr->pointLocalB = localB;
-        jr->body0WorldOffset = rAWorld;
+        jr->body0WorldOffset = effRA;
         jr->numRows = nbRows;
 
         for (uint r = 0u; r < nbRows; ++r)
@@ -1423,8 +1599,8 @@ bool avbdGenRefreshJointSpv(
             if ((uint(c1d.flags) & PXG_1D_eOUTPUT_FORCE) != 0u)
                 rFlags |= AVBD_GEN_ROW_OUTPUT_FORCE;
 
-            float lam = 0.0f;
-            float rho = AVBD_JOINT_RHO_INIT;
+            float lam = canWarmGen ? (histGen.lambda[r] * lamWarm) : 0.0f;
+            float rho = canWarmGen ? avbdGenWarmRho(histGen.rho[r]) : AVBD_JOINT_RHO_INIT;
             if ((uint(c1d.flags) & PXG_1D_eSPRING) != 0u)
             {
                 rFlags |= AVBD_GEN_ROW_DRIVE;
@@ -1445,6 +1621,7 @@ bool avbdGenRefreshJointSpv(
                     minL *= invDt;
                     maxL *= invDt;
                 }
+                lam = 0.0f;
                 rho = k + dOverDt;
                 if (!(rho > 0.0f))
                     rFlags &= ~AVBD_GEN_ROW_ACTIVE;
@@ -1452,9 +1629,10 @@ bool avbdGenRefreshJointSpv(
             else
             {
                 jr->driveK[r] = 0.0f; jr->driveDOverDt[r] = 0.0f; jr->driveVelTarget[r] = 0.0f;
-                if ((rFlags & AVBD_GEN_ROW_UNILATERAL) != 0u)
-                    lam = clamp(lam, minL, maxL);
-                else if (c1d.velocityTarget == 0.0f &&
+                lam = clamp(lam, minL, maxL);
+                if ((rFlags & AVBD_GEN_ROW_UNILATERAL) == 0u &&
+                    (uint(c1d.flags) & PXG_1D_eANGULAR_CONSTRAINT) == 0u &&
+                    c1d.velocityTarget == 0.0f &&
                     abs(pxgDot(c1d.linear0, c1d.linear0) - 1.0f) < 1.0e-3f &&
                     pxgDot(c1d.linear0 - c1d.linear1, c1d.linear0 - c1d.linear1) < 1.0e-6f)
                 {
@@ -1780,7 +1958,7 @@ float avbdGenEvalBodyScalarEnergySpv(
             }
             else
             {
-                const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && ((w.flags & AVBD_WORK_CPU_PREPPED) == 0u) && allPointLock;
+                const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && allPointLock;
                 float dummyStep = 0.0f;
                 const float hardPen = avbdEmbedHardJointPenaltyCached(useFixedPointPen, jr->rho[r],
                     jr->invMob[r], jr->pointMinMass, jr->pointMaxMass, invH2, dummyStep);
@@ -1994,7 +2172,7 @@ bool avbdGenSolvePrimalBodySpv(
             }
             else
             {
-                const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && ((w.flags & AVBD_WORK_CPU_PREPPED) == 0u) && allPointLock;
+                const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && allPointLock;
                 float dummyStep = 0.0f;
                 const float hardPen = avbdEmbedHardJointPenaltyCached(useFixedPointPen, jr->rho[r],
                     jr->invMob[r], jr->pointMinMass, jr->pointMaxMass, invH2, dummyStep);
@@ -2149,7 +2327,7 @@ bool avbdGenUpdateJointDualSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, 
                 jr->lambda[r] = 0.0f;
             continue;
         }
-        const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && ((w.flags & AVBD_WORK_CPU_PREPPED) == 0u) && allPointLock;
+        const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && allPointLock;
         float dualStep = jr->rho[r];
         avbdEmbedHardJointPenaltyCached(useFixedPointPen, jr->rho[r],
             jr->invMob[r], jr->pointMinMass, jr->pointMaxMass, invH2, dualStep);
@@ -2268,23 +2446,35 @@ void avbdGenCommitJointWritebackSpv(
 
     const bool isCpuPrepped = (w.flags & AVBD_WORK_CPU_PREPPED) != 0u;
     const bool isArtiExt = (w.flags & AVBD_WORK_ARTIC_EXTERNAL) != 0u;
-    const uint histSlot = isArtiExt ? (p.pre->nbD6RigidJoints + w.slot) : w.slot;
-    if (!isCpuPrepped)
+    const uint histSlot = isCpuPrepped
+        ? (p.pre->nbD6RigidJoints + p.pre->nbD6ArtiJoints + w.wb)
+        : (isArtiExt ? (p.pre->nbD6RigidJoints + w.slot) : w.slot);
+    const bool hasHist = (uint64_t(p.history) != 0ull) && (histSlot < p.historySlots);
+    if (hasHist)
     {
-        PxgD6JointData* jArr = (PxgD6JointData*)(isArtiExt ? p.pre->artiJointData : p.pre->rigidJointData);
-        const PxgD6JointData j = jArr[w.slot];
         AvbdJointHistory* h = &p.history[histSlot];
-        h->mask = j.locked;
         h->revision = p.revision;
         h->wb = w.wb;
         h->numRows = jr->numRows;
-        h->pointInitialized = ((w.flags & AVBD_WORK_POINT_LOCK) != 0u && p.state->genAllPointLock != 0u) ? 1u : 0u;
         h->pointLocalA = jr->pointLocalA;
         h->pointLocalB = jr->pointLocalB;
         h->node[0] = (w.flags & AVBD_WORK_STATIC_A) != 0u ? PXG_INVALID_NODE : iter.bodiesCold[w.solver[0]].nodeIndex;
         h->node[1] = (w.flags & AVBD_WORK_STATIC_B) != 0u ? PXG_INVALID_NODE : iter.bodiesCold[w.solver[1]].nodeIndex;
-        h->anchor[0] = pxgTransformFrom32(j.c2b[0]);
-        h->anchor[1] = pxgTransformFrom32(j.c2b[1]);
+        if (!isCpuPrepped)
+        {
+            PxgD6JointData* jArr = (PxgD6JointData*)(isArtiExt ? p.pre->artiJointData : p.pre->rigidJointData);
+            const PxgD6JointData j = jArr[w.slot];
+            h->mask = j.locked;
+            h->pointInitialized = ((w.flags & AVBD_WORK_POINT_LOCK) != 0u && p.state->genAllPointLock != 0u) ? 1u : 0u;
+            h->anchor[0] = pxgTransformFrom32(j.c2b[0]);
+            h->anchor[1] = pxgTransformFrom32(j.c2b[1]);
+        }
+        else
+        {
+            const bool isPtLock = ((w.flags & AVBD_WORK_POINT_LOCK) != 0u) && (jr->numRows == 3u);
+            h->mask = isPtLock ? 7u : 0u;
+            h->pointInitialized = isPtLock ? 1u : 0u;
+        }
     }
 
     PxgVec3 lin = pxgVec3Zero();
@@ -2293,7 +2483,7 @@ void avbdGenCommitJointWritebackSpv(
     {
         if (r < jr->numRows)
         {
-            if (!isCpuPrepped)
+            if (hasHist)
             {
                 p.history[histSlot].lambda[r] = jr->lambda[r];
                 p.history[histSlot].rho[r] = jr->rho[r];
@@ -2313,7 +2503,7 @@ void avbdGenCommitJointWritebackSpv(
                 ang = ang + jr->jAngA[r] * impulse;
             }
         }
-        else if (!isCpuPrepped)
+        else if (hasHist)
         {
             p.history[histSlot].lambda[r] = 0.0f;
             p.history[histSlot].rho[r] = 0.0f;
@@ -2988,7 +3178,7 @@ void avbdGpuJointSetupCoopLaunch(
         p.state->numGenActiveBodies = 0u;
         p.state->numGenColors = 0u;
         p.state->genOverflowCount = 0u;
-        p.state->genAllPointLock = 0u;
+        p.state->genAllPointLock = 1u;
         p.state->genHasHardJoint = 0u;
         p.state->genHasContact = 0u;
         p.state->genConvergedSweeps = 0u;
@@ -3168,10 +3358,21 @@ void avbdGpuJointSetupCoopLaunch(
                                 wFlags |= AVBD_WORK_DISABLED;
                             if (fault == 0u)
                             {
+                                if (!isArtiExt && (wFlags & AVBD_WORK_DISABLED) == 0u && rowMeta.x == 3u)
+                                {
+                                    Px1DConstraint* srcRows = (Px1DConstraint*)pre->constraintRows;
+                                    const PxgTransform stA = (wFlags & AVBD_WORK_STATIC_A) != 0u ? avbdTransformIdentity() : iter.bodiesCold[bEnd0].startPose;
+                                    const PxgTransform stB = (wFlags & AVBD_WORK_STATIC_B) != 0u ? avbdTransformIdentity() : iter.bodiesCold[bEnd1].startPose;
+                                    PxgVec3 dummyRA = pxgVec3Zero();
+                                    if (avbdDetectCpuPreppedPointLockSpv(cd, srcRows, stA, stB, wFlags, dummyRA))
+                                        wFlags |= AVBD_WORK_POINT_LOCK;
+                                }
                                 w->flags = wFlags; w->solver[0] = bEnd0; w->solver[1] = bEnd1;
                                 pxgAtomicExch(&p.state->anyGeneral, 1u);
                                 if ((wFlags & AVBD_WORK_DISABLED) == 0u)
                                 {
+                                    if ((wFlags & AVBD_WORK_POINT_LOCK) == 0u)
+                                        pxgAtomicExch(&p.state->genAllPointLock, 0u);
                                     if (d0)
                                     {
                                         pxgAtomicAdd(&p.bodyJointCount[bEnd0], 1u);
@@ -3252,6 +3453,8 @@ void avbdGpuJointSetupCoopLaunch(
                             {
                                 if (!isArtiExt && j.locked == 7u && j.limited == 0u && j.driving == 0u && !disabled)
                                     wFlags |= AVBD_WORK_POINT_LOCK;
+                                else if (!disabled)
+                                    pxgAtomicExch(&p.state->genAllPointLock, 0u);
                                 w->flags = wFlags; w->solver[0] = bEnd0; w->solver[1] = bEnd1;
                                 if (needsGeneral) pxgAtomicExch(&p.state->anyGeneral, 1u);
                                 if (!disabled && isArtiExt && iter.useFeatherstoneCoupling != 0u && j.locked == 7u &&
@@ -4033,7 +4236,7 @@ void avbdGpuJointSetupZeroLaunch(
         p.state->numGenActiveBodies = 0u;
         p.state->numGenColors = 0u;
         p.state->genOverflowCount = 0u;
-        p.state->genAllPointLock = 0u;
+        p.state->genAllPointLock = 1u;
         p.state->genHasHardJoint = 0u;
         p.state->genHasContact = 0u;
         p.state->genConvergedSweeps = 0u;
@@ -4214,10 +4417,21 @@ void avbdGpuJointSetupWorkLaunch(
                             wFlags |= AVBD_WORK_DISABLED;
                         if (fault == 0u)
                         {
+                            if (!isArtiExt && (wFlags & AVBD_WORK_DISABLED) == 0u && rowMeta.x == 3u)
+                            {
+                                Px1DConstraint* srcRows = (Px1DConstraint*)pre->constraintRows;
+                                const PxgTransform stA = (wFlags & AVBD_WORK_STATIC_A) != 0u ? avbdTransformIdentity() : iter.bodiesCold[bEnd0].startPose;
+                                const PxgTransform stB = (wFlags & AVBD_WORK_STATIC_B) != 0u ? avbdTransformIdentity() : iter.bodiesCold[bEnd1].startPose;
+                                PxgVec3 dummyRA = pxgVec3Zero();
+                                if (avbdDetectCpuPreppedPointLockSpv(cd, srcRows, stA, stB, wFlags, dummyRA))
+                                    wFlags |= AVBD_WORK_POINT_LOCK;
+                            }
                             w->flags = wFlags; w->solver[0] = bEnd0; w->solver[1] = bEnd1;
                             pxgAtomicExch(&p.state->anyGeneral, 1u);
                             if ((wFlags & AVBD_WORK_DISABLED) == 0u)
                             {
+                                if ((wFlags & AVBD_WORK_POINT_LOCK) == 0u)
+                                    pxgAtomicExch(&p.state->genAllPointLock, 0u);
                                 if (d0)
                                 {
                                     pxgAtomicAdd(&p.bodyJointCount[bEnd0], 1u);
@@ -4298,6 +4512,8 @@ void avbdGpuJointSetupWorkLaunch(
                         {
                             if (!isArtiExt && j.locked == 7u && j.limited == 0u && j.driving == 0u && !disabled)
                                 wFlags |= AVBD_WORK_POINT_LOCK;
+                            else if (!disabled)
+                                pxgAtomicExch(&p.state->genAllPointLock, 0u);
                             w->flags = wFlags; w->solver[0] = bEnd0; w->solver[1] = bEnd1;
                             if (needsGeneral) pxgAtomicExch(&p.state->anyGeneral, 1u);
                             if (!disabled && isArtiExt && iter.useFeatherstoneCoupling != 0u && j.locked == 7u &&
@@ -4610,7 +4826,8 @@ void avbdGpuGenGraphScanPrefixLaunch(
         jobs.state->numGenColors = 0u;
         jobs.state->genOverflowCount = 0u;
         const bool hasArti = (jobs.artiIntJointCount > 0u || jobs.artiExtJointCount > 0u || iter.nbActiveArticulations > 0u);
-        jobs.state->genAllPointLock = (resetExtraFlags != 0u || hasArti || jobs.count <= 128u) ? 0u : 1u;
+        if (resetExtraFlags != 0u || hasArti || jobs.count <= 128u)
+            jobs.state->genAllPointLock = 0u;
         jobs.state->genHasHardJoint = 0u;
         jobs.state->genHasContact = (numRows > 0u) ? 1u : 0u;
         if (totalJ > jobs.maxGenJointRefs)
@@ -5285,8 +5502,6 @@ void avbdGpuGenInitRefreshLaunch(
     if (jid >= jobs.count)
         return;
     const AvbdJointWork w = jobs.work[jid];
-    if ((w.flags & AVBD_WORK_DISABLED) == 0u && (w.flags & AVBD_WORK_POINT_LOCK) == 0u)
-        pxgAtomicExch(&jobs.state->genAllPointLock, 0u);
     if (!avbdGenRefreshJointSpv(jobs, iter, jid, true, sharedDesc->dt, sharedDesc->invDtF32))
     {
         pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
@@ -5720,6 +5935,75 @@ float avbdGenEvalRowCWgsl(
     return avbdGenEvalRowCCachedWgsl(jrBase, w, r, jc);
 }
 
+bool avbdDetectCpuPreppedPointLockWgsl(
+    uint cdBase, uint srcRows,
+    PxgTransform startA, PxgTransform startB, uint wFlags,
+    out PxgVec3 trueRAWorld)
+{
+    const float4 raF = pxgArenaLdFloat4(cdBase + 16u);
+    const float4 rbF = pxgArenaLdFloat4(cdBase + 32u);
+    const PxgVec3 rAWorld = pxgVec3(raF.x, raF.y, raF.z);
+    const PxgVec3 rBWorld = pxgVec3(rbF.x, rbF.y, rbF.z);
+    trueRAWorld = rAWorld;
+    const uint4 meta = pxgArenaLdUint4(cdBase + 48u);
+    if (meta.x != 3u || !avbdIsFiniteV3(rAWorld) || !avbdIsFiniteV3(rBWorld))
+        return false;
+    const uint rowStart = meta.z;
+    const bool staticA = (wFlags & AVBD_WORK_STATIC_A) != 0u;
+    const bool staticB = (wFlags & AVBD_WORK_STATIC_B) != 0u;
+    const float angTolA = 1.0e-3f * (1.0f + sqrt(pxgDot(rAWorld, rAWorld)));
+    const float angTolB = 1.0e-3f * (1.0f + sqrt(pxgDot(rBWorld, rBWorld)));
+    const uint excluded = PXG_1D_eSPRING | PXG_1D_eANGULAR_CONSTRAINT;
+
+    PxgVec3 linAxes[3];
+    PxgVec3 errorVec = pxgVec3Zero();
+    for (uint r = 0u; r < 3u; ++r)
+    {
+        const uint c1d = srcRows + (rowStart + r) * 80u;
+        const PxgVec3 lin0 = pxgArenaLdVec3(c1d + 0u);
+        const float geomErr = pxgArenaF(c1d + 12u);
+        const PxgVec3 ang0 = pxgArenaLdVec3(c1d + 16u);
+        const float velTarget = pxgArenaF(c1d + 28u);
+        const PxgVec3 lin1 = pxgArenaLdVec3(c1d + 32u);
+        const float minImp = pxgArenaF(c1d + 44u);
+        const PxgVec3 ang1 = pxgArenaLdVec3(c1d + 48u);
+        const float maxImp = pxgArenaF(c1d + 60u);
+        const uint c1dFlags = pxgArenaLdU16(c1d + 72u);
+        if ((c1dFlags & excluded) != 0u ||
+            !(minImp < 0.0f && maxImp > 0.0f) ||
+            velTarget != 0.0f ||
+            !avbdIsFiniteF(geomErr) ||
+            abs(pxgDot(lin0, lin0) - 1.0f) >= 1.0e-3f ||
+            pxgDot(lin0 - lin1, lin0 - lin1) >= 1.0e-6f)
+            return false;
+        const PxgVec3 expAngA = staticA ? pxgVec3Zero() : pxgCross(rAWorld, lin0);
+        const PxgVec3 expAngB = staticB ? pxgVec3Zero() : pxgCross(rBWorld, lin1);
+        const PxgVec3 dA = ang0 - expAngA;
+        const PxgVec3 dB = ang1 - expAngB;
+        if (sqrt(pxgDot(dA, dA)) > angTolA || sqrt(pxgDot(dB, dB)) > angTolB)
+            return false;
+        linAxes[r] = lin0;
+        errorVec = errorVec + lin0 * geomErr;
+    }
+    if (abs(pxgDot(linAxes[0], linAxes[1])) >= 1.0e-3f ||
+        abs(pxgDot(linAxes[0], linAxes[2])) >= 1.0e-3f ||
+        abs(pxgDot(linAxes[1], linAxes[2])) >= 1.0e-3f)
+        return false;
+
+    const PxgVec3 startPA = staticA ? rAWorld : (startA.p + rAWorld);
+    const PxgVec3 startPB = staticB ? rBWorld : (startB.p + rBWorld);
+    const PxgVec3 rawDiff = startPA - startPB;
+    const float errTol = 1.0e-3f * (1.0f + sqrt(pxgDot(rawDiff, rawDiff)) + sqrt(pxgDot(errorVec, errorVec)));
+    const PxgVec3 diffShifted = rawDiff - errorVec * 2.0f;
+    const PxgVec3 diffDirect = rawDiff - errorVec;
+    const float dShifted = sqrt(pxgDot(diffShifted, diffShifted));
+    const float dDirect = sqrt(pxgDot(diffDirect, diffDirect));
+    if (min(dShifted, dDirect) > errTol)
+        return false;
+    trueRAWorld = (dShifted <= dDirect) ? (rAWorld - errorVec) : rAWorld;
+    return true;
+}
+
 bool avbdGenRefreshJointWgsl<let kAllowArticInternal : bool, let kInitFromHistory : bool>(
     AvbdProgramWgsl p, AvbdFullIterWgsl iter, uint jid,
     float dt, float invDt)
@@ -6044,19 +6328,148 @@ bool avbdGenRefreshJointWgsl<let kAllowArticInternal : bool, let kInitFromHistor
         const float4 rbF = pxgArenaLdFloat4(cdBase + 32u);
         const PxgVec3 rAWorld = pxgVec3(raF.x, raF.y, raF.z);
         const PxgVec3 rBWorld = pxgVec3(rbF.x, rbF.y, rbF.z);
-        const PxgVec3 localA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? rAWorld : pxgQuatRotateInv(startA.q, rAWorld);
+        const uint histSlot = pxgArenaU(p.pre + 28u) + pxgArenaU(p.pre + 32u) + w.wb;
+        const bool hasHist = (p.history != 0u) && (histSlot < p.historySlots);
+        const uint hBase = hasHist ? (p.history + histSlot * 216u) : 0u;
+        const uint nodeA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? PXG_INVALID_NODE : pxgArenaU(iter.bodiesCold + bA * 112u + 92u);
+        const uint nodeB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? PXG_INVALID_NODE : pxgArenaU(iter.bodiesCold + bB * 112u + 92u);
+        const float lamWarm = (iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u) ? 0.5f : (AVBD_JOINT_ALPHA_VAL * AVBD_JOINT_GAMMA_VAL);
+
+        if ((w.flags & AVBD_WORK_POINT_LOCK) != 0u && nbRows == 3u)
+        {
+            const bool useFixedPointPen = (pxgArenaU(p.state + 52u) != 0u);
+            PxgVec3 histLocA = pxgVec3Zero();
+            PxgVec3 histLocB = pxgVec3Zero();
+            bool warm = false;
+            if (hasHist)
+            {
+                histLocA = pxgArenaLdVec3(hBase + 88u);
+                histLocB = pxgArenaLdVec3(hBase + 104u);
+                warm = (pxgArenaU(hBase + 12u) == 7u) && (pxgArenaU(hBase + 8u) == p.revision) &&
+                    (pxgArenaU(hBase + 16u) == w.wb) && (pxgArenaU(hBase + 20u) == 3u) &&
+                    (pxgArenaU(hBase + 24u) != 0u) &&
+                    (pxgArenaU(hBase + 0u) == nodeA) && (pxgArenaU(hBase + 4u) == nodeB) &&
+                    avbdIsFiniteV3(histLocA) && avbdIsFiniteV3(histLocB);
+            }
+
+            PxgVec3 localA = pxgVec3Zero();
+            PxgVec3 localB = pxgVec3Zero();
+            if (warm)
+            {
+                localA = histLocA;
+                localB = histLocB;
+            }
+            else
+            {
+                PxgVec3 trueRA = rAWorld;
+                avbdDetectCpuPreppedPointLockWgsl(cdBase, srcRows, startA, startB, w.flags, trueRA);
+                localA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? trueRA : pxgQuatRotateInv(startA.q, trueRA);
+                localB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? rBWorld : pxgQuatRotateInv(startB.q, rBWorld);
+            }
+
+            PxgTransform poseA = avbdTransformIdentity();
+            PxgTransform poseB = avbdTransformIdentity();
+            if ((w.flags & AVBD_WORK_STATIC_A) == 0u) { const uint lpA = iter.livePoses + bA * 32u; poseA.p = pxgArenaLdVec3(lpA); poseA.q = pxgArenaLdQuat(lpA + 16u); }
+            if ((w.flags & AVBD_WORK_STATIC_B) == 0u) { const uint lpB = iter.livePoses + bB * 32u; poseB.p = pxgArenaLdVec3(lpB); poseB.q = pxgArenaLdQuat(lpB + 16u); }
+            if (!avbdTransformIsValid(poseA) || !avbdTransformIsValid(poseB))
+                return false;
+
+            const PxgVec3 armA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : pxgQuatRotate(poseA.q, localA);
+            const PxgVec3 armB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : pxgQuatRotate(poseB.q, localB);
+            const PxgVec3 pA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? localA : (poseA.p + armA);
+            const PxgVec3 pB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? localB : (poseB.p + armB);
+            const PxgVec3 diff = pA - pB;
+
+            pxgArenaStVec3(jrBase + 1104u, poseA.p); pxgArenaStQuat(jrBase + 1136u, poseA.q);
+            pxgArenaStVec3(jrBase + 1120u, poseB.p); pxgArenaStQuat(jrBase + 1152u, poseB.q);
+            pxgArenaStVec3(jrBase + 1184u, localA); pxgArenaStVec3(jrBase + 1200u, localB);
+            pxgArenaStVec3(jrBase + 1168u, (w.flags & AVBD_WORK_STATIC_A) != 0u ? localA : armA);
+            pxgArenaSetU(jrBase + 1180u, 3u);
+
+            bool outForce = false;
+            float sharedMinL = -PXG_MAX_F32;
+            float sharedMaxL = PXG_MAX_F32;
+            for (uint r = 0u; r < 3u; ++r)
+            {
+                const uint c1d = srcRows + (rowStart + r) * 80u;
+                if ((pxgArenaLdU16(c1d + 72u) & PXG_1D_eOUTPUT_FORCE) != 0u)
+                    outForce = true;
+                sharedMinL = max(sharedMinL, -pxgArenaF(c1d + 60u));
+                sharedMaxL = min(sharedMaxL, -pxgArenaF(c1d + 44u));
+            }
+            const uint rowFlagBits = AVBD_GEN_ROW_ACTIVE | AVBD_GEN_ROW_POINT_LOCK | (outForce ? AVBD_GEN_ROW_OUTPUT_FORCE : 0u);
+            for (uint r = 0u; r < 3u; ++r)
+            {
+                const PxgVec3 axis = pxgVec3(r == 0u ? 1.0f : 0.0f, r == 1u ? 1.0f : 0.0f, r == 2u ? 1.0f : 0.0f);
+                pxgArenaStVec3(jrBase + 0u + r * 12u, axis);
+                pxgArenaStVec3(jrBase + 288u + r * 12u, -axis);
+                pxgArenaStVec3(jrBase + 144u + r * 12u, (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : pxgCross(armA, axis));
+                pxgArenaStVec3(jrBase + 432u + r * 12u, (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : pxgCross(armB, -axis));
+                const float dr = avbdVec3Comp(diff, r);
+                pxgArenaSetF(jrBase + 576u + r * 4u, dr);
+                pxgArenaSetF(jrBase + 624u + r * 4u, dr);
+                pxgArenaSetF(jrBase + 768u + r * 4u, sharedMinL);
+                pxgArenaSetF(jrBase + 816u + r * 4u, sharedMaxL);
+                pxgArenaSetF(jrBase + 864u + r * 4u, 0.0f);
+                pxgArenaSetF(jrBase + 912u + r * 4u, 0.0f);
+                pxgArenaSetF(jrBase + 960u + r * 4u, 0.0f);
+                avbdJointStU8Owned(jrBase + 1216u + r, rowFlagBits);
+                pxgArenaSetF(jrBase + 672u + r * 4u, warm ? clamp(pxgArenaF(hBase + 120u + r * 4u) * lamWarm, sharedMinL, sharedMaxL) : 0.0f);
+                pxgArenaSetF(jrBase + 720u + r * 4u, useFixedPointPen ? AVBD_POINT_LOCK_PENALTY_VAL : (warm ? avbdGenWarmRho(pxgArenaF(hBase + 168u + r * 4u)) : AVBD_JOINT_RHO_INIT));
+                if (!avbdIsFiniteF(dr))
+                    return false;
+            }
+            avbdGenFinalizeJointCacheWgsl(jrBase, w, iter.bodiesCold);
+            return true;
+        }
+
+        PxgVec3 linErrVec = pxgVec3Zero();
+        for (uint r = 0u; r < nbRows; ++r)
+        {
+            const uint c1d = srcRows + (rowStart + r) * 80u;
+            const PxgVec3 lin0 = pxgArenaLdVec3(c1d + 0u);
+            const float geomErr = pxgArenaF(c1d + 12u);
+            const float velTarget = pxgArenaF(c1d + 28u);
+            const PxgVec3 lin1 = pxgArenaLdVec3(c1d + 32u);
+            const float minImp = pxgArenaF(c1d + 44u);
+            const float maxImp = pxgArenaF(c1d + 60u);
+            const uint c1dFlags = pxgArenaLdU16(c1d + 72u);
+            if ((c1dFlags & (PXG_1D_eSPRING | PXG_1D_eANGULAR_CONSTRAINT)) == 0u &&
+                minImp < 0.0f && maxImp > 0.0f &&
+                velTarget == 0.0f &&
+                abs(pxgDot(lin0, lin0) - 1.0f) < 1.0e-3f &&
+                pxgDot(lin0 - lin1, lin0 - lin1) < 1.0e-6f)
+            {
+                linErrVec = linErrVec + lin0 * geomErr;
+            }
+        }
+        const PxgVec3 rawPA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? rAWorld : (startA.p + rAWorld);
+        const PxgVec3 rawPB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? rBWorld : (startB.p + rBWorld);
+        const PxgVec3 rawDiff = rawPA - rawPB;
+        const PxgVec3 dShiftV = rawDiff - linErrVec * 2.0f;
+        const PxgVec3 dDirV = rawDiff - linErrVec;
+        const PxgVec3 effRA = (pxgDot(dShiftV, dShiftV) < pxgDot(dDirV, dDirV)) ? (rAWorld - linErrVec) : rAWorld;
+        const PxgVec3 localA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? effRA : pxgQuatRotateInv(startA.q, effRA);
         const PxgVec3 localB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? rBWorld : pxgQuatRotateInv(startB.q, rBWorld);
-        const PxgVec3 startPA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? localA : (startA.p + rAWorld);
+        const PxgVec3 startPA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? localA : (startA.p + effRA);
         const PxgVec3 startPB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? localB : (startB.p + rBWorld);
         const PxgVec3 startDiff = startPA - startPB;
         const float angTolA = 1.0e-3f * (1.0f + sqrt(pxgDot(rAWorld, rAWorld)));
         const float angTolB = 1.0e-3f * (1.0f + sqrt(pxgDot(rBWorld, rBWorld)));
         const float errTol = 1.0e-3f * (1.0f + sqrt(pxgDot(startDiff, startDiff)));
 
+        bool canWarmGen = false;
+        if (hasHist)
+        {
+            canWarmGen = (pxgArenaU(hBase + 12u) == 0u) && (pxgArenaU(hBase + 8u) == p.revision) &&
+                (pxgArenaU(hBase + 16u) == w.wb) && (pxgArenaU(hBase + 20u) == nbRows) &&
+                (pxgArenaU(hBase + 0u) == nodeA) && (pxgArenaU(hBase + 4u) == nodeB);
+        }
+
         pxgArenaStVec3(jrBase + 1104u, startA.p); pxgArenaStQuat(jrBase + 1136u, startA.q);
         pxgArenaStVec3(jrBase + 1120u, startB.p); pxgArenaStQuat(jrBase + 1152u, startB.q);
         pxgArenaStVec3(jrBase + 1184u, localA); pxgArenaStVec3(jrBase + 1200u, localB);
-        pxgArenaStVec3(jrBase + 1168u, rAWorld);
+        pxgArenaStVec3(jrBase + 1168u, effRA);
         pxgArenaSetU(jrBase + 1180u, nbRows);
 
         for (uint r = 0u; r < nbRows; ++r)
@@ -6087,8 +6500,8 @@ bool avbdGenRefreshJointWgsl<let kAllowArticInternal : bool, let kInitFromHistor
             if (minImp >= 0.0f && maxImp > 0.0f) rFlags |= AVBD_GEN_ROW_UNILATERAL;
             if ((c1dFlags & PXG_1D_eOUTPUT_FORCE) != 0u) rFlags |= AVBD_GEN_ROW_OUTPUT_FORCE;
 
-            float lam = 0.0f;
-            float rho = AVBD_JOINT_RHO_INIT;
+            float lam = canWarmGen ? (pxgArenaF(hBase + 120u + r * 4u) * lamWarm) : 0.0f;
+            float rho = canWarmGen ? avbdGenWarmRho(pxgArenaF(hBase + 168u + r * 4u)) : AVBD_JOINT_RHO_INIT;
             if ((c1dFlags & PXG_1D_eSPRING) != 0u)
             {
                 rFlags |= AVBD_GEN_ROW_DRIVE;
@@ -6107,6 +6520,7 @@ bool avbdGenRefreshJointWgsl<let kAllowArticInternal : bool, let kInitFromHistor
                 {
                     minL *= invDt; maxL *= invDt;
                 }
+                lam = 0.0f;
                 rho = k + dOverDt;
                 if (!(rho > 0.0f)) rFlags &= ~AVBD_GEN_ROW_ACTIVE;
             }
@@ -6115,9 +6529,10 @@ bool avbdGenRefreshJointWgsl<let kAllowArticInternal : bool, let kInitFromHistor
                 pxgArenaSetF(jrBase + 864u + r * 4u, 0.0f);
                 pxgArenaSetF(jrBase + 912u + r * 4u, 0.0f);
                 pxgArenaSetF(jrBase + 960u + r * 4u, 0.0f);
-                if ((rFlags & AVBD_GEN_ROW_UNILATERAL) != 0u)
-                    lam = clamp(lam, minL, maxL);
-                else if (velTarget == 0.0f &&
+                lam = clamp(lam, minL, maxL);
+                if ((rFlags & AVBD_GEN_ROW_UNILATERAL) == 0u &&
+                    (c1dFlags & PXG_1D_eANGULAR_CONSTRAINT) == 0u &&
+                    velTarget == 0.0f &&
                     abs(pxgDot(lin0, lin0) - 1.0f) < 1.0e-3f &&
                     pxgDot(lin0 - lin1, lin0 - lin1) < 1.0e-6f)
                 {
@@ -6477,7 +6892,7 @@ float avbdGenEvalBodyScalarEnergyWgsl<let kAllowArticInternal : bool>(
             }
             else
             {
-                const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && ((w.flags & AVBD_WORK_CPU_PREPPED) == 0u) && allPointLock;
+                const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && allPointLock;
                 float dummyStep = 0.0f;
                 const float hardPen = avbdEmbedHardJointPenaltyCached(useFixedPointPen, pxgArenaF(jrBase + 720u + r * 4u),
                     pxgArenaF(jrBase + 1056u + r * 4u), pxgArenaF(jrBase + 1116u), pxgArenaF(jrBase + 1132u), invH2, dummyStep);
@@ -6664,7 +7079,7 @@ bool avbdGenSolvePrimalBodyWgsl<let kAllowArticInternal : bool>(AvbdProgramWgsl 
             }
             else
             {
-                const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && ((w.flags & AVBD_WORK_CPU_PREPPED) == 0u) && allPointLock;
+                const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && allPointLock;
                 float dummyStep = 0.0f;
                 const float hardPen = avbdEmbedHardJointPenaltyCached(useFixedPointPen, pxgArenaF(jrBase + 720u + r * 4u),
                     pxgArenaF(jrBase + 1056u + r * 4u), pxgArenaF(jrBase + 1116u), pxgArenaF(jrBase + 1132u), invH2, dummyStep);
@@ -6786,7 +7201,7 @@ bool avbdGenUpdateJointDualWgsl<let kAllowArticInternal : bool>(AvbdProgramWgsl 
                 pxgArenaSetF(jrBase + 672u + r * 4u, 0.0f);
             continue;
         }
-        const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && ((w.flags & AVBD_WORK_CPU_PREPPED) == 0u) && allPointLock;
+        const bool useFixedPointPen = ((rf & AVBD_GEN_ROW_POINT_LOCK) != 0u) && allPointLock;
         float rho = pxgArenaF(jrBase + 720u + r * 4u);
         float dualStep = rho;
         avbdEmbedHardJointPenaltyCached(useFixedPointPen, rho,
@@ -6912,22 +7327,34 @@ void avbdGenCommitJointWritebackWgsl(
 
     const bool isCpuPrepped = (w.flags & AVBD_WORK_CPU_PREPPED) != 0u;
     const bool isArtiExt = (w.flags & AVBD_WORK_ARTIC_EXTERNAL) != 0u;
-    const uint histSlot = isArtiExt ? (pxgArenaU(p.pre + 28u) + w.slot) : w.slot;
-    const uint hBase = p.history + histSlot * 216u;
-    if (!isCpuPrepped)
+    const uint histSlot = isCpuPrepped
+        ? (pxgArenaU(p.pre + 28u) + pxgArenaU(p.pre + 32u) + w.wb)
+        : (isArtiExt ? (pxgArenaU(p.pre + 28u) + w.slot) : w.slot);
+    const bool hasHist = (p.history != 0u) && (histSlot < p.historySlots);
+    const uint hBase = hasHist ? (p.history + histSlot * 216u) : 0u;
+    if (hasHist)
     {
-        const uint jBase = pxgArenaU(p.pre + (isArtiExt ? 232u : 216u)) + w.slot * 448u;
-        pxgArenaSetU(hBase + 12u, pxgArenaU(jBase + 424u));
         pxgArenaSetU(hBase + 8u, p.revision);
         pxgArenaSetU(hBase + 16u, w.wb);
         pxgArenaSetU(hBase + 20u, nbR);
-        pxgArenaSetU(hBase + 24u, ((w.flags & AVBD_WORK_POINT_LOCK) != 0u && pxgArenaU(p.state + 52u) != 0u) ? 1u : 0u);
         pxgArenaStVec3(hBase + 88u, pxgArenaLdVec3(jrBase + 1184u));
         pxgArenaStVec3(hBase + 104u, pxgArenaLdVec3(jrBase + 1200u));
         pxgArenaSetU(hBase + 0u, (w.flags & AVBD_WORK_STATIC_A) != 0u ? PXG_INVALID_NODE : pxgArenaU(bcA + 92u));
         pxgArenaSetU(hBase + 4u, (w.flags & AVBD_WORK_STATIC_B) != 0u ? PXG_INVALID_NODE : pxgArenaU(bcB + 92u));
-        pxgArenaStTransform(hBase + 32u, pxgArenaLdTransform(jBase + 16u));
-        pxgArenaStTransform(hBase + 60u, pxgArenaLdTransform(jBase + 48u));
+        if (!isCpuPrepped)
+        {
+            const uint jBase = pxgArenaU(p.pre + (isArtiExt ? 232u : 216u)) + w.slot * 448u;
+            pxgArenaSetU(hBase + 12u, pxgArenaU(jBase + 424u));
+            pxgArenaSetU(hBase + 24u, ((w.flags & AVBD_WORK_POINT_LOCK) != 0u && pxgArenaU(p.state + 52u) != 0u) ? 1u : 0u);
+            pxgArenaStTransform(hBase + 32u, pxgArenaLdTransform(jBase + 16u));
+            pxgArenaStTransform(hBase + 60u, pxgArenaLdTransform(jBase + 48u));
+        }
+        else
+        {
+            const bool isPtLock = ((w.flags & AVBD_WORK_POINT_LOCK) != 0u) && (nbR == 3u);
+            pxgArenaSetU(hBase + 12u, isPtLock ? 7u : 0u);
+            pxgArenaSetU(hBase + 24u, isPtLock ? 1u : 0u);
+        }
     }
 
     PxgVec3 lin = pxgVec3Zero();
@@ -6936,7 +7363,7 @@ void avbdGenCommitJointWritebackWgsl(
     {
         if (r < nbR)
         {
-            if (!isCpuPrepped)
+            if (hasHist)
             {
                 pxgArenaSetF(hBase + 120u + r * 4u, pxgArenaF(jrBase + 672u + r * 4u));
                 pxgArenaSetF(hBase + 168u + r * 4u, pxgArenaF(jrBase + 720u + r * 4u));
@@ -6956,7 +7383,7 @@ void avbdGenCommitJointWritebackWgsl(
                 ang = ang + pxgArenaLdVec3(jrBase + 144u + r * 12u) * impulse;
             }
         }
-        else if (!isCpuPrepped)
+        else if (hasHist)
         {
             pxgArenaSetF(hBase + 120u + r * 4u, 0.0f);
             pxgArenaSetF(hBase + 168u + r * 4u, 0.0f);
@@ -7644,7 +8071,7 @@ void avbdGpuJointSetupCoopLaunch(
     if (tid == 0u)
     {
         for (uint k = 0u; k < 18u; ++k)
-            pxgArenaSetU(p.state + k * 4u, 0u);
+            pxgArenaSetU(p.state + k * 4u, (k == 13u) ? 1u : 0u);
         const uint expectedRigid = pxgArenaU(p.pre + 44u) + pxgArenaU(p.pre + 52u);
         const uint expectedArtiExt = pxgArenaU(p.pre + 60u) + pxgArenaU(p.pre + 68u) + pxgArenaU(p.pre + 76u);
         const bool badDt = !(dt > 0.0f) || !avbdIsFiniteF(dt) || !avbdIsFiniteF(invDt) || !avbdIsFiniteF(invDt * invDt);
@@ -7813,6 +8240,14 @@ void avbdGpuJointSetupCoopLaunch(
                                 wFlags |= AVBD_WORK_DISABLED;
                             if (fault == 0u)
                             {
+                                if (!isArtiExt && (wFlags & AVBD_WORK_DISABLED) == 0u && rowMeta.x == 3u)
+                                {
+                                    const PxgTransform stA = (wFlags & AVBD_WORK_STATIC_A) != 0u ? avbdTransformIdentity() : pxgArenaLdTransform(iter.bodiesCold + bEnd0 * 112u);
+                                    const PxgTransform stB = (wFlags & AVBD_WORK_STATIC_B) != 0u ? avbdTransformIdentity() : pxgArenaLdTransform(iter.bodiesCold + bEnd1 * 112u);
+                                    PxgVec3 dummyRA = pxgVec3Zero();
+                                    if (avbdDetectCpuPreppedPointLockWgsl(cdBase, pre.constraintRows, stA, stB, wFlags, dummyRA))
+                                        wFlags |= AVBD_WORK_POINT_LOCK;
+                                }
                                 AvbdWorkMetaWgsl wm;
                                 wm.solver0 = bEnd0; wm.solver1 = bEnd1; wm.slot = slot; wm.wb = wb; wm.locked = 0u; wm.flags = wFlags;
                                 wm.linBreakForce = linBF; wm.angBreakForce = angBF; wm.invMassScale = s;
@@ -7820,6 +8255,8 @@ void avbdGpuJointSetupCoopLaunch(
                                 pxgArenaAtomicExchangeU(p.state + 12u, 1u);
                                 if ((wFlags & AVBD_WORK_DISABLED) == 0u)
                                 {
+                                    if ((wFlags & AVBD_WORK_POINT_LOCK) == 0u)
+                                        pxgArenaAtomicExchangeU(p.state + 52u, 0u);
                                     if (d0)
                                     {
                                         pxgArenaAtomicAddU(p.bodyJointCount + bEnd0 * 4u, 1u);
@@ -7898,6 +8335,8 @@ void avbdGpuJointSetupCoopLaunch(
                             {
                                 if (!isArtiExt && locked == 7u && limited == 0u && driving == 0u && !disabled)
                                     wFlags |= AVBD_WORK_POINT_LOCK;
+                                else if (!disabled)
+                                    pxgArenaAtomicExchangeU(p.state + 52u, 0u);
                                 const bool isFsLoop = !disabled && isArtiExt && iter.useFeatherstoneCoupling != 0u && locked == 7u &&
                                     limited == 0u && driving == 0u && !hasMassScale &&
                                     bEnd0 >= iter.numRigidBodies && bEnd1 >= iter.numRigidBodies &&
@@ -8708,7 +9147,7 @@ void avbdGpuJointSetupZeroLaunch(
     if (b == 0u)
     {
         for (uint k = 0u; k < 18u; ++k)
-            pxgArenaSetU(p.state + k * 4u, 0u);
+            pxgArenaSetU(p.state + k * 4u, (k == 13u) ? 1u : 0u);
         const uint expectedRigid = pxgArenaU(p.pre + 44u) + pxgArenaU(p.pre + 52u);
         const uint expectedArtiExt = pxgArenaU(p.pre + 60u) + pxgArenaU(p.pre + 68u) + pxgArenaU(p.pre + 76u);
         const bool badDt = !(iter.dt > 0.0f) || !avbdIsFiniteF(iter.dt) || !avbdIsFiniteF(iter.invDtF32) || !avbdIsFiniteF(iter.invDtF32 * iter.invDtF32);
@@ -8878,6 +9317,14 @@ void avbdGpuJointSetupWorkLaunch(
                             wFlags |= AVBD_WORK_DISABLED;
                         if (fault == 0u)
                         {
+                            if (!isArtiExt && (wFlags & AVBD_WORK_DISABLED) == 0u && rowMeta.x == 3u)
+                            {
+                                const PxgTransform stA = (wFlags & AVBD_WORK_STATIC_A) != 0u ? avbdTransformIdentity() : pxgArenaLdTransform(iter.bodiesCold + bEnd0 * 112u);
+                                const PxgTransform stB = (wFlags & AVBD_WORK_STATIC_B) != 0u ? avbdTransformIdentity() : pxgArenaLdTransform(iter.bodiesCold + bEnd1 * 112u);
+                                PxgVec3 dummyRA = pxgVec3Zero();
+                                if (avbdDetectCpuPreppedPointLockWgsl(cdBase, pre.constraintRows, stA, stB, wFlags, dummyRA))
+                                    wFlags |= AVBD_WORK_POINT_LOCK;
+                            }
                             AvbdWorkMetaWgsl wm;
                             wm.solver0 = bEnd0; wm.solver1 = bEnd1; wm.slot = slot; wm.wb = wb; wm.locked = 0u; wm.flags = wFlags;
                             wm.linBreakForce = linBF; wm.angBreakForce = angBF; wm.invMassScale = s;
@@ -8885,6 +9332,8 @@ void avbdGpuJointSetupWorkLaunch(
                             pxgArenaAtomicExchangeU(p.state + 12u, 1u);
                             if ((wFlags & AVBD_WORK_DISABLED) == 0u)
                             {
+                                if ((wFlags & AVBD_WORK_POINT_LOCK) == 0u)
+                                    pxgArenaAtomicExchangeU(p.state + 52u, 0u);
                                 if (d0)
                                 {
                                     pxgArenaAtomicAddU(p.bodyJointCount + bEnd0 * 4u, 1u);
@@ -8963,6 +9412,8 @@ void avbdGpuJointSetupWorkLaunch(
                         {
                             if (!isArtiExt && locked == 7u && limited == 0u && driving == 0u && !disabled)
                                 wFlags |= AVBD_WORK_POINT_LOCK;
+                            else if (!disabled)
+                                pxgArenaAtomicExchangeU(p.state + 52u, 0u);
                             const bool isFsLoop = !disabled && isArtiExt && iter.useFeatherstoneCoupling != 0u && locked == 7u &&
                                 limited == 0u && driving == 0u && !hasMassScale &&
                                 bEnd0 >= iter.numRigidBodies && bEnd1 >= iter.numRigidBodies &&
@@ -9296,7 +9747,8 @@ void avbdGpuGenGraphScanPrefixLaunch(
         pxgArenaSetU(jobs.state + 44u, 0u);
         pxgArenaSetU(jobs.state + 48u, 0u);
         const bool hasArti = (jobs.artiIntJointCount > 0u || jobs.artiExtJointCount > 0u || iter.nbActiveArticulations > 0u);
-        pxgArenaSetU(jobs.state + 52u, (resetExtraFlags != 0u || hasArti || jobs.count <= 128u) ? 0u : 1u);
+        if (resetExtraFlags != 0u || hasArti || jobs.count <= 128u)
+            pxgArenaSetU(jobs.state + 52u, 0u);
         pxgArenaSetU(jobs.state + 56u, 0u);
         pxgArenaSetU(jobs.state + 60u, (numRows > 0u) ? 1u : 0u);
         if (totalJ > jobs.maxGenJointRefs)
@@ -10008,8 +10460,6 @@ void avbdGpuGenInitRefreshLaunch(
     if (jid < jobs.count)
     {
         const uint wf = pxgArenaU(jobs.work + jid * 328u + 20u);
-        if ((wf & AVBD_WORK_DISABLED) == 0u && (wf & AVBD_WORK_POINT_LOCK) == 0u)
-            pxgArenaAtomicExchangeU(jobs.state + 52u, 0u);
         if (!avbdGenRefreshJointWgsl<true, true>(jobs, iter, jid, iter.dt, iter.invDtF32))
         {
             avbdWgFaultOr(AVBD_FAULT_NUMERICAL);
