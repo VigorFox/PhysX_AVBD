@@ -721,6 +721,7 @@ private:
     bool dispatchCoarseMembrane();
     void solveIncidenceFace(PxU32 row);
     void solveIncidencePrimal(PxU32 row);
+    void solveIncidenceUnstagedFallback(const AvbdMembranePacket& packet, PxU32 blockStart, PxU32& localSolves);
     struct ContactPacket {PxU8 rows,entries;};
     PxArray<ContactPacket> mIncidencePackets;
     PxArray<const AvbdMembranePacket*> mIncidenceFacePackets;
