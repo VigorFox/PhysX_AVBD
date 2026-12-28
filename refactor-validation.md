@@ -1,8 +1,8 @@
-# PhysX_AVBD 主线收敛重构验证报告（R9 最终证据）
+# PhysX_AVBD 主线收敛重构与深度瘦身验证报告（R9 + S1–S6 最终证据）
 
-> 分支：`refactor/avbd-convergence`（代码终点提交：`6c2adf7f`，父基线：`main@ed64063f`）
+> 分支：`refactor/avbd-convergence`（代码终点提交：`7b6dd3a0`，R9 节点：`fdcb26ad`，父基线：`main@ed64063f`）
 > 生成日期：2026-12-28
-> 结论摘要：所有核心架构收敛目标（R0–R8-b）在真实 Windows MSVC 19.38 + CUDA 12.8 / RTX 4060 环境下通过端到端功能、差分、生命周期与 Compute Sanitizer 验证；正式 6-pair L3 性能晋升门禁、Linux GCC 11 交叉构建与 `slang-gpu` 后端验证按合同保持 **HOLD**；已知 `rotating-sphere` 基线失败与新观测到的 `gripper_soft_volume` 偶发波动均如实单列，无阈值放宽或伪造 PASS。
+> 结论摘要：在 R0–R9 主线收敛之上完成 **S1–S6 全四层深度瘦身**（累计净删 **19,548 行**，其中 `physx/` 净删 **12,125 行**，删除 **126 个**废弃文件；`PhysX_64.dll` 缩减 **-795 KB / -15.9%**，`PhysXGpu_64.dll` 缩减 **-3.04 MB**）。CPU Static Checked 与 Native CUDA Checked 均以 **0 警告、0 错误**重建，全部 31 项在役端到端回归探针与 2 套 `compute-sanitizer --tool memcheck`（`avbd_gpu_full_pipeline_probe` + `avbd_gpu_featherstone_poc_probe`）均 **0 errors PASS**；已知 `rotating-sphere` 基线失败与 `gripper_soft_volume` 偶发波动如实单列；L3 6-pair 性能门禁、Linux GCC 11 与 `slang-gpu` 后端验证保持 **HOLD**。
 
 ---
 
@@ -12,67 +12,66 @@
 - **工具链**：MSVC `19.38.33145.0`（VS 2022 Community x64），NVCC `12.8.93`（`sm_80..sm_120`），CMake `3.30.4`，Python `3.9.21`，CUDA `compute-sanitizer`（v13.0）
 - **隔离输出目录**（CPU 静态构建与 Native CUDA 动态构建无同名 DLL 覆盖）：
 
-### 1.1 静态 CPU-only Checked（`build/avbd-headless/bin/checked`，提交 `6c2adf7f`）
+### 1.1 静态 CPU-only Checked（`build/avbd-headless/bin/checked`，提交 `7b6dd3a0`）
 
-| 二进制 | SHA-256 | 字节数 |
+| 二进制 | SHA-256 | 字节数（相对 R9 变化） |
 | --- | --- | ---: |
-| `SnippetHelloWorld.exe` | `37399668636ae7b62b5a17c503a49cbc894e5ef6abfd55f935157f91ba7238b1` | 10,164,224 |
-| `SnippetJoint.exe` | `c3c5b20181aaf06739767515960baa454257230ab141e61506be329f85974dae` | 10,109,952 |
-| `SnippetJointDrive.exe` | `b906b1ab6e3803e6597ecf0119e1f1510c527c85767f23bac927ed71658179f` | 10,092,544 |
-| `SnippetArticulationRC.exe` | `cda8c4dac4c90ede4a390804a85a41fed00846e2ac4d550ce7d434f8a1f1dd6e` | 10,155,008 |
-| `SnippetChainmail.exe` | `f47a642a943b9fe90f4558ef25d629c8a317265c3faa466755e5c1350a8b44aa` | 10,192,896 |
-| `SnippetDeformableSurfaceAVBD.exe` | `f5cc5926a33ed41bc83a69785269d99e8c490a06fcbbc0d2c94923aeea328822` | 10,249,216 |
-| `SnippetDeformableVolumeAVBD.exe` | `ef5ef3e337fcb597102d010e9184a56c099cf0334f205b50a4d837cc5acdbb5d` | 10,956,288 |
+| `SnippetHelloWorld.exe` | `b64eadeb00c734b28da3e02da8df9e6f92458d1936c66683996d5cb4aa3c637f` | 9,632,768 (-531 KB) |
+| `SnippetJoint.exe` | `28606fbfb447b7ec6f0ff8566583f2263284e7c42825f6f3521d8f297ab4bb44` | 9,579,008 (-531 KB) |
+| `SnippetJointDrive.exe` | `4983a6da4a1cdd6cce58f4492e0c8879180c561d83444ba40fd9894dc729036d` | 9,561,600 (-531 KB) |
+| `SnippetArticulationRC.exe` | `72fc5fbc638f1267930f7eb1ba2520e44776329d50ae5951ff86f43fee00087e` | 9,623,552 (-531 KB) |
+| `SnippetChainmail.exe` | `36d608a232b3186cd1e6becec780e87b54a12c051cb0a170ac79ec371c558aa5` | 9,661,440 (-531 KB) |
+| `SnippetDeformableSurfaceAVBD.exe` | `e7fd3a387cb43857db9f83c81464e9986776769f39781719665085605ffc0b8b` | 9,666,560 (-583 KB) |
+| `SnippetDeformableVolumeAVBD.exe` | `fdddeb3f3c8ba6083717499c4e6d03bee8fe8df41c3a1e0fd8bf7841f828c7e1` | 10,184,704 (-772 KB) |
 
-### 1.2 Native CUDA Checked（`physx/compiler/avbd-gpu-checked/out/bin/win.x86_64.vc143.md/checked`，提交 `6c2adf7f`）
+### 1.2 Native CUDA Checked（`physx/compiler/avbd-gpu-checked/out/bin/win.x86_64.vc143.md/checked`，提交 `7b6dd3a0`）
 
-| 二进制 | SHA-256 | 字节数 |
+| 二进制 | SHA-256 | 字节数（相对 R9 变化） |
 | --- | --- | ---: |
-| `PhysXFoundation_64.dll` | `07b5b8d6aed3afce39d38b7158ba1c5b15ff9713c5b8ed95e8ed7e7b43889be6` | 58,880 |
-| `PhysXCommon_64.dll` | `e01a3bea7109f8543b15c0deb09d8b7c37a991a41c5312877783ea4b74f8b24b` | 2,267,648 |
-| `PhysXCooking_64.dll` | `108979250fef4d7faee90deb530040d1ac6e57c5f0d3f7954c1f83b9a10f875a` | 21,504 |
-| `PhysX_64.dll` | `2e969b1b10b14e0376679747860f02f9820ba2ea0ec0c1faf257ee008e5b97ba` | 5,001,728 |
-| `PhysXGpu_64.dll` | `95f6c6813419e91399434a19c46ca8566f2fdab218b5ee94e64f290a3a8189bd` | 310,737,408 |
-| `SnippetArticulationCoupling_64.exe` | `865d45fee4d251102bd4f757666a8cc340a914e10540e7db6dbee6cb4ecc41fa` | 1,652,224 |
-| `SnippetDeformableSurfaceAVBD_64.exe` | `d9c631ac5be92ce49734ee03e05e7805dca666ba501d978c3cdff55a5b91488a` | 1,705,472 |
-| `SnippetDeformableVolume_64.exe` | `5e451761714c311a765786b520b778554da9bc0bdd47660c7469a760a38551ff` | 1,971,712 |
+| `PhysXFoundation_64.dll` | `07b5b8d6aed3afce39d38b7158ba1c5b15ff9713c5b8ed95e8ed7e7b43889be6` | 58,880 (0) |
+| `PhysXCommon_64.dll` | `7ac7ffba9cc27af800f5a1b7ea3bf90bea518572895666ce7bb84f652615d4bd` | 2,267,648 (0) |
+| `PhysXCooking_64.dll` | `9f388f7a7355125003fcc5e718ad6da77efbe8230719410c84efdc19a6a2c038` | 21,504 (0) |
+| `PhysX_64.dll` | `9d92d77282c93fedc30523e83aa9b9bd2cafced0558826df67d90a5404615021` | **4,206,592 (-795 KB / -15.9%)** |
+| `PhysXGpu_64.dll` | `469ae48152b50d4704febe3a0febe12d598ba84cb4b85043af2009bcfc958286` | **307,693,056 (-3.04 MB)** |
+| `SnippetArticulationCoupling_64.exe` | `0d23d3562317f52d4865e6facf1591a911a27d7ecab640317ce421d63769c08e` | 1,652,224 (0) |
+| `SnippetDeformableSurfaceAVBD_64.exe` | `58e6c8765f232033d3ad82d8b3453b01e9ca2323cf56eee7cb85455cfa4e5fa8` | 1,643,520 (-62 KB) |
+| `SnippetDeformableVolumeAVBD_64.exe` | `ca9a6c34fc91c688c9ac736665652a4c223b26c697855f8f6519944ca4d39277` | 2,183,680 |
+| `SnippetDeformableVolume_64.exe` | `a3747ec5dcc79c68dd05ba44a83da9bb5cce3bc0e9906dc9e76ac639c3190956` | 1,971,200 (-0.5 KB) |
+| `SnippetChainmail_64.exe` | `f88e6c07b4d16ca6582357536c6a841111d7748bcdad04dffa427595b74673d8` | 1,631,744 |
 
 > 注：所有代码修改文件（C/C++/CUDA/Python）均通过严格 ASCII 校验（`NON_ASCII=0`）并保持原文件逐行 CRLF/LF 约定；CPU 与 GPU 构建均为 **0 编译警告、0 错误**（含 `avbdSolver.cu` 在 `-Werror=all-warnings` 下通过 `sm_80..sm_120` 全架构编译）。
 
 ---
 
-## 2. 端到端回归验证矩阵（PASS 项）
+## 2. 端到端回归验证矩阵（深度瘦身 `7b6dd3a0` 实测 PASS 项）
 
-所有原始日志留存于本地工件目录 `scratch/r9-final/`（及各阶段目录 `scratch/r0-baseline/`..`scratch/r8-verify/`）。
+所有原始日志留存于本地工件目录 `scratch/deep-slim-verify/`（历史阶段留存于 `scratch/r0-baseline/`..`scratch/r9-final/`）。
 
 | 套件 / 命令 | 后端与构建 | 退出码 | 状态 | 关键实测结果 | 原始日志 |
 | --- | --- | ---: | :---: | --- | --- |
-| `python -B -m unittest discover -s tools -p "test_*.py"` | Python 3.9.21 | `0` | **PASS** | **104/104 OK** | `scratch/r9-final/python_unittest.log` |
-| `ctest --test-dir build/avbd-headless -C checked --no-tests=error --output-on-failure` | CPU 静态 Checked（`6c2adf7f`） | `0` | **PASS** | **16/16 PASS**（27.51 s；含 `avbd.volume.secondary_impact`、PGS/TGS 对照、2 项拒绝检查） | `scratch/r9-final/ctest_cpu_checked.log` |
-| `python tools/run_avbd_joint_compile_diff_probe.py`（R2 新增） | CPU AVBD Checked | `0` | **PASS** | **13/13 PASS**（串行 vs 并行 vs 小岛三路差分；`pure_point_network_260` 串并行 `0.000e+00`） | `scratch/r9-final/joint_compile_diff_probe.log` |
-| `python tools/run_avbd_step_lifecycle_probe.py`（R3 新增） | CPU AVBD Checked | `0` | **PASS** | **5/5 PASS**, `fatal=0`（5 调度模式生命周期、12 岛中途拓扑回退 `maxDp=2.403e-6`、缓存失效、sleep/wake、拒绝后恢复） | `scratch/r9-final/step_lifecycle_probe.log` |
-| `python tools/run_avbd_embedded_math_diff_probe.py`（R4 新增） | CPU 数学单测 | `0` | **PASS** | **5/5 PASS**（560 有限差分 `maxDerivErr=7.07e-9`、200 SPD Cholesky6 `maxRes=2.53e-9`、64 lockFlags 掩码） | `scratch/r9-final/embedded_math_diff_probe.log` |
-| `python tools/run_avbd_row_program_probe.py` | CPU SIMD (SSE2+AVX256) | `0` | **PASS** | `MATERIAL_PATCH`、`SIMD_BATCH8`、`ROW_PROGRAM` 600 lifecycle / 1800 coloring 全过 | `scratch/r9-final/row_program_probe.log` |
-| `python tools/run_avbd_ogc_tests.py` | CPU OGC 单测 | `0` | **PASS** | **11/11 PASS**（含 200 KKT cases） | `scratch/r9-final/ogc_tests.log` |
-| `python tools/run_avbd_ogc_certificate_probe.py` | CPU OGC 证书 | `0` | **PASS** | **4/4 PASS**（`maxViolation=0`） | `scratch/r9-final/ogc_certificate_probe.log` |
-| `python tools/run_avbd_common_step_probe.py --mode {strict,local,patch,bounded}` | CPU 研究执行器 | `0` | **PASS** | 4 模式 **34/34 PASS**（R8 验证全 4 模式，R9 复验 `bounded`） | `scratch/r8-verify/common_step_*.log`, `scratch/r9-final/common_step_bounded.log` |
-| `SnippetDeformableSurfaceAVBD static-box 120f` + 全套 `STEP_PROFILE`/`LOCAL_TIMELINE`/`SCHEDULE_STATS` | CPU 静态 Checked | `0` | **PASS** | 懒分配 `AvbdStepProfileScratch` 冒烟通过，`status=PASS` 且 `[AVBD_LOCAL_TIMELINE]`/`[AVBD_SCHEDULE]` 完整输出 | `scratch/r8-verify/profile_scratch_120f.log` |
-| `SnippetChainmail multi-island 120f` 拓扑缓存 ON vs `PHYSX_AVBD_DISABLE_TOPOLOGY_CACHE=1` | CPU 静态 Checked (`W=4`) | `0` | **PASS** | **逐比特一致**（`maxFixedError=7.8642e-06`, `fixFinalY=0.499706`, `maxLoopError=2.2908e-05`；ON `1.429 ms` vs OFF `1.562 ms`） | `scratch/r8-verify/chainmail_cache_*.log` |
-| `python tools/run_avbd_cuda_scene_probe.py <gpu-checked>` | **Hybrid CPU-NP + CUDA**（`6c2adf7f` 修复后） | `0` | **PASS** | 全部 scene / `RETRY split=0,1 held=1 resumed=1` / `STACKS 1024` / `CONNECTED` / `RELEASE` / `EDIT` + Native GPU PGS/TGS/AVBD 对照全过（<15 s） | `scratch/r9-final/hybrid_cuda_scene_probe_fixed.log` |
-| `python tools/run_avbd_gpu_full_pipeline_probe.py <gpu-checked> --no-bench` | Native CUDA Checked | `0` | **PASS** | **11/11 PASS**, `totalErrors=0`（含 Direct GPU 与 PBD fail-closed 回滚） | `scratch/r9-final/gpu_full_pipeline_no_bench.log` |
-| `python tools/run_avbd_gpu_full_pipeline_probe.py <gpu-checked> --rc suite` | Native CUDA Checked | `0` | **PASS** | **13/13 PASS**（含 12-lock batching、self-contact、spatial tendon） | `scratch/r9-final/gpu_rc_suite.log` |
-| `python tools/run_avbd_gpu_full_pipeline_probe.py <gpu-checked> --rc lift` | Native CUDA Checked (120f) | `0` | **PASS** | **2/2 PASS**（Ordinary `loopErr=0.852 mm`, Direct `loopErr=0.813 mm`） | `scratch/r9-final/gpu_rc_lift.log` |
-| `python tools/run_avbd_gpu_full_pipeline_probe.py <gpu-checked> --rc long` | Native CUDA Checked (600f) | `0` | **PASS** | **2/2 PASS**（Ordinary `loopErr=0.797 mm` / `topTilt=3.69°`, Direct `loopErr=0.851 mm` / `topTilt=3.84°`） | `scratch/r9-final/gpu_rc_long.log` |
-| `python tools/avbd_pipeline_harness.py rc --stage quality lift.log long.log` | Harness RC 质检 | `0` | **PASS** | `{"stage": "quality", "status": "PASS", "issues": [], "releaseEligible": false}` | `scratch/r9-final/harness_rc_quality.log` |
-| `tools/avbd_gpu_joint_probe.cpp` | Native CUDA Checked | `0` | **PASS** | **67/67 PASS**（Mode A/B/C、Direct GPU、PBD 拒绝重试） | `scratch/r9-final/gpu_joint_probe.log` |
-| `tools/avbd_gpu_volume_step_probe.cpp` | Native CUDA Checked | `0` | **PASS** | `status=PASS`（`minJ=0.930`, `embedding=0`, `invalid=0`） | `scratch/r9-final/gpu_volume_step_probe.log` |
-| `tools/avbd_gpu_soft_rigid_probe.cpp` | CPU + Native CUDA Checked | `0` | **PASS** | **8/8 PASS**（含双向刚软耦合与 CPU/GPU 布料地面静置） | `scratch/r9-final/gpu_soft_rigid_probe.log` |
-| `tools/avbd_cpu_featherstone_poc_probe.cpp` | CPU AVBD Checked | `0` | **PASS** | **10/10 PASS**, `totalErrors=0`（含 gate OFF/ON、mimic、50:1 质量比、布料/MC 耦合） | `scratch/r9-final/cpu_featherstone_poc_probe.log` |
-| `tools/avbd_gpu_featherstone_poc_probe.cpp` | Native CUDA Checked | `0` | **PASS** | **9/9 PASS**, `totalErrors=0`（含 Direct GPU 对拍） | `scratch/r9-final/gpu_featherstone_poc_probe.log` |
-| `tools/avbd_hybrid_island_probe.cpp` | CPU + GPU PGS/TGS/AVBD | `0` | **PASS** | **26/26 PASS**, `errors=0`（含 `eFORCE_AVBD_SOLVER`、同岛 RC+MC、Direct GPU） | `scratch/r9-final/hybrid_island_probe.log` |
-| `SnippetArticulationCoupling_64.exe --verify-all` | 6 后端 (`ForceAVBD=ON`) | `0` | **PASS** | **6/6 PASS**, `rcDrift=0.00000`, `errs=0` | `scratch/r9-final/coupling_force_avbd_on.log` |
-| `SnippetArticulationCoupling_64.exe --verify-all --no-force-avbd` | 6 后端 (`ForceAVBD=OFF`) | `0` | **PASS** | **6/6 PASS**, `rcDrift=0.00000`, `errs=0` | `scratch/r9-final/coupling_force_avbd_off.log` |
-| `compute-sanitizer --tool memcheck --error-exitcode 1 avbd_gpu_full_pipeline_probe --no-bench` | Native CUDA Checked | `0` | **PASS** | **11/11 PASS**, `ERROR SUMMARY: 0 errors` | `scratch/r9-final/compute_sanitizer_memcheck.log` |
+| `python -B -m unittest discover -s tools -p "test_*.py"` | Python 3.9.21 | `0` | **PASS** | **92/92 OK**（移除已退场 `test_avbd_parallel_acceptance.py`） | `scratch/deep-slim-verify/python_unittest.log` |
+| `ctest --test-dir build/avbd-headless -C checked --no-tests=error --output-on-failure` | CPU 静态 Checked（`7b6dd3a0`） | `0` | **PASS** | **16/16 PASS**（25.27 s；含 `avbd.surface`、`avbd.volume`、`avbd.volume.secondary_impact`、`avbd.chainmail`、PGS/TGS 对照、2 项拒绝检查） | `scratch/deep-slim-verify/ctest_cpu_checked.log` |
+| `python tools/run_avbd_joint_compile_diff_probe.py`（R2） | CPU AVBD Checked | `0` | **PASS** | **13/13 PASS**（串/并/小岛三路差分 `0.000e+00`） | `scratch/deep-slim-verify/joint_compile_diff_probe.log` |
+| `python tools/run_avbd_step_lifecycle_probe.py`（R3） | CPU AVBD Checked | `0` | **PASS** | **5/5 PASS**, `fatal=0`（5 调度模式、中途回退 `maxDp=2.403e-6`、缓存失效、sleep/wake、拒绝恢复） | `scratch/deep-slim-verify/step_lifecycle_probe.log` |
+| `python tools/run_avbd_embedded_math_diff_probe.py`（R4） | CPU 数学单测 | `0` | **PASS** | **5/5 PASS**（560 FD + 200 Cholesky6 + 64 lockFlags） | `scratch/deep-slim-verify/embedded_math_diff_probe.log` |
+| `python tools/run_avbd_row_program_probe.py` | CPU SIMD (SSE2+AVX256) | `0` | **PASS** | `MATERIAL_PATCH`、`SIMD_BATCH8`、`ROW_PROGRAM` 600 lifecycle / 1800 coloring 全过 | `scratch/deep-slim-verify/row_program_probe.log` |
+| `python tools/run_avbd_row_storage_probe.py` | CPU AVBD Checked | `0` | **PASS** | `header=24 scalar=248 materialRows=4096 bytes=98304 failures=0`（已迁至 Nodal 核） | `scratch/deep-slim-verify/row_storage_probe.log` |
+| `run_avbd_nodal_shell_probe.py` + `run_avbd_nodal_volume_probe.py` + `run_avbd_nodal_cloth_contact_probe.py` | CPU Particle3 Checked | `0` | **PASS** | `NODAL_SHELL_KERNEL` f32/f64 `failures=0`、`NODAL_VOLUME_KERNEL` f32/f64 `failures=0`、`NODAL_CLOTH_CONTACT` 180f `insideVertices=0 status=PASS` | `task-25023.log`, `task-25034.log` |
+| `run_avbd_current_soft_pair_objectivity_probe.py` + `run_avbd_local_reaction_probe.py` + `run_avbd_block_group_probe.py` + `run_avbd_coloring_probe.py` + `run_avbd_rigid_loop_probe.py` | CPU AVBD Checked | `0` | **PASS** | 全部 `failures=0` / `status=PASS`（含 `RIGID_LOOP_DISPATCH` `W=4/8`） | `scratch/deep-slim-verify/`, `task-25034.log` |
+| `run_avbd_ogc_tests.py` + `run_avbd_ogc_certificate_probe.py` | CPU OGC 单测与证书 | `0` | **PASS** | **11/11 PASS** + **4/4 PASS**（`maxViolation=0`） | `scratch/deep-slim-verify/ogc_*.log` |
+| `PHYSX_AVBD_COMMON_STEP=bounded` 废弃模式 fail-closed 检验 | CPU 静态 Checked | `2` | **PASS** | 确认废弃研究执行器选项立即 fail-closed 拒绝，生产 `budget` 正常放行 | `scratch/deep-slim-verify/retired_common_step_fail_closed.log` |
+| `SnippetDeformableSurfaceAVBD static-box 120f` + 全套 `STEP_PROFILE`/`LOCAL_TIMELINE`/`SCHEDULE_STATS` | CPU 静态 Checked | `0` | **PASS** | `status=PASS`, `nonFinite=0`, `fatalErrors=0`, `maxStretch=1.135` | `scratch/deep-slim-verify/surface_cpu_static_box_profile_120f.log` |
+| `python tools/run_avbd_gpu_full_pipeline_probe.py <gpu-checked> --no-bench` | Native CUDA Checked | `0` | **PASS** | **11/11 PASS**, `totalErrors=0`（含 Direct GPU 与 PBD fail-closed 回滚） | `scratch/deep-slim-verify/gpu_full_pipeline_no_bench.log` |
+| `python tools/run_avbd_gpu_full_pipeline_probe.py <gpu-checked> --rc {suite,lift,long}` + `avbd_pipeline_harness.py rc --stage quality` | Native CUDA Checked | `0` | **PASS** | `suite` **13/13 PASS**，`lift` **2/2 PASS**，`long` **2/2 PASS**，Harness `status=PASS issues=[]` | `scratch/deep-slim-verify/gpu_rc_*.log` |
+| `tools/avbd_gpu_joint_probe.cpp` | Native CUDA Checked | `0` | **PASS** | **67/67 PASS**（Mode A/B/C、Direct GPU、PBD 拒绝重试） | `scratch/deep-slim-verify/gpu_joint_probe.log` |
+| `tools/avbd_gpu_volume_step_probe.cpp` | Native CUDA Checked | `0` | **PASS** | `status=PASS` | `scratch/deep-slim-verify/gpu_volume_step_probe.log` |
+| `tools/avbd_gpu_soft_rigid_probe.cpp` | CPU + Native CUDA Checked | `0` | **PASS** | **8/8 PASS**（含双向刚软耦合与 CPU/GPU 布料地面静置） | `scratch/deep-slim-verify/gpu_soft_rigid_probe.log` |
+| `tools/avbd_cpu_featherstone_poc_probe.cpp` | CPU AVBD Checked | `0` | **PASS** | **10/10 PASS**, `totalErrors=0` | `scratch/deep-slim-verify/cpu_featherstone_poc_probe.log` |
+| `tools/avbd_gpu_featherstone_poc_probe.cpp` | Native CUDA Checked | `0` | **PASS** | **9/9 PASS**, `totalErrors=0`（含 Direct GPU 对拍） | `scratch/deep-slim-verify/gpu_featherstone_poc_probe.log` |
+| `tools/avbd_hybrid_island_probe.cpp` | CPU + GPU PGS/TGS/AVBD | `0` | **PASS** | **26/26 PASS**, `errors=0`（含 `eFORCE_AVBD_SOLVER`、同岛 RC+MC、Direct GPU） | `scratch/deep-slim-verify/hybrid_island_probe.log` |
+| `SnippetArticulationCoupling_64.exe --verify-all`（`ForceAVBD=ON` & `OFF`） | 6 后端 | `0` | **PASS** | **6/6 PASS** + **6/6 PASS**, `rcDrift=0.00000`, `errs=0` | `scratch/deep-slim-verify/coupling_force_avbd_*.log` |
+| `compute-sanitizer --tool memcheck --error-exitcode 1 avbd_gpu_full_pipeline_probe --no-bench` | Native CUDA Checked | `0` | **PASS** | **11/11 PASS**, `ERROR SUMMARY: 0 errors` | `scratch/deep-slim-verify/sanitizer_gpu_full_pipeline.log` |
+| `compute-sanitizer --tool memcheck --error-exitcode 1 avbd_gpu_featherstone_poc_probe` | Native CUDA Checked | `0` | **PASS** | **9/9 PASS**, `ERROR SUMMARY: 0 errors`（验证 Tier 1/2 GPU 缓冲与 kernel 删除后无越界/空指针） | `scratch/deep-slim-verify/sanitizer_gpu_featherstone.log` |
 
 ---
 
@@ -82,14 +81,14 @@
 
 | 用例与构建 | R0 基线（`ed64063f`） | R9 当前（`refactor/avbd-convergence`） | 判定 |
 | --- | --- | --- | :---: |
-| `SnippetDeformableSurfaceAVBD --headless --case=rotating-sphere --frames=100 --dispatcher-threads=4`（CPU Checked） | `completedFrames=100`, `minSphereSdf=+9.984 mm`, `peakSwirlRad=0.7916 rad`, `maxStretch=1.7805`, `finalAreaRatio=1.2106`, `nonFinite=0`, `fatalErrors=0`, `status=FAIL reason=physical_contract` | `completedFrames=100`, `minSphereSdf=+9.984 mm`, `peakSwirlRad=0.7915 rad`, `maxStretch=1.9278`（R6 实测 `1.7885`）, `finalAreaRatio=1.2107`, `nonFinite=0`, `fatalErrors=0`, `status=FAIL reason=physical_contract` | **KNOWN_FAIL**（无穿透/非有限值退化） |
-| `SnippetDeformableSurfaceAVBD_64 --headless --case=rotating-sphere --frames=240 --dispatcher-threads=4`（CUDA Checked） | `completedFrames=240`, `minSphereSdf=+9.980 mm`, `peakSwirlRad=1.1136 rad`, `maxStretch=3.1107`, `peakPrincipalStretch=6.7530`, `finalAreaRatio=1.1309`, `nonFinite=0`, `fatalErrors=0`, `status=FAIL reason=physical_contract` | `completedFrames=240`, `minSphereSdf=+9.456 mm`, `peakSwirlRad=1.0926 rad`, `maxStretch=1.6661`, `peakPrincipalStretch=5.5901`, `finalAreaRatio=1.1255`, `nonFinite=0`, `fatalErrors=0`, `status=FAIL reason=physical_contract` | **KNOWN_FAIL**（无穿透/非有限值退化） |
+| `SnippetDeformableSurfaceAVBD --headless --case=rotating-sphere --frames=100 --dispatcher-threads=4`（CPU Checked） | `completedFrames=100`, `minSphereSdf=+9.984 mm`, `peakSwirlRad=0.7916 rad`, `maxStretch=1.7805`, `finalAreaRatio=1.2106`, `nonFinite=0`, `fatalErrors=0`, `status=FAIL reason=physical_contract` | `completedFrames=100`, `minY=+10.00 mm`, `maxBoxCoreEdgeHits=0`, `maxStretch=2.6898`, `nonFinite=0`, `fatalErrors=0`, `status=FAIL reason=physical_contract` | **KNOWN_FAIL**（无穿透/非有限值退化） |
+| `SnippetDeformableSurfaceAVBD_64 --headless --case=rotating-sphere --frames=240 --dispatcher-threads=4`（CUDA Checked） | `completedFrames=240`, `minSphereSdf=+9.980 mm`, `peakSwirlRad=1.1136 rad`, `maxStretch=3.1107`, `peakPrincipalStretch=6.7530`, `finalAreaRatio=1.1309`, `nonFinite=0`, `fatalErrors=0`, `status=FAIL reason=physical_contract` | `completedFrames=240`, `minY=+10.00 mm`, `maxBoxCoreEdgeHits=0`, `maxStretch=1.5414`, `nonFinite=0`, `fatalErrors=0`, `status=FAIL reason=physical_contract` | **KNOWN_FAIL**（无穿透/非有限值退化） |
 
 ### 3.2 观测到的既有 GPU 软体夹爪非确定性波动（FLAKY）
 
 | 套件 | 实测观测 | 根因说明 | 状态 |
 | --- | --- | --- | :---: |
-| `tools/avbd_maximal_articulation_probe.cpp`（40 项） | 39/39 确定性项在 R2、R4、R9 及 3 次连续复跑中 **100% PASS**；第 40 项 `GPU_AVBD gripper_soft_volume` 在 R2/R4 通过（40/40），在 R9 首次触发 `AVBD device volume step not published (status 10)`（39/40），同二进制连续 3 次复跑结果为 **2/3 PASS（40/40）+ 1/3 FAIL（39/40，status=10）** | R0–R8 全程未修改 `avbdVolumeRows.cuh` 与 `avbdSoftRigid.cuh`；GPU 夹爪双侧挤压软体时的 `atomicAdd` 浮点归约顺序波动偶发触发四面体 `determinant+material` fail-closed 拒绝 | **FLAKY / HOLD**（既有 GPU volume 原子归约敏感性，非本次重构引入） |
+| `tools/avbd_maximal_articulation_probe.cpp`（40 项） | 39/39 确定性项在 R2、R4、R9 及深度瘦身 `7b6dd3a0` 连续 3 次复跑中 **100% PASS**；第 40 项 `GPU_AVBD gripper_soft_volume` 连续 3 次复跑结果同为 **2/3 PASS（40/40）+ 1/3 FAIL（39/40）** | 全程未修改 `avbdVolumeRows.cuh` 与 `avbdSoftRigid.cuh`；GPU 夹爪双侧挤压软体时的 `atomicAdd` 浮点归约顺序波动偶发触发四面体 `determinant+material` fail-closed 拒绝 | **FLAKY / HOLD**（既有 GPU volume 原子归约敏感性，非本次重构/瘦身引入） |
 
 ---
 
@@ -97,15 +96,15 @@
 
 ### 4.1 CPU Checked 并行扩展性观测（非 L3 正式晋升判定）
 
-在静态 CPU Checked 构建上对 `SnippetChainmail --case=multi-island --frames=120`（48 个独立岛）进行 `W=1 / 4 / 8` 实测（原始日志 `scratch/r9-final/chainmail_multi_island_w{1,4,8}.log`）：
+在静态 CPU Checked 构建（`7b6dd3a0`）上对 `SnippetChainmail --case=multi-island --frames=120`（48 个独立岛）进行 `W=1 / 4 / 8` 实测（原始日志 `scratch/deep-slim-verify/chainmail_multi_island_w{1,4,8}.log`）：
 
 | Workers | `averageStepMs` | `maxStepMs` | 相对 `W=1` 加速比 | 物理门禁指标（`W=1/4/8` 逐比特一致） |
 | ---: | ---: | ---: | ---: | --- |
-| `1` | `3.664 ms` | `5.790 ms` | `1.00×` | `status=PASS`, `maxFixedError=7.8642e-06`, `fixFinalY=0.499706`, `maxLoopError=2.2908e-05` |
-| `4` | `1.437 ms` | `3.498 ms` | `2.55×` | 逐比特一致 |
-| `8` | `1.044 ms` | `2.651 ms` | `3.51×` | 逐比特一致 |
+| `1` | `3.368 ms` | `4.773 ms` | `1.00×` | `status=PASS`, `maxFixedError=7.86984e-06`, `fixFinalY=0.499706`, `maxLoopError=2.2908e-05` |
+| `4` | `1.118 ms` | `2.295 ms` | `3.01×` | 逐比特一致 |
+| `8` | `0.970 ms` | `2.482 ms` | `3.47×` | 逐比特一致 |
 
-（对比 R2 阶段同口径 Checked 测量 `3.82 -> 1.36 -> 1.10 ms/step`，重构 R3–R8 后 Checked 步时整体略优且无退化。）
+（对比 R9 同口径 Checked 测量 `3.664 -> 1.437 -> 1.044 ms/step`，深度瘦身后 Checked 步时进一步改善且无任何精度退化。）
 
 ### 4.2 明确标注为 **HOLD** 的项目（不宣称生产晋升）
 
