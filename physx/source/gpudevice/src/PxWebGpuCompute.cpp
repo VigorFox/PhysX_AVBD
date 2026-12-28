@@ -82,9 +82,13 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsInit, (char* devNameOut, int devNameMax, char* b
 	}
 
 	const dl = device.limits;
-	if ((dl.maxStorageBuffersPerShaderStage || 0) < 10 ||
+	if ((dl.maxStorageBuffersPerShaderStage || 0) < 4 ||
 		(dl.maxComputeInvocationsPerWorkgroup || 0) < 256 ||
 		(dl.maxComputeWorkgroupStorageSize || 0) < 16384) {
+		console.error('[PXG_WEBGPU_INIT_FAIL] insufficient device limits:',
+			'storageBufs=' + dl.maxStorageBuffersPerShaderStage,
+			'wgInvoc=' + dl.maxComputeInvocationsPerWorkgroup,
+			'wgShmem=' + dl.maxComputeWorkgroupStorageSize);
 		if (ownsDevice) try { device.destroy(); } catch (_e) {}
 		return 0;
 	}
@@ -108,6 +112,7 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsInit, (char* devNameOut, int devNameMax, char* b
 		arenaBufId: 0,
 		arenaSize: 0,
 		uncapturedErrors: 0,
+		lastErrors: [],
 		pipelinesCompiled: 0,
 		dispatches: 0,
 		submissions: 0,
@@ -125,6 +130,7 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsInit, (char* devNameOut, int devNameMax, char* b
 			const ename = (ev && ev.error && ev.error.constructor) ? ev.error.constructor.name : 'Error';
 			for (const r of recSet) {
 				r.uncapturedErrors++;
+				if (r.lastErrors.length < 24) r.lastErrors.push('[uncaptured:' + ename + '] ' + msg);
 				if (r.uncapturedErrors <= 8) {
 					console.error('[AVBD_WEBGPU_ERROR] type=' + ename + ' msg=' + msg);
 				}
@@ -135,7 +141,9 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsInit, (char* devNameOut, int devNameMax, char* b
 				if (lostInfo && lostInfo.reason === 'destroyed') return;
 				for (const r of recSet) {
 					r.uncapturedErrors++;
-					console.error('[AVBD_WEBGPU_DEVICE_LOST] reason=' + (lostInfo ? lostInfo.reason : '?') + ' msg=' + (lostInfo ? lostInfo.message : ''));
+					const lmsg = '[device.lost] reason=' + (lostInfo ? lostInfo.reason : '?') + ' msg=' + (lostInfo ? lostInfo.message : '');
+					if (r.lastErrors.length < 24) r.lastErrors.push(lmsg);
+					console.error('[AVBD_WEBGPU_DEVICE_LOST]', lmsg);
 				}
 			});
 		}
@@ -176,6 +184,7 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsInit, (char* devNameOut, int devNameMax, char* b
 				dispatches: r.dispatches,
 				submissions: r.submissions,
 				uncapturedErrors: r.uncapturedErrors,
+				lastErrors: r.lastErrors.slice(),
 			} : null;
 		},
 	};
@@ -185,7 +194,7 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsInit, (char* devNameOut, int devNameMax, char* b
 	const limBase = Number(outLimitsF64) >>> 3;
 	HEAPF64[limBase + 0] = dl.minStorageBufferOffsetAlignment || 256;
 	HEAPF64[limBase + 1] = dl.minUniformBufferOffsetAlignment || 256;
-	HEAPF64[limBase + 2] = dl.maxStorageBufferBindingSize || 134217728;
+	HEAPF64[limBase + 2] = Math.min(dl.maxStorageBufferBindingSize || 134217728, dl.maxBufferSize || 268435456);
 	HEAPF64[limBase + 3] = dl.maxComputeInvocationsPerWorkgroup || 256;
 	HEAPF64[limBase + 4] = dl.maxComputeWorkgroupStorageSize || 16384;
 	HEAPF64[limBase + 5] = dl.maxStorageBuffersPerShaderStage || 8;
@@ -307,15 +316,17 @@ EM_JS(uint32_t, pxWebGpuJsCreatePipelineEntry, (uint32_t devId, const char* entr
 	try {
 		const sm = rec.device.createShaderModule({ code: wgslCode });
 		const bgl0 = rec.device.createBindGroupLayout({ entries: bgl0Entries });
-		const bgl1 = rec.device.createBindGroupLayout({ entries: bgl1Entries });
-		const pl = rec.device.createPipelineLayout({ bindGroupLayouts: [bgl0, bgl1] });
+		const hasG1 = bgl1Entries.length > 0;
+		const bgl1 = hasG1 ? rec.device.createBindGroupLayout({ entries: bgl1Entries }) : null;
+		const pl = rec.device.createPipelineLayout({ bindGroupLayouts: hasG1 ? [bgl0, bgl1] : [bgl0] });
 		const pipe = rec.device.createComputePipeline({
 			layout: pl,
 			compute: { module: sm, entryPoint: entryName }
 		});
 		const smId = rec.nextObjId++; rec.objs[smId] = sm;
 		const bgl0Id = rec.nextObjId++; rec.objs[bgl0Id] = bgl0;
-		const bgl1Id = rec.nextObjId++; rec.objs[bgl1Id] = bgl1;
+		const bgl1Id = hasG1 ? (rec.nextObjId++) : 0;
+		if (hasG1) rec.objs[bgl1Id] = bgl1;
 		const plId = rec.nextObjId++; rec.objs[plId] = pl;
 		const pipeId = rec.nextObjId++; rec.objs[pipeId] = pipe;
 		rec.pipelinesCompiled++;
@@ -333,7 +344,9 @@ EM_JS(uint32_t, pxWebGpuJsCreatePipelineEntry, (uint32_t devId, const char* entr
 		return 1;
 	} catch (e) {
 		rec.uncapturedErrors++;
-		console.error('[AVBD_WEBGPU_ERROR] createComputePipeline(' + entryName + ') failed:', e);
+		const emsg = '[createComputePipeline:' + entryName + '] ' + (e && e.message ? e.message : String(e));
+		if (rec.lastErrors.length < 24) rec.lastErrors.push(emsg);
+		console.error('[AVBD_WEBGPU_ERROR]', emsg);
 		return 0;
 	}
 });
@@ -397,15 +410,34 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsCreatePipelinesBatch, (uint32_t devId, uint32_t 
 			promises.push((async () => {
 				const sm = rec.device.createShaderModule({ code: wgslCode });
 				const bgl0 = rec.device.createBindGroupLayout({ entries: bgl0Entries });
-				const bgl1 = rec.device.createBindGroupLayout({ entries: bgl1Entries });
-				const pl = rec.device.createPipelineLayout({ bindGroupLayouts: [bgl0, bgl1] });
-				const pipe = await rec.device.createComputePipelineAsync({
-					layout: pl,
-					compute: { module: sm, entryPoint: entryName }
-				});
+				const hasG1 = bgl1Entries.length > 0;
+				const bgl1 = hasG1 ? rec.device.createBindGroupLayout({ entries: bgl1Entries }) : null;
+				const pl = rec.device.createPipelineLayout({ bindGroupLayouts: hasG1 ? [bgl0, bgl1] : [bgl0] });
+				let pipe;
+				try {
+					pipe = await rec.device.createComputePipelineAsync({
+						layout: pl,
+						compute: { module: sm, entryPoint: entryName }
+					});
+				} catch (pe) {
+					let detail = pe && pe.message ? pe.message : String(pe);
+					try {
+						if (typeof sm.getCompilationInfo === 'function') {
+							const ci = await sm.getCompilationInfo();
+							if (ci && ci.messages && ci.messages.length) {
+								detail += ' | WGSL: ' + ci.messages.slice(0, 3).map(m => m.type + '@' + m.lineNum + ':' + m.message).join('; ');
+							}
+						}
+					} catch (_ciErr) {}
+					const emsg = '[createComputePipelineAsync:' + entryName + '] ' + detail;
+					if (rec.lastErrors.length < 24) rec.lastErrors.push(emsg);
+					console.error('[AVBD_WEBGPU_ERROR]', emsg);
+					throw pe;
+				}
 				const smId = rec.nextObjId++; rec.objs[smId] = sm;
 				const bgl0Id = rec.nextObjId++; rec.objs[bgl0Id] = bgl0;
-				const bgl1Id = rec.nextObjId++; rec.objs[bgl1Id] = bgl1;
+				const bgl1Id = hasG1 ? (rec.nextObjId++) : 0;
+				if (hasG1) rec.objs[bgl1Id] = bgl1;
 				const plId = rec.nextObjId++; rec.objs[plId] = pl;
 				const pipeId = rec.nextObjId++; rec.objs[pipeId] = pipe;
 				rec.pipelinesCompiled++;
@@ -437,8 +469,8 @@ EM_JS(uint32_t, pxWebGpuJsCreateBindGroups, (uint32_t devId, uint32_t bgl0Id, ui
 	const rec = st ? st.devs.get(devId) : null;
 	if (!rec) return 0;
 	const bgl0 = rec.objs[bgl0Id >>> 0];
-	const bgl1 = rec.objs[bgl1Id >>> 0];
-	if (!bgl0 || !bgl1) return 0;
+	const bgl1 = bgl1Id ? rec.objs[bgl1Id >>> 0] : null;
+	if (!bgl0 || (bgl1Id && !bgl1)) return 0;
 	const uBase = Number(bgU32Ptr) >>> 2;
 	const fBase = Number(bgF64Ptr) >>> 3;
 	const g0 = [];
@@ -457,16 +489,21 @@ EM_JS(uint32_t, pxWebGpuJsCreateBindGroups, (uint32_t devId, uint32_t bgl0Id, ui
 	}
 	try {
 		const bg0 = rec.device.createBindGroup({ layout: bgl0, entries: g0 });
-		const bg1 = rec.device.createBindGroup({ layout: bgl1, entries: g1 });
 		const bg0Id = rec.nextObjId++; rec.objs[bg0Id] = bg0;
-		const bg1Id = rec.nextObjId++; rec.objs[bg1Id] = bg1;
+		let bg1Id = 0;
+		if (bgl1) {
+			const bg1 = rec.device.createBindGroup({ layout: bgl1, entries: g1 });
+			bg1Id = rec.nextObjId++; rec.objs[bg1Id] = bg1;
+		}
 		const outBase = Number(outBgIdsPtr) >>> 2;
 		HEAPU32[outBase + 0] = bg0Id;
 		HEAPU32[outBase + 1] = bg1Id;
 		return 1;
 	} catch (e) {
 		rec.uncapturedErrors++;
-		console.error('[AVBD_WEBGPU_ERROR] createBindGroup failed:', e);
+		const emsg = '[createBindGroup] ' + (e && e.message ? e.message : String(e));
+		if (rec.lastErrors.length < 24) rec.lastErrors.push(emsg);
+		console.error('[AVBD_WEBGPU_ERROR]', emsg);
 		return 0;
 	}
 });
@@ -513,8 +550,8 @@ EM_JS(uint32_t, pxWebGpuJsSubmitTape, (uint32_t devId, const uint32_t* tapeU32Pt
 			}
 			const pipe = objs[pipeId];
 			const bg0 = objs[bg0Id];
-			const bg1 = objs[bg1Id];
-			if (!pipe || !bg0 || !bg1) continue;
+			const bg1 = bg1Id ? objs[bg1Id] : null;
+			if (!pipe || !bg0 || (bg1Id && !bg1)) continue;
 			if (pipeId !== lastPipeId) {
 				pass.setPipeline(pipe);
 				lastPipeId = pipeId;
@@ -528,7 +565,7 @@ EM_JS(uint32_t, pxWebGpuJsSubmitTape, (uint32_t devId, const uint32_t* tapeU32Pt
 				dynBuf[1] = dyn1;
 				pass.setBindGroup(0, bg0, dynBuf, 0, 2);
 			}
-			if (bg1Id !== lastBg1Id) {
+			if (bg1 && bg1Id !== lastBg1Id) {
 				pass.setBindGroup(1, bg1);
 				lastBg1Id = bg1Id;
 			}
@@ -550,9 +587,9 @@ EM_JS(uint32_t, pxWebGpuJsSubmitTape, (uint32_t devId, const uint32_t* tapeU32Pt
 			}
 			const pipe = objs[pipeId];
 			const bg0 = objs[bg0Id];
-			const bg1 = objs[bg1Id];
+			const bg1 = bg1Id ? objs[bg1Id] : null;
 			const indBuf = objs[indBufId];
-			if (!pipe || !bg0 || !bg1 || !indBuf) continue;
+			if (!pipe || !bg0 || (bg1Id && !bg1) || !indBuf) continue;
 			if (pipeId !== lastPipeId) {
 				pass.setPipeline(pipe);
 				lastPipeId = pipeId;
@@ -566,7 +603,7 @@ EM_JS(uint32_t, pxWebGpuJsSubmitTape, (uint32_t devId, const uint32_t* tapeU32Pt
 				dynBuf[1] = dyn1;
 				pass.setBindGroup(0, bg0, dynBuf, 0, 2);
 			}
-			if (bg1Id !== lastBg1Id) {
+			if (bg1 && bg1Id !== lastBg1Id) {
 				pass.setBindGroup(1, bg1);
 				lastBg1Id = bg1Id;
 			}
@@ -1619,7 +1656,7 @@ bool WebGpuComputeDevice::initialize()
 		bool match = containsInsensitive(combined, adapterFilter);
 		if(deviceOrdinal >= 0)
 			match = (static_cast<int>(i) == deviceOrdinal);
-		if(limits.maxStorageBuffersPerShaderStage < 10u ||
+		if(limits.maxStorageBuffersPerShaderStage < 4u ||
 			limits.maxComputeInvocationsPerWorkgroup < 256u ||
 			limits.maxComputeWorkgroupStorageSize < 16384u)
 			match = false;

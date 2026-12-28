@@ -932,6 +932,25 @@ VIEWER_HTML = """<!doctype html>
     display: flex; justify-content: space-between; align-items: center;
     pointer-events: none; z-index: 10;
   }
+  .err-toggle { cursor: pointer; text-decoration: underline dotted rgba(185,199,223,0.45); }
+  .diag-panel {
+    position: fixed; left: 12px; right: 12px; bottom: 52px; max-width: 720px; max-height: 44vh;
+    z-index: 34; display: flex; flex-direction: column; gap: 6px;
+    background: rgba(11, 16, 28, 0.94); backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 107, 107, 0.55); border-radius: 10px;
+    padding: 10px 12px; color: #e8eef8; box-shadow: 0 12px 32px rgba(0,0,0,0.55);
+  }
+  .diag-panel.hidden { display: none; }
+  .diag-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12px; font-weight: 700; color: #ffd166;
+  }
+  .diag-actions { display: flex; gap: 6px; }
+  .diag-body {
+    margin: 0; overflow: auto; white-space: pre-wrap; word-break: break-word;
+    font-family: ui-monospace, Consolas, monospace; font-size: 10.5px; line-height: 1.4;
+    color: #d6e4fb; user-select: text; -webkit-user-select: text;
+  }
   .overlay {
     position: fixed; inset: 0; background: rgba(9, 13, 21, 0.90);
     display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -977,7 +996,7 @@ VIEWER_HTML = """<!doctype html>
         <span>Subgroups: <b class="val" id="sSg">--</b></span>
         <span>Submits/f: <b class="val" id="sSub">--</b></span>
         <span>Objs/Pts: <b class="val" id="sGeo">--</b></span>
-        <span>Errors: <b class="val" id="sErr">0</b></span>
+        <span class="err-toggle" id="errStatToggle" title="Toggle WebGPU diagnostics">Errors: <b class="val" id="sErr">0</b></span>
       </div>
     </div>
     <pre class="pill hud-extra hidden" id="hudExtra"></pre>
@@ -1001,6 +1020,17 @@ VIEWER_HTML = """<!doctype html>
   </div>
 </div>
 
+<div class="diag-panel hidden" id="diagPanel">
+  <div class="diag-head">
+    <span>WebGPU Diagnostics</span>
+    <div class="diag-actions">
+      <button class="ctrl" id="btnCopyDiag" type="button">Copy</button>
+      <button class="ctrl" id="btnCloseDiag" type="button">Close</button>
+    </div>
+  </div>
+  <pre class="diag-body" id="diagBody"></pre>
+</div>
+
 <div class="overlay" id="overlay">
   <div class="spinner" id="spinner"></div>
   <div style="font-size:15px; font-weight:650; margin-bottom:6px;" id="ovTitle">Initializing WebGPU &amp; WebAssembly…</div>
@@ -1018,11 +1048,63 @@ const forceRawAssets = qs.get('mode') === 'raw' && !isFileProto;
 const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=__BUILD_STAMP__');
 const autorunFrames = parseInt(qs.get('autorun') || '0', 10) || 0;
 const canPostTelemetry = autorunFrames > 0 && !isFileProto;
-if (canPostTelemetry) {
+const diagPanelEl = document.getElementById('diagPanel');
+const diagBodyEl = document.getElementById('diagBody');
+const errStatToggleEl = document.getElementById('errStatToggle');
+const btnCopyDiagEl = document.getElementById('btnCopyDiag');
+const btnCloseDiagEl = document.getElementById('btnCloseDiag');
+const diagState = { header: '', lines: [], seen: new Set(), userClosed: false };
+function renderDiag() {
+  if (!diagBodyEl) return;
+  diagBodyEl.textContent = (diagState.header ? diagState.header + '\\n' : '') + diagState.lines.join('\\n');
+}
+function pushDiag(line, autoOpen = false) {
+  const s = String(line || '').trim();
+  if (!s) return;
+  if (!diagState.seen.has(s)) {
+    diagState.seen.add(s);
+    diagState.lines.push(s);
+    if (diagState.lines.length > 40) diagState.lines.shift();
+  }
+  renderDiag();
+  if (autoOpen && !diagState.userClosed && diagPanelEl && autorunFrames === 0) {
+    diagPanelEl.classList.remove('hidden');
+  }
+}
+if (errStatToggleEl && diagPanelEl) {
+  errStatToggleEl.addEventListener('click', () => {
+    diagState.userClosed = !diagPanelEl.classList.contains('hidden');
+    diagPanelEl.classList.toggle('hidden');
+    renderDiag();
+  });
+}
+if (btnCloseDiagEl && diagPanelEl) {
+  btnCloseDiagEl.addEventListener('click', () => {
+    diagState.userClosed = true;
+    diagPanelEl.classList.add('hidden');
+  });
+}
+if (btnCopyDiagEl) {
+  btnCopyDiagEl.addEventListener('click', () => {
+    const txt = diagBodyEl ? diagBodyEl.textContent : '';
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).catch(() => {});
+    }
+  });
+}
+if (qs.get('diag') === '1' && diagPanelEl) diagPanelEl.classList.remove('hidden');
+{
   const _origErr = console.error.bind(console);
   console.error = (...args) => {
     _origErr(...args);
-    fetch('/log', { method: 'POST', body: '[CONSOLE_ERR] ' + args.map(String).join(' ') }).catch(() => {});
+    const joined = args.map(String).join(' ');
+    const isGpuErr = joined.includes('[AVBD_WEBGPU_ERROR]') || joined.includes('[PXG_WEBGPU_INIT_FAIL]') || joined.includes('[AVBD_WEBGPU_DEVICE_LOST]');
+    if (isGpuErr || joined.includes('[PX_ERR]')) {
+      pushDiag(joined, isGpuErr);
+    }
+    if (canPostTelemetry) {
+      fetch('/log', { method: 'POST', body: '[CONSOLE_ERR] ' + joined }).catch(() => {});
+    }
   };
 }
 const wantScreenshot = qs.get('screenshot') === '1';
@@ -2230,7 +2312,12 @@ globalThis.__pxSnippetViewer = {
       document.getElementById('sSg').textContent = gpuStats.subgroups ? '32-wide' : 'shared';
       const errEl = document.getElementById('sErr');
       errEl.textContent = String(gpuStats.uncapturedErrors);
-      if (gpuStats.uncapturedErrors > 0) errEl.className = 'val err';
+      if (gpuStats.uncapturedErrors > 0) {
+        errEl.className = 'val err';
+        if (Array.isArray(gpuStats.lastErrors)) {
+          for (const em of gpuStats.lastErrors) pushDiag(em, true);
+        }
+      }
       document.getElementById('sAdapter').textContent = gpuStats.adapter || 'WebGPU';
     }
     const geoParts = [];
@@ -2407,13 +2494,15 @@ async function gunzipBase64(b64) {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error(tr().errNoAdapter);
     const info = adapter.info || {};
-    const wantSg = !!(adapter.features && adapter.features.has('subgroups') &&
+    const simIos = qs.get('simIos');
+    const wantSg = !simIos && !!(adapter.features && adapter.features.has('subgroups') &&
       info.subgroupMinSize === 32 && info.subgroupMaxSize === 32);
     const al = adapter.limits || {};
-    const safeMaxBuf = Math.min(al.maxBufferSize || 268435456, 2147483648);
+    const iosCapBytes = simIos === '128' ? 134217728 : (simIos ? 268435456 : 2147483648);
+    const safeMaxBuf = Math.min(al.maxBufferSize || 268435456, iosCapBytes);
     const safeMaxBind = Math.min(al.maxStorageBufferBindingSize || 134217728, safeMaxBuf);
     const reqLimits = {
-      maxStorageBuffersPerShaderStage: Math.min(al.maxStorageBuffersPerShaderStage || 8, 16),
+      maxStorageBuffersPerShaderStage: simIos ? 8 : Math.min(al.maxStorageBuffersPerShaderStage || 8, 16),
       maxStorageBufferBindingSize: safeMaxBind,
       maxBufferSize: safeMaxBuf,
       maxComputeWorkgroupStorageSize: al.maxComputeWorkgroupStorageSize || 16384,
@@ -2430,8 +2519,27 @@ async function gunzipBase64(b64) {
       });
     } catch (devErr) {
       console.warn('[PX_WEBGPU] requestDevice with subgroups/full limits failed, retrying safe limits:', devErr);
-      dev = await adapter.requestDevice({ requiredLimits: reqLimits });
+      pushDiag('[requestDevice fallback] ' + (devErr && devErr.message ? devErr.message : String(devErr)), false);
+      try {
+        dev = await adapter.requestDevice({ requiredLimits: reqLimits });
+      } catch (devErr2) {
+        console.warn('[PX_WEBGPU] requestDevice with reqLimits failed, retrying default limits:', devErr2);
+        pushDiag('[requestDevice default fallback] ' + (devErr2 && devErr2.message ? devErr2.message : String(devErr2)), false);
+        dev = await adapter.requestDevice();
+      }
     }
+    const dl = dev.limits || {};
+    diagState.header =
+      'Adapter: ' + (info.vendor || '-') + ' / ' + (info.architecture || '-') + ' / ' + (info.description || info.device || '-') +
+      ' | UA: ' + (navigator.userAgent || '').slice(0, 80) + '\\n' +
+      'Limits: storageBufs=' + dl.maxStorageBuffersPerShaderStage +
+      ' maxBind=' + Math.round((dl.maxStorageBufferBindingSize || 0) / 1048576) + 'MB' +
+      ' maxBuf=' + Math.round((dl.maxBufferSize || 0) / 1048576) + 'MB' +
+      ' wgInvoc=' + dl.maxComputeInvocationsPerWorkgroup +
+      ' wgSize=(' + dl.maxComputeWorkgroupSizeX + ',' + dl.maxComputeWorkgroupSizeY + ',' + dl.maxComputeWorkgroupSizeZ + ')' +
+      ' wgShmem=' + dl.maxComputeWorkgroupStorageSize +
+      ' subgroups=' + !!(dev.features && dev.features.has('subgroups'));
+    renderDiag();
     const qArenaMb = parseInt(qs.get('arenaMb') || '0', 10) || 0;
     const autoArenaMb = qArenaMb >= 64 ? qArenaMb : 0;
     const preInfo = {
@@ -2533,6 +2641,9 @@ async function gunzipBase64(b64) {
       prewarmWebGPUKernels: prewarmList,
       print: (t) => {
         console.log('[PX]', t);
+        if (t.includes('out of memory') || t.includes('abort :') || t.includes('failed to initialize') || t.includes('invalid operation')) {
+          pushDiag('[PX] ' + t, true);
+        }
         if (snippetId === 'deformable_surface' && actionButtons['O']) {
           if (t.includes('[SELF_COLLISION]') && t.includes('mode=OGC')) {
             clothSelfCollisionMode = 'OGC';
@@ -2548,6 +2659,7 @@ async function gunzipBase64(b64) {
       },
       printErr: (t) => {
         console.error('[PX_ERR]', t);
+        if (t.includes('[PXG_WEBGPU]')) pushDiag(t, false);
         if (canPostTelemetry) fetch('/log', { method: 'POST', body: '[ERR] ' + t }).catch(() => {});
       },
       onAbort: (w) => {

@@ -35,6 +35,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if PX_WINDOWS_FAMILY
@@ -197,6 +198,401 @@ static bool readTextFile(const std::string& path, std::string& out)
 }
 
 // Slang lowers WaveGetLaneIndex() to @builtin(subgroup_invocation_id), which
+static bool isWgslTokenChar(char c)
+{
+	const unsigned char u = static_cast<unsigned char>(c);
+	return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') || c == '_';
+}
+
+static size_t findMatchingDelim(const std::string& s, size_t openPos, size_t limit, char openCh, char closeCh)
+{
+	int depth = 0;
+	for(size_t i = openPos; i < limit; ++i)
+	{
+		if(s[i] == openCh) ++depth;
+		else if(s[i] == closeCh)
+		{
+			if(--depth == 0) return i;
+		}
+	}
+	return std::string::npos;
+}
+
+static bool hasWgslKeyword(const std::string& s, size_t start, size_t end, const char* kw, size_t kwLen)
+{
+	size_t pos = start;
+	while(pos + kwLen <= end)
+	{
+		pos = s.find(kw, pos);
+		if(pos == std::string::npos || pos + kwLen > end)
+			return false;
+		const bool leftOk = (pos == start) || !isWgslTokenChar(s[pos - 1u]);
+		const bool rightOk = (pos + kwLen >= end) || !isWgslTokenChar(s[pos + kwLen]);
+		if(leftOk && rightOk)
+			return true;
+		pos += kwLen;
+	}
+	return false;
+}
+
+static bool hasUnescapedLoopJump(const std::string& s, size_t start, size_t end)
+{
+	size_t i = start;
+	while(i < end)
+	{
+		if(!isWgslTokenChar(s[i]))
+		{
+			++i;
+			continue;
+		}
+		const size_t tokStart = i;
+		while(i < end && isWgslTokenChar(s[i])) ++i;
+		const size_t len = i - tokStart;
+		if((len == 5u && s.compare(tokStart, 5u, "break") == 0) ||
+		   (len == 8u && s.compare(tokStart, 8u, "continue") == 0))
+			return true;
+		const bool isLoop = (len == 4u && s.compare(tokStart, 4u, "loop") == 0);
+		const bool isCondBlock =
+			(len == 5u && s.compare(tokStart, 5u, "while") == 0) ||
+			(len == 3u && s.compare(tokStart, 3u, "for") == 0) ||
+			(len == 6u && s.compare(tokStart, 6u, "switch") == 0);
+		if(isLoop || isCondBlock)
+		{
+			size_t p = i;
+			if(isCondBlock)
+			{
+				const size_t po = s.find('(', p);
+				if(po == std::string::npos || po >= end) return false;
+				const size_t pc = findMatchingDelim(s, po, end, '(', ')');
+				if(pc == std::string::npos) return false;
+				p = pc + 1u;
+			}
+			const size_t bo = s.find('{', p);
+			if(bo == std::string::npos || bo >= end) return false;
+			const size_t bc = findMatchingDelim(s, bo, end, '{', '}');
+			if(bc == std::string::npos) return false;
+			i = bc + 1u;
+		}
+	}
+	return false;
+}
+
+// When native subgroups are unavailable (e.g. iOS Safari 26), warp shuffle/ballot
+// are emulated via workgroup shared memory + workgroupBarrier(). WGSL strictly
+// rejects workgroupBarrier() inside any branch/loop whose condition depends on
+// read-write storage (gPxgArena_0) or workgroup memory, even when all threads
+// agree on the value. Wrap branch/loop conditions that gate barrier-reaching
+// control flow with _pxgUniBool(...) backed by workgroupUniformLoad().
+static void uniformizeNonSubgroupBarriers(std::string& wgsl, const std::string& linTidExpr)
+{
+	if(wgsl.find("pxgWarpScratch_0") == std::string::npos)
+		return;
+
+	struct FnSpan
+	{
+		std::string name;
+		size_t start = 0;
+		size_t braceOpen = 0;
+		size_t braceClose = 0;
+	};
+	std::vector<FnSpan> fns;
+	const size_t N = wgsl.size();
+	for(size_t i = 0; i < N; )
+	{
+		if(!isWgslTokenChar(wgsl[i])) { ++i; continue; }
+		const size_t tokStart = i;
+		while(i < N && isWgslTokenChar(wgsl[i])) ++i;
+		if(i - tokStart == 2u && wgsl.compare(tokStart, 2u, "fn") == 0)
+		{
+			size_t p = i;
+			while(p < N && (wgsl[p] == ' ' || wgsl[p] == '\t' || wgsl[p] == '\r' || wgsl[p] == '\n')) ++p;
+			const size_t nameStart = p;
+			while(p < N && isWgslTokenChar(wgsl[p])) ++p;
+			if(p > nameStart)
+			{
+				size_t po = p;
+				while(po < N && (wgsl[po] == ' ' || wgsl[po] == '\t' || wgsl[po] == '\r' || wgsl[po] == '\n')) ++po;
+				if(po < N && wgsl[po] == '(')
+				{
+					const size_t pc = findMatchingDelim(wgsl, po, N, '(', ')');
+					if(pc != std::string::npos)
+					{
+						const size_t bo = wgsl.find('{', pc + 1u);
+						if(bo != std::string::npos)
+						{
+							const size_t bc = findMatchingDelim(wgsl, bo, N, '{', '}');
+							if(bc != std::string::npos)
+							{
+								FnSpan fs;
+								fs.name = wgsl.substr(nameStart, p - nameStart);
+								fs.start = tokStart;
+								fs.braceOpen = bo;
+								fs.braceClose = bc;
+								fns.push_back(fs);
+								i = bc + 1u;
+								continue;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	auto collectCalls = [&](size_t start, size_t end, std::unordered_set<std::string>& out) {
+		size_t i = start;
+		while(i < end)
+		{
+			if(!isWgslTokenChar(wgsl[i])) { ++i; continue; }
+			const size_t ts = i;
+			while(i < end && isWgslTokenChar(wgsl[i])) ++i;
+			size_t p = i;
+			while(p < end && (wgsl[p] == ' ' || wgsl[p] == '\t' || wgsl[p] == '\r' || wgsl[p] == '\n')) ++p;
+			if(p < end && wgsl[p] == '(')
+				out.insert(wgsl.substr(ts, i - ts));
+		}
+	};
+
+	std::unordered_set<std::string> barrierFns;
+	barrierFns.insert("workgroupBarrier");
+	barrierFns.insert("storageBarrier");
+	barrierFns.insert("workgroupUniformLoad");
+	std::vector<std::unordered_set<std::string>> fnCalls(fns.size());
+	for(size_t fi = 0; fi < fns.size(); ++fi)
+		collectCalls(fns[fi].braceOpen + 1u, fns[fi].braceClose, fnCalls[fi]);
+	bool changed = true;
+	while(changed)
+	{
+		changed = false;
+		for(size_t fi = 0; fi < fns.size(); ++fi)
+		{
+			if(barrierFns.find(fns[fi].name) != barrierFns.end())
+				continue;
+			for(const auto& callee : fnCalls[fi])
+			{
+				if(barrierFns.find(callee) != barrierFns.end())
+				{
+					barrierFns.insert(fns[fi].name);
+					changed = true;
+					break;
+				}
+			}
+		}
+	}
+
+	const size_t compPos = wgsl.find("@compute");
+	if(compPos == std::string::npos)
+		return;
+	const FnSpan* entryFn = nullptr;
+	for(const auto& fn : fns)
+	{
+		if(fn.start > compPos)
+		{
+			entryFn = &fn;
+			break;
+		}
+	}
+	if(!entryFn || barrierFns.find(entryFn->name) == barrierFns.end())
+		return;
+
+	auto hasBarrierCall = [&](size_t start, size_t end) -> bool {
+		size_t i = start;
+		while(i < end)
+		{
+			if(!isWgslTokenChar(wgsl[i])) { ++i; continue; }
+			const size_t ts = i;
+			while(i < end && isWgslTokenChar(wgsl[i])) ++i;
+			size_t p = i;
+			while(p < end && (wgsl[p] == ' ' || wgsl[p] == '\t' || wgsl[p] == '\r' || wgsl[p] == '\n')) ++p;
+			if(p < end && wgsl[p] == '(')
+			{
+				if(barrierFns.find(wgsl.substr(ts, i - ts)) != barrierFns.end())
+					return true;
+			}
+		}
+		return false;
+	};
+
+	struct TextEdit
+	{
+		size_t start;
+		size_t end;
+		std::string rep;
+	};
+	std::vector<TextEdit> edits;
+	bool usedUniBool = false;
+
+	std::function<void(size_t, size_t, bool, bool)> scanBlock =
+		[&](size_t start, size_t end, bool inBarrierLoop, bool fnTailHasBarrier) {
+			size_t i = start;
+			while(i < end)
+			{
+				if(!isWgslTokenChar(wgsl[i])) { ++i; continue; }
+				const size_t kwStart = i;
+				while(i < end && isWgslTokenChar(wgsl[i])) ++i;
+				const size_t kwLen = i - kwStart;
+
+				if(kwLen == 4u && wgsl.compare(kwStart, 4u, "loop") == 0)
+				{
+					const size_t bo = wgsl.find('{', i);
+					if(bo == std::string::npos || bo >= end) break;
+					const size_t bc = findMatchingDelim(wgsl, bo, end, '{', '}');
+					if(bc == std::string::npos) break;
+					if(hasBarrierCall(bo + 1u, bc))
+					{
+						const bool tailB = fnTailHasBarrier || hasBarrierCall(bc + 1u, end);
+						scanBlock(bo + 1u, bc, true, tailB);
+					}
+					i = bc + 1u;
+					continue;
+				}
+				const bool isWhile = (kwLen == 5u && wgsl.compare(kwStart, 5u, "while") == 0);
+				const bool isFor = (kwLen == 3u && wgsl.compare(kwStart, 3u, "for") == 0);
+				const bool isSwitch = (kwLen == 6u && wgsl.compare(kwStart, 6u, "switch") == 0);
+				if(isWhile || isFor || isSwitch)
+				{
+					const size_t po = wgsl.find('(', i);
+					if(po == std::string::npos || po >= end) break;
+					const size_t pc = findMatchingDelim(wgsl, po, end, '(', ')');
+					if(pc == std::string::npos) break;
+					const size_t bo = wgsl.find('{', pc + 1u);
+					if(bo == std::string::npos || bo >= end) break;
+					const size_t bc = findMatchingDelim(wgsl, bo, end, '{', '}');
+					if(bc == std::string::npos) break;
+					if(hasBarrierCall(bo + 1u, bc))
+					{
+						if(isWhile)
+						{
+							size_t cs = po + 1u, ce = pc;
+							while(cs < ce && std::isspace(static_cast<unsigned char>(wgsl[cs]))) ++cs;
+							while(ce > cs && std::isspace(static_cast<unsigned char>(wgsl[ce - 1u]))) --ce;
+							const std::string cond = wgsl.substr(cs, ce - cs);
+							if(cond != "true" && cond != "false")
+							{
+								edits.push_back({ po + 1u, pc, "_pxgUniBool(" + cond + ")" });
+								usedUniBool = true;
+							}
+						}
+						const bool tailB = fnTailHasBarrier || hasBarrierCall(bc + 1u, end);
+						scanBlock(bo + 1u, bc, isWhile || isFor, tailB);
+					}
+					i = bc + 1u;
+					continue;
+				}
+				if(kwLen == 2u && wgsl.compare(kwStart, 2u, "if") == 0)
+				{
+					const size_t co = wgsl.find('(', i);
+					if(co == std::string::npos || co >= end) break;
+					const size_t cc = findMatchingDelim(wgsl, co, end, '(', ')');
+					if(cc == std::string::npos) break;
+					const size_t to = wgsl.find('{', cc + 1u);
+					if(to == std::string::npos || to >= end) break;
+					const size_t tc = findMatchingDelim(wgsl, to, end, '{', '}');
+					if(tc == std::string::npos) break;
+					size_t after = tc + 1u;
+					size_t eo = std::string::npos, ec = std::string::npos;
+					size_t ws = after;
+					while(ws < end && std::isspace(static_cast<unsigned char>(wgsl[ws]))) ++ws;
+					if(ws + 4u <= end && wgsl.compare(ws, 4u, "else") == 0 &&
+					   (ws + 4u == end || !isWgslTokenChar(wgsl[ws + 4u])))
+					{
+						size_t ws2 = ws + 4u;
+						while(ws2 < end && std::isspace(static_cast<unsigned char>(wgsl[ws2]))) ++ws2;
+						if(ws2 < end && wgsl[ws2] == '{')
+						{
+							eo = ws2;
+							ec = findMatchingDelim(wgsl, eo, end, '{', '}');
+							if(ec != std::string::npos)
+								after = ec + 1u;
+							else
+								eo = std::string::npos;
+						}
+					}
+
+					const bool thenHasB = hasBarrierCall(to + 1u, tc);
+					const bool elseHasB = (eo != std::string::npos) && hasBarrierCall(eo + 1u, ec);
+					const bool thenHasJump = hasUnescapedLoopJump(wgsl, to + 1u, tc);
+					const bool elseHasJump = (eo != std::string::npos) && hasUnescapedLoopJump(wgsl, eo + 1u, ec);
+					const bool thenHasRet = hasWgslKeyword(wgsl, to + 1u, tc, "return", 6u);
+					const bool elseHasRet = (eo != std::string::npos) && hasWgslKeyword(wgsl, eo + 1u, ec, "return", 6u);
+					const bool restHasB = fnTailHasBarrier || hasBarrierCall(after, end);
+
+					const bool affectsLoop = inBarrierLoop && (thenHasJump || elseHasJump || thenHasRet || elseHasRet);
+					const bool affectsTail = restHasB && (thenHasRet || elseHasRet);
+
+					if(thenHasB || elseHasB || affectsLoop || affectsTail)
+					{
+						size_t cs = co + 1u, ce = cc;
+						while(cs < ce && std::isspace(static_cast<unsigned char>(wgsl[cs]))) ++cs;
+						while(ce > cs && std::isspace(static_cast<unsigned char>(wgsl[ce - 1u]))) --ce;
+						const std::string cond = wgsl.substr(cs, ce - cs);
+						if(cond != "true" && cond != "false")
+						{
+							edits.push_back({ co + 1u, cc, "_pxgUniBool(" + cond + ")" });
+							usedUniBool = true;
+						}
+						if(thenHasB || (inBarrierLoop && (thenHasJump || thenHasRet)) || (restHasB && thenHasRet))
+							scanBlock(to + 1u, tc, inBarrierLoop, restHasB);
+						if(eo != std::string::npos &&
+						   (elseHasB || (inBarrierLoop && (elseHasJump || elseHasRet)) || (restHasB && elseHasRet)))
+							scanBlock(eo + 1u, ec, inBarrierLoop, restHasB);
+					}
+					i = after;
+					continue;
+				}
+			}
+		};
+
+	for(const auto& fn : fns)
+	{
+		if(barrierFns.find(fn.name) == barrierFns.end())
+			continue;
+		if(fn.name == "pxgShfl_0" || fn.name == "pxgShfl_1" ||
+		   fn.name == "pxgBallot_0" || fn.name == "pxgBallot_1")
+			continue;
+		scanBlock(fn.braceOpen + 1u, fn.braceClose, false, false);
+	}
+
+	if(!usedUniBool)
+		return;
+
+	if(linTidExpr.empty())
+	{
+		const size_t epOpen = wgsl.find('(', entryFn->start);
+		const size_t epClose = (epOpen != std::string::npos) ? findMatchingDelim(wgsl, epOpen, N, '(', ')') : std::string::npos;
+		if(epClose == std::string::npos)
+			return;
+		bool hasParams = false;
+		for(size_t k = epOpen + 1u; k < epClose; ++k)
+		{
+			if(!std::isspace(static_cast<unsigned char>(wgsl[k]))) { hasParams = true; break; }
+		}
+		const std::string prefix = hasParams ? ", " : "";
+		edits.push_back({ epClose, epClose, prefix + "@builtin(local_invocation_index) _pxgUniLinIn : u32" });
+		edits.push_back({ entryFn->braceOpen + 1u, entryFn->braceOpen + 1u, "\n    _pxgUniLinTid = _pxgUniLinIn;\n" });
+	}
+	else
+	{
+		edits.push_back({ entryFn->braceOpen + 1u, entryFn->braceOpen + 1u, "\n    _pxgUniLinTid = " + linTidExpr + ";\n" });
+	}
+
+	std::sort(edits.begin(), edits.end(), [](const TextEdit& a, const TextEdit& b) {
+		return a.start > b.start;
+	});
+	for(const auto& ed : edits)
+		wgsl.replace(ed.start, ed.end - ed.start, ed.rep);
+
+	static const char* const kUniHelper =
+		"var<private> _pxgUniLinTid : u32;\n"
+		"var<workgroup> _pxgUniFlag : u32;\n"
+		"fn _pxgUniBool(c : bool) -> bool {\n"
+		"    if (_pxgUniLinTid == u32(0)) { _pxgUniFlag = select(u32(0), u32(1), c); }\n"
+		"    return workgroupUniformLoad(&_pxgUniFlag) != u32(0);\n"
+		"}\n";
+	wgsl.insert(0u, kUniHelper);
+}
+
+// Slang lowers WaveGetLaneIndex() to @builtin(subgroup_invocation_id), which
 // Naga rejects even with the subgroup feature enabled. Every PhysX kernel's
 // workgroup is a multiple of the wave width and x-major, so the lane index is
 // the linearised local invocation id. Rewrite the builtin into that
@@ -213,36 +609,51 @@ static void stripSubgroupBuiltin(std::string& wgsl, const uint32_t wg[3])
 	// intrinsics themselves, so drop the directive.
 	wgsl = std::regex_replace(wgsl, std::regex(R"(enable\s+subgroups\s*;\s*)"), "");
 
+	std::string expr;
 	std::smatch m;
 	bool hasCommaMatch = std::regex_search(wgsl, m, subgroupCommaRe);
-	if(!hasCommaMatch && !std::regex_search(wgsl, m, subgroupStandaloneRe))
-		return;
-	const std::string name = m[1].str();
-
-	std::string liid;
-	std::smatch lm;
-	if(std::regex_search(wgsl, lm, liidRe))
+	if(hasCommaMatch || std::regex_search(wgsl, m, subgroupStandaloneRe))
 	{
-		liid = lm[1].str();
-		wgsl = std::regex_replace(wgsl, hasCommaMatch ? subgroupCommaRe : subgroupStandaloneRe, "");
+		const std::string name = m[1].str();
+		std::string liid;
+		std::smatch lm;
+		if(std::regex_search(wgsl, lm, liidRe))
+		{
+			liid = lm[1].str();
+			wgsl = std::regex_replace(wgsl, hasCommaMatch ? subgroupCommaRe : subgroupStandaloneRe, "");
+		}
+		else
+		{
+			liid = "_pxg_liid";
+			wgsl = std::regex_replace(wgsl, subgroupStandaloneRe,
+				"@builtin(local_invocation_id) _pxg_liid : vec3<u32>");
+		}
+
+		// The runtime emulates warp communication through workgroup shared memory,
+		// so it needs the *linearised* local invocation id, not the lane.
+		if(wg[1] == 1u && wg[2] == 1u)
+			expr = "(" + liid + ".x)";
+		else
+			expr = "(" + liid + ".x + " + liid + ".y * " + std::to_string(wg[0]) +
+				"u + " + liid + ".z * " + std::to_string(wg[0] * wg[1]) + "u)";
+
+		wgsl = std::regex_replace(wgsl, std::regex("\\b" + name + "\\b"), expr);
 	}
 	else
 	{
-		liid = "_pxg_liid";
-		wgsl = std::regex_replace(wgsl, subgroupStandaloneRe,
-			"@builtin(local_invocation_id) _pxg_liid : vec3<u32>");
+		std::smatch lm;
+		if(std::regex_search(wgsl, lm, liidRe))
+		{
+			const std::string liid = lm[1].str();
+			if(wg[1] == 1u && wg[2] == 1u)
+				expr = "(" + liid + ".x)";
+			else
+				expr = "(" + liid + ".x + " + liid + ".y * " + std::to_string(wg[0]) +
+					"u + " + liid + ".z * " + std::to_string(wg[0] * wg[1]) + "u)";
+		}
 	}
 
-	// The runtime emulates warp communication through workgroup shared memory,
-	// so it needs the *linearised* local invocation id, not the lane.
-	std::string expr;
-	if(wg[1] == 1u && wg[2] == 1u)
-		expr = "(" + liid + ".x)";
-	else
-		expr = "(" + liid + ".x + " + liid + ".y * " + std::to_string(wg[0]) +
-			"u + " + liid + ".z * " + std::to_string(wg[0] * wg[1]) + "u)";
-
-	wgsl = std::regex_replace(wgsl, std::regex("\\b" + name + "\\b"), expr);
+	uniformizeNonSubgroupBarriers(wgsl, expr);
 }
 
 static void replaceWgslFnBody(std::string& src, const std::regex& sigRe,
@@ -1368,8 +1779,10 @@ public:
 			return false;
 
 		size_t maxBind = alignDown(device.maxStorageBufferBindingSize(), kArenaAlign);
-		if(maxBind < 256u * 1024u * 1024u)
-			maxBind = 256u * 1024u * 1024u;
+		if(maxBind < 128u * 1024u * 1024u)
+			maxBind = device.maxStorageBufferBindingSize() > 0u
+				? alignDown(device.maxStorageBufferBindingSize(), kArenaAlign)
+				: (128u * 1024u * 1024u);
 		size_t targetArena = PxMin<size_t>(kDefaultArenaBytes, maxBind);
 		if(const char* envMb = std::getenv("PXG_WEBGPU_ARENA_MB"))
 		{
@@ -1380,13 +1793,14 @@ public:
 		const uint32_t usage = gpudevice::WebGpuComputeDevice::eStorage
 			| gpudevice::WebGpuComputeDevice::eCopySrc
 			| gpudevice::WebGpuComputeDevice::eCopyDst;
-		const size_t candidates[6] = {
+		const size_t candidates[7] = {
 			alignDown(targetArena, kArenaAlign),
 			alignDown(PxMin<size_t>(targetArena, 1536ull * 1024ull * 1024ull), kArenaAlign),
 			alignDown(PxMin<size_t>(targetArena, 1024ull * 1024ull * 1024ull), kArenaAlign),
 			alignDown(PxMin<size_t>(targetArena, 768ull * 1024ull * 1024ull), kArenaAlign),
 			alignDown(PxMin<size_t>(targetArena, 512ull * 1024ull * 1024ull), kArenaAlign),
-			256ull * 1024ull * 1024ull
+			alignDown(PxMin<size_t>(targetArena, 256ull * 1024ull * 1024ull), kArenaAlign),
+			alignDown(PxMin<size_t>(maxBind, 128ull * 1024ull * 1024ull), kArenaAlign)
 		};
 		bool createdArena = false;
 		size_t prevCand = 0u;
@@ -1726,9 +2140,9 @@ public:
 	bool growShadowBuffer(size_t minBytes)
 	{
 		size_t maxBind = alignDown(device.maxStorageBufferBindingSize(), kArenaAlign);
-		if(maxBind < 256u * 1024u * 1024u)
-			maxBind = 256u * 1024u * 1024u;
-		const size_t limit = PxMax<size_t>(arenaBytes, maxBind);
+		if(maxBind == 0u)
+			maxBind = 128u * 1024u * 1024u;
+		const size_t limit = PxMin<size_t>(PxMax<size_t>(arenaBytes, maxBind), maxBind);
 		size_t newCap = alignUp(PxMax<size_t>(shadowBufBytes * 2u, minBytes), kArenaAlign);
 		if(newCap > limit)
 			newCap = alignDown(limit, kArenaAlign);
