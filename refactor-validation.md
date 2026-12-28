@@ -1,8 +1,8 @@
-# PhysX_AVBD 主线收敛重构、深度瘦身与官方规范治理验证报告（R9 + S1–S6 + C1–C3 最终证据）
+# PhysX_AVBD 主线收敛重构、深度瘦身与官方规范治理验证报告（R9 + S1–S6 + C1–C4 最终证据）
 
-> 分支：`refactor/avbd-convergence`（代码终点提交：`0ec978d5`，深度瘦身节点：`e503235e`，R9 节点：`fdcb26ad`，父基线：`main@ed64063f`）
+> 分支：`refactor/avbd-convergence`（代码终点提交：`e120b8e1`，GPU 内存收口：`1c1e166e`，C1–C3 节点：`5323d664`，深度瘦身节点：`e503235e`，R9 节点：`fdcb26ad`，父基线：`main@ed64063f`）
 > 生成日期：2026-12-28
-> 结论摘要：在 R0–R9 主线收敛与 S1–S6 深度瘦身（净删 **19,548 行**、126 个废弃文件）基础上，完成 **C1–C3 官方 PhysX 5 规范与对象生命周期治理（P0 + P1 + P2）**。108 个 AVBD 自有 SDK 文件达成 **100% NVIDIA BSD-3-Clause 许可头、0 `#pragma once`、0 `nullptr`、0 `std::string`/`std::vector`/`std::mutex`/`std::atomic`、0 混用 CRLF/LF、0 大小写不匹配 `#include`、0 异常/RTTI**。CPU Static Checked 与 Native CUDA Checked 均以 **0 警告、0 错误**重建，全部 **30/30 端到端回归套件 PASS**（含新增 `PxMaximalArticulation` 场景先释放反向析构与重入验证，42/42 PASS），且 **3 套 `compute-sanitizer --tool memcheck`**（rigid/joints、Featherstone RC、soft-rigid `SurfaceProgram` 释放）均 **0 errors PASS**。
+> 结论摘要：在 R0–R9 主线收敛与 S1–S6 深度瘦身（净删 **19,548 行**、126 个废弃文件）基础上，完成 **C1–C4 官方 PhysX 5 规范、对象生命周期与内存托管治理（P0 + P1 + P2 + STL/GPU 分配收口）**。108 个 AVBD 自有 SDK 文件达成 **100% NVIDIA BSD-3-Clause 许可头、0 `#pragma once`、0 `nullptr`、0 STL 容器与堆分配、0 `<algorithm>`、0 裸 CUDA `memAlloc`/`memHostAlloc`、0 混用 CRLF/LF、0 大小写不匹配 `#include`、0 异常/RTTI**。CPU Static Checked 与 Native CUDA Checked 均以 **0 编译警告、0 错误**重建，全量端到端回归 PASS（含 `maximal_articulation_probe` 连续 4/4 次 `42/42 PASS`），且 **5 套 `compute-sanitizer --tool memcheck`**（rigid/joints、Featherstone RC、soft-rigid、40k 旋转球布料 `SurfaceProgram`、GPU Volume `SurfaceProgram`）均 **0 errors PASS**。
 
 ---
 
@@ -72,8 +72,10 @@
 | `SnippetArticulationCoupling_64.exe --verify-all`（`ForceAVBD=ON` & `OFF`） | 6 后端 | `0` | **PASS** | **6/6 PASS** + **6/6 PASS**, `rcDrift=0.00000`, `errs=0` | `scratch/deep-slim-verify/coupling_force_avbd_*.log` |
 | `compute-sanitizer --tool memcheck --error-exitcode 1 avbd_gpu_full_pipeline_probe --no-bench` | Native CUDA Checked | `0` | **PASS** | **11/11 PASS**, `ERROR SUMMARY: 0 errors` | `scratch/deep-slim-verify/sanitizer_gpu_full_pipeline.log` |
 | `compute-sanitizer --tool memcheck --error-exitcode 1 avbd_gpu_featherstone_poc_probe` | Native CUDA Checked | `0` | **PASS** | **9/9 PASS**, `ERROR SUMMARY: 0 errors`（验证 Tier 1/2 GPU 缓冲与 kernel 删除后无越界/空指针） | `scratch/standards-verify/sanitizer_gpu_featherstone.log` |
-| `compute-sanitizer --tool memcheck --error-exitcode 1 avbd_gpu_soft_rigid_probe` | Native CUDA Checked | `0` | **PASS** | **8/8 PASS**, `ERROR SUMMARY: 0 errors`（验证 `PxgAvbdSurfaceProgram` 幂等析构与释放零泄漏/零越界） | `scratch/standards-verify/sanitizer_gpu_soft_rigid.log` |
-| `tools/avbd_maximal_articulation_probe.cpp`（含新增 `scene_release_first`） | CPU + GPU PGS/TGS/AVBD | `0` | **PASS** | **42/42 PASS**, `errors=0`（新增 `CPU_AVBD` / `GPU_AVBD` 场景先释放再释放 articulation 及重入 scene2 全部 PASS） | `scratch/standards-verify/maximal_articulation_probe.log` |
+| `compute-sanitizer --tool memcheck --error-exitcode 1 avbd_gpu_soft_rigid_probe` | Native CUDA Checked | `0` | **PASS** | **8/8 PASS**, `ERROR SUMMARY: 0 errors`（验证 `PxgAvbdSurfaceProgram` 走 `PxgHeapMemoryAllocator` + `PX_PINNED_MEMORY_*` 后零泄漏/零越界） | `scratch/standards-verify/sanitizer_gpu_soft_rigid.log` |
+| `compute-sanitizer --tool memcheck --error-exitcode 1 SnippetDeformableSurfaceAVBD_64 --headless --case=rotating-sphere --frames=60` | Native CUDA Checked（`e120b8e1`） | `0` | **PASS** | `vertices=40000`, `materialRows=197607`, `completedFrames=60`, `nonFinite=0`, `fatalErrors=0`, `status=PASS`, `[NATIVE_SURFACE_ROWS] invalid=0 status=0 read=0`, `ERROR SUMMARY: 0 errors` | `task-25419.log` |
+| `compute-sanitizer --tool memcheck --error-exitcode 1 avbd_gpu_volume_step_probe` | Native CUDA Checked（`e120b8e1`） | `0` | **PASS** | `[NATIVE_VOLUME] launches=180 vertices=8 rows=5 colors=5`, `status=PASS`, `ERROR SUMMARY: 0 errors` | `task-25419.log` |
+| `tools/avbd_maximal_articulation_probe.cpp`（含新增 `scene_release_first`） | CPU + GPU PGS/TGS/AVBD | `0` | **PASS** | C4 复跑连续 **4/4 次 42/42 PASS**, `errors=0`（新增 `CPU_AVBD` / `GPU_AVBD` 场景先释放再释放 articulation 及重入 scene2 全部 PASS；另见 §3.2 既有 `gripper_soft_volume` 偶发波动说明） | `task-25446.log` |
 
 ---
 
