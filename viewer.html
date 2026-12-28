@@ -76,6 +76,22 @@
     margin-bottom: 14px;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
+  @media (max-width: 768px) {
+    .hud-top {
+      top: 8px; left: 8px; right: 8px;
+      flex-direction: column; align-items: stretch; gap: 6px;
+    }
+    .hud-left, .controls { max-width: 100%; }
+    .controls { justify-content: flex-start; gap: 4px; }
+    .pill { padding: 6px 9px; font-size: 11px; }
+    .title-main { font-size: 12.5px; }
+    .stats-grid { grid-template-columns: repeat(2, auto); gap: 2px 12px; font-size: 10.5px; }
+    .hud-extra { font-size: 9.5px; padding: 6px 8px; }
+    button.ctrl { padding: 4px 7px; font-size: 10.5px; }
+    .lang-btn { padding: 4px 7px; font-size: 10.5px; }
+    .hud-bottom { bottom: 8px; left: 8px; right: 8px; }
+    #helpText { font-size: 10.5px !important; }
+  }
 </style>
 </head>
 <body>
@@ -131,7 +147,7 @@ const isFileProto = location.protocol === 'file:';
 const rawAssetBase = (qs.get('cdn') || qs.get('assetBase') || globalThis.__PX_ASSET_BASE__ || '').trim();
 const assetBase = rawAssetBase ? (rawAssetBase.endsWith('/') ? rawAssetBase : rawAssetBase + '/') : '';
 const forceRawAssets = qs.get('mode') === 'raw' && !isFileProto;
-const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=1798453797');
+const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=1798455435');
 const autorunFrames = parseInt(qs.get('autorun') || '0', 10) || 0;
 const canPostTelemetry = autorunFrames > 0 && !isFileProto;
 if (canPostTelemetry) {
