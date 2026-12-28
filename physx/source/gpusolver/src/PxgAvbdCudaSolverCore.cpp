@@ -1751,9 +1751,9 @@ bool PxgAvbdCudaSolverCore::dispatchFeatherstoneCoupledStage(const GpuStepPlan& 
 				artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 0u, true, false);
 			}
 
-			if (!pureStaticArti || (it + 1u == outerIters))
+			if (!pureStaticArti && (it + 1u < outerIters))
 			{
-				PxU32 allowSnap = (it + 1u < outerIters) ? 1u : 0u;
+				PxU32 allowSnap = 1u;
 				PxCudaKernelParam syncParams[] =
 				{
 					PX_CUDA_KERNEL_PARAM(mSharedDescd),
@@ -1782,6 +1782,7 @@ bool PxgAvbdCudaSolverCore::dispatchFeatherstoneCoupledStage(const GpuStepPlan& 
 	graphKey.hasJoints = (plan.jointCount > 0u) ? 1u : 0u;
 	graphKey.hasSelfJoints = hasSelfJoints ? 1u : 0u;
 	graphKey.pureStaticArti = pureStaticArti ? 1u : 0u;
+	graphKey.hasTendonsOrMimics = artiCore->hasAvbdTendonsOrMimics() ? 1u : 0u;
 	graphKey.dt = dt;
 	graphKey.invDt = invDt;
 	graphKey.artiBias = artiBias;

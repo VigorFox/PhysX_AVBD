@@ -3926,11 +3926,73 @@ void artiPropagateRigidImpulsesAndSolveSelfConstraintsTGS1T(PxgArticulationCoreD
 	artiPropagateRigidImpulsesAndSolveSelfConstraints1T<IterativeSolveDataTGS>(scDesc, solverDesc, velocityIteration, elapsedTime, sharedDesc, doFriction, 0.0f);
 }
 
-// Fused AVBD-Featherstone internal constraint + impulse push + velocity flush kernel.
-// Replaces pushImpulse + outputVelocity + N * (tendonMimic + outputVelocity + driveLimit + outputVelocity)
-// with a single warp-per-32-articulations launch and zero wasted outArtiVelocity copies.
+__device__ __forceinline__ void artiAvbdPushDirtyAndFlush(
+	PxgArticulationBlockData& blockData,
+	PxgArticulationBlockLinkData* PX_RESTRICT artiLinks,
+	PxgArticulationBlockDofData* PX_RESTRICT artiDofs,
+	const PxU32 numLinks,
+	const bool fixBase,
+	const PxU32 lane)
+{
+	for (PxU32 index = numLinks - 1u; index > 0u; --index)
+	{
+		PxgArticulationBlockLinkData& linkData = artiLinks[index];
+		const Cm::UnAlignedSpatialVector Z = loadSpatialVector(linkData.mScratchImpulse, lane);
+		if (Z.top.x == 0.0f && Z.top.y == 0.0f && Z.top.z == 0.0f &&
+			Z.bottom.x == 0.0f && Z.bottom.y == 0.0f && Z.bottom.z == 0.0f)
+			continue;
+		PxgArticulationBlockDofData* PX_RESTRICT dofData = &artiDofs[linkData.mJointOffset[lane]];
+		const PxU32 parent = linkData.mParents[lane];
+		const PxVec3 rw(linkData.mRw_x[lane], linkData.mRw_y[lane], linkData.mRw_z[lane]);
+		const PxU32 dofCount = linkData.mDofs[lane];
+		const Cm::UnAlignedSpatialVector propagatedZ = propagateImpulseW<WriteToDeferredQstZ>(rw, dofData, Z, dofCount, lane);
+		addSpatialVector(artiLinks[parent].mScratchImpulse, propagatedZ, lane);
+		storeSpatialVector(linkData.mScratchImpulse, Cm::UnAlignedSpatialVector::Zero(), lane);
+	}
+	{
+		const Cm::UnAlignedSpatialVector rootZ = loadSpatialVector(artiLinks[0].mScratchImpulse, lane);
+		if (rootZ.top.x != 0.0f || rootZ.top.y != 0.0f || rootZ.top.z != 0.0f ||
+			rootZ.bottom.x != 0.0f || rootZ.bottom.y != 0.0f || rootZ.bottom.z != 0.0f)
+		{
+			addSpatialVector(blockData.mRootDeferredZ, rootZ, lane);
+			storeSpatialVector(artiLinks[0].mScratchImpulse, Cm::UnAlignedSpatialVector::Zero(), lane);
+		}
+	}
+	PxcFsFlushVelocity(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
+	blockData.mStateDirty[lane] = 0u;
+}
+
+// Lean zero-sweep impulse push + velocity flush kernel for AVBD-Featherstone adapt pullbacks.
 extern "C" __global__
-void artiAvbdSolveInternalAndFlush(
+void artiAvbdPushAndFlush(
+	PxgArticulationCoreDesc* PX_RESTRICT scDesc,
+	const PxU32 onlyIfDirty)
+{
+	const PxU32 nbArticulations = scDesc->nbArticulations;
+	const PxU32 lane = threadIdx.x;
+	const PxU32 globalThreadIndex = blockIdx.x * blockDim.x + lane;
+	PxgArticulationBlockData& blockData = scDesc->mArticulationBlocks[blockIdx.x];
+	const bool active = (globalThreadIndex < nbArticulations);
+	const PxU8 dirtyFlag = active ? blockData.mStateDirty[lane] : 0u;
+	if (onlyIfDirty && !__any_sync(0xFFFFFFFFu, dirtyFlag != 0u))
+		return;
+	if (!active || (onlyIfDirty && dirtyFlag == 0u))
+		return;
+
+	const PxU32 numLinks = blockData.mNumLinks[lane];
+	if (dirtyFlag && numLinks > 0u)
+	{
+		const PxU32 maxLinks = scDesc->mMaxLinksPerArticulation;
+		const PxU32 maxDofs = scDesc->mMaxDofsPerArticulation;
+		PxgArticulationBlockLinkData* artiLinks = scDesc->mArticulationLinkBlocks + blockIdx.x * maxLinks;
+		PxgArticulationBlockDofData* artiDofs = scDesc->mArticulationDofBlocks + blockIdx.x * maxDofs;
+		const bool fixBase = (blockData.mFlags[lane] & PxArticulationFlag::eFIX_BASE) != 0u;
+		artiAvbdPushDirtyAndFlush(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
+	}
+}
+
+template<bool WithTendonMimic>
+__device__ __forceinline__ void artiAvbdSolveInternalAndFlushImpl(
 	PxgArticulationCoreDesc* PX_RESTRICT scDesc,
 	const PxgSolverSharedDesc<IterativeSolveData>* const PX_RESTRICT sharedDesc,
 	const PxReal dt,
@@ -3943,12 +4005,12 @@ void artiAvbdSolveInternalAndFlush(
 	const PxU32 nbArticulations = scDesc->nbArticulations;
 	const PxU32 lane = threadIdx.x;
 	const PxU32 globalThreadIndex = blockIdx.x * blockDim.x + lane;
-	if (globalThreadIndex >= nbArticulations)
-		return;
-
 	PxgArticulationBlockData& blockData = scDesc->mArticulationBlocks[blockIdx.x];
-	const PxU8 dirtyFlag = blockData.mStateDirty[lane];
-	if (onlyIfDirty && dirtyFlag == 0u)
+	const bool active = (globalThreadIndex < nbArticulations);
+	const PxU8 dirtyFlag = active ? blockData.mStateDirty[lane] : 0u;
+	if (onlyIfDirty && !__any_sync(0xFFFFFFFFu, dirtyFlag != 0u))
+		return;
+	if (!active || (onlyIfDirty && dirtyFlag == 0u))
 		return;
 
 	const PxU32 maxLinks = scDesc->mMaxLinksPerArticulation;
@@ -3959,36 +4021,16 @@ void artiAvbdSolveInternalAndFlush(
 	const bool fixBase = (blockData.mFlags[lane] & PxArticulationFlag::eFIX_BASE) != 0u;
 
 	if (dirtyFlag && numLinks > 0u)
-	{
-		for (PxU32 index = numLinks - 1u; index > 0u; --index)
-		{
-			PxgArticulationBlockLinkData& linkData = artiLinks[index];
-			PxgArticulationBlockDofData* PX_RESTRICT dofData = &artiDofs[linkData.mJointOffset[lane]];
-			const PxU32 parent = linkData.mParents[lane];
-			const PxVec3 rw(linkData.mRw_x[lane], linkData.mRw_y[lane], linkData.mRw_z[lane]);
-			const PxU32 dofCount = linkData.mDofs[lane];
-			const Cm::UnAlignedSpatialVector Z = loadSpatialVector(linkData.mScratchImpulse, lane);
-			const Cm::UnAlignedSpatialVector propagatedZ = propagateImpulseW<WriteToDeferredQstZ>(rw, dofData, Z, dofCount, lane);
-			addSpatialVector(artiLinks[parent].mScratchImpulse, propagatedZ, lane);
-			storeSpatialVector(linkData.mScratchImpulse, Cm::UnAlignedSpatialVector::Zero(), lane);
-		}
-		{
-			const Cm::UnAlignedSpatialVector rootZ = loadSpatialVector(artiLinks[0].mScratchImpulse, lane);
-			addSpatialVector(blockData.mRootDeferredZ, rootZ, lane);
-			storeSpatialVector(artiLinks[0].mScratchImpulse, Cm::UnAlignedSpatialVector::Zero(), lane);
-		}
-		PxcFsFlushVelocity(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
-		blockData.mStateDirty[lane] = 0u;
-	}
+		artiAvbdPushDirtyAndFlush(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
 
-	const bool hasTendonOrMimic =
+	const bool hasTendonOrMimic = WithTendonMimic && (
 		(blockData.mNumSpatialTendons[lane] != 0u) ||
 		(blockData.mNumFixedTendons[lane] != 0u) ||
-		(blockData.mNumMimicJoints[lane] != 0u);
+		(blockData.mNumMimicJoints[lane] != 0u));
 
 	for (PxU32 sw = 0u; sw < numSweeps; ++sw)
 	{
-		if (hasTendonOrMimic)
+		if (WithTendonMimic && hasTendonOrMimic)
 		{
 			solveInternalSpatialConstraints(scDesc, false, lane);
 			solveInternalFixedConstraints(scDesc, false, lane);
@@ -4005,5 +4047,35 @@ void artiAvbdSolveInternalAndFlush(
 		PxcFsFlushVelocity(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
 		blockData.mStateDirty[lane] = 0u;
 	}
+}
+
+// Fused AVBD-Featherstone internal constraint + impulse push + velocity flush kernel (tendon/mimic-free fast path).
+extern "C" __global__
+void artiAvbdSolveInternalAndFlushFast(
+	PxgArticulationCoreDesc* PX_RESTRICT scDesc,
+	const PxgSolverSharedDesc<IterativeSolveData>* const PX_RESTRICT sharedDesc,
+	const PxReal dt,
+	const PxReal invDt,
+	const PxReal articulationBiasCoefficient,
+	const PxU32 numSweeps,
+	const PxU32 onlyIfDirty,
+	const bool velocityIteration)
+{
+	artiAvbdSolveInternalAndFlushImpl<false>(scDesc, sharedDesc, dt, invDt, articulationBiasCoefficient, numSweeps, onlyIfDirty, velocityIteration);
+}
+
+// Fused AVBD-Featherstone internal constraint + impulse push + velocity flush kernel (full path with tendons/mimics).
+extern "C" __global__
+void artiAvbdSolveInternalAndFlush(
+	PxgArticulationCoreDesc* PX_RESTRICT scDesc,
+	const PxgSolverSharedDesc<IterativeSolveData>* const PX_RESTRICT sharedDesc,
+	const PxReal dt,
+	const PxReal invDt,
+	const PxReal articulationBiasCoefficient,
+	const PxU32 numSweeps,
+	const PxU32 onlyIfDirty,
+	const bool velocityIteration)
+{
+	artiAvbdSolveInternalAndFlushImpl<true>(scDesc, sharedDesc, dt, invDt, articulationBiasCoefficient, numSweeps, onlyIfDirty, velocityIteration);
 }
 

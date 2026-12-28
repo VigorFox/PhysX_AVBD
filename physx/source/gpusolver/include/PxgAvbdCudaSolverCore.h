@@ -219,6 +219,7 @@ namespace physx
 			PxU32 hasJoints;
 			PxU32 hasSelfJoints;
 			PxU32 pureStaticArti;
+			PxU32 hasTendonsOrMimics;
 			PxReal dt;
 			PxReal invDt;
 			PxReal artiBias;
