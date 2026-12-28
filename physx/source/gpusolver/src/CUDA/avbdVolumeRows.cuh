@@ -1,5 +1,31 @@
-// SPDX-License-Identifier: BSD-3-Clause
-#pragma once
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
+#ifndef PXG_AVBD_VOLUME_ROWS_CUH
+#define PXG_AVBD_VOLUME_ROWS_CUH
 #include "avbd/AvbdVolumeTable.h"
 #include "PxgSoftBody.h"
 #include "PxsDeformableVolumeMaterialCore.h"
@@ -10,7 +36,7 @@ __device__ inline PxVec3 vector3(float4 v) { return PxVec3(v.x,v.y,v.z); }
 
 // Free displacement excludes this row's previous response. Return its
 // new displacement contribution, with one Coulomb disk per witness.
-__device__ inline PxVec3 supportResponse(const AvbdVolumeContact& row,const PxVec3& free,bool* isStick=nullptr)
+__device__ inline PxVec3 supportResponse(const AvbdVolumeContact& row,const PxVec3& free,bool* isStick=NULL)
 {
     const PxVec3 n=row.normal;
     const PxReal dn=n.dot(free), normal=-(row.gap+dn);
@@ -591,7 +617,7 @@ __device__ inline void primal(const AvbdVolumeTable& t, const PxgSoftBody& b,
 {
     if(*t.rigidContacts)
     {
-        const bool hasDyn=(t.dynamicCount!=nullptr) && (*t.dynamicCount!=0u);
+        const bool hasDyn=(t.dynamicCount!=NULL) && (*t.dynamicCount!=0u);
         updateMaterialContacts(t,b,dt,tid,stride,sweep);
         if(hasDyn)
         {
@@ -655,3 +681,5 @@ __device__ __noinline__ void publish(const AvbdVolumeTable& t, PxgSoftBody& b, P
 }
 }
 }
+
+#endif // PXG_AVBD_VOLUME_ROWS_CUH

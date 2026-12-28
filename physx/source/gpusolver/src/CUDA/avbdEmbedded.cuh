@@ -25,7 +25,8 @@
 // Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
-#pragma once
+#ifndef PXG_AVBD_EMBEDDED_CUH
+#define PXG_AVBD_EMBEDDED_CUH
 
 namespace physx
 {
@@ -110,7 +111,7 @@ __device__ __forceinline__ PxReal embedFiniteSpringResidual(
 __device__ __forceinline__ PxReal embedEvalRowC(
 	const GeneralJointRows& jr, const EmbeddedJointExtra& ex, const Work& w, PxU32 r,
 	const AvbdGpuLivePose* PX_RESTRICT poses, const AvbdGpuBodyCold* PX_RESTRICT bodiesCold,
-	PxU32 overrideBody = PX_MAX_U32, const PxTransform* overridePose = nullptr)
+	PxU32 overrideBody = PX_MAX_U32, const PxTransform* overridePose = NULL)
 {
 	const PxU32 bA = w.solver[0];
 	const PxU32 bB = w.solver[1];
@@ -229,7 +230,7 @@ __device__ __noinline__ bool embedRefreshJoint(
 	const PxU32 bB = w.solver[1];
 	const PxReal invH = (h > 0.0f) ? (1.0f / h) : 0.0f;
 	const PxReal invTotalDt = (totalDt > 0.0f) ? (1.0f / totalDt) : 0.0f;
-	const bool hasHistSlot = (p.history != nullptr) && (w.wb < p.historySlots);
+	const bool hasHistSlot = (p.history != NULL) && (w.wb < p.historySlots);
 
 	// CPU-prepped non-D6 rigid joints (Fixed, Revolute, Spherical, Prismatic, Distance, Gear, custom):
 	// Rows were linearized once on host at frame-start poses and uploaded to constraintRows.
@@ -498,7 +499,7 @@ __device__ __noinline__ bool embedRefreshJoint(
 		oldUsed[r] = 0u;
 	}
 
-	Px1DConstraint* PX_RESTRICT rows1d = p.genScratch1d ? (p.genScratch1d + jid * kMaxGenRowsPerJoint) : nullptr;
+	Px1DConstraint* PX_RESTRICT rows1d = p.genScratch1d ? (p.genScratch1d + jid * kMaxGenRowsPerJoint) : NULL;
 	if (!rows1d)
 		return false;
 	for (PxU32 r = 0u; r < kMaxGenRowsPerJoint; ++r)
@@ -1032,7 +1033,7 @@ __device__ __noinline__ bool embedUpdateJointDual(
 	const PxReal beta = (AVBD_EMBED_GPU_BETA / PxMax(iter.lengthScale, 1.0e-6f)) * stepScale;
 
 	JointEvalCache jc;
-	buildJointEvalCache(jr, w, iter.livePoses, iter.bodiesCold, PX_MAX_U32, nullptr, false, false, jc);
+	buildJointEvalCache(jr, w, iter.livePoses, iter.bodiesCold, PX_MAX_U32, NULL, false, false, jc);
 
 	for (PxU32 r = 0u; r < jr.numRows; ++r)
 	{
@@ -1946,7 +1947,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuEmbeddedStepCoopLaun
 				if (jr.numRows == 0u)
 					continue;
 				nativeJoint::JointEvalCache jc;
-				nativeJoint::buildJointEvalCache(jr, w, poses, iter.bodiesCold, PX_MAX_U32, nullptr, false, false, jc);
+				nativeJoint::buildJointEvalCache(jr, w, poses, iter.bodiesCold, PX_MAX_U32, NULL, false, false, jc);
 				bool exceeded = false;
 				for (PxU32 r = 0u; r < jr.numRows; ++r)
 				{
@@ -2325,7 +2326,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuEmbeddedVelIterCoopL
 			if (jr.numRows == 0u)
 				continue;
 			nativeJoint::JointEvalCache jc;
-			nativeJoint::buildJointEvalCache(jr, w, poses, iter.bodiesCold, PX_MAX_U32, nullptr, false, false, jc);
+			nativeJoint::buildJointEvalCache(jr, w, poses, iter.bodiesCold, PX_MAX_U32, NULL, false, false, jc);
 			for (PxU32 r = 0u; r < jr.numRows; ++r)
 			{
 				const PxU8 rf = jr.rowFlags[r];
@@ -2442,7 +2443,7 @@ extern "C" __global__ void avbdGpuEmbeddedWritebackLaunch(
 	out.linearImpulse_broken = make_float4(lin.x, lin.y, lin.z, __uint_as_float(broken ? 1u : 0u));
 	out.angularImpulse = make_float4(ang.x, ang.y, ang.z, 0.0f);
 
-	if (p.history != nullptr && w.wb < p.historySlots)
+	if (p.history != NULL && w.wb < p.historySlots)
 	{
 		nativeJoint::History& h = p.history[w.wb];
 		const bool isCpuPrepped = (w.flags & nativeJoint::eWORK_CPU_PREPPED) != 0u;
@@ -2482,3 +2483,5 @@ extern "C" __global__ void avbdGpuEmbeddedWritebackLaunch(
 		}
 	}
 }
+
+#endif // PXG_AVBD_EMBEDDED_CUH

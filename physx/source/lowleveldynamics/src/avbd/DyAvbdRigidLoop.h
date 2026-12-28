@@ -1,6 +1,31 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
-#pragma once
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
+#ifndef DY_AVBD_RIGID_LOOP_H
+#define DY_AVBD_RIGID_LOOP_H
 #include <cmath>
 #include "foundation/PxUserAllocated.h"
 #include "foundation/PxTransform.h"
@@ -41,7 +66,7 @@ struct AvbdRigidLoop : PxUserAllocated
     }
     double g[Bodies][Width], v[Bodies][Width], step[Bodies][Width];
     unsigned savedCount = Bodies + 1;
-    uint32_t savedEdges[Bodies];
+    PxU32 savedEdges[Bodies];
     template <unsigned N> static bool factor(double (&a)[N][N], unsigned n)
     {
         for (unsigned i = 0; i < n; ++i)
@@ -81,7 +106,7 @@ struct AvbdRigidLoop : PxUserAllocated
     }
 
     unsigned n = 0, order[Bodies], perm[Bodies], nb[Bodies], after[Bodies][Bodies];
-    using Mask = uint32_t;
+    using Mask = PxU32;
     static unsigned population(Mask word)
     {
         unsigned count = 0;
@@ -146,12 +171,12 @@ struct AvbdRigidLoop : PxUserAllocated
     template <class Samples> void bake(unsigned bodies, const Samples &samples)
     {
         n = bodies;
-        uint32_t adjacent[Bodies] = {}, alive = n == 32 ? ~uint32_t(0) : (uint32_t(1) << n) - 1;
+        PxU32 adjacent[Bodies] = {}, alive = n == 32 ? ~PxU32(0) : (PxU32(1) << n) - 1;
         for (const auto &s : samples)
             if (s.n == 2)
             {
-                adjacent[s.ids[0]] |= uint32_t(1) << s.ids[1];
-                adjacent[s.ids[1]] |= uint32_t(1) << s.ids[0];
+                adjacent[s.ids[0]] |= PxU32(1) << s.ids[1];
+                adjacent[s.ids[1]] |= PxU32(1) << s.ids[0];
             }
         if (savedCount == n && std::equal(adjacent, adjacent + n, savedEdges))
             return;
@@ -174,14 +199,14 @@ struct AvbdRigidLoop : PxUserAllocated
                 }
             perm[best] = p;
             order[p] = best;
-            alive &= ~(uint32_t(1) << best);
+            alive &= ~(PxU32(1) << best);
             auto next = adjacent[best] & alive;
             nb[p] = 0;
             for (unsigned i = 0; i < n; ++i)
                 if ((next >> i) & 1)
                 {
                     after[p][nb[p]++] = i;
-                    adjacent[i] |= next & ~(uint32_t(1) << i);
+                    adjacent[i] |= next & ~(PxU32(1) << i);
                 }
         }
         for (unsigned i = 0; i < n; ++i)
@@ -287,7 +312,7 @@ struct AvbdRigidLoop : PxUserAllocated
         {
             unsigned best = Bodies, most = 0;
             for (unsigned i = 0; i < n; ++i)
-                if (childCount[i] > 1 && !(forkMask & (uint32_t(1) << i)))
+                if (childCount[i] > 1 && !(forkMask & (PxU32(1) << i)))
                 {
                     const unsigned siblingWork = backWork[i] - backWork[children[i][0]] - (2 + nb[i]);
                     if (siblingWork > most)
@@ -298,7 +323,7 @@ struct AvbdRigidLoop : PxUserAllocated
                 }
             if (best == Bodies || most < 4)
                 break;
-            forkMask |= uint32_t(1) << best;
+            forkMask |= PxU32(1) << best;
             forkTicket[best] = static_cast<unsigned char>(forkCount++);
         }
         unsigned cursor = 0;
@@ -478,3 +503,5 @@ struct AvbdRigidLoop : PxUserAllocated
 };
 } // namespace Dy
 } // namespace physx
+
+#endif // DY_AVBD_RIGID_LOOP_H

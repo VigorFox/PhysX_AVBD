@@ -1925,7 +1925,7 @@ __device__ __forceinline__ void solveAvbdPrimalDual(
 	const PxgSolverCoreDesc* PX_RESTRICT solverCoreDesc,
 	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,
 	const PxU32 useSharedPose, const SurfaceTable* sheet, PxgFEMCloth* cloth,
-	const AvbdVolumeTable* volume = nullptr, PxgSoftBody* body = nullptr)
+	const AvbdVolumeTable* volume = NULL, PxgSoftBody* body = NULL)
 {
 	extern __shared__ PxU8 shPoseRaw[];
 	AvbdGpuLivePose* shPoses = reinterpret_cast<AvbdGpuLivePose*>(shPoseRaw);
@@ -1954,7 +1954,7 @@ __device__ __forceinline__ void solveAvbdPrimalDual(
 		__syncthreads();
 	}
 
-	const bool sheetHasDynamic = withSheet && (sheet->dynamicCount != nullptr) && (*sheet->dynamicCount != 0u);
+	const bool sheetHasDynamic = withSheet && (sheet->dynamicCount != NULL) && (*sheet->dynamicCount != 0u);
 	if (withSheet && sheet->count <= 4096u)
 	{
 		// Substep compact sheets (4 substeps x 4 full V-cycle iterations) to reduce
@@ -2169,7 +2169,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void avbdGpuVolumeCoopLaunch(
 	const PxgSolverCoreDesc* solver, PxgSolverSharedDesc<IterativeSolveDataAvbd>* shared,
 	AvbdVolumeTable table, PxgSoftBody* bodies)
 {
-	solveAvbdPrimalDual<false, true>(solver, shared, 0u, nullptr, nullptr, &table, bodies + table.slot);
+	solveAvbdPrimalDual<false, true>(solver, shared, 0u, NULL, NULL, &table, bodies + table.slot);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuJointSetupCoopLaunch(

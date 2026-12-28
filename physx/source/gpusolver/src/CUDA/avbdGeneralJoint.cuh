@@ -1,5 +1,31 @@
-// SPDX-License-Identifier: BSD-3-Clause
-#pragma once
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
+#ifndef PXG_AVBD_GENERAL_JOINT_CUH
+#define PXG_AVBD_GENERAL_JOINT_CUH
 
 #include "PxgD6JointPrepDevice.cuh"
 
@@ -207,7 +233,7 @@ __device__ __forceinline__ PxReal scaledEndpointMobility(PxReal invMass, const P
 __device__ __forceinline__ PxReal generalHardJointPenalty(bool pointLock, PxReal rowRho,
 	const PxVec3& jLinA, const PxVec3& jAngA, const PxVec3& jLinB, const PxVec3& jAngB,
 	const AvbdGpuBodyCold& bcA, const AvbdGpuBodyCold& bcB, const Work& w,
-	PxReal invH2, PxReal* dualStep = nullptr)
+	PxReal invH2, PxReal* dualStep = NULL)
 {
 	if (dualStep)
 		*dualStep = rowRho;
@@ -335,7 +361,7 @@ __device__ __forceinline__ void finalizeGeneralJointCache(
 
 __device__ __forceinline__ PxReal generalHardJointPenaltyCached(
 	bool pointLock, PxReal rowRho, PxReal invMob, PxReal pointMinMass, PxReal pointMaxMass,
-	PxReal invH2, PxReal* dualStep = nullptr)
+	PxReal invH2, PxReal* dualStep = NULL)
 {
 	if (pointLock && pointMaxMass > 0.0f)
 	{
@@ -528,7 +554,7 @@ __device__ __forceinline__ PxReal evalGeneralRowCCached(
 
 __device__ __forceinline__ PxReal evalGeneralRowC(const GeneralJointRows& jr, const Work& w, PxU32 r,
 	const AvbdGpuLivePose* PX_RESTRICT poses, const AvbdGpuBodyCold* PX_RESTRICT bodiesCold,
-	PxU32 overrideBody = PX_MAX_U32, const PxTransform* overridePose = nullptr)
+	PxU32 overrideBody = PX_MAX_U32, const PxTransform* overridePose = NULL)
 {
 	const PxU32 bA = w.solver[0];
 	const PxU32 bB = w.solver[1];
@@ -925,7 +951,7 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 	}
 
 	// General D6 row compilation via PhysX's own device D6JointSolverPrep using L2-resident device scratch (zero stack spill).
-	Px1DConstraint* PX_RESTRICT rows1d = p.genScratch1d ? (p.genScratch1d + jid * kMaxGenRowsPerJoint) : nullptr;
+	Px1DConstraint* PX_RESTRICT rows1d = p.genScratch1d ? (p.genScratch1d + jid * kMaxGenRowsPerJoint) : NULL;
 	if (!rows1d)
 		return false;
 	for (PxU32 r = 0u; r < kMaxGenRowsPerJoint; ++r)
@@ -1393,7 +1419,7 @@ __device__ __noinline__ bool updateGeneralJointDual(const Program& p, const Iter
 	const AvbdGpuBodyCold& bcB = iter.bodiesCold[w.solver[1]];
 	const bool allPointLock = (p.state->genAllPointLock != 0u);
 	JointEvalCache jc;
-	buildJointEvalCache(jr, w, iter.livePoses, iter.bodiesCold, PX_MAX_U32, nullptr, false, false, jc);
+	buildJointEvalCache(jr, w, iter.livePoses, iter.bodiesCold, PX_MAX_U32, NULL, false, false, jc);
 
 	const PxReal linMob = (iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u)
 		? ((bcA.isDynamic ? (bcA.invMass * w.invMassScale[0]) : 0.0f) +
@@ -1510,3 +1536,5 @@ __device__ __forceinline__ void commitGeneralJointWriteback(const Program& p, co
 
 } // namespace nativeJoint
 } // namespace physx
+
+#endif // PXG_AVBD_GENERAL_JOINT_CUH
