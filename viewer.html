@@ -66,9 +66,9 @@
   }
   .err-toggle { cursor: pointer; text-decoration: underline dotted rgba(185,199,223,0.45); }
   .diag-panel {
-    position: fixed; left: 12px; right: 12px; bottom: 52px; max-width: 720px; max-height: 44vh;
+    position: fixed; left: 12px; right: 12px; bottom: 52px; max-width: 760px; max-height: 54vh;
     z-index: 34; display: flex; flex-direction: column; gap: 6px;
-    background: rgba(11, 16, 28, 0.94); backdrop-filter: blur(10px);
+    background: rgba(11, 16, 28, 0.95); backdrop-filter: blur(10px);
     border: 1px solid rgba(255, 107, 107, 0.55); border-radius: 10px;
     padding: 10px 12px; color: #e8eef8; box-shadow: 0 12px 32px rgba(0,0,0,0.55);
   }
@@ -79,7 +79,10 @@
   }
   .diag-actions { display: flex; gap: 6px; }
   .diag-body {
-    margin: 0; overflow: auto; white-space: pre-wrap; word-break: break-word;
+    margin: 0; width: 100%; min-height: 150px; max-height: 40vh; box-sizing: border-box;
+    resize: none; border: 1px solid rgba(110, 145, 205, 0.22); border-radius: 6px;
+    background: rgba(6, 10, 18, 0.72); padding: 7px 8px;
+    overflow: auto; -webkit-overflow-scrolling: touch; white-space: pre-wrap; word-break: break-word;
     font-family: ui-monospace, Consolas, monospace; font-size: 10.5px; line-height: 1.4;
     color: #d6e4fb; user-select: text; -webkit-user-select: text;
   }
@@ -160,7 +163,7 @@
       <button class="ctrl" id="btnCloseDiag" type="button">Close</button>
     </div>
   </div>
-  <pre class="diag-body" id="diagBody"></pre>
+  <textarea class="diag-body" id="diagBody" readonly spellcheck="false" rows="10"></textarea>
 </div>
 
 <div class="overlay" id="overlay">
@@ -177,7 +180,7 @@ const isFileProto = location.protocol === 'file:';
 const rawAssetBase = (qs.get('cdn') || qs.get('assetBase') || globalThis.__PX_ASSET_BASE__ || '').trim();
 const assetBase = rawAssetBase ? (rawAssetBase.endsWith('/') ? rawAssetBase : rawAssetBase + '/') : '';
 const forceRawAssets = qs.get('mode') === 'raw' && !isFileProto;
-const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=1798465915');
+const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=1798472544');
 const autorunFrames = parseInt(qs.get('autorun') || '0', 10) || 0;
 const canPostTelemetry = autorunFrames > 0 && !isFileProto;
 const diagPanelEl = document.getElementById('diagPanel');
@@ -186,17 +189,85 @@ const errStatToggleEl = document.getElementById('errStatToggle');
 const btnCopyDiagEl = document.getElementById('btnCopyDiag');
 const btnCloseDiagEl = document.getElementById('btnCloseDiag');
 const diagState = { header: '', lines: [], seen: new Set(), userClosed: false };
+function formatDiagLine(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('[PX_ERR] [PXG_WEBGPU]')) s = s.slice(9);
+  const gmIdx = s.indexOf('generated metal:');
+  if (gmIdx >= 0) {
+    globalThis.__pxLastRawGpuError = s;
+    const head = s.slice(0, gmIdx).trim();
+    let rest = s.slice(gmIdx + 'generated metal:'.length).replace(/^\r?\n/, '');
+    let wgslPart = '';
+    const wgslIdx = rest.indexOf(' | WGSL:');
+    if (wgslIdx >= 0) {
+      wgslPart = rest.slice(wgslIdx + 3).trim();
+      rest = rest.slice(0, wgslIdx);
+    }
+    const lines = rest.split(/\r?\n/);
+    const errRe = /(?:program_source:\d+|:\d+:\d+:\s*(?:error|fatal error|warning|note):|\bfatal error:|\berror:|\bMTLCompiler|\bCompiler encountered)/i;
+    const errLines = [];
+    const ctxNums = [];
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      if (errRe.test(ln)) {
+        errLines.push(ln.trim());
+        const lm = ln.match(/(?:program_source)?:(\d+):\d+:/);
+        if (lm) {
+          const n = parseInt(lm[1], 10);
+          if (n > 0 && n <= lines.length && ctxNums.indexOf(n) < 0 && ctxNums.length < 3) ctxNums.push(n);
+        }
+      }
+    }
+    const out = [head + ' [mslLines=' + lines.length + ', chars=' + rest.length + ']'];
+    if (errLines.length > 0) {
+      for (const el of errLines.slice(0, 14)) out.push('  ' + el);
+      for (const lnNo of ctxNums) {
+        out.push('  --- MSL around line ' + lnNo + ' ---');
+        const lo = Math.max(1, lnNo - 2), hi = Math.min(lines.length, lnNo + 2);
+        for (let k = lo; k <= hi; k++) out.push('  ' + k + ': ' + lines[k - 1]);
+      }
+    } else {
+      const ctxRe = /atomic_compare_exchange|atomic_exchange|const\s+device|device\s+const|atan2/i;
+      const singleRe = /threadgroup_barrier|workgroupUniformLoad|atomic_uint|atomic</i;
+      const picked = new Set();
+      for (let i = 0; i < lines.length && picked.size < 18; i++) {
+        if (ctxRe.test(lines[i])) {
+          for (let k = Math.max(0, i - 2); k <= Math.min(lines.length - 1, i + 1) && picked.size < 18; k++) {
+            picked.add(k);
+          }
+        } else if (singleRe.test(lines[i]) && picked.size < 14) {
+          picked.add(i);
+        }
+      }
+      if (picked.size > 0) {
+        out.push('  --- Key MSL lines ---');
+        const sorted = Array.from(picked).sort((a, b) => a - b);
+        for (const idx of sorted) out.push('  L' + (idx + 1) + ': ' + lines[idx].trim().slice(0, 140));
+      }
+      const tail = lines.filter((x) => x.trim().length > 0).slice(-8);
+      if (tail.length > 0) {
+        out.push('  --- MSL tail ---');
+        for (const tl of tail) out.push('  ' + tl.trim().slice(0, 140));
+      }
+    }
+    if (wgslPart) out.push('  ' + wgslPart.slice(0, 300));
+    return out.join('\n');
+  }
+  if (s.length > 600) return s.slice(0, 300) + ' ... ' + s.slice(-260);
+  return s;
+}
 function renderDiag() {
   if (!diagBodyEl) return;
-  diagBodyEl.textContent = (diagState.header ? diagState.header + '\n' : '') + diagState.lines.join('\n');
+  diagBodyEl.value = (diagState.header ? diagState.header + '\n' : '') + diagState.lines.join('\n');
 }
 function pushDiag(line, autoOpen = false) {
-  const s = String(line || '').trim();
+  const s = formatDiagLine(line);
   if (!s) return;
   if (!diagState.seen.has(s)) {
     diagState.seen.add(s);
     diagState.lines.push(s);
-    if (diagState.lines.length > 40) diagState.lines.shift();
+    if (diagState.lines.length > 30) diagState.lines.shift();
   }
   renderDiag();
   if (autoOpen && !diagState.userClosed && diagPanelEl && autorunFrames === 0) {
@@ -217,10 +288,34 @@ if (btnCloseDiagEl && diagPanelEl) {
   });
 }
 if (btnCopyDiagEl) {
+  let copyTimer = 0;
+  const flashCopyLabel = (label) => {
+    btnCopyDiagEl.textContent = label;
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => { btnCopyDiagEl.textContent = 'Copy'; }, 1800);
+  };
   btnCopyDiagEl.addEventListener('click', () => {
-    const txt = diagBodyEl ? diagBodyEl.textContent : '';
+    const txt = diagBodyEl ? diagBodyEl.value : '';
+    let copied = false;
+    try {
+      if (diagBodyEl) {
+        diagBodyEl.focus();
+        diagBodyEl.select();
+        diagBodyEl.setSelectionRange(0, txt.length);
+        copied = !!(document.execCommand && document.execCommand('copy'));
+      }
+    } catch (_e) { copied = false; }
+    if (copied) {
+      flashCopyLabel('Copied ✓');
+      return;
+    }
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(txt).catch(() => {});
+      navigator.clipboard.writeText(txt).then(
+        () => flashCopyLabel('Copied ✓'),
+        () => flashCopyLabel('Selected')
+      );
+    } else {
+      flashCopyLabel('Selected');
     }
   });
 }

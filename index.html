@@ -169,7 +169,7 @@
     <span class="sidebar-reopen-label" id="expandLabel">Demos</span>
   </button>
   <main class="main">
-    <iframe id="viewerFrame" title="PhysX WebGPU Snippet Viewer"></iframe>
+    <iframe id="viewerFrame" title="PhysX WebGPU Snippet Viewer" allow="clipboard-write"></iframe>
   </main>
 </div>
 <script>
@@ -331,7 +331,7 @@ function buildViewerUrl(id, includeFirstOnly = true) {
       if (val) vq.set(key, val);
     }
   }
-  if (!isFileProto) vq.set('v', '1798465915');
+  if (!isFileProto) vq.set('v', '1798472544');
   return 'viewer.html?' + vq.toString();
 }
 
