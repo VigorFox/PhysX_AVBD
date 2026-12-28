@@ -34,5 +34,5 @@ Both trees are based on [PhysX 5.9.0](https://github.com/NVIDIA-Omniverse/PhysX/
 
 1. Run the CPU gated checks for HelloWorld, Joint and ArticulationRC. Run the corresponding PGS and TGS controls with the same build.
 2. Select the workload you actually use. Verify the route, solver, completed frames, error count and physical gate. An expected rejection checks error handling only.
-3. For GPU scenes, distinguish the [hybrid path](AVBD_ARCHITECTURE.md#hybrid-cuda-execution) from [native CUDA](AVBD_ARCHITECTURE.md#full-pipeline-gpu-execution). Supplying a CUDA context alone leaves host orchestration in place.
+3. For GPU scenes, review [full-pipeline GPU execution](AVBD_ARCHITECTURE.md#full-pipeline-gpu-execution). Native CUDA AVBD requires `PxBroadPhaseType::eGPU`, `PxSceneFlag::eENABLE_GPU_DYNAMICS`, and a valid `PxCudaContextManager`; supplying a CUDA context without GPU dynamics leaves host CPU orchestration in place.
 4. Review [open issues](ROADMAP.md) before relying on deformable cases or GPU feature parity. For performance comparisons, record fresh executable and library identities. Keep previous results tied to the build that produced them.
