@@ -448,7 +448,7 @@ __device__ __forceinline__ void avbdSolvePrimalBody(
 	poses[b].q = pose.q;
 }
 
-__device__ __forceinline__ void avbdUpdateDualRow(
+__device__ __forceinline__ PxReal avbdUpdateDualRow(
 	PxU32 r,
 	const AvbdGpuLivePose* PX_RESTRICT poses,
 	const IterativeSolveDataAvbd& iter,
@@ -477,6 +477,7 @@ __device__ __forceinline__ void avbdUpdateDualRow(
 	if (!c.isFinite() || !f.isFinite() || !dual.penalty.isFinite())
 		atomicOr(&iter.counters->invalid, 1u);
 	iter.duals[r] = dual;
+	return c.x;
 }
 
 __device__ __forceinline__ PxReal avbdComputeNormalKktError(PxReal normalImpulse, PxReal maxNormalImpulse, PxReal gap)
@@ -1911,13 +1912,13 @@ __device__ __noinline__ void avbdSolvePrimalBodyNoInline(
 	avbdSolvePrimalBody(b, poses, iter);
 }
 
-__device__ __noinline__ void avbdUpdateDualRowNoInline(
+__device__ __noinline__ PxReal avbdUpdateDualRowNoInline(
 	PxU32 r,
 	const AvbdGpuLivePose* PX_RESTRICT poses,
 	const IterativeSolveDataAvbd& iter,
 	PxReal dt)
 {
-	avbdUpdateDualRow(r, poses, iter, dt);
+	return avbdUpdateDualRow(r, poses, iter, dt);
 }
 
 template<bool withSheet, bool withVolume = false>
@@ -2711,7 +2712,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuJointSetupCoopLaunch
 							if (!isArtiExt && j.locked == 7u && !j.limited && !j.driving && !disabled)
 								wFlags |= nativeJoint::eWORK_POINT_LOCK;
 							else if (!isArtiExt && (j.locked & 7u) == 7u && !j.limited && !j.driving && !disabled &&
-								(j.locked == 63u || j.locked == 55u || j.locked == 47u || j.locked == 31u))
+								(j.locked == 63u || j.locked == 55u || j.locked == 47u || j.locked == 31u || j.locked == 15u))
 								wFlags |= nativeJoint::eWORK_FAST_LOCK;
 							w.flags = wFlags;
 							w.solver[0] = bEnd[0];
@@ -3244,13 +3245,18 @@ __device__ __forceinline__ PxU32 avbdGenColorKey(PxU32 b, const PxU32* PX_RESTRI
 	return (PxMin(deg, 255u) << 24) | (h & 0x00FFFFFFu);
 }
 
-extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuGeneralJointCoopLaunch(
+extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuGeneralJointCoopLaunch(
 	const PxgSolverCoreDesc* PX_RESTRICT solverCoreDesc,
 	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,
 	nativeJoint::Program jobs)
 {
 	if (loadVolatile(&jobs.state->mode) != nativeJoint::eMODE_GENERAL_COLORED)
 		return;
+
+	__shared__ nativeJoint::Program shJobs;
+	if (threadIdx.x == 0u)
+		shJobs = jobs;
+	__syncthreads();
 
 	IterativeSolveDataAvbd& iter = sharedDesc->iterativeData;
 	const PxU32 numSolverBodies = iter.totalBodies;
@@ -3346,7 +3352,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuGeneralJointCoopLaun
 
 	if (loadVolatile(&iter.counters->invalid) != 0u)
 	{
-		nativeJoint::reportReject(jobs, iter, tid);
+		nativeJoint::reportReject(shJobs, iter, tid);
 		return;
 	}
 
@@ -3700,7 +3706,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuGeneralJointCoopLaun
 
 	for (PxU32 jid = tid; jid < jobs.count; jid += stride)
 	{
-		if (!nativeJoint::refreshGeneralJoint(jobs, iter, jid, true, dt, invDt))
+		if (!nativeJoint::refreshGeneralJoint(shJobs, iter, jid, true, dt, invDt))
 		{
 			atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
 			continue;
@@ -3723,7 +3729,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuGeneralJointCoopLaun
 
 	if (loadVolatile(&iter.counters->invalid) != 0u)
 	{
-		nativeJoint::reportReject(jobs, iter, tid);
+		nativeJoint::reportReject(shJobs, iter, tid);
 		return;
 	}
 
@@ -3751,6 +3757,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuGeneralJointCoopLaun
 	}
 
 	// Stage 5: Unified colored primal-dual AVBD sweeps over joints + contacts.
+	const PxReal ls = PxMax(iter.lengthScale, 1.0e-3f);
+	const PxReal dpSqTol = 2.5e-7f * ls * ls;
+	const PxReal dqTol = 5.0e-7f;
+	const PxReal violTol = 4.0e-4f * ls;
 	PxReal chebyOmega = 1.0f;
 	for (PxU32 it = 0u; it < maxIters; ++it)
 	{
@@ -3770,10 +3780,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuGeneralJointCoopLaun
 
 		const bool doFullD6Refresh = ((it & 3u) == 3u) || ((it + 1u) == maxIters);
 		const bool checkConv = (!useCheby && !hasArti && it >= 7u && ((it & 3u) == 3u) && (it + 1u) < maxIters);
-		const PxReal ls = PxMax(iter.lengthScale, 1.0e-3f);
-		const PxReal dpSqTol = 4.0e-8f * ls * ls;
-		const PxReal dqTol = 2.0e-7f;
-		const PxReal violTol = 3.0e-4f * ls;
 		const bool solveFreeBodies = (it < AVBD_GPU_ITERATIONS);
 		bool localNotConv = false;
 
@@ -3795,7 +3801,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuGeneralJointCoopLaun
 				AvbdGpuLivePose before;
 				if (checkConv)
 					before = poses[b];
-				if (!nativeJoint::solveGeneralPrimalBody(jobs, iter, b, poses, invH2))
+				const bool hasBodyContacts = (numRows != 0u) && (iter.bodyOffsets[b] != iter.bodyOffsets[b + 1u]);
+				const bool okPrimal = hasBodyContacts
+					? nativeJoint::solveGeneralPrimalBody<false, true>(shJobs, iter, b, poses, invH2)
+					: nativeJoint::solveGeneralPrimalBody<false, false>(shJobs, iter, b, poses, invH2);
+				if (!okPrimal)
 					atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
 				else if (checkConv && !localNotConv)
 				{
@@ -3825,7 +3835,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuGeneralJointCoopLaun
 					AvbdGpuLivePose before;
 					if (checkConv)
 						before = poses[b];
-					if (!nativeJoint::solveGeneralPrimalBody(jobs, iter, b, poses, invH2))
+					if (!nativeJoint::solveGeneralPrimalBody<false>(shJobs, iter, b, poses, invH2))
 						atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
 					else if (checkConv && !localNotConv)
 					{
@@ -3842,60 +3852,40 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuGeneralJointCoopLaun
 
 		if (loadVolatile(&iter.counters->invalid) != 0u)
 		{
-			nativeJoint::reportReject(jobs, iter, tid);
+			nativeJoint::reportReject(shJobs, iter, tid);
 			return;
 		}
 
-		// Refresh joint Jacobians and geometric errors at the updated live poses.
-		// Analytical joints (point-lock / revolute / fixed) refresh every iteration with zero scratch;
-		// general D6JointSolverPrep joints re-linearize every 4th iteration (evalGeneralRowCCached tracks J*dx between).
+		// Fused joint refresh + joint dual + contact dual in a single grid-sync phase (keeps genRows[jid] L1-hot
+		// and eliminates one global barrier per iteration).
 		for (PxU32 jid = tid; jid < jobs.count; jid += stride)
 		{
 			const PxU32 wf = jobs.work[jid].flags;
-			if (doFullD6Refresh || (wf & (nativeJoint::eWORK_POINT_LOCK | nativeJoint::eWORK_FAST_LOCK | nativeJoint::eWORK_CPU_PREPPED)))
+			const bool isFastEveryIter = (wf & (nativeJoint::eWORK_POINT_LOCK | nativeJoint::eWORK_FAST_LOCK | nativeJoint::eWORK_CPU_PREPPED)) != 0u;
+			const bool didRefresh = doFullD6Refresh || isFastEveryIter;
+			if (didRefresh)
 			{
-				if (!nativeJoint::refreshGeneralJoint(jobs, iter, jid, false, dt, invDt))
+				if (!nativeJoint::refreshGeneralJoint(shJobs, iter, jid, false, dt, invDt))
 					atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
 			}
-			if (checkConv && !localNotConv && !(wf & nativeJoint::eWORK_DISABLED))
-			{
-				const nativeJoint::GeneralJointRows& jr = jobs.genRows[jid];
-				for (PxU32 r = 0u; r < jr.numRows; ++r)
-				{
-					const PxU8 rf = jr.rowFlags[r];
-					if (!(rf & nativeJoint::eGEN_ROW_ACTIVE) || (rf & nativeJoint::eGEN_ROW_DRIVE))
-						continue;
-					const PxReal viol = (rf & nativeJoint::eGEN_ROW_UNILATERAL)
-						? PxMax(0.0f, -jr.C[r]) : PxAbs(jr.C[r]);
-					if (viol > violTol)
-					{
-						localNotConv = true;
-						break;
-					}
-				}
-			}
+			const bool justRefreshed = didRefresh && !(wf & nativeJoint::eWORK_CPU_PREPPED);
+			bool jointViol = false;
+			const bool checkJoint = checkConv && !localNotConv;
+			if (!nativeJoint::updateGeneralJointDual(shJobs, iter, jid, invH2, checkJoint ? &jointViol : NULL, violTol, justRefreshed))
+				atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+			if (jointViol)
+				localNotConv = true;
 		}
-		avbdGridSync();
 
-		// Update contact and joint dual multipliers (free-body contacts stop after AVBD_GPU_ITERATIONS).
 		for (PxU32 r = tid; r < numRows; r += stride)
 		{
 			const AvbdGpuRowPrimal& row = iter.rowsPrimal[r];
 			const bool coupledRow = (row.flags & eAVBD_GPU_ROW_COUPLED_JOINT) != 0u;
 			if (!coupledRow && !solveFreeBodies)
 				continue;
-			avbdUpdateDualRowNoInline(r, poses, iter, dt);
-			if (checkConv && !localNotConv && coupledRow)
-			{
-				const PxVec3 coord = avbdRowCoordinates(poses, row, row.n.cross(row.t0));
-				if (coord.x < -violTol)
-					localNotConv = true;
-			}
-		}
-		for (PxU32 jid = tid; jid < jobs.count; jid += stride)
-		{
-			if (!nativeJoint::updateGeneralJointDual(jobs, iter, jid, invH2))
-				atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+			const PxReal normalCoord = avbdUpdateDualRowNoInline(r, poses, iter, dt);
+			if (checkConv && !localNotConv && coupledRow && it < 15u && normalCoord < -violTol)
+				localNotConv = true;
 		}
 		if (checkConv)
 		{
@@ -3910,7 +3900,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuGeneralJointCoopLaun
 
 		if (loadVolatile(&iter.counters->invalid) != 0u)
 		{
-			nativeJoint::reportReject(jobs, iter, tid);
+			nativeJoint::reportReject(shJobs, iter, tid);
 			return;
 		}
 		if (checkConv && loadVolatile(&jobs.state->nextGroupCursor) == 0u)
@@ -3951,7 +3941,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuGeneralJointCoopLaun
 			nativeJoint::commitCoupledBodyVelocity(iter, b, invDt);
 	}
 	for (PxU32 jid = tid; jid < jobs.count; jid += stride)
-		nativeJoint::commitGeneralJointWriteback(jobs, *solverCoreDesc, iter, jid, dt);
+		nativeJoint::commitGeneralJointWriteback(shJobs, *solverCoreDesc, iter, jid, dt);
 }
 
 extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuVelocityPrepareLaunch(

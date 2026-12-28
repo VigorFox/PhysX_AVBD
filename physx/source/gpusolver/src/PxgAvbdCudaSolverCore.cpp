@@ -1864,7 +1864,8 @@ bool PxgAvbdCudaSolverCore::dispatchNativeJointsStage(const GpuStepPlan& plan)
 
 	if (plan.jointCount > 0u || plan.nbActiveArticulations > 0u)
 	{
-		if (plan.jointCount > 0u)
+		const bool hostGuaranteedGeneral = (mPairs.staticCount > 0u || mPairs.artiExtJointCount > 0u || plan.nbActiveArticulations > 0u);
+		if (plan.jointCount > 0u && !hostGuaranteedGeneral)
 		{
 			const CUfunction pairFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_ACTIVE_PAIRS);
 			const PxU32 pairBlocks = (plan.jointCount <= 128u && plan.totalManagers <= 512u) ? 1u
