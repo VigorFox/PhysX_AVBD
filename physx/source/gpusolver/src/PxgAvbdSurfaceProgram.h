@@ -144,13 +144,16 @@ public:
         if(!body || !body->getSimulationMesh() || !body->getAuxData())return false;
         const auto& c=body->getCore();
         if(c.materialHandles.size()!=1 || c.cpuMaterialModel!=PxDeformableVolumeMaterialModel::eNEO_HOOKEAN ||
-           c.cpuElasticityDamping!=0 || c.linearDamping!=0 || c.kinematicTarget || c.volumeFlags ||
+           !(c.cpuElasticityDamping>=0.f && PxIsFinite(c.cpuElasticityDamping)) ||
+           !(c.linearDamping>=0.f && PxIsFinite(c.linearDamping)) || c.kinematicTarget || c.volumeFlags ||
            c.bodyFlags!=PxDeformableBodyFlag::eDISABLE_SELF_COLLISION ||
            (c.solverIterationCounts&255)!=4 || c.maxLinearVelocity!=PX_MAX_REAL)return false;
         const PxReal E=c.cpuYoungs, nu=c.cpuPoissons;
         if(!(E>0 && PxIsFinite(E) && nu>-1 && nu<0.5f))return false;
         volume.mu=E/(2*(1+nu));
         volume.lambda=E*nu/((1+nu)*(1-2*nu));
+        volume.linearDamping=c.linearDamping;
+        volume.elasticityDamping=c.cpuElasticityDamping;
         auto* np=controller.getSoftBodyCore();
         const PxU32 limit=PxU32(np->getRigidContactInfos().getSize()/sizeof(PxgFemOtherContactInfo));
         if(!volume.count)
@@ -272,9 +275,12 @@ public:
         const auto& core=surface->getCore();
         if((core.bodyFlags & PxDeformableBodyFlag::eDISABLE_SELF_COLLISION) || core.linearDamping<0.f || !PxIsFinite(core.linearDamping) ||
            core.nbCollisionSubsteps!=1 || core.nbCollisionPairUpdatesPerTimestep!=1 ||
-           material.elasticityDamping!=0 || material.bendingDamping!=0)return false;
-        // Dynamic friction is reloaded by NP every frame. Topology and the
+           !(material.elasticityDamping>=0.f && PxIsFinite(material.elasticityDamping)) ||
+           !(material.bendingDamping>=0.f && PxIsFinite(material.bendingDamping)))return false;
+        // Dynamic friction and damping are reloaded every frame. Topology and the
         // elastic coefficients belong to the baked asset, not to its slot.
+        table.elasticDamp=material.elasticityDamping;
+        table.bendDamp=material.bendingDamping;
         if(bakedMesh)return bakedMesh==mesh && table.slot==slot && youngs==material.youngs &&
             poissons==material.poissons && bend==material.bendingStiffness && table.radius==material.thickness;
         youngs=material.youngs; poissons=material.poissons; bend=material.bendingStiffness;

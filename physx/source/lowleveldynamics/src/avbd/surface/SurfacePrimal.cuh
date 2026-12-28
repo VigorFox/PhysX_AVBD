@@ -253,12 +253,64 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
         {
             const bool ok=needMetric?surfaceMembrane<true>(e,x,k,g,H,maxTravel):surfaceMembrane<false>(e,x,k,g,H,maxTravel);
             if(!ok){surfaceAdd(t.diagnostics+3,1u);return;}
+            if(t.elasticDamp>0.f)
+            {
+                // Rotation-invariant Kelvin-Voigt membrane damping on Green strain rate.
+                const float eta=t.elasticDamp/dt;
+                const PxVec3 a=(x[1]-x[0])*e.rest.shape[1].x+(x[2]-x[0])*e.rest.shape[2].x;
+                const PxVec3 b=(x[1]-x[0])*e.rest.shape[1].y+(x[2]-x[0])*e.rest.shape[2].y;
+                const PxVec3 s0=t.state[e.node[0]].start, s1=t.state[e.node[1]].start, s2=t.state[e.node[2]].start;
+                const PxVec3 a0=(s1-s0)*e.rest.shape[1].x+(s2-s0)*e.rest.shape[2].x;
+                const PxVec3 b0=(s1-s0)*e.rest.shape[1].y+(s2-s0)*e.rest.shape[2].y;
+                const float e00=0.5f*(a.magnitudeSquared()-a0.magnitudeSquared());
+                const float e11=0.5f*(b.magnitudeSquared()-b0.magnitudeSquared());
+                const float e01=0.5f*(a.dot(b)-a0.dot(b0));
+                const float tr=e00+e11;
+                const float u=e.mu*e.rest.area*eta, l=e.lambda*e.rest.area*eta;
+                const float s00=2.f*u*e00+l*tr, s11=2.f*u*e11+l*tr, s01=2.f*u*e01;
+                const float sx=e.rest.shape[k].x, sy=e.rest.shape[k].y;
+                g+=a*(s00*sx+s01*sy)+b*(s01*sx+s11*sy);
+                if(needMetric)
+                {
+                    const PxVec3 fs=a*sx+b*sy;
+                    const float ss=sx*sx+sy*sy;
+                    H+=(avbdNodalOuter(a,a)+avbdNodalOuter(b,b))*(u*ss)+avbdNodalOuter(fs,fs)*(u+l);
+                }
+            }
         }
         else
         {
             const auto h=avbdSampleNodalShell(e.rest,x,e.mu,e.lambda,e.bend,k);
             if(!h.valid){surfaceAdd(t.diagnostics+3,1u);return;}
             g+=h.gradient; if(needMetric)H+=h.metric;
+            if(t.bendDamp>0.f && e.bend>0.f)
+            {
+                // Rotation-invariant viscous dihedral damping relative to step start.
+                const PxVec3 s0=t.state[e.node[0]].start, s1=t.state[e.node[1]].start,
+                             s2=t.state[e.node[2]].start, s3=t.state[e.node[3]].start;
+                const PxVec3 es=s0-s2, fs=s1-s2, hs=s3-s2;
+                PxVec3 ns0=hs.cross(es), ns1=fs.cross(hs);
+                const float rs0=ns0.magnitude(), rs1=ns1.magnitude(), ls=hs.magnitude();
+                const PxVec3 ec=x[0]-x[2], fc0=x[1]-x[2], hc=x[3]-x[2];
+                PxVec3 nc0=hc.cross(ec), nc1=fc0.cross(hc);
+                const float rc0=nc0.magnitude(), rc1=nc1.magnitude(), lc=hc.magnitude();
+                if(rs0>0.f && rs1>0.f && ls>0.f && rc0>0.f && rc1>0.f && lc>0.f)
+                {
+                    ns0/=rs0; ns1/=rs1; nc0/=rc0; nc1/=rc1;
+                    const PxVec3 axS=hs/ls, axC=hc/lc;
+                    const float cosS=ns0.dot(ns1), sinS=axS.dot(ns0.cross(ns1));
+                    const float cosC=nc0.dot(nc1), sinC=axC.dot(nc0.cross(nc1));
+                    const float dSin=sinC*cosS-cosC*sinS;
+                    const float w0=(k==0u?1.f:0.f), w1=(k==1u?1.f:0.f), w2=(k==2u?1.f:0.f), w3=(k==3u?1.f:0.f);
+                    const float edgeW=w3-w2;
+                    const PxVec3 dTheta=nc0*((edgeW*axC.dot(ec)-(w0-w2)*lc)/rc0)+
+                        nc1*((edgeW*axC.dot(fc0)-(w1-w2)*lc)/rc1);
+                    const float kd=e.bend*e.rest.length*(t.bendDamp/dt);
+                    g+=dTheta*(kd*dSin);
+                    if(residualOnly) extraStiff+=kd*dTheta.magnitudeSquared();
+                    if(needMetric) H+=avbdNodalOuter(dTheta,dTheta)*kd;
+                }
+            }
         }
     }
     const auto range=t.planeRanges[id];

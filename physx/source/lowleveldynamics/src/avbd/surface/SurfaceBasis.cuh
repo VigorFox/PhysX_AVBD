@@ -70,7 +70,8 @@ AVBD_SHEET_FN void restrictSurfaceBasis(const SurfaceTable& t, const SurfaceView
 #endif
         if(!lane)
         {
-            const float diagonal=level.stiffness[i]+extraStiff+mass/(dt*dt);
+            const float dampFactor=1.f+PxMax(0.f,t.elasticDamp/dt);
+            const float diagonal=level.stiffness[i]*dampFactor+extraStiff+mass/(dt*dt);
             level.delta[i]=diagonal>0?-g/diagonal:PxVec3(0);
             const PxVec3 center=mass>0?centroid/mass:PxVec3(0);
             const float radius2=mass>0?second/mass-center.magnitudeSquared():0;

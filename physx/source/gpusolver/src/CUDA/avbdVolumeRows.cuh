@@ -360,7 +360,8 @@ __device__ __noinline__ void solveContacts(const AvbdVolumeTable& t,const PxgSof
 // subtracted again in BDF. BP did not advance these buffers.
 __device__ inline PxVec3 target(const AvbdVolumeTable& t, const PxgSoftBody& b, PxU32 i, PxReal dt)
 {
-    return (vector3(b.mSimVelocity_InvMass[i])+t.gravity*dt)*dt;
+    const PxReal damp = 1.0f - PxMin(1.0f, PxMax(0.0f, t.linearDamping) * dt);
+    return (vector3(b.mSimVelocity_InvMass[i])+t.gravity*dt)*(damp*dt);
 }
 __device__ __noinline__ void begin(const AvbdVolumeTable& t, const PxgSoftBody& b,
     const IterativeSolveDataAvbd& iter, PxReal dt, PxU32 tid, PxU32 stride)
@@ -523,23 +524,26 @@ __device__ __noinline__ void updateMaterialFree(const AvbdVolumeTable& t, const 
             const PxU32 base=e.nodes[0];
             const float4 origin=b.mSimPosition_InvMass[base];
             const PxVec3 baseMotion=t.motion[base];
-            PxVec3 x[4];
+            PxVec3 x[4], xStart[4];
             PxReal weight[4];
-            x[0]=PxVec3(0);
+            x[0]=PxVec3(0); xStart[0]=PxVec3(0);
             const PxReal vScale=dt2*e.volume;
             weight[0]=origin.w*vScale;
             for(PxU32 j=1;j<4;++j)
             {
                 const PxU32 v=e.nodes[j];
                 const float4 p=b.mSimPosition_InvMass[v];
-                x[j]=(vector3(p)-vector3(origin))+(t.motion[v]-baseMotion);
+                const PxVec3 relStart=vector3(p)-vector3(origin);
+                xStart[j]=relStart;
+                x[j]=relStart+(t.motion[v]-baseMotion);
                 weight[j]=p.w*vScale;
             }
             const PxMat33 previous=sweep?t.stress[k]:PxMat33(PxZero);
             PxMat33 change;
             Dy::AvbdSym3T<PxReal> At, An;
             for(PxU32 j=0;j<4;++j) At.addOuter(e.shape[j], weight[j]);
-            if(!Dy::avbdVolumeStressStepMetrics<PxReal>(e,x,t.mu,t.lambda,previous,change,At,false,An,PxVec3(0),true))
+            const PxReal visc=(t.elasticityDamping>0.f)?(t.elasticityDamping/dt):0.f;
+            if(!Dy::avbdVolumeStressStepMetrics<PxReal>(e,x,t.mu,t.lambda,previous,change,At,false,An,PxVec3(0),true,visc>0.f?xStart:NULL,visc))
             {
                 t.stress[k]=PxMat33(PxZero);
                 atomicOr(t.invalid,2u);
@@ -574,16 +578,18 @@ __device__ __noinline__ void updateMaterialContacts(const AvbdVolumeTable& t, co
             PxVec3 normal(0);
             const float4 origin=b.mSimPosition_InvMass[base];
             const PxVec3 baseMotion=constrainedMotion(t,base,origin.w,0,constrained,stickMask,normal);
-            PxVec3 x[4];
+            PxVec3 x[4], xStart[4];
             PxReal weight[4];
-            x[0]=PxVec3(0);
+            x[0]=PxVec3(0); xStart[0]=PxVec3(0);
             const PxReal vScale=dt2*e.volume;
             weight[0]=origin.w*vScale;
             for(PxU32 j=1;j<4;++j)
             {
                 const PxU32 v=e.nodes[j];
                 const float4 p=b.mSimPosition_InvMass[v];
-                x[j]=(vector3(p)-vector3(origin))+(constrainedMotion(t,v,p.w,j,constrained,stickMask,normal)-baseMotion);
+                const PxVec3 relStart=vector3(p)-vector3(origin);
+                xStart[j]=relStart;
+                x[j]=relStart+(constrainedMotion(t,v,p.w,j,constrained,stickMask,normal)-baseMotion);
                 weight[j]=p.w*vScale;
             }
             Dy::AvbdSym3T<PxReal> At, An;
@@ -597,7 +603,8 @@ __device__ __noinline__ void updateMaterialContacts(const AvbdVolumeTable& t, co
                 eliminateEmbeddedMetrics(t,b,e,k,weight,constrained,stickMask,At,An,normal,splitNormal);
             const PxMat33 previous=sweep?t.stress[k]:PxMat33(PxZero);
             PxMat33 change;
-            if(!Dy::avbdVolumeStressStepMetrics<PxReal>(e,x,t.mu,t.lambda,previous,change,At,splitNormal,An,normal,true))
+            const PxReal visc=(t.elasticityDamping>0.f)?(t.elasticityDamping/dt):0.f;
+            if(!Dy::avbdVolumeStressStepMetrics<PxReal>(e,x,t.mu,t.lambda,previous,change,At,splitNormal,An,normal,true,visc>0.f?xStart:NULL,visc))
             {
                 t.stress[k]=PxMat33(PxZero);
                 atomicOr(t.invalid,2u);

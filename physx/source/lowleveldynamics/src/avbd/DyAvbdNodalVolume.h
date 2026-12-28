@@ -204,7 +204,7 @@ template<class T> PX_CUDA_CALLABLE inline bool avbdVolumeStressStepMetrics(
     const AvbdNodalVolumeRestT<T>& e, const PxVec3T<T>* x,
     T mu, T lambda, const PxMat33T<T>& previous, PxMat33T<T>& change,
     const AvbdSym3T<T>& At, bool splitNormal, const AvbdSym3T<T>& An, const PxVec3T<T>& normal,
-    bool allowInvertedIterate = false)
+    bool allowInvertedIterate = false, const PxVec3T<T>* xStart = NULL, T viscosity = T(0))
 {
     typedef PxMat33T<T> M;
     typedef PxVec3T<T> V;
@@ -212,19 +212,35 @@ template<class T> PX_CUDA_CALLABLE inline bool avbdVolumeStressStepMetrics(
     const M C=avbdVolumeCofactor(R);
     const T J=R.column0.dot(C.column0), bulk=lambda+mu;
     if(!PxIsFinite(J) || (!allowInvertedIterate && !(J>T(0)))) return false;
+    const T dampScale = (xStart && viscosity > T(0)) ? (T(1) + viscosity) : T(1);
+    const T muEff = mu * dampScale;
+    const T bulkEff = bulk * dampScale;
     AvbdSym3T<T> Bt;
-    if(!At.invertShifted(mu, Bt)) return false;
-    // Reuse R in place for residual P(F) - previous.
+    if(!At.invertShifted(muEff, Bt)) return false;
+    M viscStress(PxZero);
+    if(xStart && viscosity > T(0))
+    {
+        // Rotation-invariant Kelvin-Voigt viscous 1st Piola stress: F * (2*mu*dE + lambda*tr(dE)*I) * visc
+        const M F0 = avbdVolumeGradient(e, xStart);
+        const M dE = (R.getTranspose() * R - F0.getTranspose() * F0) * T(.5);
+        const T tr = dE.column0.x + dE.column1.y + dE.column2.z;
+        M S = dE * (T(2) * mu);
+        S.column0.x += lambda * tr;
+        S.column1.y += lambda * tr;
+        S.column2.z += lambda * tr;
+        viscStress = (R * S) * viscosity;
+    }
+    // Reuse R in place for residual P(F) + P_visc(F, F0) - previous.
     const T cScale=bulk*(J-T(1))-mu;
-    R.column0=R.column0*mu+C.column0*cScale-previous.column0;
-    R.column1=R.column1*mu+C.column1*cScale-previous.column1;
-    R.column2=R.column2*mu+C.column2*cScale-previous.column2;
+    R.column0=R.column0*mu+C.column0*cScale+viscStress.column0-previous.column0;
+    R.column1=R.column1*mu+C.column1*cScale+viscStress.column1-previous.column1;
+    R.column2=R.column2*mu+C.column2*cScale+viscStress.column2-previous.column2;
     M D=Bt.rightMul(R), G=Bt.rightMul(C);
     V dca(T(0));
     if(splitNormal)
     {
         AvbdSym3T<T> Bn;
-        if(!An.invertShifted(mu, Bn)) return false;
+        if(!An.invertShifted(muEff, Bn)) return false;
         const AvbdSym3T<T> diff=Bn-Bt;
         const V cn(C.column0.dot(normal), C.column1.dot(normal), C.column2.dot(normal));
         const V rn(R.column0.dot(normal), R.column1.dot(normal), R.column2.dot(normal));
@@ -238,10 +254,10 @@ template<class T> PX_CUDA_CALLABLE inline bool avbdVolumeStressStepMetrics(
     const V ca1=C.column0*At.xy+C.column1*At.yy+C.column2*At.yz+normal*dca.y;
     const V ca2=C.column0*At.xz+C.column1*At.yz+C.column2*At.zz+normal*dca.z;
     const T caG=ca0.dot(G.column0)+ca1.dot(G.column1)+ca2.dot(G.column2);
-    const T denom=T(1)+bulk*caG;
+    const T denom=T(1)+bulkEff*caG;
     if(!(denom>T(0) && PxIsFinite(denom))) return false;
     const T caD=ca0.dot(D.column0)+ca1.dot(D.column1)+ca2.dot(D.column2);
-    const T alpha=bulk*caD/denom;
+    const T alpha=bulkEff*caD/denom;
     change.column0=D.column0-G.column0*alpha;
     change.column1=D.column1-G.column1*alpha;
     change.column2=D.column2-G.column2*alpha;

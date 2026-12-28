@@ -83,6 +83,8 @@ struct AvbdVolumeTable
     PxU32* dynamicCount;
     PxU32 numRigidBodies;
     PxU32 hasJoints;
+    PxReal linearDamping;
+    PxReal elasticityDamping;
 };
 }
 
