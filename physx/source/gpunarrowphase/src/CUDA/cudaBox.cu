@@ -437,38 +437,40 @@ struct TempBoxBoxBuffer
 #if BOXBOX_EDGE_EDGE_FIX
 // Given a winning edge pair (ua_i of box0, ub_j of box1), emit a single
 // world-space edge-edge contact at the midpoint of the closest points on
-// the two edges. Normal = (ua x ub) normalized, oriented box0 -> box1.
+// the two edges. Normal = -(ua x ub) normalized, oriented box1 -> box0
+// to match PhysX's face-face `mtd` convention (impulse separates box0 along +n).
 //
 // Called only by thread 0 of a 4-thread group; other threads produce 0.
 // Returns the contact (xyz = world contact point, w = signed separation,
 // negative for interpenetration). w == PX_MAX_F32 signals the edge pair
-// was degenerate (parallel) and the caller should fall through.
+// was degenerate (parallel) or separated beyond contactDist.
 static __device__ PxVec4 computeEdgeEdgeContactWorld(
 	const PxVec3& box0Extent, const PxVec3& box1Extent,
 	const PxMat34& transform0, const PxMat34& transform1,
 	PxU32 uaIdx, PxU32 ubIdx,
-	const PxReal edgeMargin,     // positive; = radiusSum - |signedProj|
+	const PxReal /*edgeMargin*/,
 	const PxReal contactDist,
 	PxVec3& outNormalWorld)
 {
 	const PxVec3 uaAxis = (&transform0.m.column0)[uaIdx]; // unit
 	const PxVec3 ubAxis = (&transform1.m.column0)[ubIdx]; // unit
 
-	// Contact normal along ua x ub, oriented box0 -> box1.
-	PxVec3 n = uaAxis.cross(ubAxis);
-	const PxReal mag2 = n.magnitudeSquared();
-	if(mag2 < 1e-12f)
+	// Unit axis along ua x ub, oriented box0 -> box1 for closest-edge selection.
+	PxVec3 dir01 = uaAxis.cross(ubAxis);
+	const PxReal mag2 = dir01.magnitudeSquared();
+	if(mag2 < 1e-6f)
 	{
-		// Edges parallel: degenerate, signal caller to fall through.
+		// Edges parallel or nearly parallel: degenerate, signal caller to fall through.
 		outNormalWorld = PxVec3(0.f, 1.f, 0.f);
 		return PxVec4(0.f, 0.f, 0.f, PX_MAX_F32);
 	}
-	n *= rsqrtf(mag2);
-	if(n.dot(transform1.p - transform0.p) < 0.f) n = -n;
-	outNormalWorld = n;
+	dir01 *= (1.f / sqrtf(mag2));
+	if(dir01.dot(transform1.p - transform0.p) < 0.f) dir01 = -dir01;
+	// PhysX contact normal convention (matching `mtd` in doBoxBoxGenerateContacts): box1 -> box0.
+	outNormalWorld = -dir01;
 
-	// Out of box0's 4 edges parallel to uaAxis, pick the one on the +n side
-	// (closest to box1). Analogously for box1, pick the edge on the -n side.
+	// Out of box0's 4 edges parallel to uaAxis, pick the one on the +dir01 side
+	// (closest to box1). Analogously for box1, pick the edge on the -dir01 side.
 	const PxU32 ja = (uaIdx + 1) % 3;
 	const PxU32 ka = (uaIdx + 2) % 3;
 	const PxU32 jb = (ubIdx + 1) % 3;
@@ -480,10 +482,10 @@ static __device__ PxVec4 computeEdgeEdgeContactWorld(
 	const PxReal exA = (&box0Extent.x)[uaIdx];
 	const PxReal exB = (&box1Extent.x)[ubIdx];
 
-	const PxVec3 off0 = axJa * ((n.dot(axJa) >= 0.f) ? (&box0Extent.x)[ja] : -(&box0Extent.x)[ja])
-					  + axKa * ((n.dot(axKa) >= 0.f) ? (&box0Extent.x)[ka] : -(&box0Extent.x)[ka]);
-	const PxVec3 off1 = axJb * ((n.dot(axJb) <= 0.f) ? (&box1Extent.x)[jb] : -(&box1Extent.x)[jb])
-					  + axKb * ((n.dot(axKb) <= 0.f) ? (&box1Extent.x)[kb] : -(&box1Extent.x)[kb]);
+	const PxVec3 off0 = axJa * ((dir01.dot(axJa) >= 0.f) ? (&box0Extent.x)[ja] : -(&box0Extent.x)[ja])
+					  + axKa * ((dir01.dot(axKa) >= 0.f) ? (&box0Extent.x)[ka] : -(&box0Extent.x)[ka]);
+	const PxVec3 off1 = axJb * ((dir01.dot(axJb) <= 0.f) ? (&box1Extent.x)[jb] : -(&box1Extent.x)[jb])
+					  + axKb * ((dir01.dot(axKb) <= 0.f) ? (&box1Extent.x)[kb] : -(&box1Extent.x)[kb]);
 
 	// Parameterise each edge as start + s*dir with s in [0,1] so we can use
 	// the shared distanceSegmentSegmentSquared helper.
@@ -498,7 +500,10 @@ static __device__ PxVec4 computeEdgeEdgeContactWorld(
 	const PxVec3 c0 = start0 + dir0 * s;
 	const PxVec3 c1 = start1 + dir1 * t;
 	const PxVec3 contactPoint = (c0 + c1) * 0.5f;
-	const PxReal separation   = -edgeMargin + contactDist; // <0 for interpenetration
+	// Exact signed separation along unit dir01 (< 0 for interpenetration, > 0 for gap).
+	const PxReal separation   = (c1 - c0).dot(dir01);
+	if(separation > contactDist)
+		return PxVec4(0.f, 0.f, 0.f, PX_MAX_F32);
 
 	return PxVec4(contactPoint, separation);
 }
@@ -629,12 +634,17 @@ __device__ PxU32 doBoxBoxGenerateContacts(const PxVec3& box0Extent, const PxVec3
 		radiusSum = ra + rb + contactDist;
 
 #if BOXBOX_EDGE_EDGE_FIX
-		// Block tests ua0 x ub[threadIdx]; keep the smallest edge margin.
-		const PxReal margin = radiusSum - absSign;
-		if(margin < bestEdgeMarginT)
+		// Block tests ua0 x ub[threadIdx]; compare unit-length edge overlap margin
+		// and skip degenerate parallel edge pairs (lenSq <= 1e-6).
+		const PxReal lenSq = col.y * col.y + col.z * col.z;
+		if(lenSq > 1e-6f)
 		{
-			bestEdgeMarginT = margin;
-			bestEdgeUaIdxT  = 0;
+			const PxReal margin = (ra + rb - absSign) / sqrtf(lenSq) + contactDist;
+			if(margin < bestEdgeMarginT)
+			{
+				bestEdgeMarginT = margin;
+				bestEdgeUaIdxT  = 0;
+			}
 		}
 #endif
 	}
@@ -660,12 +670,16 @@ __device__ PxU32 doBoxBoxGenerateContacts(const PxVec3& box0Extent, const PxVec3
 		radiusSum = ra + rb + contactDist;
 
 #if BOXBOX_EDGE_EDGE_FIX
-		// Block tests ua1 x ub[threadIdx]; keep the smallest edge margin.
-		const PxReal margin = radiusSum - absSign;
-		if(margin < bestEdgeMarginT)
+		// Block tests ua1 x ub[threadIdx]; compare unit-length edge overlap margin.
+		const PxReal lenSq = col.x * col.x + col.z * col.z;
+		if(lenSq > 1e-6f)
 		{
-			bestEdgeMarginT = margin;
-			bestEdgeUaIdxT  = 1;
+			const PxReal margin = (ra + rb - absSign) / sqrtf(lenSq) + contactDist;
+			if(margin < bestEdgeMarginT)
+			{
+				bestEdgeMarginT = margin;
+				bestEdgeUaIdxT  = 1;
+			}
 		}
 #endif
 	}
@@ -691,12 +705,16 @@ __device__ PxU32 doBoxBoxGenerateContacts(const PxVec3& box0Extent, const PxVec3
 		radiusSum = ra + rb + contactDist;
 
 #if BOXBOX_EDGE_EDGE_FIX
-		// Block tests ua2 x ub[threadIdx]; keep the smallest edge margin.
-		const PxReal margin = radiusSum - absSign;
-		if(margin < bestEdgeMarginT)
+		// Block tests ua2 x ub[threadIdx]; compare unit-length edge overlap margin.
+		const PxReal lenSq = col.x * col.x + col.y * col.y;
+		if(lenSq > 1e-6f)
 		{
-			bestEdgeMarginT = margin;
-			bestEdgeUaIdxT  = 2;
+			const PxReal margin = (ra + rb - absSign) / sqrtf(lenSq) + contactDist;
+			if(margin < bestEdgeMarginT)
+			{
+				bestEdgeMarginT = margin;
+				bestEdgeUaIdxT  = 2;
+			}
 		}
 #endif
 	}
@@ -944,7 +962,7 @@ __device__ PxU32 doBoxBoxGenerateContacts(const PxVec3& box0Extent, const PxVec3
 
 			PxVec4 worldContact(0.f, 0.f, 0.f, PX_MAX_F32);
 			PxVec3 worldNormal(0.f, 1.f, 0.f);
-			if(threadIndexInGroup == 0)
+			if(threadIndexInGroup == 0 && winEdgeMargin < PX_MAX_F32)
 			{
 				worldContact = computeEdgeEdgeContactWorld(
 					box0Extent, box1Extent, transform0, transform1,

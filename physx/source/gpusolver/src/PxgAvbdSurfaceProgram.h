@@ -59,9 +59,9 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
     template<class T> T* allocate(size_t count,const T* src=NULL)
     {
         CUdeviceptr ptr=0;
-        if(!check(cuMemAlloc(&ptr,sizeof(T)*count),"cache allocation"))return NULL;
+        if(!check(solver.mCudaContext->memAlloc(&ptr,sizeof(T)*count),"cache allocation"))return NULL;
         allocations.pushBack(ptr);
-        if(src && !check(cuMemcpyHtoD(ptr,src,count*sizeof(T)),"asset upload"))return NULL;
+        if(src && !check(solver.mCudaContext->memcpyHtoD(ptr,src,count*sizeof(T)),"asset upload"))return NULL;
         return reinterpret_cast<T*>(ptr);
     }
     // A fixed cooked volume uses the same storage lifetime, solver stream,
@@ -71,10 +71,10 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
 
     bool reserveStatus(volatile PxU32*& dst)
     {
-        if(!check(cuMemHostAlloc(reinterpret_cast<void**>(&mappedFailure),sizeof(PxU32),CU_MEMHOSTALLOC_DEVICEMAP),"status allocation"))return false;
+        if(!check(solver.mCudaContext->memHostAlloc(reinterpret_cast<void**>(&mappedFailure),sizeof(PxU32),CU_MEMHOSTALLOC_DEVICEMAP),"status allocation"))return false;
         *mappedFailure=0;
         CUdeviceptr deviceStatus=0;
-        if(!check(cuMemHostGetDevicePointer(&deviceStatus,mappedFailure,0),"status mapping"))return false;
+        if(!check(solver.mCudaContext->memHostGetDevicePointer(&deviceStatus,mappedFailure,0),"status mapping"))return false;
         dst=reinterpret_cast<volatile PxU32*>(deviceStatus);
         return true;
     }
@@ -279,7 +279,7 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
         }
         totals.allocate(8*sizeof(PxU32),PX_FL);
         table.diagnostics=reinterpret_cast<PxU32*>(totals.getDevicePtr());
-        if(!check(cuMemsetD32Async(totals.getDevicePtr(),0,8,solver.mStream),"reset counters"))return false;
+        if(!check(solver.mCudaContext->memsetD32Async(totals.getDevicePtr(),0,8,solver.mStream),"reset counters"))return false;
         if(!configureGrid(table.count))return false;
         bakedMesh=mesh;
         if(std::getenv("PHYSX_AVBD_SURFACE_STATS"))std::printf("[NATIVE_SURFACE_ASSET] vertices=%u faces=%u materialRows=%u colors=%u cooperativeBlocks=%u\n",
@@ -304,8 +304,8 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
             ids=sim->getActiveFEMClothBuffer().getDevicePtr(),elems=sim->getFEMClothElementIndexBuffer().getDevicePtr(),
             travel=ctrl->getFEMClothCore()->getSpeculativeCCDContactOffset().mPtr;
         void* args[]={&cloth,&ids,&elems,&travel,&dst,&n};
-        if(!check(cuMemcpyDtoDAsync(dst,base,bytes,stream),"NP query table") ||
-           !check(cuLaunchKernel(writeRange,(n+63)/64,1,1,64,1,1,0,stream,args,NULL),"swept NP range"))return 0;
+        if(!check(solver.mCudaContext->memcpyDtoDAsync(dst,base,bytes,stream),"NP query table") ||
+           !check(solver.mCudaContext->launchKernel(writeRange,(n+63)/64,1,1,64,1,1,0,stream,args,NULL,PX_FL),"swept NP range"))return 0;
         return dst;
     }
 
@@ -352,7 +352,7 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
         const PxU32 numRigid=PxMax(1u,solver.mTotalBodies);
         rigidAccum.allocate(numRigid*sizeof(AvbdSoftRigidAccum),PX_FL);
         dynamicCount.allocate(sizeof(PxU32),PX_FL);
-        if(!check(cuMemsetD32Async(dynamicCount.getDevicePtr(),0u,1u,solver.mStream),"reset dynamic contact count"))return;
+        if(!check(solver.mCudaContext->memsetD32Async(dynamicCount.getDevicePtr(),0u,1u,solver.mStream),"reset dynamic contact count"))return;
         auto count=np->getRigidContactCount().getDevicePtr();
         table.capacity=capacity;table.nrRows=reinterpret_cast<const PxU32*>(count);
         table.rows=reinterpret_cast<SurfaceRigidRow*>(rows.getDevicePtr());
@@ -363,7 +363,7 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
         float dt=solver.mGpuContext->getDt();
         table.epoch=epochs;
         void* init[]={&table,&cloth,&dt};
-        if(!check(cuLaunchKernel(beginEpoch,(table.count+127)/128,1,1,128,1,1,0,solver.mStream,init,NULL),"epoch"))return;
+        if(!check(solver.mCudaContext->launchKernel(beginEpoch,(table.count+127)/128,1,1,128,1,1,0,solver.mStream,init,NULL,PX_FL),"epoch"))return;
         PxU32 slots = controller->getNbFEMCloths();
         CUdeviceptr infos=np->getRigidContactInfos().getDevicePtr(),points=np->getRigidContacts().getDevicePtr();
         CUdeviceptr normals=np->getRigidNormalPens().getDevicePtr(),weights=np->getRigidBarycentrics().getDevicePtr();
@@ -377,7 +377,7 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
         PxU32 clothCount=PxU32(clothMaterials.getSize()/sizeof(PxsDeformableSurfaceMaterialData));
         void* args[]={&cloth,&slots,&count,&capacity,&infos,&points,&normals,&weights,&map,&bodies,&out,&stats,&table,&solver.mSharedDescd,
             &rigidData,&rigidCount,&clothData,&clothCount};
-        prepared=check(cuLaunchKernel(compileRows,128,1,1,128,1,1,0,solver.mStream,args,NULL),"compile contacts");
+        prepared=check(solver.mCudaContext->launchKernel(compileRows,128,1,1,128,1,1,0,solver.mStream,args,NULL,PX_FL),"compile contacts");
     }
 
     void launch(const PxVec3& gravity)
@@ -391,7 +391,7 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
             volume.gravity=(c.actorFlags & PxActorFlag::eDISABLE_GRAVITY) ? PxVec3(0) : gravity;
             void* args[]={&solver.mSolverCoreDescd,&solver.mSharedDescd,&volume,&softBodies};
             const CUresult res=(grid==1u)
-                ? cuLaunchKernel(solve,1u,1u,1u,128u,1u,1u,0u,solver.mStream,args,NULL)
+                ? CUresult(solver.mCudaContext->launchKernel(solve,1u,1u,1u,128u,1u,1u,0u,solver.mStream,args,NULL,PX_FL))
                 : cuLaunchCooperativeKernel(solve,grid,1,1,128,1,1,0,solver.mStream,args);
             if(check(res,"cooperative volume step"))
                 ++epochs;
@@ -408,7 +408,7 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
         PxU32 sharedPose=0;
         void* args[]={&solver.mSolverCoreDescd,&solver.mSharedDescd,&sharedPose,&table,&clothBuffer};
         const CUresult res=(grid==1u)
-            ? cuLaunchKernel(solve,1u,1u,1u,256u,1u,1u,0u,solver.mStream,args,NULL)
+            ? CUresult(solver.mCudaContext->launchKernel(solve,1u,1u,1u,256u,1u,1u,0u,solver.mStream,args,NULL,PX_FL))
             : cuLaunchCooperativeKernel(solve,grid,1,1,128,1,1,0,solver.mStream,args);
         if(check(res,"unified cooperative step"))
             ++epochs;
@@ -420,8 +420,8 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
         if (totals.getDevicePtr())
         {
             PxU32 stats[8] = {};
-            const CUresult sync=cuStreamSynchronize(solver.mStream);
-            const CUresult read=totals.getDevicePtr()?cuMemcpyDtoH(stats,totals.getDevicePtr(),sizeof(stats)):CUDA_ERROR_INVALID_VALUE;
+            const CUresult sync=solver.mCudaContext->streamSynchronize(solver.mStream);
+            const CUresult read=totals.getDevicePtr()?CUresult(solver.mCudaContext->memcpyDtoH(stats,totals.getDevicePtr(),sizeof(stats))):CUDA_ERROR_INVALID_VALUE;
             if(std::getenv("PHYSX_AVBD_SURFACE_STATS"))std::printf("[NATIVE_SURFACE_ROWS] epochs=%u vertex=%u face=%u inactive=%u invalid=%u status=%d read=%d\n",
                 epochs,stats[0],stats[1],stats[2],stats[3],int(sync),int(read));
             if(std::getenv("PHYSX_AVBD_SURFACE_STATS"))std::printf("[NATIVE_OGC] maxFeatures=%u activeFrames=%u contact=%u topology=%u\n",
@@ -436,13 +436,13 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
         if(volume.stats && !failed)
         {
             PxU32 counters[5]={};
-            if(check(cuStreamSynchronize(solver.mStream),"volume diagnostic completion") &&
-               check(cuMemcpyDtoH(counters,CUdeviceptr(volume.stats),sizeof(counters)),"volume counters"))
+            if(check(solver.mCudaContext->streamSynchronize(solver.mStream),"volume diagnostic completion") &&
+               check(solver.mCudaContext->memcpyDtoH(counters,CUdeviceptr(volume.stats),sizeof(counters)),"volume counters"))
                 std::printf("[VOLUME_NP] frames=%u rows=%u groups=%u maxRows=%u nodal=%u\n",
                     counters[0],counters[1],counters[2],counters[3],counters[4]);
         }
-        if(mappedFailure)cuMemFreeHost(mappedFailure);
-        for(auto p:allocations)cuMemFree(p);
+        if(mappedFailure)solver.mCudaContext->memFreeHost(mappedFailure);
+        for(auto p:allocations)solver.mCudaContext->memFree(p);
     }
 };
 }

@@ -1223,7 +1223,8 @@ void PxgAvbdCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32
 	PX_PROFILE_ZONE("AvbdGpu.DMABackSolverData", 0);
 
 	const bool needsCopyWriteback = (copyAllToHost || mGpuContext->enforceConstraintWriteBackToHostCopy()) && (writeBackSize > 0u);
-	const bool needsCopyForce = copyAllToHost && (forceBufferUpperPartSize > 0u || forceBufferLowerPartSize > 0u);
+	const bool needsCopyForce = copyAllToHost && (forceBufferUpperPartSize > 0u || forceBufferLowerPartSize > 0u) &&
+		(!mGpuContext->getNarrowphaseCore() || mGpuContext->getNarrowphaseCore()->needsHostContactStreamReadback());
 	if (!needsCopyWriteback && !needsCopyForce && !hasForceThresholds)
 		return;
 
@@ -1683,7 +1684,7 @@ void PxgAvbdCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isl
 			graphKey.nbActiveArticulations = artiCore->getNbActiveArticulations();
 			graphKey.outerIters = outerIters;
 			graphKey.innerSweeps = innerSweeps;
-			graphKey.hasSelfJoints = hasSelfJoints;
+			graphKey.hasSelfJoints = hasSelfJoints ? 1u : 0u;
 			graphKey.dt = dt;
 			graphKey.invDt = invDt;
 			graphKey.artiBias = artiBias;

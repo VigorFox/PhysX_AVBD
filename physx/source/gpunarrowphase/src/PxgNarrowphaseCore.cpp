@@ -1530,6 +1530,17 @@ static void fetchLostFoundPatchData(PxgGpuContactManagers& gpuContactManagers, P
 	}
 }
 
+bool PxgGpuNarrowphaseCore::needsHostContactStreamReadback() const
+{
+	if(mGpuContext->getSimulationController()->getEnableOVDCollisionReadback())
+		return true;
+	if(mGpuContext->getEnableDirectGPUAPI())
+		return false;
+	return mNphaseImplContext->hasContactStreamConsumers() ||
+		(mNphaseImplContext->getContext().getRenderScale() > 0.0f) ||
+		mNphaseImplContext->getContext().getEnablePvdContactReadback();
+}
+
 CUstream PxgGpuNarrowphaseCore::getStream()
 {
 	return mStream;
@@ -1858,7 +1869,7 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 	}
 	
 	// finally we copy the GPU contact stream data to the CPU.
-	if (!mGpuContext->getEnableDirectGPUAPI() || mGpuContext->getSimulationController()->getEnableOVDCollisionReadback())
+	if (needsHostContactStreamReadback())
 	{
 		PxU32 numNewContactBytes = patchAndContactCountersReadback.contactsBytes;
 		PxU32 numNewPatchBytes = patchAndContactCountersReadback.patchesBytes;

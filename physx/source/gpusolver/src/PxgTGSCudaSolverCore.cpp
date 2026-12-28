@@ -61,6 +61,7 @@
 #include "PxgAvbdCudaSolverCore.h"
 #include "DyConstraintPrep.h"
 #include "PxgIslandContext.h"
+#include "PxgNarrowphaseCore.h"
 
 #include "cudamanager/PxCudaContext.h"
 
@@ -427,7 +428,12 @@ void PxgTGSCudaSolverCore::gpuMemDmaUpBodyData(Cm::PinnableArray<PxgSolverBodyDa
 
 	const PxU32 totalBodiesSize = (numRigidBodyMirrorBodies + numArticConstraintMirrorBodies + numAccumulationBodies + numOutputBodies);
 	//Allocate solver body pool
-	mSolverBodyPool.allocate(sizeof(float4) * totalBodiesSize, PX_FL);
+	const size_t solverBodyPoolBytes = sizeof(float4) * totalBodiesSize;
+	mSolverBodyPool.allocate(solverBodyPoolBytes, PX_FL);
+	// ZeroBodiesTGS() only clears the dynamic batch mirror slots; zero the full pool so static
+	// and self-articulation mirror slots never expose stale/uninitialised data on reused buffers.
+	if (solverBodyPoolBytes > 0 && mSolverBodyPool.getDevicePtr())
+		mCudaContext->memsetD32Async(mSolverBodyPool.getDevicePtr(), 0, solverBodyPoolBytes / 4u, mStream);
 
 	const PxU32 numEncodedReferenceCount = numSolverBodies * ((PxMax(1u, nbSlabs) + 31) / 32);
 	mSolverEncodedReferenceCount.allocate(sizeof(PxU32) * numEncodedReferenceCount, PX_FL);
@@ -585,6 +591,24 @@ void PxgTGSCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& hostA
 	mContactBlockStream.allocate(totalContactBlocks * sizeof(PxgTGSBlockSolverContactPoint), PX_FL);
 	mFrictionBlockStream.allocate(totalFrictionBlocks * sizeof(PxgTGSBlockSolverContactFriction), PX_FL);
 
+	// The prep kernels only write lanes below a batch's mDescStride; zero the 32-wide block
+	// streams so unused lanes cannot carry stale/uninitialised values across buffer reuse.
+	if (totalContactBatches > 0)
+	{
+		if (mContactHeaderBlockStream.getDevicePtr())
+			mCudaContext->memsetD32Async(mContactHeaderBlockStream.getDevicePtr(), 0,
+				(size_t)(totalContactBatches * sizeof(PxgTGSBlockSolverContactHeader)) / 4u, mStream);
+		if (mFrictionHeaderBlockStream.getDevicePtr())
+			mCudaContext->memsetD32Async(mFrictionHeaderBlockStream.getDevicePtr(), 0,
+				(size_t)(totalContactBatches * sizeof(PxgTGSBlockSolverFrictionHeader)) / 4u, mStream);
+	}
+	if (totalContactBlocks > 0 && mContactBlockStream.getDevicePtr())
+		mCudaContext->memsetD32Async(mContactBlockStream.getDevicePtr(), 0,
+			(size_t)(totalContactBlocks * sizeof(PxgTGSBlockSolverContactPoint)) / 4u, mStream);
+	if (totalFrictionBlocks > 0 && mFrictionBlockStream.getDevicePtr())
+		mCudaContext->memsetD32Async(mFrictionBlockStream.getDevicePtr(), 0,
+			(size_t)(totalFrictionBlocks * sizeof(PxgTGSBlockSolverContactFriction)) / 4u, mStream);
+
 	mGpuContactBlockBuffer.allocate(totalContactBlocks * sizeof(PxgBlockContactPoint), PX_FL);
 
 	mConstraintContactPrepPool.allocate(numArtiContactBatches * sizeof(PxgContactData), PX_FL);
@@ -704,14 +728,16 @@ void PxgTGSCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 
 
 	mCudaContext->memcpyDtoHAsync(mSolverCoreDesc, mSolverCoreDescd, sizeof(PxgSolverCoreDesc), mStream2);
 
-	if (copyAllToHost)
+	if ((copyAllToHost || mGpuContext->enforceConstraintWriteBackToHostCopy()) && writeBackSize)
 	{
-		if (writeBackSize)
-		{
-			//dma back constraint writeback
-			mCudaContext->memcpyDtoHAsync(reinterpret_cast<void*>(constraintWriteBack), mConstraintWriteBackBuffer.getDevicePtr(), writeBackSize * sizeof(Dy::ConstraintWriteback), mStream2);
-		}
+		//dma back constraint writeback
+		mCudaContext->memcpyDtoHAsync(reinterpret_cast<void*>(constraintWriteBack), mConstraintWriteBackBuffer.getDevicePtr(), writeBackSize * sizeof(Dy::ConstraintWriteback), mStream2);
+	}
 
+	const bool copyStreamsToHost = copyAllToHost &&
+		(!mGpuContext->getNarrowphaseCore() || mGpuContext->getNarrowphaseCore()->needsHostContactStreamReadback());
+	if (copyStreamsToHost)
+	{
 		//ML : upper part is the cpu force buffer, which the cpu narrow phase fill in the contact face index. Then solver fill in the force in the force buffer 
 		if (forceBufferUpperPartSize)
 			mCudaContext->memcpyDtoHAsync(forceBufferPool + forceBufferOffset, mForceBuffer.getDevicePtr() + forceBufferOffset, forceBufferUpperPartSize, mStream2);
@@ -719,14 +745,6 @@ void PxgTGSCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 
 		//ML : lower part is the gpu force buffer, which the gpu narrow phase fill in contact face index. The solver fill in the force in the force buffer
 		if (forceBufferLowerPartSize)
 			mCudaContext->memcpyDtoHAsync(forceBufferPool, mForceBuffer.getDevicePtr(), forceBufferLowerPartSize, mStream2);
-	}
-	else if (mGpuContext->enforceConstraintWriteBackToHostCopy())
-	{
-		if (writeBackSize)
-		{
-			//dma back constraint writeback
-			mCudaContext->memcpyDtoHAsync(reinterpret_cast<void*>(constraintWriteBack), mConstraintWriteBackBuffer.getDevicePtr(), writeBackSize * sizeof(Dy::ConstraintWriteback), mStream2);
-		}
 	}
 
 	if (hasForceThresholds)
@@ -755,9 +773,10 @@ void PxgTGSCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 
 	if (copyAllToHost)
 	{
 		PxcDataStreamPool& frictionPatchesStreamPool = mGpuContext->getFrictionPatchStreamPool();
-		if (frictionPatchesStreamPool.mSharedDataIndexGPU > 0)
+		if (copyStreamsToHost && frictionPatchesStreamPool.mSharedDataIndexGPU > 0)
 			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mDataStream, mFrictionPatches.getDevicePtr(),
 				frictionPatchesStreamPool.mSharedDataIndexGPU, mStream2);
+		// CPU fallback narrowphase reads back its upper-region friction patches next frame.
 		if (frictionPatchesStreamPool.mSharedDataIndex > 0)
 			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mDataStream + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,
 				mFrictionPatches.getDevicePtr() + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,
@@ -1046,7 +1065,7 @@ void PxgTGSCudaSolverCore::artiContactConstraintPrepare(PxU32 nbArtiContactBatch
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU artiContactConstraintPrepare fail to launch kernel!!\n");
 
 #if GPU_DEBUG
-		result = cuStreamSynchronize(mStream);
+		result = mCudaContext->streamSynchronize(mStream);
 		if (result != CUDA_SUCCESS)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU artiContactConstraintPrepare fail!!\n");
 #endif

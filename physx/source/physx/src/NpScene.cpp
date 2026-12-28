@@ -3028,6 +3028,9 @@ bool NpScene::simulateOrCollide(PxReal elapsedTime, PxBaseTask* completionTask, 
 #if PX_SUPPORT_PVD		
 		//signal the frame is starting.	
 		mScenePvdClient.frameStart(elapsedTime);
+		mScene.getLowLevelContext()->setEnablePvdContactReadback(
+			mScenePvdClient.checkPvdDebugFlag() &&
+			mScenePvdClient.getScenePvdFlagsFast().isSet(PxPvdSceneFlag::eTRANSMIT_CONTACTS));
 #endif
 
 #if PX_SUPPORT_OMNI_PVD		

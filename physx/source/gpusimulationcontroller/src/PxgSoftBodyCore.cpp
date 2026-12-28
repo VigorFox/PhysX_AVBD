@@ -503,18 +503,23 @@ namespace physx
 		PxgDevicePointer<PxU32> outputKeyd = mTempContactBuf.getTypedDevicePtr();
 		PxgDevicePointer<PxU32> outputRankd = mTempContactRemapBuf.getTypedDevicePtr();
 
+		const bool hasParticles = mSimController->getBodySimManager().mActivePBDParticleSystems.size() > 0;
+
 		updateGPURadixSortBlockDesc(mStream, inputKeyd, inputRankd, outputKeyd, outputRankd, mRadixCountTotalBuf.getDevicePtr(),
 			totalRSContactCountsd, &mRSDesc[2 * nbActiveSoftbodies], mRadixSortDescBuf[0].getDevicePtr(), mRadixSortDescBuf[1].getDevicePtr());
 
-		//sorted contacts based on particle id
-		PxgDevicePointer<PxU32> inputKeyd2 = mTempContactByParticleBitBuf.getTypedDevicePtr();
-		PxgDevicePointer<PxU32> inputRankd2 = mContactRemapSortedByParticleBuf.getTypedDevicePtr();
-		PxgDevicePointer<PxU32> outputKeyd2 = mTempContactBuf2.getTypedDevicePtr();
-		PxgDevicePointer<PxU32> outputRankd2 = mTempContactRemapBuf2.getTypedDevicePtr();
+		if (hasParticles)
+		{
+			//sorted contacts based on particle id
+			PxgDevicePointer<PxU32> inputKeyd2 = mTempContactByParticleBitBuf.getTypedDevicePtr();
+			PxgDevicePointer<PxU32> inputRankd2 = mContactRemapSortedByParticleBuf.getTypedDevicePtr();
+			PxgDevicePointer<PxU32> outputKeyd2 = mTempContactBuf2.getTypedDevicePtr();
+			PxgDevicePointer<PxU32> outputRankd2 = mTempContactRemapBuf2.getTypedDevicePtr();
 
-		updateGPURadixSortBlockDesc(mStream, inputKeyd2, inputRankd2, outputKeyd2, outputRankd2, mRadixCountTotalBuf.getDevicePtr() + mRadixCountSize,
-			totalSPContactCountsd, &mRSDesc[2 * nbActiveSoftbodies + 2], mRadixSortDescBuf[0].getDevicePtr() + sizeof(PxgRadixSortBlockDesc),
-			mRadixSortDescBuf[1].getDevicePtr() + sizeof(PxgRadixSortBlockDesc));
+			updateGPURadixSortBlockDesc(mStream, inputKeyd2, inputRankd2, outputKeyd2, outputRankd2, mRadixCountTotalBuf.getDevicePtr() + mRadixCountSize,
+				totalSPContactCountsd, &mRSDesc[2 * nbActiveSoftbodies + 2], mRadixSortDescBuf[0].getDevicePtr() + sizeof(PxgRadixSortBlockDesc),
+				mRadixSortDescBuf[1].getDevicePtr() + sizeof(PxgRadixSortBlockDesc));
+		}
 
 		PxgCudaBuffer* radixSortDescBuf = mRadixSortDescBuf.begin();
 
@@ -524,6 +529,7 @@ namespace physx
 		{
 			PxU32 startBit = 0;
 			const PxU32 numPass = 8;
+			const PxU32 sortGridDimY = hasParticles ? 2u : 1u;
 
 			for (PxU32 i = 0; i < numPass; ++i)
 			{
@@ -537,11 +543,11 @@ namespace physx
 					PX_CUDA_KERNEL_PARAM(startBit)
 				};
 
-				CUresult resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 2, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
+				CUresult resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, sortGridDimY, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
 				if (resultR != CUDA_SUCCESS)
 					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sortSoftBodyContacts fail to launch kernel!!\n");
 
-				resultR = mCudaContext->launchKernel(calculateRanksFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 2, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
+				resultR = mCudaContext->launchKernel(calculateRanksFunction, PxgRadixSortKernelGridDim::RADIX_SORT, sortGridDimY, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
 				if (resultR != CUDA_SUCCESS)
 					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sortSoftBodyContacts fail to launch kernel!!\n");
 
@@ -556,6 +562,8 @@ namespace physx
 		}
 
 		PxgDevicePointer<PxNodeIndex> contactByRigidd = mContactByRigidBuf.getTypedDevicePtr();
+		const bool hasArticulations = mSimController->getBodySimManager().mTotalNumArticulations > 0;
+		if (hasArticulations)
 		{
 			//copy the higher 32 bit to the team contact rigid index buffer
 			PxgDevicePointer<PxU32> tempContactByRigidd = mTempContactByRigidBitBuf.getTypedDevicePtr();
@@ -580,9 +588,7 @@ namespace physx
 			if (resultR != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU radixSortCopyBits fail!!\n");
 #endif
-		}
-		
-		{
+
 			//sort tempContactByRidid again
 			PxU32 startBit = 0;
 			const PxU32 numPass = 8;
@@ -599,7 +605,7 @@ namespace physx
 					PX_CUDA_KERNEL_PARAM(startBit)
 				};
 		
-				CUresult  resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
+				resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
 				if (resultR != CUDA_SUCCESS)
 					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sortParticleContacts fail to launch kernel!!\n");
 		
@@ -640,100 +646,102 @@ namespace physx
 
 		reorderRigidContacts();
 
-
-		PxgDevicePointer<PxU64> contactByParticled = mContactSortedByParticleBuf.getTypedDevicePtr();
+		if (hasParticles)
 		{
-			//copy the higher 32 bit to the team contact rigid index buffer
-			PxgDevicePointer<PxU32> tempContactByParticled = mTempContactByParticleBitBuf.getTypedDevicePtr();
-			PxgDevicePointer<PxU32> rankd = mContactRemapSortedByParticleBuf.getTypedDevicePtr();
-
-			CUfunction copyFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::RS_COPY_HIGH_32BITS);
-
-			PxCudaKernelParam copyKernelParams[] =
+			PxgDevicePointer<PxU64> contactByParticled = mContactSortedByParticleBuf.getTypedDevicePtr();
 			{
-				PX_CUDA_KERNEL_PARAM(contactByParticled),
-				PX_CUDA_KERNEL_PARAM(tempContactByParticled),
-				PX_CUDA_KERNEL_PARAM(rankd),
-				PX_CUDA_KERNEL_PARAM(totalSPContactCountsd)
-			};
+				//copy the higher 32 bit to the team contact rigid index buffer
+				PxgDevicePointer<PxU32> tempContactByParticled = mTempContactByParticleBitBuf.getTypedDevicePtr();
+				PxgDevicePointer<PxU32> rankd = mContactRemapSortedByParticleBuf.getTypedDevicePtr();
 
-			CUresult resultR = mCudaContext->launchKernel(copyFunction, 32, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, copyKernelParams, sizeof(copyKernelParams), 0, PX_FL);
-			if (resultR != CUDA_SUCCESS)
-				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU radixSortCopyBits fail to launch kernel!!\n");
+				CUfunction copyFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::RS_COPY_HIGH_32BITS);
 
-#if SB_GPU_DEBUG
-			resultR = mCudaContext->streamSynchronize(mStream);
-			if (resultR != CUDA_SUCCESS)
-				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU radixSortCopyBits fail!!\n");
-#endif
-		}
-
-		{
-			//sort tempContactByParticle again
-			PxU32 startBit = 0;
-			const PxU32 numPass = 8;
-
-			const PxU32 descSize = sizeof(PxgRadixSortBlockDesc);
-
-			for (PxU32 i = 0; i < numPass; ++i)
-			{
-				const PxU32 descIndex = i & 1;
-
-				CUdeviceptr rsDesc = radixSortDescBuf[descIndex].getDevicePtr() + descSize;
-
-				PxCudaKernelParam radixSortKernelParams[] =
+				PxCudaKernelParam copyKernelParams[] =
 				{
-					PX_CUDA_KERNEL_PARAM(rsDesc),
-					PX_CUDA_KERNEL_PARAM(startBit)
+					PX_CUDA_KERNEL_PARAM(contactByParticled),
+					PX_CUDA_KERNEL_PARAM(tempContactByParticled),
+					PX_CUDA_KERNEL_PARAM(rankd),
+					PX_CUDA_KERNEL_PARAM(totalSPContactCountsd)
 				};
 
-				CUresult  resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
+				CUresult resultR = mCudaContext->launchKernel(copyFunction, 32, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, copyKernelParams, sizeof(copyKernelParams), 0, PX_FL);
 				if (resultR != CUDA_SUCCESS)
-					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sortParticleContacts fail to launch kernel!!\n");
+					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU radixSortCopyBits fail to launch kernel!!\n");
 
-				resultR = mCudaContext->launchKernel(calculateRanksFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
-				if (resultR != CUDA_SUCCESS)
-					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sortParticleContacts fail to launch kernel!!\n");
-
-				startBit += 4;
-			}
-		}
-
-		{
-			PxgDevicePointer<float4> contactsd = mParticleContactPointBuffer.getTypedDevicePtr();
-			PxgDevicePointer<float4> normPensd = mParticleContactNormalPenBuffer.getTypedDevicePtr();
-			PxgDevicePointer<float4> barycentricsd = mParticleContactBarycentricBuffer.getTypedDevicePtr();
-			PxgDevicePointer<PxgFemOtherContactInfo> infosd = mParticleContactInfoBuffer.getTypedDevicePtr();
-			PxgDevicePointer<float4> sortedContactsd = mParticleSortedContactPointBuffer.getTypedDevicePtr();
-			PxgDevicePointer<float4> sortedNormPensd = mParticleSortedContactNormalPenBuffer.getTypedDevicePtr();
-			PxgDevicePointer<float4> sortedBarycentricsd = mParticleSortedContactBarycentricBuffer.getTypedDevicePtr();
-			PxgDevicePointer<PxgFemOtherContactInfo> sortedInfosd = mParticleSortedContactInfoBuffer.getTypedDevicePtr();
-			PxgDevicePointer<PxU32> remapByParticleId = mContactRemapSortedByParticleBuf.getTypedDevicePtr();
-
-			CUfunction reorderFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::SB_REORDER_PS_CONTACTS);
-
-			PxCudaKernelParam kernelParams[] =
-			{
-				PX_CUDA_KERNEL_PARAM(contactsd),
-				PX_CUDA_KERNEL_PARAM(normPensd),
-				PX_CUDA_KERNEL_PARAM(barycentricsd),
-				PX_CUDA_KERNEL_PARAM(infosd),
-				PX_CUDA_KERNEL_PARAM(totalSPContactCountsd),
-				PX_CUDA_KERNEL_PARAM(remapByParticleId),
-				PX_CUDA_KERNEL_PARAM(sortedContactsd),
-				PX_CUDA_KERNEL_PARAM(sortedNormPensd),
-				PX_CUDA_KERNEL_PARAM(sortedBarycentricsd),
-				PX_CUDA_KERNEL_PARAM(sortedInfosd)
-			};
-
-			CUresult  resultR = mCudaContext->launchKernel(reorderFunction, PxgSoftBodyKernelGridDim::SB_REORDERCONTACTS, 1, 1, PxgSoftBodyKernelBlockDim::SB_REORDERCONTACTS, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
-			if (resultR != CUDA_SUCCESS)
-				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sb_reorderPSContactsLaunch fail to launch kernel!!\n");
 #if SB_GPU_DEBUG
-			resultR = mCudaContext->streamSynchronize(mStream);
-			if (resultR != CUDA_SUCCESS)
-				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sb_reorderPSContactsLaunch fail!!\n");
+				resultR = mCudaContext->streamSynchronize(mStream);
+				if (resultR != CUDA_SUCCESS)
+					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU radixSortCopyBits fail!!\n");
 #endif
+			}
+
+			{
+				//sort tempContactByParticle again
+				PxU32 startBit = 0;
+				const PxU32 numPass = 8;
+
+				const PxU32 descSize = sizeof(PxgRadixSortBlockDesc);
+
+				for (PxU32 i = 0; i < numPass; ++i)
+				{
+					const PxU32 descIndex = i & 1;
+
+					CUdeviceptr rsDesc = radixSortDescBuf[descIndex].getDevicePtr() + descSize;
+
+					PxCudaKernelParam radixSortKernelParams[] =
+					{
+						PX_CUDA_KERNEL_PARAM(rsDesc),
+						PX_CUDA_KERNEL_PARAM(startBit)
+					};
+
+					CUresult  resultR = mCudaContext->launchKernel(radixFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
+					if (resultR != CUDA_SUCCESS)
+						PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sortParticleContacts fail to launch kernel!!\n");
+
+					resultR = mCudaContext->launchKernel(calculateRanksFunction, PxgRadixSortKernelGridDim::RADIX_SORT, 1, 1, PxgRadixSortKernelBlockDim::RADIX_SORT, 1, 1, 0, mStream, radixSortKernelParams, sizeof(radixSortKernelParams), 0, PX_FL);
+					if (resultR != CUDA_SUCCESS)
+						PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sortParticleContacts fail to launch kernel!!\n");
+
+					startBit += 4;
+				}
+			}
+
+			{
+				PxgDevicePointer<float4> contactsd = mParticleContactPointBuffer.getTypedDevicePtr();
+				PxgDevicePointer<float4> normPensd = mParticleContactNormalPenBuffer.getTypedDevicePtr();
+				PxgDevicePointer<float4> barycentricsd = mParticleContactBarycentricBuffer.getTypedDevicePtr();
+				PxgDevicePointer<PxgFemOtherContactInfo> infosd = mParticleContactInfoBuffer.getTypedDevicePtr();
+				PxgDevicePointer<float4> sortedContactsd = mParticleSortedContactPointBuffer.getTypedDevicePtr();
+				PxgDevicePointer<float4> sortedNormPensd = mParticleSortedContactNormalPenBuffer.getTypedDevicePtr();
+				PxgDevicePointer<float4> sortedBarycentricsd = mParticleSortedContactBarycentricBuffer.getTypedDevicePtr();
+				PxgDevicePointer<PxgFemOtherContactInfo> sortedInfosd = mParticleSortedContactInfoBuffer.getTypedDevicePtr();
+				PxgDevicePointer<PxU32> remapByParticleId = mContactRemapSortedByParticleBuf.getTypedDevicePtr();
+
+				CUfunction reorderFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::SB_REORDER_PS_CONTACTS);
+
+				PxCudaKernelParam kernelParams[] =
+				{
+					PX_CUDA_KERNEL_PARAM(contactsd),
+					PX_CUDA_KERNEL_PARAM(normPensd),
+					PX_CUDA_KERNEL_PARAM(barycentricsd),
+					PX_CUDA_KERNEL_PARAM(infosd),
+					PX_CUDA_KERNEL_PARAM(totalSPContactCountsd),
+					PX_CUDA_KERNEL_PARAM(remapByParticleId),
+					PX_CUDA_KERNEL_PARAM(sortedContactsd),
+					PX_CUDA_KERNEL_PARAM(sortedNormPensd),
+					PX_CUDA_KERNEL_PARAM(sortedBarycentricsd),
+					PX_CUDA_KERNEL_PARAM(sortedInfosd)
+				};
+
+				CUresult  resultR = mCudaContext->launchKernel(reorderFunction, PxgSoftBodyKernelGridDim::SB_REORDERCONTACTS, 1, 1, PxgSoftBodyKernelBlockDim::SB_REORDERCONTACTS, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+				if (resultR != CUDA_SUCCESS)
+					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sb_reorderPSContactsLaunch fail to launch kernel!!\n");
+#if SB_GPU_DEBUG
+				resultR = mCudaContext->streamSynchronize(mStream);
+				if (resultR != CUDA_SUCCESS)
+					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU sb_reorderPSContactsLaunch fail!!\n");
+#endif
+			}
 		}
 	}
 
@@ -2706,10 +2714,13 @@ namespace physx
 
 		{
 			//solve soft body attachment at soft body stream
-			solveSoftBodyAttachmentDelta();
+			if (core->getNbSoftBodySoftBodyAttachments() > 0)
+			{
+				solveSoftBodyAttachmentDelta();
 
-			//This function is going to update the pos and vel for the FEM verts
-			applyExternalTetraDeltaGM(nbActiveSoftbodies, dt, mStream);
+				//This function is going to update the pos and vel for the FEM verts
+				applyExternalTetraDeltaGM(nbActiveSoftbodies, dt, mStream);
+			}
 
 			//solve soft body vs soft body and soft body selfcollision
 			solveSSContactsOutputSoftBodyDelta(dt, contactBiasCoefficient, true);
@@ -2860,10 +2871,13 @@ namespace physx
 		{
 
 			//solve soft body attachment at soft body stream
-			solveSoftBodyAttachmentDelta();
+			if (core->getNbSoftBodySoftBodyAttachments() > 0)
+			{
+				solveSoftBodyAttachmentDelta();
 
-			//This function is going to update the pos and vel for the FEM verts
-			applyExternalTetraDeltaGM(nbActiveSoftbodies, dt, mStream);
+				//This function is going to update the pos and vel for the FEM verts
+				applyExternalTetraDeltaGM(nbActiveSoftbodies, dt, mStream);
+			}
 
 			//solve soft body vs soft body and soft body selfcollision
 			solveSSContactsOutputSoftBodyDelta(dt, 1.f/dt, false);

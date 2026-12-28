@@ -522,6 +522,8 @@ namespace physx
 			PxsContactManagerOutput* cmOutputs, const Sc::ShapeInteraction*const* shapeInteractions, const PxReal* restDistances, const PxsTorsionalFrictionData* torsionalData, PxU32 nbFallbackPairs,
 			const PxsContactManagerOutputCounts* foundPatchCounts, const PxsContactManager*const* foundPatchManagers, PxU32 nbFoundPatchManagers);
 
+		bool needsHostContactStreamReadback() const;
+
 		void syncNotRigidWithNp();
 		
 		void acquireContext();

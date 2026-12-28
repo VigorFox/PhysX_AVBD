@@ -490,8 +490,15 @@ void PxgCudaBroadPhaseSap::gpuDMABack(const PxgBroadPhaseDesc& desc)
 	// AD: safety in case copyReports did not run due to abort mode
 	if(!mCudaContext->isInAbortMode())
 	{
-		mFoundActorPairsMapped.forceSize_Unsafe(PxMin(mMaxFoundLostPairs, desc.sharedFoundPairIndex) - desc.sharedFoundAggPairIndex);
-		mLostActorPairsMapped.forceSize_Unsafe(PxMin(mMaxFoundLostPairs, desc.sharedLostPairIndex) - desc.sharedLostAggPairIndex);
+		// Both counts come from the GPU. The aggregate index is only lower than the total by
+		// construction, so saturate rather than let an inconsistent pair wrap around and index
+		// the arrays with a near-2^32 element count downstream.
+		const PxU32 foundTotal = PxMin(mMaxFoundLostPairs, desc.sharedFoundPairIndex);
+		const PxU32 lostTotal = PxMin(mMaxFoundLostPairs, desc.sharedLostPairIndex);
+		mFoundActorPairsMapped.forceSize_Unsafe(foundTotal >= desc.sharedFoundAggPairIndex
+			? foundTotal - desc.sharedFoundAggPairIndex : 0u);
+		mLostActorPairsMapped.forceSize_Unsafe(lostTotal >= desc.sharedLostAggPairIndex
+			? lostTotal - desc.sharedLostAggPairIndex : 0u);
 	}
 	else
 	{

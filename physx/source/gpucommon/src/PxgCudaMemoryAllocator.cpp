@@ -263,4 +263,5 @@ void PxgPinnedHostLinearMemoryAllocator::deallocate()
 {
 	if(mTotalSize && mStart)
 		PxgPinnedMemoryDeallocate(*mCudaContext, mStart);
+	mStart = NULL;
 }

@@ -66,6 +66,7 @@ PxsContext::PxsContext(const PxSceneDesc& desc, PxTaskManager* taskManager, Cm::
 	mCudaContextManager				(cudaContextManager),
 	mPCM							(desc.flags & PxSceneFlag::eENABLE_PCM),
 	mContactCache					(false),
+	mEnablePvdContactReadback		(false),
 	mCreateAveragePoint				(desc.flags & PxSceneFlag::eENABLE_AVERAGE_POINT),
 	mCCD							(desc.flags & PxSceneFlag::eENABLE_CCD),
 	mContextID						(contextID)

@@ -285,6 +285,21 @@ static bool approxMat33(const AvbdNodalMat33& a,const AvbdNodalMat33& b)
     return approxVec3(a.column0,b.column0) && approxVec3(a.column1,b.column1) && approxVec3(a.column2,b.column2);
 }
 
+// Host batches load all eight positions before masking the reduction. Match
+// gatherNodalMembranes8/gatherNodalHinges8 by extending valid geometry into
+// the inactive lanes. The reference sum still includes only count elements.
+template<class Batch>
+static void padBatchVertices(Batch& args)
+{
+    for(PxU32 v=0;v<sizeof(args.px)/sizeof(args.px[0]);++v)
+        for(PxU32 lane=args.count;lane<Batch::Width;++lane)
+        {
+            args.px[v][lane]=args.px[v][0];
+            args.py[v][lane]=args.py[v][0];
+            args.pz[v][lane]=args.pz[v][0];
+        }
+}
+
 static bool membraneBatch8Parity(const KernelTable& table)
 {
     AvbdNodalShellRest rest[8];
@@ -334,6 +349,7 @@ static bool membraneBatch8Parity(const KernelTable& table)
             ref.cubic+=work.cubic;
             ref.quartic+=work.quartic;
         }
+        padBatchVertices(args);
         table.launch(AVBD_MEMBRANE_BATCH8,&args);
         if(args.output.valid!=ref.valid || !approxEq(args.output.energy,ref.energy) ||
            !approxVec3(args.output.gradient,ref.gradient) || !approxMat33(args.output.metric,ref.metric) ||
@@ -393,6 +409,7 @@ static bool hingeBatch8Parity(const KernelTable& table)
                 ref.metric+=row.metric;
                 ref.areaRatio=PxMin(ref.areaRatio,row.areaRatio);
             }
+            padBatchVertices(args);
             table.launch(AVBD_NODAL_HINGE_BATCH8,&args);
             if(args.output.valid!=ref.valid || !approxEq(args.output.energy,ref.energy) ||
                !approxEq(args.output.areaRatio,ref.areaRatio) || !approxVec3(args.output.gradient,ref.gradient) ||
