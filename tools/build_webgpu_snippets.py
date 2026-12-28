@@ -313,6 +313,69 @@ def run_cmd(cmd: list[str], env: dict[str, str], label: str) -> None:
         raise RuntimeError(f"{label} failed")
 
 
+def find_binaryen_lowering_wasm_opt(emsdk_root: Path) -> Path:
+    exe = "wasm-opt.exe" if os.name == "nt" else "wasm-opt"
+    cand = emsdk_root / "binaryen-lowering" / "bin" / exe
+    if cand.exists():
+        return cand
+    raise FileNotFoundError(
+        f"Missing Binaryen >= 134 wasm-opt at {cand} (needed for SIMD --memory64-lowering). "
+        "Run: python tools/fetch_emsdk.py"
+    )
+
+
+def lower_wasm_to_wasm32(wasm_opt: Path, wasm_path: Path, js_path: Path, sid: str) -> None:
+    """Lower MEMORY64=1+ASYNCIFY=1 output to standard WASM32 (zero Memory64, zero JSPI)."""
+    lower_cmd = [
+        str(wasm_opt),
+        "--memory64-lowering",
+        "--table64-lowering",
+        "--strip-target-features",
+        "--mvp-features",
+        "--enable-bulk-memory",
+        "--enable-bulk-memory-opt",
+        "--enable-call-indirect-overlong",
+        "--enable-memory64",
+        "--enable-multivalue",
+        "--enable-mutable-globals",
+        "--enable-nontrapping-float-to-int",
+        "--enable-reference-types",
+        "--enable-sign-ext",
+        "--enable-simd",
+        str(wasm_path),
+        "-o", str(wasm_path),
+    ]
+    print(f"[LOWER] {sid} -> standard WASM32 (--memory64-lowering)", flush=True)
+    run_cmd(lower_cmd, os.environ.copy(), f"lower {sid}")
+
+    # Strictly validate that zero Memory64 instructions/metadata remain.
+    val_cmd = [
+        str(wasm_opt),
+        "--mvp-features",
+        "--enable-bulk-memory",
+        "--enable-bulk-memory-opt",
+        "--enable-multivalue",
+        "--enable-mutable-globals",
+        "--enable-nontrapping-float-to-int",
+        "--enable-reference-types",
+        "--enable-sign-ext",
+        "--enable-simd",
+        "--disable-memory64",
+        "--print-features",
+        str(wasm_path),
+    ]
+    run_cmd(val_cmd, os.environ.copy(), f"validate-no-mem64 {sid}")
+
+    js_txt = js_path.read_text(encoding="utf-8")
+    old_grow = "wasmMemory.grow(BigInt(pages))"
+    new_grow = "wasmMemory.grow(pages)"
+    if old_grow in js_txt:
+        js_txt = js_txt.replace(old_grow, new_grow)
+        js_path.write_text(js_txt, encoding="utf-8")
+    elif new_grow not in js_txt:
+        raise RuntimeError(f"Expected wasmMemory.grow in {js_path.name} for WASM32 lowering patch")
+
+
 def build_all(empp: Path, out_dir: Path, wgsl_dir: Path, target_ids: set[str] | None) -> list[dict]:
     out_dir.mkdir(parents=True, exist_ok=True)
     obj_dir = out_dir / "obj"
@@ -320,6 +383,7 @@ def build_all(empp: Path, out_dir: Path, wgsl_dir: Path, target_ids: set[str] | 
     env = em_env(empp)
     flags = common_cxx_flags()
     libs = find_static_libs(PHYSX_ROOT / "compiler" / "emscripten-wasm64")
+    wasm_opt = find_binaryen_lowering_wasm_opt(empp.parents[2])
 
     selected = [s for s in SNIPPETS if target_ids is None or s["id"] in target_ids]
     if not selected:
@@ -349,6 +413,7 @@ def build_all(empp: Path, out_dir: Path, wgsl_dir: Path, target_ids: set[str] | 
     def link_one(s: dict) -> None:
         sid = s["id"]
         out_js = out_dir / f"{sid}.js"
+        out_wasm = out_dir / f"{sid}.wasm"
         objs = [*common_objs, *[str(all_cpps[rel]) for rel in s["sources"]]]
         cmd = [
             str(empp),
@@ -359,10 +424,11 @@ def build_all(empp: Path, out_dir: Path, wgsl_dir: Path, target_ids: set[str] | 
             "-sMEMORY64=1",
             "-msimd128",
             "-msse2",
-            "-sJSPI=1",
+            "-sASYNCIFY=1",
+            "-sASYNCIFY_STACK_SIZE=131072",
             "-sALLOW_MEMORY_GROWTH=1",
-            "-sINITIAL_MEMORY=268435456",
-            "-sMAXIMUM_MEMORY=4294967296",
+            "-sINITIAL_MEMORY=134217728",
+            "-sMAXIMUM_MEMORY=2147483648",
             "-sSTACK_SIZE=4194304",
             "-sEXIT_RUNTIME=1",
             "-sEXPORTED_RUNTIME_METHODS=['ENV']",
@@ -373,8 +439,9 @@ def build_all(empp: Path, out_dir: Path, wgsl_dir: Path, target_ids: set[str] | 
         ]
         print(f"[LINK] {sid} -> {out_js.name}", flush=True)
         run_cmd(cmd, env, f"link {sid}")
+        lower_wasm_to_wasm32(wasm_opt, out_wasm, out_js, sid)
 
-    with ThreadPoolExecutor(max_workers=min(4, len(selected))) as ex:
+    with ThreadPoolExecutor(max_workers=min(3, len(selected))) as ex:
         list(ex.map(link_one, selected))
 
     return selected
@@ -530,7 +597,7 @@ INDEX_HTML = """<!doctype html>
     <div class="sidebar-inner">
       <div class="header">
         <div class="header-top">
-          <h1>PhysX 5.9 WebGPU <span class="badge">WASM64</span></h1>
+          <h1>PhysX 5.9 WebGPU <span class="badge">WASM</span></h1>
           <button class="sidebar-collapse-btn" id="btnCollapseSidebar" type="button" aria-controls="sidebar" aria-expanded="true">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.5 3.5L6 8l4.5 4.5"/><path d="M5.5 3.5L1 8l4.5 4.5" opacity="0.55"/></svg>
             <span id="collapseLabel">Hide</span>
@@ -811,7 +878,7 @@ VIEWER_HTML = """<!doctype html>
     background: #0c111b; color: #e8eef8;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
   }
-  canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  canvas { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
   canvas:active { cursor: grabbing; }
   .hud-top {
     position: fixed; top: 12px; left: 12px; right: 12px;
@@ -936,7 +1003,7 @@ VIEWER_HTML = """<!doctype html>
 
 <div class="overlay" id="overlay">
   <div class="spinner" id="spinner"></div>
-  <div style="font-size:15px; font-weight:650; margin-bottom:6px;" id="ovTitle">Initializing WebGPU &amp; WASM64…</div>
+  <div style="font-size:15px; font-weight:650; margin-bottom:6px;" id="ovTitle">Initializing WebGPU &amp; WebAssembly…</div>
   <div style="font-size:12.5px; color:#95a6c4; max-width:520px;" id="ovSub">Prewarming WGSL compute pipelines and loading physics scene…</div>
 </div>
 
@@ -983,12 +1050,12 @@ const I18N = {
     modeFileLocal: 'Local Offline (file://)',
     modeCdnGz: 'CDN (gzip-js)',
     modeStaticGz: 'Static (gzip-js)',
-    ovInitTitle: 'Initializing WebGPU & WASM64…',
+    ovInitTitle: 'Initializing WebGPU & WebAssembly…',
     ovInitSub: 'Prewarming WGSL compute pipelines and loading physics scene…',
     ovNoGpuTitle: 'WebGPU Not Enabled',
-    ovNoGpuSub: 'Please open this page in Chrome / Edge 113+ with JSPI and WebGPU enabled.',
+    ovNoGpuSub: 'Please open this page in Chrome / Edge 113+, Safari 26+ (iOS/macOS), or Firefox with WebGPU enabled.',
     ovLoadBundles: (w, d) => 'Loading compressed asset bundles (' + w + '.js + ' + d + '.js)…',
-    ovDecompress: 'Decompressing WASM64 and WGSL shader bundles in browser…',
+    ovDecompress: 'Decompressing WebAssembly and WGSL shader bundles in browser…',
     ovPrewarm: (n, id) => 'Parallel-prewarming ' + n + ' WGSL pipelines and initializing ' + id + '…',
     ovNoPrewarm: (id) => 'Initializing ' + id + ' (unprewarmed shaders will compile on first use)…',
     ovAbortTitle: 'WASM Runtime Aborted',
@@ -1022,12 +1089,12 @@ const I18N = {
     modeFileLocal: '本地离线 (file://)',
     modeCdnGz: 'CDN (gzip-js)',
     modeStaticGz: '静态网页 (gzip-js)',
-    ovInitTitle: '正在初始化 WebGPU & WASM64…',
+    ovInitTitle: '正在初始化 WebGPU & WebAssembly…',
     ovInitSub: '正在预热 WGSL Compute 管线并加载物理场景，请稍候',
     ovNoGpuTitle: '浏览器未启用 WebGPU',
-    ovNoGpuSub: '请使用 Chrome / Edge 113+（支持 JSPI 与 WebGPU）打开本页面。',
+    ovNoGpuSub: '请使用支持 WebGPU 的 Chrome / Edge 113+、Safari 26+（iOS / macOS）或 Firefox 打开本页面。',
     ovLoadBundles: (w, d) => '正在加载压缩资源包（' + w + '.js + ' + d + '.js）…',
-    ovDecompress: '正在浏览器端解压 WASM64 与 WGSL 着色器包…',
+    ovDecompress: '正在浏览器端解压 WebAssembly 与 WGSL 着色器包…',
     ovPrewarm: (n, id) => '正在并行预热 ' + n + ' 条 WGSL 管线并初始化 ' + id + '…',
     ovNoPrewarm: (id) => '正在初始化 ' + id + '（首次未预热着色器会在运行初期延迟编译）…',
     ovAbortTitle: 'WASM 运行中止',
@@ -1702,6 +1769,67 @@ canvas.addEventListener('wheel', (e) => {
   cam.changed = true;
 }, { passive: false });
 
+let touchMode = 0; // 1 = rotate, 2 = pinch/pan
+let lastTx = 0, lastTy = 0, lastPinchDist = 0;
+canvas.addEventListener('touchstart', (e) => {
+  if (e.touches.length === 1) {
+    touchMode = 1;
+    lastTx = e.touches[0].clientX;
+    lastTy = e.touches[0].clientY;
+  } else if (e.touches.length >= 2) {
+    touchMode = 2;
+    const t0 = e.touches[0], t1 = e.touches[1];
+    lastTx = 0.5 * (t0.clientX + t1.clientX);
+    lastTy = 0.5 * (t0.clientY + t1.clientY);
+    lastPinchDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+  }
+}, { passive: false });
+canvas.addEventListener('touchmove', (e) => {
+  if (!touchMode) return;
+  e.preventDefault();
+  if (touchMode === 1 && e.touches.length === 1) {
+    const dx = e.touches[0].clientX - lastTx;
+    const dy = e.touches[0].clientY - lastTy;
+    lastTx = e.touches[0].clientX;
+    lastTy = e.touches[0].clientY;
+    cam.yaw -= dx * 0.0065;
+    cam.pitch = Math.max(-1.48, Math.min(1.48, cam.pitch - dy * 0.0065));
+    updateDirFromAngles();
+    cam.changed = true;
+  } else if (e.touches.length >= 2) {
+    const t0 = e.touches[0], t1 = e.touches[1];
+    const mx = 0.5 * (t0.clientX + t1.clientX);
+    const my = 0.5 * (t0.clientY + t1.clientY);
+    const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+    if (touchMode === 2) {
+      const dx = mx - lastTx, dy = my - lastTy;
+      const right = normalize3(cross3(cam.dir, [0, 1, 0]));
+      const up = cross3(right, cam.dir);
+      const panScale = 0.045;
+      cam.eye[0] -= (right[0] * dx - up[0] * dy) * panScale;
+      cam.eye[1] -= (right[1] * dx - up[1] * dy) * panScale;
+      cam.eye[2] -= (right[2] * dx - up[2] * dy) * panScale;
+      const dd = dist - lastPinchDist;
+      const zoomScale = Math.max(0.03, Math.hypot(...cam.eye) * 0.003);
+      cam.eye[0] += cam.dir[0] * dd * zoomScale;
+      cam.eye[1] += cam.dir[1] * dd * zoomScale;
+      cam.eye[2] += cam.dir[2] * dd * zoomScale;
+      cam.changed = true;
+    }
+    touchMode = 2;
+    lastTx = mx; lastTy = my; lastPinchDist = dist;
+  }
+}, { passive: false });
+canvas.addEventListener('touchend', (e) => {
+  if (e.touches.length === 0) touchMode = 0;
+  else if (e.touches.length === 1) {
+    touchMode = 1;
+    lastTx = e.touches[0].clientX;
+    lastTy = e.touches[0].clientY;
+  }
+});
+canvas.addEventListener('touchcancel', () => { touchMode = 0; });
+
 window.addEventListener('keydown', (e) => {
   if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
   const ch = e.key.toUpperCase();
@@ -2281,20 +2409,31 @@ async function gunzipBase64(b64) {
     const info = adapter.info || {};
     const wantSg = !!(adapter.features && adapter.features.has('subgroups') &&
       info.subgroupMinSize === 32 && info.subgroupMaxSize === 32);
-    const al = adapter.limits;
-    const dev = await adapter.requestDevice({
-      requiredFeatures: wantSg ? ['subgroups'] : [],
-      requiredLimits: {
-        maxStorageBuffersPerShaderStage: Math.min(al.maxStorageBuffersPerShaderStage || 8, 16),
-        maxStorageBufferBindingSize: al.maxStorageBufferBindingSize,
-        maxBufferSize: al.maxBufferSize,
-        maxComputeWorkgroupStorageSize: al.maxComputeWorkgroupStorageSize,
-        maxComputeInvocationsPerWorkgroup: al.maxComputeInvocationsPerWorkgroup,
-        maxComputeWorkgroupSizeX: al.maxComputeWorkgroupSizeX,
-        maxComputeWorkgroupSizeY: al.maxComputeWorkgroupSizeY,
-        maxComputeWorkgroupSizeZ: al.maxComputeWorkgroupSizeZ,
-      },
-    });
+    const al = adapter.limits || {};
+    const safeMaxBuf = Math.min(al.maxBufferSize || 268435456, 2147483648);
+    const safeMaxBind = Math.min(al.maxStorageBufferBindingSize || 134217728, safeMaxBuf);
+    const reqLimits = {
+      maxStorageBuffersPerShaderStage: Math.min(al.maxStorageBuffersPerShaderStage || 8, 16),
+      maxStorageBufferBindingSize: safeMaxBind,
+      maxBufferSize: safeMaxBuf,
+      maxComputeWorkgroupStorageSize: al.maxComputeWorkgroupStorageSize || 16384,
+      maxComputeInvocationsPerWorkgroup: al.maxComputeInvocationsPerWorkgroup || 256,
+      maxComputeWorkgroupSizeX: al.maxComputeWorkgroupSizeX || 256,
+      maxComputeWorkgroupSizeY: al.maxComputeWorkgroupSizeY || 256,
+      maxComputeWorkgroupSizeZ: al.maxComputeWorkgroupSizeZ || 64,
+    };
+    let dev = null;
+    try {
+      dev = await adapter.requestDevice({
+        requiredFeatures: wantSg ? ['subgroups'] : [],
+        requiredLimits: reqLimits,
+      });
+    } catch (devErr) {
+      console.warn('[PX_WEBGPU] requestDevice with subgroups/full limits failed, retrying safe limits:', devErr);
+      dev = await adapter.requestDevice({ requiredLimits: reqLimits });
+    }
+    const qArenaMb = parseInt(qs.get('arenaMb') || '0', 10) || 0;
+    const autoArenaMb = qArenaMb >= 64 ? qArenaMb : 0;
     const preInfo = {
       vendor: info.vendor || '',
       architecture: info.architecture || '',
@@ -2377,6 +2516,11 @@ async function gunzipBase64(b64) {
     updateOverlayText();
 
     globalThis.Module = {
+      preRun: [() => {
+        if (autoArenaMb >= 64 && globalThis.Module && globalThis.Module.ENV) {
+          globalThis.Module.ENV.PXG_WEBGPU_ARENA_MB = String(autoArenaMb);
+        }
+      }],
       locateFile: (p, prefix) => {
         const mapped = p.endsWith('.data') ? 'pxg_wgsl.data' : p;
         const base = assetBase || prefix || '';
@@ -2650,8 +2794,7 @@ def verify_one_snippet(
         "--force_high_performance_gpu",
         "--disable-background-timer-throttling",
         "--enable-unsafe-webgpu",
-        "--enable-experimental-web-assembly-features",
-        "--js-flags=--experimental-wasm-jspi --experimental-wasm-memory64",
+        "--js-flags=--no-experimental-wasm-memory64 --no-experimental-wasm-jspi",
         f"--user-data-dir={prof}",
         url,
     ]
