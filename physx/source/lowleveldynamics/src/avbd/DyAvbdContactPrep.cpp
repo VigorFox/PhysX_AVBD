@@ -662,56 +662,6 @@ void AvbdDynamicsContext::buildContactRows()
 		mNpDomains.pushBack(domain);
 		mRows[firstRow].header().kernelId=eAVBD_ROW_KERNEL_NP_CONTACT;
 		mRows[firstRow].header().geometryIndex=mNpDomains.size();
-		if(mStep.usesResearchCommonSolver())
-		{
-			// Replace the reduced witness manifold with the complete normal
-			// cone. Each vertex inequality has one force; no second contact pass.
-			PxArray<AvbdRowBuilder> source;PxArray<AvbdContactWarm> warmSource;
-			bool uniform=true;
-			for(PxU32 r=firstRow;r<mRows.size();++r)
-			{
-				source.pushBack(mRows[r]);warmSource.pushBack(mContactWarm[r]);
-				uniform=uniform && mRows[r].scalar().mu==mRows[firstRow].scalar().mu &&
-					mContactWarm[r].materialKey==mContactWarm[firstRow].materialKey;
-			}
-			if(!uniform){++mNpDomainUnsupported;continue;}
-			auto& complete=mNpDomains.back();
-			// Kinematics may rotate to a prescribed endpoint this step too.
-			const bool rotates[2]={ia<mBodies.size(),ib<mBodies.size()};
-			avbdNpCompileFeatures(complete,poses,rotates,firstRow);
-			mRows.truncate(firstRow);mContactWarm.resize(firstRow);
-			for(PxU32 f=0;f<complete.count[0]*complete.count[1];++f)
-			{
-				PxVec3d arms[2];const double gap=avbdNpFeatureGradient(complete,poses,f,arms);
-				const PxVec3d a=avbdOgcDouble(poses[0].p)+arms[0]-axis*domain.radius[0];
-				const PxVec3d b=avbdOgcDouble(poses[1].p)+arms[1]+axis*domain.radius[1];
-				const PxVec3d location=rotates[0] && !rotates[1]?a:!rotates[0] && rotates[1]?b:(a+b)*.5;
-				const PxVec3 point(PxReal(location.x),PxReal(location.y),PxReal(location.z));
-				PxU32 nearest=0;double distance=DBL_MAX;
-				for(PxU32 r=0;r<source.size();++r)
-				{
-					const PxVec3 anchor=ia<mBodies.size()?poses[0].transform(source[r].scalar().rA):source[r].scalar().rA;
-					const double d=(avbdOgcDouble(anchor)-location).magnitudeSquared();
-					if(d<distance){distance=d;nearest=r;}
-				}
-				AvbdRowBuilder row=source[nearest];AvbdContactWarm warm=warmSource[nearest];
-				row.scalar().sphereSupports=0; // regenerated feature anchors below
-				row.header().kernelId=eAVBD_ROW_KERNEL_NP_CONTACT;row.header().geometryIndex=mNpDomains.size();
-				row.scalar().n=PxVec3(PxReal(axis.x),PxReal(axis.y),PxReal(axis.z));avbdOrthonormalBasis(row.scalar().n,row.scalar().t0,row.scalar().t1);
-				row.scalar().rA=ia<mBodies.size()?poses[0].transformInv(point):point;
-				row.scalar().rB=ib<mBodies.size()?poses[1].transformInv(point):point;
-				row.scalar().ogcRA=row.scalar().rA;row.scalar().ogcRB=row.scalar().rB;row.scalar().C0=row.scalar().contactOffset=PxReal(gap);
-				// Do not transfer reduced-manifold multipliers to new feature IDs.
-				row.scalar().lambda=row.scalar().lambdaT0=row.scalar().lambdaT1=0;
-				warm.n=row.scalar().n;warm.rA=row.scalar().rA;warm.rB=row.scalar().rB;warm.t0=row.scalar().t0;warm.t1=row.scalar().t1;
-				warm.lambda=warm.lambdaT0=warm.lambdaT1=0;
-				for(PxU32 k=1;k<=5;++k)
-				{
-					row.scalar().C0=row.scalar().contactOffset=PxReal(gap*5/double(k));
-					mRows.pushBack(row);mContactWarm.pushBack(warm);
-				}
-			}
-		}
 		if(mNpDomainMode==2)
 			for(PxU32 r=firstRow;r<mRows.size();++r)
 			{

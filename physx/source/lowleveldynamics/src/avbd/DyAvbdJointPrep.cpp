@@ -505,7 +505,7 @@ bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
 			allowRetired ? PxTransform(PxIdentity) : bodyPose(src.bodyB, c.bodyCore1),
 			mBodies.begin(),
 			mBodies.size(),
-			{ mDt, beginStep, false, allowRetired, mStep.usesResearchCommonSolver(), mStep.featherstoneCoupling }
+			{ mDt, beginStep, false, allowRetired, mStep.featherstoneCoupling }
 		};
 		AvbdSerialJointRowWriter writer(mRows);
 		const AvbdJointCompileResult compiled = avbdCompileStandardJointRows(compileIn, state, writer);
@@ -607,7 +607,7 @@ void AvbdDynamicsContext::refreshJointRange(PxU32 begin, PxU32 end, bool beginSt
 			allowRetired ? PxTransform(PxIdentity) : bodyPose(src.bodyB, c.bodyCore1),
 			mBodies.begin(),
 			mBodies.size(),
-			{ mDt, beginStep, true, allowRetired, mStep.usesResearchCommonSolver(), mStep.featherstoneCoupling }
+			{ mDt, beginStep, true, allowRetired, mStep.featherstoneCoupling }
 		};
 		AvbdInPlaceJointRowWriter writer(mRows, rowOffset);
 		const AvbdJointCompileResult compiled = avbdCompileStandardJointRows(compileIn, state, writer);
@@ -695,7 +695,7 @@ bool AvbdDynamicsContext::refreshSingleJointInPlace(PxU32 j)
 		bodyPose(src.bodyB, c.bodyCore1),
 		mBodies.begin(),
 		mBodies.size(),
-		{ mDt, false, true, false, mStep.usesResearchCommonSolver(), mStep.featherstoneCoupling }
+		{ mDt, false, true, false, mStep.featherstoneCoupling }
 	};
 	AvbdInPlaceJointRowWriter writer(mRows, rowOffset);
 	const AvbdJointCompileResult compiled = avbdCompileStandardJointRows(compileIn, state, writer);
@@ -705,7 +705,6 @@ bool AvbdDynamicsContext::refreshSingleJointInPlace(PxU32 j)
 void AvbdDynamicsContext::finishJointRange(PxU32 begin, PxU32 end, bool syncDual)
 {
 	Cm::PinnableArray<ConstraintWriteback>& pool = getConstraintWriteBackPool();
-	const bool researchCommon = mStep.usesResearchCommonSolver();
 	for(PxU32 j = begin; j < end; ++j)
 	{
 		const AvbdJointSrc& src = mJoints[j];
@@ -715,7 +714,7 @@ void AvbdDynamicsContext::finishJointRange(PxU32 begin, PxU32 end, bool syncDual
 			avbdSyncJointDualState(mRows, rowStart, src.nbRows, mJointStates[src.payloadIndex]);
 		const AvbdJointState* statePtr = hasState ? &mJointStates[src.payloadIndex] : NULL;
 		const AvbdJointWritebackResult wb = avbdComputeAndApplyJointWriteback(
-			mRows, mBodies, src, statePtr, rowStart, mDt, researchCommon, pool);
+			mRows, mBodies, src, statePtr, rowStart, mDt, pool);
 		if(wb.broken)
 			PxAtomicExchange(&mJointBroken, 1);
 	}
@@ -992,7 +991,6 @@ void AvbdDynamicsContext::writeJointConstraintWriteback()
 	// Same row program: OUTPUT_FORCE 1D rows + body0WorldOffset, not a
 	// second IR or owner enum.
 	Cm::PinnableArray<ConstraintWriteback>& pool = getConstraintWriteBackPool();
-	const bool researchCommon = mStep.usesResearchCommonSolver();
 	PxU32 cursor = PxMax(mContactRowCount, mNativeMaterialEnd);
 	for(PxU32 j = 0; j < mJoints.size(); ++j)
 	{
@@ -1002,7 +1000,7 @@ void AvbdDynamicsContext::writeJointConstraintWriteback()
 		const bool hasState = !src.constraint->multiBody && !src.constraint->elasticFramePrep;
 		const AvbdJointState* statePtr = hasState ? &mJointStates[src.payloadIndex] : NULL;
 		const AvbdJointWritebackResult wb = avbdComputeAndApplyJointWriteback(
-			mRows, mBodies, src, statePtr, cursor, mDt, researchCommon, pool);
+			mRows, mBodies, src, statePtr, cursor, mDt, pool);
 		cursor += src.nbRows;
 		if(wb.broken)
 		{

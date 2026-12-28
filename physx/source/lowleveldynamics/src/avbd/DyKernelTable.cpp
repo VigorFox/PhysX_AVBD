@@ -5,9 +5,6 @@
 #include "avbd/DyAvbdPointResponse.h"
 #include "avbd/DyAvbdContactMaterial.h"
 #include "avbd/DyAvbdMaterialAssembly.h"
-#include "avbd/DyAvbdSparseSymmetric.h"
-#include "avbd/DyAvbdLocalResponse.h"
-#include "avbd/DyAvbdBoundedResponse.h"
 #include "avbd/DyAvbdNonlinearBlock.h"
 #include "avbd/DyAvbdNonlinearGroup.h"
 #include "avbd/DyAvbdLocalWork.h"
@@ -141,47 +138,6 @@ void launchNonlinearGroup(void* args)
 {static_cast<AvbdNonlinearGroupArgs*>(args)->group->solve();}
 void launchLocalReduction(void* args)
 {auto& a=*static_cast<AvbdLocalReductionArgs*>(args);a.result->merge(*a.a,*a.b,a.trial);}
-void launchSparseFactor(void* args)
-{auto& a=*static_cast<AvbdSparseFactorArgs*>(args);*a.solved=a.matrix->factor();}
-void launchSparseSolve(void* args)
-{auto& a=*static_cast<AvbdSparseSolveArgs*>(args);*a.solved=a.matrix->solve(a.rhs,a.solution);}
-void launchLocalPrimal(void* args)
-{auto& a=*static_cast<AvbdLocalSweepArgs*>(args);a.response->primal(a.force,a.step,a.begin,a.end);}
-void launchLocalDual(void* args)
-{auto& a=*static_cast<AvbdLocalSweepArgs*>(args);a.response->dual(a.step,a.force,a.begin,a.end);}
-void launchLocalCorrection(void* args)
-{auto& a=*static_cast<AvbdLocalCorrectionArgs*>(args);a.accepted=a.correction->correct(*a.step,*a.force,*a.iterations);}
-void launchBoundedBatch(void* args)
-{auto& a=*static_cast<AvbdBoundedBatchArgs*>(args);a.executed=a.response->run(a.begin,a.end);}
-void launchCoulombNcp(void* args)
-{
-    avbdSolveCoulombNcp(*static_cast<AvbdCoulombNcpArgs*>(args));
-}
-void launchMixedKkt(void* args)
-{
-    avbdSolveMixedKkt(*static_cast<AvbdMixedKktArgs*>(args));
-}
-struct FrozenOperator
-{
-    void* context;
-    AvbdOperatorFn product,inverse;
-    void apply(const double* x,double* y) const {product(context,x,y);}
-    void precondition(const double* x,double* y) const {inverse(context,x,y);}
-};
-void launchLinearResponse(void* args)
-{
-    AvbdLinearResponseArgs& a=*static_cast<AvbdLinearResponseArgs*>(args);
-    const FrozenOperator op={a.context,a.apply,a.precondition};
-    *a.result=avbdLinearResponse(op,a.size,a.rhs,a.solution,a.work,a.budget,
-        a.relativeTolerance,a.absoluteTolerance);
-}
-void launchNormalCone(void* args)
-{
-    AvbdNormalConeArgs& a=*static_cast<AvbdNormalConeArgs*>(args);
-    const FrozenOperator op={a.context,a.apply,NULL};
-    *a.result=avbdSolveNormalCone(op,a.size,a.bilateral,a.demand,a.diagonal,
-        a.force,a.work,a.active,a.activeBudget,a.krylovBudget,a.tolerance);
-}
 void launchNpDomain(void* args)
 {
     AvbdNpDomainArgs& a=*static_cast<AvbdNpDomainArgs*>(args);
@@ -267,16 +223,6 @@ KernelTable KernelTable::makeAvbdCpuScalar()
     t.bound[AVBD_MEMBRANE_PRIMAL]=&launchMembranePrimal;
     t.bound[AVBD_NODAL_VOLUME]=&launchNodalVolume;
     t.bound[AVBD_NODAL_SOLVE3]=&launchNodalSolve3;
-    t.bound[AVBD_LINEAR_RESPONSE]=&launchLinearResponse;
-    t.bound[AVBD_NORMAL_CONE]=&launchNormalCone;
-    t.bound[AVBD_MIXED_KKT]=&launchMixedKkt;
-    t.bound[AVBD_COULOMB_NCP]=&launchCoulombNcp;
-    t.bound[AVBD_SPARSE_FACTOR]=&launchSparseFactor;
-    t.bound[AVBD_SPARSE_SOLVE]=&launchSparseSolve;
-    t.bound[AVBD_LOCAL_PRIMAL]=&launchLocalPrimal;
-    t.bound[AVBD_LOCAL_DUAL]=&launchLocalDual;
-    t.bound[AVBD_LOCAL_CORRECTION]=&launchLocalCorrection;
-    t.bound[AVBD_BOUNDED_BATCH]=&launchBoundedBatch;
     t.bound[AVBD_NONLINEAR_BLOCK]=&launchNonlinearBlock;
     t.bound[AVBD_NONLINEAR_GROUP]=&launchNonlinearGroup;
     t.bound[AVBD_LOCAL_NONLINEAR_GROUP]=&launchLocalNonlinearGroup;

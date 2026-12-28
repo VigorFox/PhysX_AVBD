@@ -2,8 +2,26 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #ifndef DY_AVBD_CURVATURE_METRIC_H
 #define DY_AVBD_CURVATURE_METRIC_H
-#include "DyAvbdCommonProgram.h"
+#include "foundation/PxSimpleTypes.h"
+#include <cmath>
+#include <limits>
 namespace physx { namespace Dy {
+// Fixed physical block LDLT factorization shared by local curvature regularization and nonlinear blocks.
+inline bool avbdSolveSmallBlock(const double* matrix,const double* rhs,double* x,PxU32 n)
+{
+    double L[36]={},D[6]={},v[6]={};
+    for(PxU32 i=0;i<n;++i)
+    {
+        for(PxU32 j=0;j<i;++j)
+        {double a=matrix[6*i+j];for(PxU32 k=0;k<j;++k)a-=L[6*i+k]*D[k]*L[6*j+k];L[6*i+j]=a/D[j];}
+        double a=matrix[6*i+i];for(PxU32 k=0;k<i;++k)a-=L[6*i+k]*L[6*i+k]*D[k];
+        if(!(a>0) || !std::isfinite(a))return false;D[i]=a;
+        v[i]=rhs[i];for(PxU32 j=0;j<i;++j)v[i]-=L[6*i+j]*v[j];
+    }
+    for(PxU32 ii=n;ii>0;--ii)
+    {const PxU32 i=ii-1;x[i]=v[i]/D[i];for(PxU32 j=i+1;j<n;++j)x[i]-=L[6*j+i]*x[j];if(!std::isfinite(x[i]))return false;}
+    return true;
+}
 // Modify only nonpositive modes of an ASSEMBLED physical block. Positive
 // blocks retain their exact curvature, including cancellation between rows.
 // The old SPD metric supplies units and a positive model in indefinite modes.

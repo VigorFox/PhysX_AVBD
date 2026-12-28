@@ -177,10 +177,6 @@ SET(LLDYNAMICS_SOURCE
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdTetrahedron.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdBlockGroup.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdMaterialAssembly.h
-	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCommonProgram.h
-	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdSparseSymmetric.h
-	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCommonResidual.h
-	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCommonResponse.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdDynamics.cpp
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdEmbeddedBlock.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdEmbeddedBlock.cpp

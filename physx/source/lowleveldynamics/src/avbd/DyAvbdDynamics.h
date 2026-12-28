@@ -48,8 +48,6 @@ class AvbdReadyTask;
 struct AvbdRigidLoop;
 class AvbdBlockSolveTask;
 class AvbdColorLane;
-struct AvbdCommonProgram;
-struct AvbdResearchCommonState;
 struct AvbdLocalWork;
 struct AvbdLocalBlockState;
 struct AvbdRigidTrialStep;
@@ -61,7 +59,6 @@ struct AvbdLocalTetScratch;
 struct AvbdNodalTrial;
 struct AvbdNodalEnergy;
 struct AvbdWideNomination;
-struct AvbdProgramSubset;
 class FeatherstoneArticulation;
 struct ArticulationJointCore;
 
@@ -565,25 +562,9 @@ private:
     bool localNpCandidateAdmissible(const AvbdRowConstRef& row,const AvbdRigidPoseView& poses);
     void finishLocalProfileWave();
     bool localCapability();
-    void solveBoundedBatch(PxU32 begin,PxU32 end,PxU32 slot);
-    void flushBoundedProfileJobs();
-    bool dispatchBoundedTaskWave(PxU32 totalCount,PxU32& cursor,PxU64& outBatches,PxU64& outJobs,PxU64& outGroups);
-    enum AvbdResearchStepStatus : PxU8
-    {
-        eAVBD_RESEARCH_STEP_PREPARED = 0,
-        eAVBD_RESEARCH_STEP_CONTINUE = 1,
-        eAVBD_RESEARCH_STEP_YIELD = 2,
-        eAVBD_RESEARCH_STEP_DONE = 3,
-        eAVBD_RESEARCH_STEP_FAILED = 4
-    };
     bool parseStepConfig(bool nativeParticles);
     struct AvbdStepProfileScratch;
     AvbdStepProfileScratch& ensureStepProfileScratch();
-    AvbdResearchCommonState& ensureResearchCommonState();
-    void releaseResearchCommonState();
-    AvbdResearchStepStatus beginResearchCommonSweep();
-    AvbdResearchStepStatus stepResearchBoundedSweep();
-    void logResearchCommonStats() const;
 	void solvePrimalBlock(PxU32 blockIndex);
 	PxReal finishPrimalSweep(bool* coupledDomainStationary);
 	AvbdContactGeometryView contactGeometry() const
@@ -731,21 +712,8 @@ private:
         PxU32 candidateIndex=PX_MAX_U32, const PxTransform* candidate=NULL) const;
 	void warmstartBlocks();
 	void traceLocalMomentum(const char* stage,bool output=false) const;
-	bool admitWarmstartCandidate(const AvbdProgramSubset* subset=NULL,PxReal fraction=1.f);
+	bool admitWarmstartCandidate();
     bool accumulateRigidMaterialRow(PxU32 ri,const PxU32* blocks,PxU32 count,AvbdRigidAssembly* assemblies);
-    bool compileCommonProgram(AvbdCommonProgram& program,const char*& reason,const AvbdRigidPoseView* candidate=NULL,
-        const AvbdProgramSubset* subset=NULL,bool buildH=true,bool preserveCurvature=false);
-    bool solveCommonCandidate(bool& stationary);
-    bool commonCapability();
-    bool beginCommonPublication(const AvbdProgramSubset& subset,bool bounded);
-    bool resumeCommonPublication(bool& stationary);
-    void clearCommonPublication();
-    bool beginBoundedCommon();
-    bool nextBoundedCommonComponent();
-    void startBoundedResponse();
-    bool completeBoundedCommon(bool& done,bool& stationary);
-    bool solveCommonComponent(const AvbdProgramSubset& subset,bool& stationary);
-    void captureCommonProgram();
     template<class Assembly> void accumulateRigidConstraintRow(PxU32 i,PxU32 ri,PxReal invH2,Assembly& assembly);
     bool linearizeRigidRow(const AvbdRowConstRef& row,PxU32 i,PxReal& C,PxVec3& jLin,PxVec3& jAng,const AvbdRigidPoseView* candidate=NULL) const;
 	void solvePrimalBody(PxU32 i, PxReal invH2,
@@ -1062,14 +1030,10 @@ private:
         bool countNodalSolves=false;
         // Opt-in, per-job scratch; the coordinator reads it only after fan-in.
         bool profile=false,localTimeline=false;
-        PxU32 profileJobs=0;
-        PxU64 groupStart=0,callerDone=0,responseStart=0;
-        PxU64 jobTotal=0,jobMaximum=0,groupTicks=0,tailTicks=0;
-        PxU64 compileTicks=0,setupTicks=0,responseTicks=0,admissionTicks=0;
+        PxU64 compileTicks=0;
         PxU64 backendStart=0,packTicks=0,contactPackTicks=0;
         PxU64 prepareTicks[8]={},localShape[17][3]={};
         PxU64 warmTicks=0,warmDomainTests=0,warmDomainReuses=0;
-        PxU64 responseBuilds=0,responseResets=0;
 		PxReal chebyOmega = 1.0f;
 		bool hasParticleBlocks = false, rowProgramValid = false, contactJointClosure = false;
         enum StepContract : PxU8
@@ -1077,17 +1041,7 @@ private:
             eCONTRACT_RIGID = 0,
             eCONTRACT_COMMON = 1
         };
-        enum ResearchMode : PxU8
-        {
-            eRESEARCH_NONE = 0,
-            eRESEARCH_LOCAL_BUDGET = 1,
-            eRESEARCH_COMMON_STRICT = 2,
-            eRESEARCH_COMMON_LOCAL = 3,
-            eRESEARCH_COMMON_PATCH = 4,
-            eRESEARCH_COMMON_BOUNDED = 5
-        };
         StepContract stepContract = eCONTRACT_RIGID;
-        ResearchMode researchMode = eRESEARCH_NONE;
         bool researchEnvRequested = false;
         struct AvbdStepConfig
         {
@@ -1102,15 +1056,6 @@ private:
         };
         AvbdStepConfig config;
         PX_FORCE_INLINE bool usesCommonStepContract() const { return stepContract == eCONTRACT_COMMON; }
-        PX_FORCE_INLINE bool usesResearchCommonSolver() const
-        {
-            return researchMode == eRESEARCH_COMMON_STRICT ||
-                researchMode == eRESEARCH_COMMON_LOCAL ||
-                researchMode == eRESEARCH_COMMON_PATCH ||
-                researchMode == eRESEARCH_COMMON_BOUNDED;
-        }
-        PX_FORCE_INLINE bool usesBoundedResearchSolver() const { return researchMode == eRESEARCH_COMMON_BOUNDED; }
-        PX_FORCE_INLINE bool usesPatchResearchSolver() const { return researchMode == eRESEARCH_COMMON_PATCH; }
         AvbdSurfaceProgram* sheet = NULL;
         PxU32 sheetIndex = 0, sheetIteration = 0;
         bool sheetOnly = false, sheetSweepPrepared = false;
@@ -1195,7 +1140,6 @@ private:
     PxArray<AvbdColorLane*> mColorLanes;
     struct AvbdStepProfileScratch : public PxUserAllocated
     {
-        PxU64 jobTicks[32] = {};
         PxU64 localWaveTaskTicks[128] = {};
         StepState::HotItem hotItems[128] = {};
         PxU64 localWaveTaskStarts[128] = {};
@@ -1204,7 +1148,6 @@ private:
         PxU64 localTrace[128][4] = {};
     };
     AvbdStepProfileScratch* mProfileScratch=NULL;
-    AvbdResearchCommonState* mResearchCommon=NULL;
     AvbdLocalWork* mLocalWork=NULL;
 	PxArray<PxU32> mColorOffsets,mColorBlocks;
 	volatile PxI32 mColorCursor=0;

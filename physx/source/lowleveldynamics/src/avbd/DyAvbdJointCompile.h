@@ -29,7 +29,6 @@ struct AvbdJointCompilePolicy
 	bool beginStep;
 	bool requireFixedRowCount;
 	bool allowRetiredPointFastPath;
-	bool researchCommonSolver;
 	bool featherstoneCoupling;
 };
 
@@ -364,8 +363,7 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 			scl->accelerationDrive = PxU8(
 				(row1d.flags & Px1DConstraintFlag::eACCELERATION_SPRING) != 0);
 			state.rho[r] = k + scl->driveDampingOverDt;
-			if(!policy.researchCommonSolver)
-				scl->lambda = 0.0f;
+			scl->lambda = 0.0f;
 			if((row1d.flags & Px1DConstraintFlag::eHAS_DRIVE_LIMIT) &&
 				(c.flags & PxConstraintFlag::eDRIVE_LIMITS_ARE_FORCES) == 0 &&
 				dt > 0.0f)
@@ -405,7 +403,6 @@ inline AvbdJointWritebackResult avbdComputeAndApplyJointWriteback(
 	const AvbdJointState* stateOrNull,
 	PxU32 rowStart,
 	PxReal dt,
-	bool researchCommonSolver,
 	Cm::PinnableArray<ConstraintWriteback>& pool)
 {
 	AvbdJointWritebackResult out = { PxVec3(0.0f), PxVec3(0.0f), false };
@@ -421,7 +418,7 @@ inline AvbdJointWritebackResult avbdComputeAndApplyJointWriteback(
 		if(row.header().flags & eAVBD_ROW_OUTPUT_FORCE)
 		{
 			PxReal force = row.scalar().lambda;
-			if(!researchCommonSolver && (row.header().flags & eAVBD_ROW_DRIVE))
+			if(row.header().flags & eAVBD_ROW_DRIVE)
 			{
 				PxReal penalty = row.scalar().rho;
 				if(row.scalar().accelerationDrive)
