@@ -55,7 +55,7 @@ void AvbdDynamicsContext::sampleLoopRows(PxU32 root, PxU32 idx)
             accumulateRigidConstraintRow(member, r, invH2, a);
             if (!a.consistent)
             {
-                block.failed.store(true);
+                block.setFailed(true);
                 return;
             }
             auto *dest = member == id ? H : block.peerData[sample.edge].h;
@@ -129,7 +129,7 @@ void AvbdDynamicsContext::solveLoopGroup(PxU32 root, PxReal invH2)
     auto &group = mRigidGroups[root];
     ++group.attempts;
     auto &block = *mLoopScratch[group.loopSlot];
-    if (block.failed.load(std::memory_order_relaxed))
+    if (block.isFailed())
     {
         PxAtomicExchange(&mLocalDomainFailed, 1);
         return;

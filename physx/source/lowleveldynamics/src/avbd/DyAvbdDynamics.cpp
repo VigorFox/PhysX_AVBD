@@ -1,4 +1,3 @@
-#include <string>
 // Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
@@ -14,7 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
-#include <atomic>
+#include "foundation/PxAtomic.h"
 #include "avbd/DyAvbdVbd.h"
 #include "avbd/DyAvbdInternal.h"
 #include "avbd/DyAvbdJointCompile.h"
@@ -161,24 +160,24 @@ public:
 class AvbdUnifiedPrimalLane : public Cm::Task, public PxUserAllocated
 {
 	PX_NOCOPY(AvbdUnifiedPrimalLane)
-    AvbdDynamicsContext& context;const PxU32 slot;std::atomic<PxU32> tickets{0};
+    AvbdDynamicsContext& context;const PxU32 slot;volatile PxI32 mTickets;
 public:
-    AvbdUnifiedPrimalLane(AvbdDynamicsContext& ctx,PxU64 id,PxU32 index):Cm::Task(id),context(ctx),slot(index)
+    AvbdUnifiedPrimalLane(AvbdDynamicsContext& ctx,PxU64 id,PxU32 index):Cm::Task(id),context(ctx),slot(index),mTickets(0)
     {mTm=ctx.mStep.continuation->getTaskManager();}
     void submit()
     {
-        if(tickets.fetch_add(1)!=0)return;
+        if(PxAtomicIncrement(&mTickets)!=1)return;
         auto& ctx=context;auto& queue=ctx.mColorTasks->unified->flow;queue.enterControl();
         auto* dispatcher=ctx.mStep.continuation->getTaskManager()->getCpuDispatcher();
-        do{dispatcher->submitTask(*this);}while(tickets.fetch_sub(1)!=1);
+        do{dispatcher->submitTask(*this);}while(PxAtomicDecrement(&mTickets)!=0);
         if(queue.leaveControl()){PX_SIMD_GUARD;ctx.advancePrimal();}
     }
     void runInternal() PX_OVERRIDE{context.runUnifiedPrimalLane(slot);}
     void release() PX_OVERRIDE
     {
         auto& ctx=context;const auto action=ctx.mColorTasks->unified->flow.retire(slot);
-        if(action==avbdDispatchLab::UnifiedPrimalFlow::Requeue)submit();
-        else if(action==avbdDispatchLab::UnifiedPrimalFlow::Complete){PX_SIMD_GUARD;ctx.advancePrimal();}
+        if(action==UnifiedPrimalFlow::Requeue)submit();
+        else if(action==UnifiedPrimalFlow::Complete){PX_SIMD_GUARD;ctx.advancePrimal();}
     }
     const char* getName()const PX_OVERRIDE{return "AVBD.unifiedPrimal";}
 };
@@ -2707,12 +2706,21 @@ void AvbdDynamicsContext::compileBlockColors()
     }
     if(mStep.localBudget && mStep.config.groupTrace)
     {
-        std::string trace="[AVBD_LOCAL_PARTITION] iteration="+std::to_string(mStep.iteration)+" closed=";
-        for(PxU32 b=0;b<mLocalTranslationClosed.size();++b)if(mLocalTranslationClosed[b])trace+=std::to_string(b)+",";
-        trace+=" groups=";
-        for(const auto& group:mRigidGroups)if(group.count>1)
-        {for(PxU32 k=0;k<group.count;++k)trace+=std::to_string(group.blocks[k])+",";trace+=";";}
-        std::fprintf(stderr,"%s\n",trace.c_str());
+        std::fprintf(stderr,"[AVBD_LOCAL_PARTITION] iteration=%u closed=",mStep.iteration);
+        for(PxU32 b=0;b<mLocalTranslationClosed.size();++b)
+            if(mLocalTranslationClosed[b])
+                std::fprintf(stderr,"%u,",b);
+        std::fprintf(stderr," groups=");
+        for(const auto& group:mRigidGroups)
+        {
+            if(group.count>1)
+            {
+                for(PxU32 k=0;k<group.count;++k)
+                    std::fprintf(stderr,"%u,",group.blocks[k]);
+                std::fprintf(stderr,";");
+            }
+        }
+        std::fprintf(stderr,"\n");
     }
     grouped |= mStep.matchNodal;
     auto rootOf=[&](PxU32 block)
@@ -3524,7 +3532,7 @@ void AvbdDynamicsContext::bakeLocalColorTasks()
             writes(s,[&](PxU32 b){if(b>=mBlocks.size()){ok=false;return;}
                 for(PxU32 k=mRowProgram.blockOffsets[b];k<mRowProgram.blockOffsets[b+1];++k)emit(mRowProgram.blockRows[k]);});
         };
-        const auto source=avbdDispatchLab::unifiedSource(u.shape,writes,rows);
+        const auto source=unifiedSource(u.shape,writes,rows);
         const bool compiledFwd=u.compiler.compile(u.forward,source,mBlocks.size(),mRows.size(),false);
         const bool compiledRev=compiledFwd && ok && u.compiler.compileReverseFromForward(u.reverse,u.forward,source);
         if(!ok){PxAtomicExchange(&mLocalDomainFailed,1);return;}
@@ -3593,7 +3601,7 @@ void AvbdDynamicsContext::executeColorLeaf(PxU32 tileIndex)
 
 void AvbdDynamicsContext::runUnifiedPrimalLane(PxU32 slot)
 {
-    using Flow=avbdDispatchLab::UnifiedPrimalFlow;
+    using Flow=UnifiedPrimalFlow;
     auto& plan=*mColorTasks;auto& u=*plan.unified;auto& queue=u.flow;
     const auto wake=[&](const PxU32 slots[32],PxU32 wakeCount)
     {
@@ -3666,11 +3674,11 @@ bool AvbdDynamicsContext::dispatchUnifiedPrimal()
         }
         return true;
     }
-    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,64u):1;
+    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,32u):1;
     if(mStep.continuation)while(u.lanes.size()<workers)u.lanes.pushBack(PX_NEW(AvbdUnifiedPrimalLane)(*this,mContextID,u.lanes.size()));
     u.active=true;u.started=PxTime::getCurrentCounterValue();
     u.flow.begin(u.shape,mStep.reverseColors?u.reverse:u.forward,workers);
-    if(u.flow.reserveInline())do{runUnifiedPrimalLane(0);}while(u.flow.retire(0)==avbdDispatchLab::UnifiedPrimalFlow::Requeue);
+    if(u.flow.reserveInline())do{runUnifiedPrimalLane(0);}while(u.flow.retire(0)==UnifiedPrimalFlow::Requeue);
     if(!u.flow.leaveControl())return false;
     return dispatchUnifiedPrimal();
 }

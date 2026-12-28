@@ -418,7 +418,7 @@ bool AvbdDynamicsContext::dispatchReadyWave(const LoopWave &w)
         totalLoopBodies += grp.count;
         auto &b = *mLoopScratch[grp.loopSlot];
         if (b.wholeLoopJob)
-            b.failed.store(false, std::memory_order_relaxed);
+            b.setFailed(false);
         else
         {
             b.resetTasks();
@@ -472,18 +472,18 @@ void AvbdDynamicsContext::runReadySeed(unsigned first, unsigned end, bool parall
             {
                 const unsigned pivot = b.post[walk];
                 sampleLoopRows(job.root, pivot);
-                if (b.failed.load(std::memory_order_relaxed))
+                if (b.isFailed())
                     break;
                 AvbdLocalNonlinearGroupArgs args = {NULL, &b};
                 args.pivot = pivot;
                 mKernels.launch(AVBD_LOCAL_NONLINEAR_GROUP, &args);
                 if (!args.solved)
                 {
-                    b.failed.store(true, std::memory_order_relaxed);
+                    b.setFailed(true);
                     break;
                 }
             }
-            if (!b.failed.load(std::memory_order_relaxed))
+            if (!b.isFailed())
             {
                 for (unsigned pivot = 0; pivot < b.n; ++pivot)
                     if (b.parent[pivot] == AvbdRigidLoop::Bodies)
@@ -499,11 +499,11 @@ void AvbdDynamicsContext::runReadySeed(unsigned first, unsigned end, bool parall
         {
             AvbdLocalNonlinearGroupArgs args = {NULL, &b};
             args.pivot = i;
-            if (!b.failed.load(std::memory_order_relaxed))
+            if (!b.isFailed())
             {
                 mKernels.launch(AVBD_LOCAL_NONLINEAR_GROUP, &args);
                 if (!args.solved)
-                    b.failed.store(true, std::memory_order_relaxed);
+                    b.setFailed(true);
             }
             if (b.parent[i] == AvbdRigidLoop::Bodies)
             {
@@ -529,13 +529,13 @@ void AvbdDynamicsContext::runReadyBack(unsigned root, unsigned i, bool parallel)
     args.pivot = i;
     args.reverse = true;
     // Drain every reserved continuation even when an ancestor could not factor.
-    if (!b.failed.load(std::memory_order_relaxed))
+    if (!b.isFailed())
     {
         mKernels.launch(AVBD_LOCAL_NONLINEAR_GROUP, &args);
         if (args.solved)
             prepareBackTrial(root, i);
         else
-            b.failed.store(true, std::memory_order_relaxed);
+            b.setFailed(true);
     }
     const auto count = b.childCount[i];
     if (parallel && b.splitBack(i))

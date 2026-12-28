@@ -4,10 +4,9 @@
 #include <cmath>
 #include "foundation/PxUserAllocated.h"
 #include "foundation/PxTransform.h"
-#include <algorithm>
-#include <atomic>
+#include "foundation/PxAtomic.h"
 #include "foundation/PxArray.h"
-#include <cstdint>
+#include <algorithm>
 
 // Eliminate six spatial coordinates at a time. The symbolic fill pattern is
 // baked from the same row endpoints, including inactive slots that may turn on.
@@ -17,6 +16,8 @@ namespace Dy
 {
 struct AvbdRigidLoop : PxUserAllocated
 {
+    PX_NOCOPY(AvbdRigidLoop)
+    AvbdRigidLoop() {}
     enum
     {
         Bodies = 32,
@@ -235,15 +236,17 @@ struct AvbdRigidLoop : PxUserAllocated
     physx::PxArray<Contribution> peerData;
     struct Counter
     {
-        std::atomic<unsigned> value;
+        volatile PxI32 value;
         unsigned char padding[60];
     };
     Counter pending[Bodies];
     unsigned post[Bodies], backWork[Bodies];
-    uint32_t forkMask = 0;
+    PxU32 forkMask = 0;
     unsigned char forkTicket[Bodies];
-    std::atomic<bool> failed{false};
+    volatile PxI32 failed = 0;
     unsigned locks[Bodies];
+    PX_FORCE_INLINE void setFailed(bool v) { PxAtomicExchange(&failed, v ? 1 : 0); }
+    PX_FORCE_INLINE bool isFailed() const { return failed != 0; }
     // Each raw row is produced by its first pivot. All other supports are
     // ancestors of that pivot in the filled elimination tree.
     void bakeTree()
@@ -311,17 +314,17 @@ struct AvbdRigidLoop : PxUserAllocated
     }
     bool splitBack(unsigned i) const
     {
-        return (forkMask & (uint32_t(1) << i)) != 0;
+        return (forkMask & (PxU32(1) << i)) != 0;
     }
     void resetTasks()
     {
-        failed.store(false, std::memory_order_relaxed);
+        setFailed(false);
         for (unsigned i = 0; i < n; ++i)
-            pending[i].value.store(childCount[i] + 1, std::memory_order_relaxed);
+            PxAtomicExchange(&pending[i].value, PxI32(childCount[i] + 1));
     }
     bool arrive(unsigned i)
     {
-        return pending[i].value.fetch_sub(1, std::memory_order_acq_rel) == 1;
+        return PxAtomicDecrement(&pending[i].value) == 0;
     }
     void clearColumn(unsigned i)
     {

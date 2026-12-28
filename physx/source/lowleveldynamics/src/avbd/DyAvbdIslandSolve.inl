@@ -552,23 +552,23 @@ PxReal AvbdDynamicsContext::runSmallIslandPrimalSweep(const AvbdSmallIsland& isl
         if (root < mRigidGroups.size() && mRigidGroups[root].leafCount && mRigidGroups[root].count > 1)
         {
             auto& loop = *mLoopScratch[mRigidGroups[root].loopSlot];
-            loop.failed.store(false, std::memory_order_relaxed);
+            loop.setFailed(false);
             for (unsigned walk = 0; walk < loop.n; ++walk)
             {
                 const unsigned pivot = loop.post[walk];
                 sampleLoopRows(root, pivot);
-                if (loop.failed.load(std::memory_order_relaxed))
+                if (loop.isFailed())
                     break;
                 AvbdLocalNonlinearGroupArgs args = {NULL, &loop};
                 args.pivot = pivot;
                 mKernels.launch(AVBD_LOCAL_NONLINEAR_GROUP, &args);
                 if (!args.solved)
                 {
-                    loop.failed.store(true, std::memory_order_relaxed);
+                    loop.setFailed(true);
                     break;
                 }
             }
-            if (!loop.failed.load(std::memory_order_relaxed))
+            if (!loop.isFailed())
             {
                 for (unsigned pivot = 0; pivot < loop.n; ++pivot)
                     if (loop.parent[pivot] == AvbdRigidLoop::Bodies)

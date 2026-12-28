@@ -22,7 +22,6 @@
 #if defined(PX_AVBD_AVX256)
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -31,7 +30,6 @@ namespace physx { namespace Dy { void avbdContactMaterialAvx256(void*); void avb
 #include <arm_neon.h>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #endif
 
 using namespace physx;

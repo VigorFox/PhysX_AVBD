@@ -14,7 +14,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <string>
 #include <cstdlib>
 #include "foundation/PxTime.h"
 #include "foundation/PxMathUtils.h"
