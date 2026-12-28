@@ -28,7 +28,7 @@ void AvbdDynamicsContext::buildSmallIslands(
     mStep.largeHasArtics = !mArticJoints.empty();
     mIslandTopologyFallback = 0;
 
-    if (mStep.iteration != 0 || mStep.commonProgram || mStep.localBudget || mStep.hasParticleBlocks ||
+    if (mStep.iteration != 0 || mStep.usesCommonStepContract() || mStep.localBudget || mStep.hasParticleBlocks ||
         !mTetrahedronMaterials.empty() || !mElasticFrameMaterials.empty() ||
         mBodies.empty() || comp.size() < mBodies.size() || compSize.size() < mBodies.size())
         return;
@@ -846,7 +846,7 @@ void AvbdDynamicsContext::finishFallbackSmallIslands()
 
 bool AvbdDynamicsContext::tryReuseCompiledTopology()
 {
-    if (!mTopologyCache.valid || mStep.iteration != 0 || mStep.commonProgram || mStep.localBudget ||
+    if (!mTopologyCache.valid || mStep.iteration != 0 || mStep.usesCommonStepContract() || mStep.localBudget ||
         mStep.hasParticleBlocks || !mTetrahedronMaterials.empty() || !mElasticFrameMaterials.empty() ||
         !mRowSupports.empty() || !mSurfacePrefix.empty() || mBlocks.size() != mBodies.size() ||
         mBodies.size() >= (1u << 22))
@@ -959,7 +959,7 @@ bool AvbdDynamicsContext::tryReuseCompiledTopology()
 void AvbdDynamicsContext::saveCompiledTopology()
 {
     mTopologyCache.valid = false;
-    if (mLocalDomainFailed || mStep.iteration != 0 || mStep.commonProgram || mStep.localBudget ||
+    if (mLocalDomainFailed || mStep.iteration != 0 || mStep.usesCommonStepContract() || mStep.localBudget ||
         mStep.hasParticleBlocks || !mTetrahedronMaterials.empty() || !mElasticFrameMaterials.empty() ||
         !mRowSupports.empty() || !mSurfacePrefix.empty() || mBlocks.size() != mBodies.size() ||
         mBodies.size() >= (1u << 22))

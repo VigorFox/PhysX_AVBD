@@ -685,7 +685,7 @@ void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
 		mNpDomains.pushBack(domain);
 		mRows[firstRow].header().kernelId=eAVBD_ROW_KERNEL_NP_CONTACT;
 		mRows[firstRow].header().geometryIndex=mNpDomains.size();
-		if(mStep.commonProgram && !mStep.localBudget)
+		if(mStep.usesResearchCommonSolver())
 		{
 			// Replace the reduced witness manifold with the complete normal
 			// cone. Each vertex inequality has one force; no second contact pass.
@@ -758,7 +758,7 @@ void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
         mNpPackRanges.pushBack({rangeStart,mNpPackPoints.size()});
 	mRows.truncate(mContactWarm.size());
 	mContactRowCount = mRows.size();
-    if(mStep.commonProgram && std::getenv("PHYSX_AVBD_COMMON_STATS"))
+    if(mStep.usesCommonStepContract() && std::getenv("PHYSX_AVBD_COMMON_STATS"))
     {
         PxU64 pairs=0,largest=0;PxU32 side0=0,side1=0;
         for(const auto& domain:mNpDomains)if(domain.rowStart!=PX_MAX_U32)

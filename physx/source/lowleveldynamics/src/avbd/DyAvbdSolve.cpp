@@ -9,6 +9,7 @@
 #include "avbd/DyAvbdBlockGroup.h"
 #include "avbd/DyAvbdCommonResponse.h"
 #include "avbd/DyAvbdBoundedResponse.h"
+#include "avbd/DyAvbdCpuBatch.h"
 #include "avbd/DyAvbdRowWorkingSet.h"
 #include "avbd/DyAvbdCommonResidual.h"
 #include "avbd/DyAvbdCurvatureMetric.h"
@@ -899,8 +900,7 @@ void AvbdDynamicsContext::warmstartBlocks()
         if(mLocalDomainFailed || !localCapability()){mLocalDomainFailed=1;return;}
         mStep.rowProgramValid=true;
     }
-    const char* mode=std::getenv("PHYSX_AVBD_COMMON_STEP");
-    if(mode && std::strcmp(mode,"patch")==0 && !mStep.hasParticleBlocks)
+    if(mStep.usesPatchResearchSolver() && !mStep.hasParticleBlocks)
     {
         compileRowProgram();if(mLocalDomainFailed)return;
         PxArray<PxU32> components;const auto responds=[&](PxU32 b){return b<mBodies.size() && avbdBodyResponds(mBodies[b]);};
@@ -1361,8 +1361,7 @@ bool AvbdDynamicsContext::solveCommonCandidate(bool& stationary)
     if(!commonCapability())return false;
     PxArray<PxU32> components;const auto responds=[&](PxU32 b)
     {return b<mBodies.size() && avbdBodyResponds(mBodies[b]);};
-    const char* mode=std::getenv("PHYSX_AVBD_COMMON_STEP");
-    if(mode && std::strcmp(mode,"patch")==0)
+    if(mStep.usesPatchResearchSolver())
     {
         AvbdProgramSchedule schedule;
         schedule.compile(mRowProgram,responds,[&](PxU32 r){return !(mRows[r].header().flags&eAVBD_ROW_INACTIVE);},[&](PxU32 r)
@@ -1475,20 +1474,164 @@ struct AvbdCommonPublication : public PxUserAllocated
     AvbdCommonPublication():metric(p){}
     ~AvbdCommonPublication(){PX_DELETE(reference);PX_DELETE(linearResponse);}
 };
+
+struct AvbdResearchCommonState : public PxUserAllocated
+{
+    PxArray<PxU32> commonOffsets, commonBlocks;
+    PxArray<PxU8> commonConstant;
+    PxU32 commonComponent = 0;
+    bool commonClosed = true;
+    PxU64 boundedWaves = 0, boundedBatches = 0, boundedSweeps = 0;
+    PxU64 boundedJobs = 0, boundedGroups = 0;
+    AvbdCommonPublication* publication = NULL;
+    AvbdBoundedResponse* boundedResponse = NULL;
+    PxU32 boundedCursor = 0;
+
+    void clearPublication()
+    {
+        if(!publication || boundedResponse != publication->linearResponse)
+            PX_DELETE(boundedResponse);
+        PX_DELETE(publication);
+        boundedResponse = NULL;
+        publication = NULL;
+        boundedCursor = 0;
+    }
+
+    ~AvbdResearchCommonState()
+    {
+        clearPublication();
+    }
+};
 } }
+
+AvbdResearchCommonState& AvbdDynamicsContext::ensureResearchCommonState()
+{
+    if(!mResearchCommon)
+        mResearchCommon = PX_NEW(AvbdResearchCommonState)();
+    return *mResearchCommon;
+}
+
+void AvbdDynamicsContext::releaseResearchCommonState()
+{
+    PX_DELETE(mResearchCommon);
+    mResearchCommon = NULL;
+}
 
 void AvbdDynamicsContext::clearCommonPublication()
 {
-    if(!mCommonPublication || mBoundedResponse!=mCommonPublication->linearResponse)PX_DELETE(mBoundedResponse);
-    PX_DELETE(mCommonPublication);
-    mBoundedResponse=NULL;mCommonPublication=NULL;mBoundedCursor=0;
+    if(mResearchCommon)
+        mResearchCommon->clearPublication();
+}
+
+void AvbdDynamicsContext::solveBoundedBatch(PxU32 begin,PxU32 end,PxU32 slot)
+{
+    PX_COMPILE_TIME_ASSERT(int(AvbdCpuBatch::TileWidth)==int(AvbdBoundedResponse::BatchWidth));
+    PX_ASSERT(mResearchCommon && mResearchCommon->boundedResponse);
+    PX_ASSERT(slot<AvbdCpuBatch::TaskLimit && end>=begin && end-begin<=AvbdCpuBatch::TileWidth*AvbdCpuBatch::TilesPerTask);
+    if(!mResearchCommon || !mResearchCommon->boundedResponse || slot>=AvbdCpuBatch::TaskLimit ||
+       end<begin || end-begin>AvbdCpuBatch::TileWidth*AvbdCpuBatch::TilesPerTask)
+    {PxAtomicExchange(&mLocalDomainFailed,1);return;}
+    const PxU64 started=mStep.profile?PxTime::getCurrentCounterValue():0;
+    PxAtomicMax(&mPeakPrimalTasks,PxAtomicIncrement(&mActivePrimalTasks));
+    for(PxU32 cursor=begin;cursor<end;)
+    {
+        const PxU32 next=cursor+PxMin(PxU32(AvbdCpuBatch::TileWidth),end-cursor);
+        AvbdBoundedBatchArgs args={mResearchCommon->boundedResponse,cursor,next,false};
+        mKernels.launch(AVBD_BOUNDED_BATCH,&args);
+        if(!args.executed)PxAtomicExchange(&mLocalDomainFailed,1);
+        cursor=next;
+    }
+    PxAtomicDecrement(&mActivePrimalTasks);
+    if(mStep.profile)mStep.jobTicks[slot]=PxTime::getCurrentCounterValue()-started;
+}
+
+AvbdDynamicsContext::AvbdResearchStepStatus AvbdDynamicsContext::beginResearchCommonSweep()
+{
+    if(mStep.usesBoundedResearchSolver())
+    {
+        AvbdResearchCommonState& rc = ensureResearchCommonState();
+        if(mStep.iteration == 0)
+        {
+            rc.boundedWaves = rc.boundedBatches = rc.boundedSweeps = 0;
+            rc.boundedJobs = rc.boundedGroups = 0;
+        }
+        if(!beginBoundedCommon())
+            return eAVBD_RESEARCH_STEP_FAILED;
+        mStep.sweepPrepared = true;
+        return eAVBD_RESEARCH_STEP_PREPARED;
+    }
+    bool stationary = false;
+    if(!solveCommonCandidate(stationary))
+        return eAVBD_RESEARCH_STEP_FAILED;
+    mStep.lastCoupledDomainStationary = stationary;
+    ++mStep.iteration;
+    if(stationary)
+        return eAVBD_RESEARCH_STEP_DONE;
+    if(refreshJointRows())
+    {
+        mStep.rowProgramValid = false;
+        for(auto& idle : mPrimalIdleIteration)
+            idle = 0;
+    }
+    return eAVBD_RESEARCH_STEP_CONTINUE;
+}
+
+AvbdDynamicsContext::AvbdResearchStepStatus AvbdDynamicsContext::stepResearchBoundedSweep()
+{
+    AvbdResearchCommonState& rc = ensureResearchCommonState();
+    // A pending wave is joined before any program/candidate state changes.
+    if(rc.boundedResponse && rc.boundedResponse->status == AvbdBoundedResponse::Running)
+    {
+        flushBoundedProfileJobs();
+        auto& response = *rc.boundedResponse;
+        if(rc.boundedCursor == response.count())
+        {
+            response.advance();
+            ++rc.boundedWaves;
+            rc.boundedCursor = 0;
+            return eAVBD_RESEARCH_STEP_CONTINUE;
+        }
+        if(!dispatchBoundedTaskWave(response.count(), rc.boundedCursor, rc.boundedBatches, rc.boundedJobs, rc.boundedGroups))
+            return eAVBD_RESEARCH_STEP_YIELD;
+        return eAVBD_RESEARCH_STEP_CONTINUE;
+    }
+    bool done = false, stationary = false;
+    if(!completeBoundedCommon(done, stationary))
+        return eAVBD_RESEARCH_STEP_FAILED;
+    if(!done)
+        return eAVBD_RESEARCH_STEP_CONTINUE;
+    mStep.lastCoupledDomainStationary = stationary;
+    mStep.sweepPrepared = false;
+    ++mStep.iteration;
+    if(stationary)
+        return eAVBD_RESEARCH_STEP_DONE;
+    if(refreshJointRows())
+    {
+        mStep.rowProgramValid = false;
+        for(auto& idle : mPrimalIdleIteration)
+            idle = 0;
+    }
+    return eAVBD_RESEARCH_STEP_CONTINUE;
+}
+
+void AvbdDynamicsContext::logResearchCommonStats() const
+{
+    if(!mResearchCommon || !std::getenv("PHYSX_AVBD_COMMON_STATS"))
+        return;
+    const AvbdResearchCommonState& rc = *mResearchCommon;
+    std::fprintf(stderr,"[AVBD_BOUNDED_SCHEDULE] waves=%llu batches=%llu sweeps=%llu tasks=%u peakTasks=%d workers=%u batchLimit=%u jobs=%llu groups=%llu tilesPerTask=%u\n",
+        static_cast<unsigned long long>(rc.boundedWaves),static_cast<unsigned long long>(rc.boundedBatches),
+        static_cast<unsigned long long>(rc.boundedSweeps),mStep.submittedTasks,int(mPeakPrimalTasks),mStep.workers,AvbdBoundedResponse::BatchWidth,
+        static_cast<unsigned long long>(rc.boundedJobs),static_cast<unsigned long long>(rc.boundedGroups),AvbdCpuBatch::TilesPerTask);
 }
 
 bool AvbdDynamicsContext::beginCommonPublication(const AvbdProgramSubset& subset,bool bounded)
 {
-    clearCommonPublication();mCommonPublication=PX_NEW(AvbdCommonPublication)();
-    auto& s=*mCommonPublication;s.subset=subset;s.bounded=bounded;
-    const char* mode=std::getenv("PHYSX_AVBD_COMMON_STEP");s.patch=mode && std::strcmp(mode,"patch")==0;
+    AvbdResearchCommonState& rc = ensureResearchCommonState();
+    rc.clearPublication();
+    rc.publication=PX_NEW(AvbdCommonPublication)();
+    auto& s=*rc.publication;s.subset=subset;s.bounded=bounded;
+    s.patch=mStep.usesPatchResearchSolver();
     const char* reason="ok";auto& p=s.p;
     const PxU64 compileStart=mStep.profile?PxTime::getCurrentCounterValue():0;
     const bool compiled=compileCommonProgram(p,reason,NULL,&subset,true,bounded);
@@ -1507,7 +1650,7 @@ bool AvbdDynamicsContext::beginCommonPublication(const AvbdProgramSubset& subset
         s.motionTolerance[6*b+d]=d<3?getLengthScale()*AVBD_ARTIC_POSITION_REL_TOL:AVBD_ARTIC_ROTATION_TOL;
     if(!bounded)
     {
-        s.reference=PX_NEW(AvbdCommonResponse)(p,mKernels,s.patch || (mode && std::strcmp(mode,"local")==0));
+        s.reference=PX_NEW(AvbdCommonResponse)(p,mKernels,s.patch || mStep.researchMode==StepState::eRESEARCH_COMMON_LOCAL);
         if(s.reference->local)s.reference->local->motionTolerance=s.motionTolerance;
     }
     s.metric=AvbdCommonResidual(p);s.initial=s.metric.evaluate(p,s.previous.begin());
@@ -1518,7 +1661,7 @@ bool AvbdDynamicsContext::beginCommonPublication(const AvbdProgramSubset& subset
 bool AvbdDynamicsContext::solveCommonComponent(const AvbdProgramSubset& subset,bool& stationary)
 {
     if(!beginCommonPublication(subset,false)){clearCommonPublication();return false;}
-    auto& s=*mCommonPublication;bool ok=true;
+    auto& s=*mResearchCommon->publication;bool ok=true;
     do
     {
         if(s.phase==AvbdCommonPublication::Correction)s.solved=s.reference->material(s.rhs.begin(),s.correction.begin());
@@ -1532,37 +1675,39 @@ bool AvbdDynamicsContext::solveCommonComponent(const AvbdProgramSubset& subset,b
 bool AvbdDynamicsContext::beginBoundedCommon()
 {
     if(!commonCapability())return false;
-    clearCommonPublication();PxArray<PxU32> components;
+    AvbdResearchCommonState& rc = ensureResearchCommonState();
+    rc.clearPublication();PxArray<PxU32> components;
     const auto responds=[&](PxU32 b){return b<mBodies.size() && avbdBodyResponds(mBodies[b]);};
     mRowProgram.components(components,responds,[&](PxU32 r){return !(mRows[r].header().flags&eAVBD_ROW_INACTIVE);});
     // CSR only schedules the existing connected row program. A static support
     // is an input, not a bridge that couples independent dynamic searches.
-    auto& offsets=mStep.commonOffsets;offsets.resize(components.size()+1);
+    auto& offsets=rc.commonOffsets;offsets.resize(components.size()+1);
     for(auto& value:offsets)value=0;
     for(PxU32 b=0;b<components.size();++b)if(responds(b))++offsets[components[b]+1];
     for(PxU32 b=1;b<offsets.size();++b)offsets[b]+=offsets[b-1];
-    mStep.commonBlocks.resize(offsets.back());PxArray<PxU32> cursor=offsets;
-    for(PxU32 b=0;b<components.size();++b)if(responds(b))mStep.commonBlocks[cursor[components[b]]++]=b;
-    mStep.commonConstant.resize(components.size());for(auto& value:mStep.commonConstant)value=1;
+    rc.commonBlocks.resize(offsets.back());PxArray<PxU32> cursor=offsets;
+    for(PxU32 b=0;b<components.size();++b)if(responds(b))rc.commonBlocks[cursor[components[b]]++]=b;
+    rc.commonConstant.resize(components.size());for(auto& value:rc.commonConstant)value=1;
     for(PxU32 r=0;r<mRows.size();++r)
         if(mRows[r].header().kernelId!=eAVBD_ROW_KERNEL_NP_CONTACT && mRows[r].header().kernelId!=eAVBD_ROW_KERNEL_ELASTIC_FRAME &&
            mRows[r].header().kernelId!=eAVBD_ROW_KERNEL_TETRAHEDRON)
-            mRowProgram.forEachBlock(r,[&](PxU32 b){if(responds(b))mStep.commonConstant[components[b]]=0;});
-    mStep.commonComponent=0;mStep.commonClosed=true;
+            mRowProgram.forEachBlock(r,[&](PxU32 b){if(responds(b))rc.commonConstant[components[b]]=0;});
+    rc.commonComponent=0;rc.commonClosed=true;
     return nextBoundedCommonComponent();
 }
 
 bool AvbdDynamicsContext::nextBoundedCommonComponent()
 {
-    const auto& offsets=mStep.commonOffsets;
-    for(;mStep.commonComponent+1<offsets.size();++mStep.commonComponent)
+    AvbdResearchCommonState& rc = ensureResearchCommonState();
+    const auto& offsets=rc.commonOffsets;
+    for(;rc.commonComponent+1<offsets.size();++rc.commonComponent)
     {
-        const PxU32 c=mStep.commonComponent,begin=offsets[c],end=offsets[c+1];if(begin==end)continue;
-        bool idle=mStep.commonConstant[c]!=0;
-        for(PxU32 i=begin;i<end && idle;++i)idle=mPrimalIdleIteration[mStep.commonBlocks[i]]!=0;
+        const PxU32 c=rc.commonComponent,begin=offsets[c],end=offsets[c+1];if(begin==end)continue;
+        bool idle=rc.commonConstant[c]!=0;
+        for(PxU32 i=begin;i<end && idle;++i)idle=mPrimalIdleIteration[rc.commonBlocks[i]]!=0;
         if(idle)continue;
         AvbdProgramSubset subset;
-        for(PxU32 i=begin;i<end;++i)subset.blocks.pushBack(mStep.commonBlocks[i]);
+        for(PxU32 i=begin;i<end;++i)subset.blocks.pushBack(rc.commonBlocks[i]);
         subset.collectRows(mRowProgram);
         if(!beginCommonPublication(subset,true))return false;
         startBoundedResponse();return true;
@@ -1572,10 +1717,11 @@ bool AvbdDynamicsContext::nextBoundedCommonComponent()
 
 void AvbdDynamicsContext::startBoundedResponse()
 {
+    AvbdResearchCommonState& rc = ensureResearchCommonState();
     const PxU64 setupStart=mStep.profile?PxTime::getCurrentCounterValue():0;
-    auto& s=*mCommonPublication;
-    if(mBoundedResponse!=s.linearResponse)PX_DELETE(mBoundedResponse);
-    mBoundedResponse=NULL;
+    auto& s=*rc.publication;
+    if(rc.boundedResponse!=s.linearResponse)PX_DELETE(rc.boundedResponse);
+    rc.boundedResponse=NULL;
     if(s.phase==AvbdCommonPublication::Correction || s.phase==AvbdCommonPublication::DirectionCertificate)
     {
         // The original complete PSD metric defines the unchanged engineering
@@ -1591,11 +1737,11 @@ void AvbdDynamicsContext::startBoundedResponse()
             ++mStep.responseResets;
             if(!s.linearResponse->restartHOnly())s.linearResponse->status=AvbdBoundedResponse::NumericalFailure;
         }
-        mBoundedResponse=s.linearResponse;
+        rc.boundedResponse=s.linearResponse;
     }
     else
     {
-        if(s.p.mu.empty())mBoundedResponse=PX_NEW(AvbdBoundedResponse)(s.p,s.force.begin());
+        if(s.p.mu.empty())rc.boundedResponse=PX_NEW(AvbdBoundedResponse)(s.p,s.force.begin());
         else
         {
             auto& rows=s.workingRows;
@@ -1603,26 +1749,27 @@ void AvbdDynamicsContext::startBoundedResponse()
             if(!expanding)rows.initialize(s.p,s.force.begin(),s.previous.begin());
             s.expandingRows=false;
             const bool compiled=rows.compile(s.p,s.force.begin());
-            mBoundedResponse=PX_NEW(AvbdBoundedResponse)(rows.active,rows.seed.begin(),&s.p,&rows.map,
+            rc.boundedResponse=PX_NEW(AvbdBoundedResponse)(rows.active,rows.seed.begin(),&s.p,&rows.map,
                 AvbdBoundedResponse::SweepLimit-rows.sweeps,expanding?s.step.begin():NULL,&rows.bounds);
-            if(!compiled)mBoundedResponse->status=AvbdBoundedResponse::Unsupported;
+            if(!compiled)rc.boundedResponse->status=AvbdBoundedResponse::Unsupported;
         }
         ++mStep.responseBuilds;
     }
     if(mStep.profile)
     {mStep.responseStart=PxTime::getCurrentCounterValue();mStep.setupTicks+=mStep.responseStart-setupStart;}
-    mBoundedCursor=0;
+    rc.boundedCursor=0;
 }
 
 bool AvbdDynamicsContext::completeBoundedCommon(bool& done,bool& stationary)
 {
-    if(!mBoundedResponse){done=true;stationary=mStep.commonClosed;writeJointDualState();return true;}
-    auto& s=*mCommonPublication;const auto& response=*mBoundedResponse;done=false;
+    AvbdResearchCommonState& rc = ensureResearchCommonState();
+    if(!rc.boundedResponse){done=true;stationary=rc.commonClosed;writeJointDualState();return true;}
+    auto& s=*rc.publication;const auto& response=*rc.boundedResponse;done=false;
     if(mStep.profile)mStep.responseTicks+=PxTime::getCurrentCounterValue()-mStep.responseStart;
     s.solved=response.status==AvbdBoundedResponse::Converged;
     s.valid=response.status!=AvbdBoundedResponse::NumericalFailure && response.status!=AvbdBoundedResponse::Unsupported;
     s.numericalSweeps+=response.sweeps;
-    mStep.boundedSweeps+=response.sweeps;
+    rc.boundedSweeps+=response.sweeps;
     if(std::getenv("PHYSX_AVBD_COMMON_STATS"))std::fprintf(stderr,
         "[AVBD_BOUNDED_RESPONSE] iteration=%u phase=%u blocks=%u rows=%u colors=%u sweeps=%u error=%.9g status=%s completeRows=%u expansions=%u\n",
         mStep.iteration,unsigned(s.phase),response.p.dimensions.size(),response.p.mu.size(),response.colorCount,
@@ -1650,8 +1797,8 @@ bool AvbdDynamicsContext::completeBoundedCommon(bool& done,bool& stationary)
         const PxU32 sweeps=response.complete?s.workingRows.sweeps:response.sweeps;
         s.result={s.solved,sweeps,0,sweeps,response.error};
     }
-    if(mBoundedResponse!=s.linearResponse)PX_DELETE(mBoundedResponse);
-    mBoundedResponse=NULL;
+    if(rc.boundedResponse!=s.linearResponse)PX_DELETE(rc.boundedResponse);
+    rc.boundedResponse=NULL;
     const PxU64 admissionStart=mStep.profile?PxTime::getCurrentCounterValue():0;
     const bool admitted=resumeCommonPublication(stationary);
     if(mStep.profile)mStep.admissionTicks+=PxTime::getCurrentCounterValue()-admissionStart;
@@ -1659,11 +1806,11 @@ bool AvbdDynamicsContext::completeBoundedCommon(bool& done,bool& stationary)
     done=s.finished;
     if(done)
     {
-        mStep.commonClosed=mStep.commonClosed && stationary;
+        rc.commonClosed=rc.commonClosed && stationary;
         for(PxU32 b:s.subset.blocks)mPrimalIdleIteration[b]=stationary?mStep.iteration+1:0;
-        ++mStep.commonComponent;clearCommonPublication();
+        ++rc.commonComponent;rc.clearPublication();
         if(!nextBoundedCommonComponent())return false;
-        done=mBoundedResponse==NULL;stationary=mStep.commonClosed;
+        done=rc.boundedResponse==NULL;stationary=rc.commonClosed;
         if(done)writeJointDualState();
     }
     else startBoundedResponse();
@@ -1672,7 +1819,7 @@ bool AvbdDynamicsContext::completeBoundedCommon(bool& done,bool& stationary)
 
 bool AvbdDynamicsContext::resumeCommonPublication(bool& stationary)
 {
-    auto& publication=*mCommonPublication;auto& p=publication.p;const auto& subset=publication.subset;
+    auto& publication=*mResearchCommon->publication;auto& p=publication.p;const auto& subset=publication.subset;
     auto& previous=publication.previous;auto& force=publication.force;auto& step=publication.step;auto& trial=publication.trial;
     auto& candidate=publication.candidate;auto& motionTolerance=publication.motionTolerance;auto& actual=publication.actual;
     auto& result=publication.result;auto& requested=publication.requested;auto& fraction=publication.fraction;auto& search=publication.search;
@@ -4478,7 +4625,7 @@ void AvbdDynamicsContext::publishNpContactImpulses()
         for(PxU32 i=0; i<mNpContactRowCount; ++i)
             if(PxReal* slot=mRows[i].scalar().reactionOutput) *slot=mStep.deviceMaterialImpulses[i];
     }
-    else if(mStep.commonProgram)
+    else if(mStep.usesCommonStepContract())
     {
         for(PxU32 i=0;i<mNpContactRowCount;++i)
         {
@@ -4594,7 +4741,7 @@ void AvbdDynamicsContext::prepareRigidVelocities(PxReal dt)
 			b.outputLinVel = lin;
 			b.outputAngVel = ang;
 		}
-		if(!mStep.commonProgram) prepareImpactMaterial(dt, materialBody, 0);
+		if(!mStep.usesCommonStepContract()) prepareImpactMaterial(dt, materialBody, 0);
 		return;
 	}
 	compileVelocityComponents(epochParent);
@@ -4608,7 +4755,7 @@ void AvbdDynamicsContext::prepareRigidVelocities(PxReal dt)
 		// A contact-only body normally publishes the OGC pose velocity. The row
 		// pass below retains solve-start velocity only for a phase-I feasibility
 		// program, whose geometric repair is not physical momentum.
-		materialBody[i] = !mStep.commonProgram && mBodies[i].core && mBodies[i].invMass > 0.0f &&
+		materialBody[i] = !mStep.usesCommonStepContract() && mBodies[i].core && mBodies[i].invMass > 0.0f &&
 			!mBodies[i].isKinematic && !mBodies[i].artic;
 	}
 	PxArray<PxU8> released;
@@ -4721,7 +4868,7 @@ void AvbdDynamicsContext::prepareRigidVelocities(PxReal dt)
 		}
 	}
 
-	if(!mStep.commonProgram) prepareImpactMaterial(dt,materialBody,materialEnd);
+	if(!mStep.usesCommonStepContract()) prepareImpactMaterial(dt,materialBody,materialEnd);
 }
 
 void AvbdDynamicsContext::finalizeRigidBodies(PxReal dt)

@@ -211,9 +211,9 @@ bool AvbdDynamicsContext::compileSheetProgram()
         }
         // Coexisting sheet(s) + dynamic rigids/joints/Chainmail: release the rigid
         // pipeline from forced localBudget unless explicitly requested by env.
-        if (std::getenv("PHYSX_AVBD_COMMON_STEP") == NULL)
+        if (!mStep.researchEnvRequested)
         {
-            mStep.commonProgram = false;
+            mStep.stepContract = StepState::eCONTRACT_RIGID;
             mStep.localBudget = 0;
         }
     }

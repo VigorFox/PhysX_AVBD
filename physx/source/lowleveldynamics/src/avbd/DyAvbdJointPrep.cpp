@@ -715,7 +715,7 @@ bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
 				row.scalar().accelerationDrive = PxU8(
 					(row1d.flags & Px1DConstraintFlag::eACCELERATION_SPRING) != 0);
 				state.rho[r] = k + row.scalar().driveDampingOverDt;
-                if(!mStep.commonProgram || mStep.localBudget)row.scalar().lambda = 0.0f;
+                if(!mStep.usesResearchCommonSolver())row.scalar().lambda = 0.0f;
 				if((row1d.flags & Px1DConstraintFlag::eHAS_DRIVE_LIMIT) &&
 					(c.flags & PxConstraintFlag::eDRIVE_LIMITS_ARE_FORCES) == 0 &&
 					mDt > 0.0f)
@@ -1030,7 +1030,7 @@ void AvbdDynamicsContext::refreshJointRange(PxU32 begin, PxU32 end, bool beginSt
 				dst.scalar().accelerationDrive = PxU8(
 					(row1d.flags & Px1DConstraintFlag::eACCELERATION_SPRING) != 0);
 				state.rho[r] = k + dst.scalar().driveDampingOverDt;
-				if(!mStep.commonProgram || mStep.localBudget) dst.scalar().lambda = 0.0f;
+				if(!mStep.usesResearchCommonSolver()) dst.scalar().lambda = 0.0f;
 				if((row1d.flags & Px1DConstraintFlag::eHAS_DRIVE_LIMIT) &&
 					(c.flags & PxConstraintFlag::eDRIVE_LIMITS_ARE_FORCES) == 0 &&
 					mDt > 0.0f)
@@ -1260,7 +1260,7 @@ bool AvbdDynamicsContext::refreshSingleJointInPlace(PxU32 j)
 			}
 			dst.scalar().accelerationDrive = PxU8((row1d.flags & Px1DConstraintFlag::eACCELERATION_SPRING) != 0);
 			state.rho[r] = k + dst.scalar().driveDampingOverDt;
-			if(!mStep.commonProgram || mStep.localBudget) dst.scalar().lambda = 0.0f;
+			if(!mStep.usesResearchCommonSolver()) dst.scalar().lambda = 0.0f;
 			if((row1d.flags & Px1DConstraintFlag::eHAS_DRIVE_LIMIT) &&
 				(c.flags & PxConstraintFlag::eDRIVE_LIMITS_ARE_FORCES) == 0 && mDt > 0.0f)
 			{
@@ -1304,7 +1304,7 @@ void AvbdDynamicsContext::finishJointRange(PxU32 begin, PxU32 end, bool syncDual
 			if(row.header().flags & eAVBD_ROW_OUTPUT_FORCE)
 			{
 				PxReal force = row.scalar().lambda;
-				if((!mStep.commonProgram || mStep.localBudget) && (row.header().flags & eAVBD_ROW_DRIVE))
+				if(!mStep.usesResearchCommonSolver() && (row.header().flags & eAVBD_ROW_DRIVE))
 				{
 					PxReal penalty = row.scalar().rho;
 					if(row.scalar().accelerationDrive)
@@ -1380,7 +1380,7 @@ void AvbdDynamicsContext::seedAnchoredJointReactions()
         {
             const PxU32 b = ends[side];
             if(b >= mBodies.size()) continue;
-            if(r < mNpContactRowCount && !mStep.commonProgram)
+            if(r < mNpContactRowCount && !mStep.usesCommonStepContract())
             {
                 nextContact[2*r+side] = contactHead[b];
                 contactHead[b] = 2*r+side;
@@ -1651,7 +1651,7 @@ void AvbdDynamicsContext::writeJointConstraintWriteback()
 			if(row.header().flags & eAVBD_ROW_OUTPUT_FORCE)
 			{
 				PxReal force = row.scalar().lambda;
-				if((!mStep.commonProgram || mStep.localBudget) && (row.header().flags & eAVBD_ROW_DRIVE))
+				if(!mStep.usesResearchCommonSolver() && (row.header().flags & eAVBD_ROW_DRIVE))
 				{
 					PxReal penalty = row.scalar().rho;
 					if(row.scalar().accelerationDrive)

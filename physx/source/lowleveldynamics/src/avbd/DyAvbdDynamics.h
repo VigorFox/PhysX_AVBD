@@ -62,8 +62,7 @@ struct AvbdRigidLoop;
 class AvbdBlockSolveTask;
 class AvbdColorLane;
 struct AvbdCommonProgram;
-struct AvbdCommonPublication;
-struct AvbdBoundedResponse;
+struct AvbdResearchCommonState;
 struct AvbdLocalWork;
 struct AvbdLocalBlockState;
 struct AvbdRigidTrialStep;
@@ -570,7 +569,21 @@ private:
     void finishLocalProfileWave();
     bool localCapability();
     void solveBoundedBatch(PxU32 begin,PxU32 end,PxU32 slot);
-    bool dispatchBoundedWave();
+    void flushBoundedProfileJobs();
+    bool dispatchBoundedTaskWave(PxU32 totalCount,PxU32& cursor,PxU64& outBatches,PxU64& outJobs,PxU64& outGroups);
+    enum AvbdResearchStepStatus : PxU8
+    {
+        eAVBD_RESEARCH_STEP_PREPARED = 0,
+        eAVBD_RESEARCH_STEP_CONTINUE = 1,
+        eAVBD_RESEARCH_STEP_YIELD = 2,
+        eAVBD_RESEARCH_STEP_DONE = 3,
+        eAVBD_RESEARCH_STEP_FAILED = 4
+    };
+    AvbdResearchCommonState& ensureResearchCommonState();
+    void releaseResearchCommonState();
+    AvbdResearchStepStatus beginResearchCommonSweep();
+    AvbdResearchStepStatus stepResearchBoundedSweep();
+    void logResearchCommonStats() const;
 	void solvePrimalBlock(PxU32 blockIndex);
 	PxReal finishPrimalSweep(bool* coupledDomainStationary);
 	AvbdContactGeometryView contactGeometry() const
@@ -1018,8 +1031,6 @@ private:
         volatile PxI32 nodalSolves=0,nodalPairUpdates=0;
         PxU32 nominationMaxRows=0;
         bool countNodalSolves=false;
-        PxU64 boundedWaves = 0, boundedBatches = 0, boundedSweeps = 0;
-        PxU64 boundedJobs=0,boundedGroups=0;
         // Opt-in, per-job scratch; the coordinator reads it only after fan-in.
         bool profile=false,localTimeline=false;
         PxU32 profileJobs=0;
@@ -1030,13 +1041,35 @@ private:
         PxU64 prepareTicks[8]={},localShape[17][3]={};
         PxU64 warmTicks=0,warmDomainTests=0,warmDomainReuses=0;
         PxU64 responseBuilds=0,responseResets=0;
-        PxArray<PxU32> commonOffsets,commonBlocks;
-        PxArray<PxU8> commonConstant;
-        PxU32 commonComponent=0;
-        bool commonClosed=true;
 		PxReal chebyOmega = 1.0f;
 		bool hasParticleBlocks = false, rowProgramValid = false, contactJointClosure = false;
-        bool commonProgram = false, boundedCommon = false;
+        enum StepContract : PxU8
+        {
+            eCONTRACT_RIGID = 0,
+            eCONTRACT_COMMON = 1
+        };
+        enum ResearchMode : PxU8
+        {
+            eRESEARCH_NONE = 0,
+            eRESEARCH_LOCAL_BUDGET = 1,
+            eRESEARCH_COMMON_STRICT = 2,
+            eRESEARCH_COMMON_LOCAL = 3,
+            eRESEARCH_COMMON_PATCH = 4,
+            eRESEARCH_COMMON_BOUNDED = 5
+        };
+        StepContract stepContract = eCONTRACT_RIGID;
+        ResearchMode researchMode = eRESEARCH_NONE;
+        bool researchEnvRequested = false;
+        PX_FORCE_INLINE bool usesCommonStepContract() const { return stepContract == eCONTRACT_COMMON; }
+        PX_FORCE_INLINE bool usesResearchCommonSolver() const
+        {
+            return researchMode == eRESEARCH_COMMON_STRICT ||
+                researchMode == eRESEARCH_COMMON_LOCAL ||
+                researchMode == eRESEARCH_COMMON_PATCH ||
+                researchMode == eRESEARCH_COMMON_BOUNDED;
+        }
+        PX_FORCE_INLINE bool usesBoundedResearchSolver() const { return researchMode == eRESEARCH_COMMON_BOUNDED; }
+        PX_FORCE_INLINE bool usesPatchResearchSolver() const { return researchMode == eRESEARCH_COMMON_PATCH; }
         AvbdSurfaceProgram* sheet = NULL;
         PxU32 sheetIndex = 0, sheetIteration = 0;
         bool sheetOnly = false, sheetSweepPrepared = false;
@@ -1095,10 +1128,8 @@ private:
 	AvbdAdvanceTask* mColorContinuation=NULL;
 	PxArray<AvbdBlockSolveTask*> mBlockTasks;
     PxArray<AvbdColorLane*> mColorLanes;
-    AvbdCommonPublication* mCommonPublication=NULL;
-    AvbdBoundedResponse* mBoundedResponse=NULL;
+    AvbdResearchCommonState* mResearchCommon=NULL;
     AvbdLocalWork* mLocalWork=NULL;
-    PxU32 mBoundedCursor=0;
 	PxArray<PxU32> mColorOffsets,mColorBlocks;
 	volatile PxI32 mColorCursor=0;
 	PxU32 mColorEnd=0;

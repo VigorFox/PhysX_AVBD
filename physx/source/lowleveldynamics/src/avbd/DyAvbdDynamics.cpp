@@ -2,7 +2,6 @@
 // Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
-#include "avbd/DyAvbdBoundedResponse.h"
 #include "avbd/DyAvbdDynamics.h"
 #include "DyAvbdRigidLoop.h"
 #include "DyAvbdPointResponse.h"
@@ -226,7 +225,7 @@ AvbdDynamicsContext::~AvbdDynamicsContext()
     PX_DELETE(mLocalWork);
     PX_DELETE(mColorTasks);
     PX_DELETE(mWideNomination);
-    clearCommonPublication();
+    releaseResearchCommonState();
 	clearIslandSoftCache();
 	clearIslandSurfaceCache();
 	for(PxU32 i=0;i<mBlockTasks.size();++i) PX_DELETE(mBlockTasks[i]);
@@ -2539,7 +2538,7 @@ void AvbdDynamicsContext::compileBlockColors()
     mRigidGroupFactorOffsets.pushBack(0);
     bool grouped=false;
     const bool hybridFeatherstoneRigid = mStep.featherstoneCoupling && mStep.hasParticleBlocks && mNpDomainMode == 0;
-    const bool canRigidComponents = ((!mStep.commonProgram && !mStep.localBudget && !mStep.hasParticleBlocks) || hybridFeatherstoneRigid) &&
+    const bool canRigidComponents = ((!mStep.usesCommonStepContract() && !mStep.localBudget && !mStep.hasParticleBlocks) || hybridFeatherstoneRigid) &&
         mTetrahedronMaterials.empty() && mElasticFrameMaterials.empty() && !mBodies.empty();
     const bool rigidJoints = canRigidComponents && (!mJoints.empty() || !mArticJoints.empty());
     PxArray<PxU32> rigidComp, rigidCompSize;
@@ -2946,29 +2945,8 @@ void AvbdDynamicsContext::preparePrimalSweep()
 	}
 }
 
-void AvbdDynamicsContext::solveBoundedBatch(PxU32 begin,PxU32 end,PxU32 slot)
+void AvbdDynamicsContext::flushBoundedProfileJobs()
 {
-    PX_COMPILE_TIME_ASSERT(int(AvbdCpuBatch::TileWidth)==int(AvbdBoundedResponse::BatchWidth));
-    PX_ASSERT(slot<AvbdCpuBatch::TaskLimit && end>=begin && end-begin<=AvbdCpuBatch::TileWidth*AvbdCpuBatch::TilesPerTask);
-    if(slot>=AvbdCpuBatch::TaskLimit || end<begin || end-begin>AvbdCpuBatch::TileWidth*AvbdCpuBatch::TilesPerTask)
-    {PxAtomicExchange(&mLocalDomainFailed,1);return;}
-    const PxU64 started=mStep.profile?PxTime::getCurrentCounterValue():0;
-    PxAtomicMax(&mPeakPrimalTasks,PxAtomicIncrement(&mActivePrimalTasks));
-    for(PxU32 cursor=begin;cursor<end;)
-    {
-        const PxU32 next=cursor+PxMin(PxU32(AvbdCpuBatch::TileWidth),end-cursor);
-        AvbdBoundedBatchArgs args={mBoundedResponse,cursor,next,false};
-        mKernels.launch(AVBD_BOUNDED_BATCH,&args);
-        if(!args.executed)PxAtomicExchange(&mLocalDomainFailed,1);
-        cursor=next;
-    }
-    PxAtomicDecrement(&mActivePrimalTasks);
-    if(mStep.profile)mStep.jobTicks[slot]=PxTime::getCurrentCounterValue()-started;
-}
-
-bool AvbdDynamicsContext::dispatchBoundedWave()
-{
-    auto& response=*mBoundedResponse;
     if(mStep.profile && mStep.profileJobs)
     {
         const PxU64 now=PxTime::getCurrentCounterValue();
@@ -2977,11 +2955,13 @@ bool AvbdDynamicsContext::dispatchBoundedWave()
         {mStep.jobTotal+=mStep.jobTicks[i];mStep.jobMaximum=PxMax(mStep.jobMaximum,mStep.jobTicks[i]);}
         mStep.profileJobs=0;
     }
-    if(mBoundedCursor==response.count())
-    {response.advance();++mStep.boundedWaves;mBoundedCursor=0;return true;}
-    const AvbdCpuBatch pack(response.count()-mBoundedCursor,mStep.continuation?mStep.workers:0);
-    const PxU32 count=pack.tasks,start=mBoundedCursor;
-    mStep.boundedBatches+=pack.tiles;mStep.boundedJobs+=count;++mStep.boundedGroups;
+}
+
+bool AvbdDynamicsContext::dispatchBoundedTaskWave(PxU32 totalCount,PxU32& cursor,PxU64& outBatches,PxU64& outJobs,PxU64& outGroups)
+{
+    const AvbdCpuBatch pack(totalCount-cursor,mStep.continuation?mStep.workers:0);
+    const PxU32 count=pack.tasks,start=cursor;
+    outBatches+=pack.tiles;outJobs+=count;++outGroups;
     if(mStep.profile){mStep.profileJobs=count;mStep.groupStart=PxTime::getCurrentCounterValue();}
     if(mStep.continuation && count>1)
     {
@@ -2990,17 +2970,17 @@ bool AvbdDynamicsContext::dispatchBoundedWave()
         while(mBlockTasks.size()+1<count)mBlockTasks.pushBack(PX_NEW(AvbdBlockSolveTask)(*this,mContextID));
         for(PxU32 i=0;i+1<count;++i)
         {
-            auto* task=mBlockTasks[i];task->local=false;task->bounded=true;task->coarse=false;task->slot=i;task->begin=mBoundedCursor;
-            task->end=start+pack.offset(i+1);mBoundedCursor=task->end;
+            auto* task=mBlockTasks[i];task->local=false;task->bounded=true;task->coarse=false;task->slot=i;task->begin=cursor;
+            task->end=start+pack.offset(i+1);cursor=task->end;
             task->setContinuation(next);++mStep.submittedTasks;task->removeReference();
         }
-        const PxU32 begin=mBoundedCursor;mBoundedCursor=start+pack.items;
-        solveBoundedBatch(begin,mBoundedCursor,count-1);
+        const PxU32 begin=cursor;cursor=start+pack.items;
+        solveBoundedBatch(begin,cursor,count-1);
         if(mStep.profile)mStep.callerDone=PxTime::getCurrentCounterValue();
         return next->completeInline();
     }
-    const PxU32 begin=mBoundedCursor;mBoundedCursor=start+pack.items;
-    solveBoundedBatch(begin,mBoundedCursor,0);
+    const PxU32 begin=cursor;cursor=start+pack.items;
+    solveBoundedBatch(begin,cursor,0);
     if(mStep.profile)mStep.callerDone=PxTime::getCurrentCounterValue();
     return true;
 }
@@ -6101,9 +6081,25 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
     const bool nativeParticles = activeIsland.getNbActiveNodes(IG::Node::eDEFORMABLE_VOLUME_TYPE) ||
         activeIsland.getNbActiveNodes(IG::Node::eDEFORMABLE_SURFACE_TYPE);
     const char* program = std::getenv("PHYSX_AVBD_COMMON_STEP");
-    mStep.commonProgram = nativeParticles || program != NULL;
-    mStep.boundedCommon = !nativeParticles && program && std::strcmp(program, "bounded") == 0;
-    if(nativeParticles || (program && std::strcmp(program, "budget") == 0))
+    mStep.researchEnvRequested = (program != NULL);
+    mStep.stepContract = (nativeParticles || program != NULL)
+        ? StepState::eCONTRACT_COMMON
+        : StepState::eCONTRACT_RIGID;
+    mStep.researchMode = StepState::eRESEARCH_NONE;
+    if(!nativeParticles && program != NULL)
+    {
+        if(std::strcmp(program, "budget") == 0)
+            mStep.researchMode = StepState::eRESEARCH_LOCAL_BUDGET;
+        else if(std::strcmp(program, "bounded") == 0)
+            mStep.researchMode = StepState::eRESEARCH_COMMON_BOUNDED;
+        else if(std::strcmp(program, "patch") == 0)
+            mStep.researchMode = StepState::eRESEARCH_COMMON_PATCH;
+        else if(std::strcmp(program, "local") == 0)
+            mStep.researchMode = StepState::eRESEARCH_COMMON_LOCAL;
+        else
+            mStep.researchMode = StepState::eRESEARCH_COMMON_STRICT;
+    }
+    if(nativeParticles || mStep.researchMode == StepState::eRESEARCH_LOCAL_BUDGET)
     {
         mStep.localBudget = nativeParticles ? 4 : 32;
         if(const char* value=std::getenv("PHYSX_AVBD_LOCAL_ITERATIONS"))
@@ -6120,7 +6116,7 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
     }
     mStep.workers=continuation ? continuation->getTaskManager()->getCpuDispatcher()->getWorkerCount() : 0;
     mStep.stepProfile = std::getenv("PHYSX_AVBD_STEP_PROFILE") != NULL;
-    mStep.profile = mStep.stepProfile || (mStep.boundedCommon && std::getenv("PHYSX_AVBD_BOUNDED_PROFILE")!=NULL) ||
+    mStep.profile = mStep.stepProfile || (mStep.usesBoundedResearchSolver() && std::getenv("PHYSX_AVBD_BOUNDED_PROFILE")!=NULL) ||
         (mStep.localBudget && std::getenv("PHYSX_AVBD_LOCAL_PROFILE")!=NULL);
     mStep.localTimeline=mStep.profile && std::getenv("PHYSX_AVBD_LOCAL_TIMELINE")!=NULL;
     mStep.countNodalSolves=mStep.profile || std::getenv("PHYSX_AVBD_COMMON_STATS")!=NULL;
@@ -6160,7 +6156,7 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
 	PxU32 constraintCount = islandSim.getNbActiveEdges(IG::Edge::eCONSTRAINT);
 
 	const bool deferPrediction = mKernels.isBound(AVBD_RIGID_CONTACT_STEP) && bodyCount && contactCount &&
-		!articCount && !mKinematicCount && !mStep.commonProgram && !mStep.hasParticleBlocks &&
+		!articCount && !mKinematicCount && !mStep.usesCommonStepContract() && !mStep.hasParticleBlocks &&
 		!constraintCount;
 	const auto predict = [&]() {
 		AvbdPredictionBatch batch = {mCudaPrediction, mBodies, gravity, dt, 0};
@@ -6185,12 +6181,12 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
 		counts.constraints = constraintCount;
 
 		reserveSharedSolverConstraintsArrays(islandSim, maxArticulationLinks);
-        const char* domain = (!mStep.commonProgram && !mStep.hasParticleBlocks) ? std::getenv("PHYSX_NP_GEOMETRY_CERTIFICATES") : NULL;
+        const char* domain = (!mStep.usesCommonStepContract() && !mStep.hasParticleBlocks) ? std::getenv("PHYSX_NP_GEOMETRY_CERTIFICATES") : NULL;
         const bool cudaBatchHost = deferPrediction && lostTouchTask && mReusableContactRows && mStep.workers>1 &&
             contactCount>=2*NpPointsPerRange && !(domain && (domain[0]=='1' || domain[0]=='2'));
         const bool cpuBatchHost = !deferPrediction && !mKernels.isBound(PREDICT_INERTIAL) &&
             lostTouchTask && continuation && mStep.workers>1 && !mUseEnhancedDeterminism &&
-            !articCount && !mKinematicCount && !mStep.commonProgram && !mStep.hasParticleBlocks &&
+            !articCount && !mKinematicCount && !mStep.usesCommonStepContract() && !mStep.hasParticleBlocks &&
             !(domain && (domain[0]=='1' || domain[0]=='2')) &&
             (bodyCount>=2*HostBodiesPerRange || contactCount>=2*HostManagersPerRange);
         const bool batchHost = cudaBatchHost || cpuBatchHost;
@@ -6386,7 +6382,7 @@ void AvbdDynamicsContext::prepareCollectedBodies(bool deferPrediction, PxU32 rig
 	mStep.rigidPositionBudget = rigidPositionBudget;
 	mIterations = AVBD_ITERS_CONTACT;
 	// A pure rigid program shares a sweep across all its responsive bodies.
-	if(!mStep.commonProgram && !mStep.hasParticleBlocks && mJoints.empty() && !articCount)
+	if(!mStep.usesCommonStepContract() && !mStep.hasParticleBlocks && mJoints.empty() && !articCount)
 		mIterations = rigidPositionBudget;
 	if(mJoints.size())
 		mIterations = (rigidPositionBudget > 4u) ? PxClamp(rigidPositionBudget * 4u, PxU32(AVBD_ITERS_JOINT), PxU32(AVBD_ITERS_ARTIC_MAX)) : AVBD_ITERS_JOINT;
@@ -6872,20 +6868,12 @@ void AvbdDynamicsContext::advancePrimal()
 				++mAssemblySample;
 				mStep.cpuAssemblyStart = 0;
 			}
-            if(mStep.boundedCommon)
+            if(mStep.usesResearchCommonSolver())
             {
-                if(!beginBoundedCommon()){mLocalDomainFailed=1;break;}
-                mStep.sweepPrepared=true;
-            }
-            else if(mStep.commonProgram && !mStep.localBudget)
-            {
-                bool stationary=false;
-                if(!solveCommonCandidate(stationary)){mLocalDomainFailed=1;break;}
-                mStep.lastCoupledDomainStationary=stationary;
-                ++mStep.iteration;if(stationary)break;
-                if(refreshJointRows())
-                {mStep.rowProgramValid=false;for(auto& idle:mPrimalIdleIteration)idle=0;}
-                continue;
+                const AvbdResearchStepStatus status = beginResearchCommonSweep();
+                if(status == eAVBD_RESEARCH_STEP_FAILED){mLocalDomainFailed=1;break;}
+                if(status == eAVBD_RESEARCH_STEP_DONE)break;
+                if(status == eAVBD_RESEARCH_STEP_CONTINUE)continue;
             }
 			mStep.nextColor = 0;
             // Alternate the traversal of the same independent color batches
@@ -6912,21 +6900,12 @@ void AvbdDynamicsContext::advancePrimal()
         }
         if (mLocalDomainFailed)
             break;
-        if(mStep.boundedCommon)
+        if(mStep.usesBoundedResearchSolver())
         {
-            // A pending wave is joined before any program/candidate state changes.
-            if(mBoundedResponse && mBoundedResponse->status==AvbdBoundedResponse::Running)
-            {
-                if(!dispatchBoundedWave())return;
-                continue;
-            }
-            bool done=false,stationary=false;
-            if(!completeBoundedCommon(done,stationary)){mLocalDomainFailed=1;break;}
-            if(!done)continue;
-            mStep.lastCoupledDomainStationary=stationary;mStep.sweepPrepared=false;
-            ++mStep.iteration;if(stationary)break;
-            if(refreshJointRows())
-            {mStep.rowProgramValid=false;for(auto& idle:mPrimalIdleIteration)idle=0;}
+            const AvbdResearchStepStatus status = stepResearchBoundedSweep();
+            if(status == eAVBD_RESEARCH_STEP_YIELD)return;
+            if(status == eAVBD_RESEARCH_STEP_FAILED){mLocalDomainFailed=1;break;}
+            if(status == eAVBD_RESEARCH_STEP_DONE)break;
             continue;
         }
         if(mStep.localBudget)
@@ -7403,7 +7382,7 @@ void AvbdDynamicsContext::finishStep()
 		if (mLocalDomainFailed)
 		{
 			mTopologyCache.valid = false;
-			if(mStep.commonProgram)
+			if(mStep.usesCommonStepContract())
 			{
 				// Rejected backend iterates must not seed a later physical epoch.
 				mContactWarm.clear();mNodalFriction.clear();
@@ -7450,7 +7429,7 @@ void AvbdDynamicsContext::finishStep()
     }
     if(!mStep.materialPending && mStep.finishPhase == 2)
     {
-		if(mStep.commonProgram)
+		if(mStep.usesCommonStepContract())
 		{
             for(PxU32 i=mNpContactRowCount;i<mRows.size();++i)
             {
@@ -7500,7 +7479,7 @@ void AvbdDynamicsContext::finishStep()
 		finalizeDeformableBlocks(mDt);
 	if (!mStep.hasParticleBlocks && !mSheetPrograms.empty())
 		finalizeDeformableBlocks(mDt);
-	if(mStep.commonProgram && std::getenv("PHYSX_AVBD_COMMON_STATS"))
+	if(mStep.usesCommonStepContract() && std::getenv("PHYSX_AVBD_COMMON_STATS"))
 		std::fprintf(stderr,"[AVBD_COMMON_FRAME] status=ACCEPTED poseForcePublications=1 bdf=1 stationary=%u iterations=%u\n",
 			unsigned(mStep.lastCoupledDomainStationary),mStep.iteration);
 complete:
@@ -7561,11 +7540,8 @@ complete:
             static_cast<unsigned long long>(mStep.tiledJobs),static_cast<unsigned long long>(mStep.tiledWaves),mStep.tiledMaxRows,
             static_cast<unsigned long long>(mStep.tiledScratchBytes));
     }
-    if(mStep.boundedCommon && std::getenv("PHYSX_AVBD_COMMON_STATS"))
-        std::fprintf(stderr,"[AVBD_BOUNDED_SCHEDULE] waves=%llu batches=%llu sweeps=%llu tasks=%u peakTasks=%d workers=%u batchLimit=%u jobs=%llu groups=%llu tilesPerTask=%u\n",
-            static_cast<unsigned long long>(mStep.boundedWaves),static_cast<unsigned long long>(mStep.boundedBatches),
-            static_cast<unsigned long long>(mStep.boundedSweeps),mStep.submittedTasks,int(mPeakPrimalTasks),mStep.workers,AvbdBoundedResponse::BatchWidth,
-            static_cast<unsigned long long>(mStep.boundedJobs),static_cast<unsigned long long>(mStep.boundedGroups),AvbdCpuBatch::TilesPerTask);
+    if(mStep.usesBoundedResearchSolver())
+        logResearchCommonStats();
     if(mStep.profile)
     {
         const auto& frequency=PxTime::getBootCounterFrequency();
