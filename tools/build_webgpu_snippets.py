@@ -406,24 +406,78 @@ INDEX_HTML = """<!doctype html>
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
     overflow: hidden;
   }
-  .layout { display: grid; grid-template-columns: 330px 1fr; height: 100vh; }
+  .layout {
+    display: flex; width: 100%; height: 100vh; height: 100dvh; position: relative;
+  }
   .sidebar {
+    width: 330px; min-width: 330px; flex-shrink: 0;
     background: var(--panel); border-right: 1px solid var(--border);
+    overflow: hidden;
+    transition: width 0.2s ease, min-width 0.2s ease, transform 0.2s ease, opacity 0.18s ease, border-color 0.2s ease;
+  }
+  .sidebar-inner {
+    width: 330px; height: 100%;
     display: flex; flex-direction: column; overflow: hidden;
   }
+  .layout.sidebar-collapsed .sidebar {
+    width: 0; min-width: 0; border-right-width: 0; border-right-color: transparent;
+    opacity: 0; pointer-events: none;
+  }
   .header {
-    padding: 14px 16px 12px; border-bottom: 1px solid var(--border);
+    padding: 14px 14px 12px 16px; border-bottom: 1px solid var(--border);
   }
   .header-top {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px;
   }
   .header h1 {
-    margin: 0; font-size: 15.5px; font-weight: 700; letter-spacing: 0.2px;
-    display: flex; align-items: center; gap: 7px; white-space: nowrap;
+    margin: 0; font-size: 15px; font-weight: 700; letter-spacing: 0.2px;
+    display: flex; align-items: center; gap: 6px; white-space: nowrap; min-width: 0;
   }
   .badge {
     font-size: 10.5px; padding: 2px 6px; border-radius: 999px;
     background: rgba(76, 194, 255, 0.16); color: var(--accent); font-weight: 600;
+  }
+  .sidebar-collapse-btn {
+    flex-shrink: 0; display: inline-flex; align-items: center; gap: 4px;
+    background: rgba(29, 41, 64, 0.92); color: #d8e5fb;
+    border: 1px solid rgba(120, 160, 225, 0.35); border-radius: 7px;
+    padding: 4px 8px; font-size: 11.5px; font-weight: 600; line-height: 1.2;
+    cursor: pointer; white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .sidebar-collapse-btn:hover {
+    background: rgba(45, 65, 102, 0.96); border-color: var(--accent); color: #ffffff;
+  }
+  .sidebar-collapse-btn svg { width: 13px; height: 13px; flex-shrink: 0; }
+  .sidebar-reopen-btn {
+    position: fixed; left: 0; top: 50%; transform: translate(-100%, -50%);
+    z-index: 35; display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px;
+    min-width: 30px; min-height: 64px; padding: 10px 6px;
+    background: rgba(18, 24, 38, 0.88); backdrop-filter: blur(8px);
+    color: #e6ecf5; border: 1px solid rgba(110, 145, 205, 0.42); border-left: 0;
+    border-radius: 0 10px 10px 0; cursor: pointer;
+    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.45);
+    opacity: 0; pointer-events: none;
+    transition: transform 0.2s ease, opacity 0.18s ease, background 0.12s, border-color 0.12s;
+  }
+  .layout.sidebar-collapsed .sidebar-reopen-btn {
+    transform: translate(0, -50%); opacity: 1; pointer-events: auto;
+  }
+  .sidebar-reopen-btn:hover {
+    background: rgba(31, 43, 68, 0.96); border-color: var(--accent); color: #ffffff;
+  }
+  .sidebar-reopen-btn svg { width: 14px; height: 14px; flex-shrink: 0; color: var(--accent); }
+  .sidebar-reopen-label {
+    font-size: 11px; font-weight: 650; letter-spacing: 0.6px;
+    writing-mode: vertical-rl; text-orientation: mixed; line-height: 1;
+  }
+  html[lang^="zh"] .sidebar-reopen-label {
+    text-orientation: upright; letter-spacing: 2px;
+  }
+  .sidebar-backdrop {
+    display: none; position: fixed; inset: 0; z-index: 38;
+    background: rgba(4, 7, 13, 0.56); backdrop-filter: blur(2px);
+    opacity: 0; pointer-events: none; transition: opacity 0.2s ease;
   }
   .header p { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
   .list { flex: 1; overflow-y: auto; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 8px; }
@@ -448,39 +502,75 @@ INDEX_HTML = """<!doctype html>
   }
   .footer a { color: var(--accent); text-decoration: none; }
   .footer a:hover { text-decoration: underline; }
-  .main { position: relative; background: #090d14; }
+  .main { flex: 1; min-width: 0; position: relative; background: #090d14; }
   iframe { width: 100%; height: 100%; border: 0; display: block; }
+  @media (max-width: 768px) {
+    .sidebar {
+      position: fixed; top: 0; left: 0; bottom: 0; z-index: 40;
+      width: min(330px, 86vw); min-width: 0; max-width: 86vw;
+      box-shadow: 12px 0 32px rgba(0, 0, 0, 0.58);
+      transform: translateX(0); opacity: 1;
+    }
+    .sidebar-inner { width: 100%; }
+    .layout.sidebar-collapsed .sidebar {
+      width: min(330px, 86vw); min-width: 0;
+      transform: translateX(-105%); opacity: 0; pointer-events: none;
+    }
+    .sidebar-backdrop { display: block; }
+    .layout:not(.sidebar-collapsed) .sidebar-backdrop {
+      opacity: 1; pointer-events: auto;
+    }
+    .sidebar-reopen-btn { min-width: 34px; min-height: 72px; padding: 11px 7px; }
+  }
 </style>
 </head>
 <body>
-<div class="layout">
-  <aside class="sidebar">
-    <div class="header">
-      <div class="header-top">
-        <h1>PhysX 5.9 WebGPU <span class="badge">WASM64</span></h1>
+<div class="layout" id="layout">
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-inner">
+      <div class="header">
+        <div class="header-top">
+          <h1>PhysX 5.9 WebGPU <span class="badge">WASM64</span></h1>
+          <button class="sidebar-collapse-btn" id="btnCollapseSidebar" type="button" aria-controls="sidebar" aria-expanded="true">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.5 3.5L6 8l4.5 4.5"/><path d="M5.5 3.5L1 8l4.5 4.5" opacity="0.55"/></svg>
+            <span id="collapseLabel">Hide</span>
+          </button>
+        </div>
+        <p id="headerDesc"></p>
       </div>
-      <p id="headerDesc"></p>
-    </div>
-    <div class="list" id="snippetList"></div>
-    <div class="footer">
-      <span id="gpuSupportText"></span>
-      <a id="standaloneLink" href="#" target="_blank" rel="noopener"></a>
+      <div class="list" id="snippetList"></div>
+      <div class="footer">
+        <span id="gpuSupportText"></span>
+        <a id="standaloneLink" href="#" target="_blank" rel="noopener"></a>
+      </div>
     </div>
   </aside>
+  <div class="sidebar-backdrop" id="sidebarBackdrop" aria-hidden="true"></div>
+  <button class="sidebar-reopen-btn" id="btnExpandSidebar" type="button" aria-controls="sidebar" aria-expanded="false">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 3.5L10 8l-4.5 4.5"/><path d="M10.5 3.5L15 8l-4.5 4.5" opacity="0.55"/></svg>
+    <span class="sidebar-reopen-label" id="expandLabel">Demos</span>
+  </button>
   <main class="main">
     <iframe id="viewerFrame" title="PhysX WebGPU Snippet Viewer"></iframe>
   </main>
 </div>
 <script>
 const SNIPPETS = __SNIPPETS_JSON__;
+const layoutEl = document.getElementById('layout');
 const listEl = document.getElementById('snippetList');
 const frameEl = document.getElementById('viewerFrame');
 const standaloneEl = document.getElementById('standaloneLink');
 const supportEl = document.getElementById('gpuSupportText');
 const headerDescEl = document.getElementById('headerDesc');
+const btnCollapseSidebar = document.getElementById('btnCollapseSidebar');
+const btnExpandSidebar = document.getElementById('btnExpandSidebar');
+const collapseLabelEl = document.getElementById('collapseLabel');
+const expandLabelEl = document.getElementById('expandLabel');
+const sidebarBackdropEl = document.getElementById('sidebarBackdrop');
 const isFileProto = location.protocol === 'file:';
 const params = new URLSearchParams(location.search);
 const hasCdn = !!(params.get('cdn') || params.get('assetBase') || globalThis.__PX_ASSET_BASE__);
+const mobileMq = window.matchMedia ? window.matchMedia('(max-width: 768px)') : { matches: false };
 
 const I18N_INDEX = {
   en: {
@@ -494,6 +584,10 @@ const I18N_INDEX = {
     gpuReady: 'WebGPU Ready · ',
     gpuMissing: 'WebGPU (navigator.gpu) unavailable',
     openTab: 'Open in New Tab ↗',
+    collapseBtn: 'Hide',
+    collapseTitle: 'Collapse sidebar',
+    expandBtn: 'Demos',
+    expandTitle: 'Show demo list sidebar',
   },
   zh: {
     htmlLang: 'zh-CN',
@@ -506,6 +600,10 @@ const I18N_INDEX = {
     gpuReady: 'WebGPU 就绪 · ',
     gpuMissing: '当前浏览器未开启 navigator.gpu',
     openTab: '新标签页打开 ↗',
+    collapseBtn: '收起',
+    collapseTitle: '收起侧边栏',
+    expandBtn: '示例',
+    expandTitle: '展开示例侧边栏',
   },
 };
 
@@ -543,6 +641,12 @@ function renderIndexLanguage() {
   document.title = t.pageTitle;
   headerDescEl.textContent = t.headerDesc;
   standaloneEl.textContent = t.openTab;
+  collapseLabelEl.textContent = t.collapseBtn;
+  btnCollapseSidebar.title = t.collapseTitle;
+  btnCollapseSidebar.setAttribute('aria-label', t.collapseTitle);
+  expandLabelEl.textContent = t.expandBtn;
+  btnExpandSidebar.title = t.expandTitle;
+  btnExpandSidebar.setAttribute('aria-label', t.expandTitle);
 
   const modeLabel = isFileProto
     ? (hasCdn ? t.modeFileCdn : t.modeFileLocal)
@@ -633,6 +737,43 @@ function selectSnippet(id) {
   });
 }
 
+let sidebarCollapsed = false;
+function applySidebarState(collapsed, persistDesktop = false) {
+  sidebarCollapsed = !!collapsed;
+  layoutEl.classList.toggle('sidebar-collapsed', sidebarCollapsed);
+  btnCollapseSidebar.setAttribute('aria-expanded', String(!sidebarCollapsed));
+  btnExpandSidebar.setAttribute('aria-expanded', String(!sidebarCollapsed));
+  if (persistDesktop && !mobileMq.matches) {
+    try { localStorage.setItem('pxWebGpuSidebarCollapsed', sidebarCollapsed ? '1' : '0'); } catch (_e) {}
+  }
+}
+
+function detectInitialSidebarCollapsed() {
+  const qSidebar = params.get('sidebar');
+  if (qSidebar === '0' || qSidebar === 'collapsed' || qSidebar === 'hidden') return true;
+  if (qSidebar === '1' || qSidebar === 'open' || qSidebar === 'expanded') return false;
+  if (mobileMq.matches) return true;
+  try {
+    return localStorage.getItem('pxWebGpuSidebarCollapsed') === '1';
+  } catch (_e) {
+    return false;
+  }
+}
+
+btnCollapseSidebar.addEventListener('click', () => applySidebarState(true, true));
+btnExpandSidebar.addEventListener('click', () => applySidebarState(false, true));
+sidebarBackdropEl.addEventListener('click', () => applySidebarState(true, false));
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && mobileMq.matches && !sidebarCollapsed) {
+    applySidebarState(true, false);
+  }
+});
+if (mobileMq.addEventListener) {
+  mobileMq.addEventListener('change', (ev) => {
+    if (ev.matches) applySidebarState(true, false);
+  });
+}
+
 for (const s of SNIPPETS) {
   const btn = document.createElement('button');
   btn.className = 'card';
@@ -642,10 +783,14 @@ for (const s of SNIPPETS) {
     '<div class="card-sub"></div>' +
     '<div class="card-desc"></div>' +
     '<div class="tags">' + s.tags.map((t) => '<span class="tag">' + t + '</span>').join('') + '</div>';
-  btn.addEventListener('click', () => selectSnippet(s.id));
+  btn.addEventListener('click', () => {
+    selectSnippet(s.id);
+    if (mobileMq.matches) applySidebarState(true, false);
+  });
   listEl.appendChild(btn);
 }
 
+applySidebarState(detectInitialSidebarCollapsed(), false);
 renderIndexLanguage();
 const initId = params.get('snippet') || (SNIPPETS[0] && SNIPPETS[0].id) || 'hellogrb';
 selectSnippet(SNIPPETS.some((s) => s.id === initId) ? initId : SNIPPETS[0].id);
@@ -732,6 +877,22 @@ VIEWER_HTML = """<!doctype html>
     margin-bottom: 14px;
   }
   @keyframes spin { to { transform: rotate(360deg); } }
+  @media (max-width: 768px) {
+    .hud-top {
+      top: 8px; left: 8px; right: 8px;
+      flex-direction: column; align-items: stretch; gap: 6px;
+    }
+    .hud-left, .controls { max-width: 100%; }
+    .controls { justify-content: flex-start; gap: 4px; }
+    .pill { padding: 6px 9px; font-size: 11px; }
+    .title-main { font-size: 12.5px; }
+    .stats-grid { grid-template-columns: repeat(2, auto); gap: 2px 12px; font-size: 10.5px; }
+    .hud-extra { font-size: 9.5px; padding: 6px 8px; }
+    button.ctrl { padding: 4px 7px; font-size: 10.5px; }
+    .lang-btn { padding: 4px 7px; font-size: 10.5px; }
+    .hud-bottom { bottom: 8px; left: 8px; right: 8px; }
+    #helpText { font-size: 10.5px !important; }
+  }
 </style>
 </head>
 <body>
