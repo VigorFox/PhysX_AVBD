@@ -542,12 +542,116 @@ void AvbdDynamicsContext::refreshSingleArticJointInPlace(PxU32 a)
     src.nbRows = AVBD_MAX_ARTIC_ROWS;
 }
 
+PxReal AvbdDynamicsContext::runSmallIslandPrimalSweep(const AvbdSmallIsland& isl)
+{
+    const PxU32 bStart = isl.bodyStart, bEnd = bStart + isl.bodyCount;
+    const PxU32 oStart = isl.orderStart, oEnd = oStart + isl.orderCount;
+
+    // Primal sweep: solve closed loops inline (zero task wakeups) and ordinary bodies in-place.
+    for (PxU32 idx = oStart; idx < oEnd; ++idx)
+    {
+        const PxU32 root = mIslandOrder[idx];
+        if (root < mRigidGroups.size() && mRigidGroups[root].leafCount && mRigidGroups[root].count > 1)
+        {
+            auto& loop = *mLoopScratch[mRigidGroups[root].loopSlot];
+            loop.failed.store(false, std::memory_order_relaxed);
+            for (unsigned walk = 0; walk < loop.n; ++walk)
+            {
+                const unsigned pivot = loop.post[walk];
+                sampleLoopRows(root, pivot);
+                if (loop.failed.load(std::memory_order_relaxed))
+                    break;
+                AvbdLocalNonlinearGroupArgs args = {NULL, &loop};
+                args.pivot = pivot;
+                mKernels.launch(AVBD_LOCAL_NONLINEAR_GROUP, &args);
+                if (!args.solved)
+                {
+                    loop.failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            if (!loop.failed.load(std::memory_order_relaxed))
+            {
+                for (unsigned pivot = 0; pivot < loop.n; ++pivot)
+                    if (loop.parent[pivot] == AvbdRigidLoop::Bodies)
+                        runReadyBack(root, pivot, false);
+            }
+            solvePrimalBlock(root);
+        }
+        else
+        {
+            solvePrimalBlock(root);
+        }
+    }
+
+    PxReal primalStep = 0.0f;
+    for (PxU32 idx = bStart; idx < bEnd; ++idx)
+    {
+        const PxU32 b = mIslandBodies[idx];
+        primalStep = PxMax(primalStep, mPrimalSteps[b]);
+        mBodies[b].pLin = mBodies[b].p;
+        mBodies[b].qLin = mBodies[b].q;
+    }
+    return primalStep;
+}
+
+void AvbdDynamicsContext::runSmallIslandDualSweep(const AvbdSmallIsland& isl)
+{
+    const PxU32 cStart = isl.contactStart, cEnd = cStart + isl.contactCount;
+    const PxU32 jStart = isl.jointStart, jEnd = jStart + isl.jointCount;
+    const PxU32 aStart = isl.articStart, aEnd = aStart + isl.articCount;
+
+    for (PxU32 idx = cStart; idx < cEnd; ++idx)
+    {
+        const PxU32 r = mIslandContacts[idx];
+        applyDualRange(r, r + 1);
+    }
+    for (PxU32 idx = jStart; idx < jEnd; ++idx)
+    {
+        const PxU32 j = mIslandJoints[idx];
+        const AvbdJointSrc& src = mJoints[j];
+        const PxU32 rowStart = mJointRowOffsets[j];
+        applyDualRange(rowStart, rowStart + src.nbRows);
+        avbdSyncJointDualState(mRows, rowStart, src.nbRows, mJointStates[src.payloadIndex]);
+    }
+    for (PxU32 idx = aStart; idx < aEnd; ++idx)
+    {
+        const PxU32 a = mIslandArtics[idx];
+        AvbdArticJointSrc& src = mArticJoints[a];
+        const PxU32 rowStart = mArticRowOffsets[a];
+        applyDualRange(rowStart, rowStart + src.nbRows);
+        for (PxU32 r = 0; r < src.nbRows; ++r)
+        {
+            const AvbdRowConstRef row = mRows[rowStart + r];
+            src.lambda[r] = row.scalar().lambda;
+            src.rho[r] = row.scalar().rho;
+        }
+    }
+}
+
+bool AvbdDynamicsContext::checkSmallIslandConvergence(
+    const AvbdSmallIsland& isl, PxReal primalStep, PxReal feasibilityTolerance, PxU32& convergedSweeps) const
+{
+    const PxU32 cStart = isl.contactStart, cEnd = cStart + isl.contactCount;
+    AvbdContactClosureAccum closure;
+    for (PxU32 idx = cStart; idx < cEnd; ++idx)
+    {
+        const PxU32 ri = mIslandContacts[idx];
+        if (ri >= mNpContactRowCount)
+            continue;
+        avbdAccumulateNpContactClosure(mRows[ri], mBodies, getLengthScale(), closure);
+    }
+    if (avbdIsContactJointSweepConverged(closure, isl.hasSpring, primalStep, feasibilityTolerance))
+        ++convergedSweeps;
+    else
+        convergedSweeps = 0;
+    return convergedSweeps >= 2u;
+}
+
 void AvbdDynamicsContext::solveSmallIsland(PxU32 islandIdx)
 {
     AvbdSmallIsland& isl = mSmallIslands[islandIdx];
-    const PxU32 bStart = isl.bodyStart, bEnd = bStart + isl.bodyCount;
-    const PxU32 oStart = isl.orderStart, oEnd = oStart + isl.orderCount;
-    const PxU32 cStart = isl.contactStart, cEnd = cStart + isl.contactCount;
+    const PxU32 bStart = isl.bodyStart;
     const PxU32 jStart = isl.jointStart, jEnd = jStart + isl.jointCount;
     const PxU32 aStart = isl.articStart, aEnd = aStart + isl.articCount;
     const PxU32 pStart = isl.pointIfStart, pEnd = pStart + isl.pointIfCount;
@@ -570,6 +674,8 @@ void AvbdDynamicsContext::solveSmallIsland(PxU32 islandIdx)
 
     PxU32 convergedSweeps = 0;
     isl.completedSweeps = 0;
+    isl.convergedSweeps = 0;
+    isl.topologyFailPrimalStep = 0.0f;
     const PxReal feasibilityTolerance = AVBD_NP_JOINT_CLOSURE_REL_TOL * PxMax(getLengthScale(), 1.0e-6f);
 
     for (PxU32 iter = 0; iter < isl.iterationLimit && !mLocalDomainFailed; ++iter)
@@ -586,51 +692,7 @@ void AvbdDynamicsContext::solveSmallIsland(PxU32 islandIdx)
             }
         }
 
-        // Primal sweep: solve closed loops inline (zero task wakeups) and ordinary bodies in-place.
-        for (PxU32 idx = oStart; idx < oEnd; ++idx)
-        {
-            const PxU32 root = mIslandOrder[idx];
-            if (root < mRigidGroups.size() && mRigidGroups[root].leafCount && mRigidGroups[root].count > 1)
-            {
-                auto& loop = *mLoopScratch[mRigidGroups[root].loopSlot];
-                loop.failed.store(false, std::memory_order_relaxed);
-                for (unsigned walk = 0; walk < loop.n; ++walk)
-                {
-                    const unsigned pivot = loop.post[walk];
-                    sampleLoopRows(root, pivot);
-                    if (loop.failed.load(std::memory_order_relaxed))
-                        break;
-                    AvbdLocalNonlinearGroupArgs args = {NULL, &loop};
-                    args.pivot = pivot;
-                    mKernels.launch(AVBD_LOCAL_NONLINEAR_GROUP, &args);
-                    if (!args.solved)
-                    {
-                        loop.failed.store(true, std::memory_order_relaxed);
-                        break;
-                    }
-                }
-                if (!loop.failed.load(std::memory_order_relaxed))
-                {
-                    for (unsigned pivot = 0; pivot < loop.n; ++pivot)
-                        if (loop.parent[pivot] == AvbdRigidLoop::Bodies)
-                            runReadyBack(root, pivot, false);
-                }
-                solvePrimalBlock(root);
-            }
-            else
-            {
-                solvePrimalBlock(root);
-            }
-        }
-
-        PxReal primalStep = 0.0f;
-        for (PxU32 idx = bStart; idx < bEnd; ++idx)
-        {
-            const PxU32 b = mIslandBodies[idx];
-            primalStep = PxMax(primalStep, mPrimalSteps[b]);
-            mBodies[b].pLin = mBodies[b].p;
-            mBodies[b].qLin = mBodies[b].q;
-        }
+        const PxReal primalStep = runSmallIslandPrimalSweep(isl);
 
         // Refresh joints and articulations in-place within this island's disjoint row slices.
         bool topoChanged = false;
@@ -645,105 +707,33 @@ void AvbdDynamicsContext::solveSmallIsland(PxU32 islandIdx)
         if (topoChanged)
         {
             isl.topologyFailIter = iter;
+            isl.topologyFailPrimalStep = primalStep;
+            isl.convergedSweeps = convergedSweeps;
             PxAtomicExchange(&mIslandTopologyFallback, 1);
             return;
         }
         for (PxU32 idx = aStart; idx < aEnd; ++idx)
             refreshSingleArticJointInPlace(mIslandArtics[idx]);
 
-        // Dual update for contacts, joints, and articulations of this island.
-        for (PxU32 idx = cStart; idx < cEnd; ++idx)
-        {
-            const PxU32 r = mIslandContacts[idx];
-            applyDualRange(r, r + 1);
-        }
-        for (PxU32 idx = jStart; idx < jEnd; ++idx)
-        {
-            const PxU32 j = mIslandJoints[idx];
-            const AvbdJointSrc& src = mJoints[j];
-            const PxU32 rowStart = mJointRowOffsets[j];
-            applyDualRange(rowStart, rowStart + src.nbRows);
-            avbdSyncJointDualState(mRows, rowStart, src.nbRows, mJointStates[src.payloadIndex]);
-        }
-        for (PxU32 idx = aStart; idx < aEnd; ++idx)
-        {
-            const PxU32 a = mIslandArtics[idx];
-            AvbdArticJointSrc& src = mArticJoints[a];
-            const PxU32 rowStart = mArticRowOffsets[a];
-            applyDualRange(rowStart, rowStart + src.nbRows);
-            for (PxU32 r = 0; r < src.nbRows; ++r)
-            {
-                const AvbdRowConstRef row = mRows[rowStart + r];
-                src.lambda[r] = row.scalar().lambda;
-                src.rho[r] = row.scalar().rho;
-            }
-        }
+        runSmallIslandDualSweep(isl);
         ++isl.completedSweeps;
 
         if (isl.useChebyshev && isl.bodyCount <= 64u && iter >= 2u)
         {
-            const PxReal rhoSq = AVBD_JOINT_CHEBYSHEV_RHO * AVBD_JOINT_CHEBYSHEV_RHO;
-            chebyOmega = iter == 2u ? 2.0f / (2.0f - rhoSq)
-                                    : 1.0f / (1.0f - rhoSq * chebyOmega * 0.25f);
-            chebyOmega = PxClamp(chebyOmega, 1.0f, 2.0f);
+            chebyOmega = avbdNextChebyshevOmega(iter, chebyOmega);
             for (PxU32 k = 0; k < isl.bodyCount; ++k)
             {
                 const PxU32 bi = mIslandBodies[bStart + k];
                 AvbdSolverBody& b = mBodies[bi];
                 if (b.invMass <= 0.0f || b.isKinematic)
                     continue;
-                b.p = chebyPrevPrevP[k] + (b.p - chebyPrevPrevP[k]) * chebyOmega;
-                PxQuat qCurrent = b.q;
-                const PxQuat& qPrevious = chebyPrevPrevQ[k];
-                if (qPrevious.dot(qCurrent) < 0.0f)
-                    qCurrent = -qCurrent;
-                b.q = PxQuat(qPrevious.x + chebyOmega * (qCurrent.x - qPrevious.x),
-                             qPrevious.y + chebyOmega * (qCurrent.y - qPrevious.y),
-                             qPrevious.z + chebyOmega * (qCurrent.z - qPrevious.z),
-                             qPrevious.w + chebyOmega * (qCurrent.w - qPrevious.w))
-                          .getNormalized();
-                if (b.core && b.core->lockFlags)
-                {
-                    PxVec3 dp = b.p - b.pStart;
-                    PxVec3 dth = avbdQuatLogWorld(b.qStart, b.q);
-                    avbdProjectLockedDelta(b, dp, dth);
-                    b.p = b.pStart;
-                    b.q = b.qStart;
-                    avbdApplyDelta(b, dp, dth);
-                }
+                avbdApplyChebyshevBodyStep(b, chebyPrevPrevP[k], chebyPrevPrevQ[k], chebyOmega);
             }
         }
 
-        if (isl.contactJointClosure && iter + 1u >= isl.minIterations)
-        {
-            bool finiteNpState = true;
-            bool hasNpRow = false;
-            PxReal residual = 0.0f, closing = 0.0f;
-            for (PxU32 idx = cStart; idx < cEnd; ++idx)
-            {
-                const PxU32 ri = mIslandContacts[idx];
-                if (ri >= mNpContactRowCount) continue;
-                const AvbdRowConstRef row = mRows[ri];
-                if (row.header().flags & eAVBD_ROW_INACTIVE) continue;
-                hasNpRow = true;
-                const PxReal C = avbdPrimalC(row, mBodies, getLengthScale());
-                const PxReal loadDistance = PxMax(0.0f, -row.scalar().lambda) / PxMax(row.scalar().rho, 1.0e-12f);
-                const PxReal relativeDisplacement = row.scalar().n.dot(avbdContactRelDisp(row, mBodies));
-                if (!PxIsFinite(C) || !PxIsFinite(loadDistance) || !PxIsFinite(relativeDisplacement))
-                    finiteNpState = false;
-                residual = PxMax(residual, PxAbs(PxMin(C, loadDistance)));
-                if (C <= 0.0f || loadDistance > 0.0f)
-                    closing = PxMax(closing, -relativeDisplacement);
-            }
-            if (finiteNpState && (!isl.hasSpring || primalStep <= 1.0f) &&
-                (hasNpRow ? (residual <= feasibilityTolerance && closing <= feasibilityTolerance)
-                          : primalStep <= 1.0f))
-                ++convergedSweeps;
-            else
-                convergedSweeps = 0;
-            if (convergedSweeps >= 2u)
-                break;
-        }
+        if (isl.contactJointClosure && iter + 1u >= isl.minIterations &&
+            checkSmallIslandConvergence(isl, primalStep, feasibilityTolerance, convergedSweeps))
+            break;
     }
 }
 
@@ -751,9 +741,11 @@ void AvbdDynamicsContext::finishFallbackSmallIslands()
 {
     mTopologyCache.valid = false;
     // Rare path: a joint inside a small island changed row count mid-step.
-    // Re-run only the aborted island(s) sequentially with full topology refresh.
+    // Re-enter the exact same per-island iteration protocol sequentially after
+    // rebuilding mRows/mRowProgram, avoiding redundant first-iter joint refresh.
     if (mStep.fusedDualDirty)
         writeJointDualState();
+    const PxReal feasibilityTolerance = AVBD_NP_JOINT_CLOSURE_REL_TOL * PxMax(getLengthScale(), 1.0e-6f);
     for (PxU32 islIdx = 0; islIdx < mSmallIslands.size() && !mLocalDomainFailed; ++islIdx)
     {
         AvbdSmallIsland& isl = mSmallIslands[islIdx];
@@ -764,72 +756,27 @@ void AvbdDynamicsContext::finishFallbackSmallIslands()
         if (mLocalDomainFailed)
             return;
         mStep.rowProgramValid = true;
-        const PxU32 bStart = isl.bodyStart, bEnd = bStart + isl.bodyCount;
-        const PxU32 oStart = isl.orderStart, oEnd = oStart + isl.orderCount;
-        const PxU32 cStart = isl.contactStart, cEnd = cStart + isl.contactCount;
-        const PxU32 jStart = isl.jointStart, jEnd = jStart + isl.jointCount;
-        const PxU32 aStart = isl.articStart, aEnd = aStart + isl.articCount;
+        PxU32 convergedSweeps = isl.convergedSweeps;
         for (PxU32 iter = isl.topologyFailIter; iter < isl.iterationLimit && !mLocalDomainFailed; ++iter)
         {
+            PxReal primalStep = isl.topologyFailPrimalStep;
             if (iter > isl.topologyFailIter)
             {
-                for (PxU32 idx = oStart; idx < oEnd; ++idx)
+                primalStep = runSmallIslandPrimalSweep(isl);
+                if (refreshJointRows(false))
                 {
-                    const PxU32 root = mIslandOrder[idx];
-                    if (root < mRigidGroups.size() && mRigidGroups[root].leafCount && mRigidGroups[root].count > 1)
-                    {
-                        auto& loop = *mLoopScratch[mRigidGroups[root].loopSlot];
-                        loop.failed.store(false, std::memory_order_relaxed);
-                        for (unsigned walk = 0; walk < loop.n; ++walk)
-                        {
-                            const unsigned pivot = loop.post[walk];
-                            sampleLoopRows(root, pivot);
-                            if (loop.failed.load(std::memory_order_relaxed)) break;
-                            AvbdLocalNonlinearGroupArgs args = {NULL, &loop};
-                            args.pivot = pivot;
-                            mKernels.launch(AVBD_LOCAL_NONLINEAR_GROUP, &args);
-                            if (!args.solved) { loop.failed.store(true, std::memory_order_relaxed); break; }
-                        }
-                        if (!loop.failed.load(std::memory_order_relaxed))
-                            for (unsigned pivot = 0; pivot < loop.n; ++pivot)
-                                if (loop.parent[pivot] == AvbdRigidLoop::Bodies)
-                                    runReadyBack(root, pivot, false);
-                    }
-                    solvePrimalBlock(root);
+                    compileRowProgram();
+                    if (mLocalDomainFailed)
+                        return;
+                    mStep.rowProgramValid = true;
                 }
             }
-            if (refreshJointRows(false))
-            {
-                compileRowProgram();
-                if (mLocalDomainFailed) return;
-                mStep.rowProgramValid = true;
-            }
-            for (PxU32 idx = cStart; idx < cEnd; ++idx)
-                applyDualRange(mIslandContacts[idx], mIslandContacts[idx] + 1);
-            for (PxU32 idx = jStart; idx < jEnd; ++idx)
-            {
-                const PxU32 j = mIslandJoints[idx];
-                const AvbdJointSrc& src = mJoints[j];
-                const PxU32 rowStart = mJointRowOffsets[j];
-                applyDualRange(rowStart, rowStart + src.nbRows);
-                avbdSyncJointDualState(mRows, rowStart, src.nbRows, mJointStates[src.payloadIndex]);
-            }
-            for (PxU32 idx = aStart; idx < aEnd; ++idx)
-            {
-                const PxU32 a = mIslandArtics[idx];
-                AvbdArticJointSrc& src = mArticJoints[a];
-                const PxU32 rowStart = mArticRowOffsets[a];
-                applyDualRange(rowStart, rowStart + src.nbRows);
-                for (PxU32 r = 0; r < src.nbRows; ++r)
-                {
-                    src.lambda[r] = mRows[rowStart + r].scalar().lambda;
-                    src.rho[r] = mRows[rowStart + r].scalar().rho;
-                }
-            }
+            runSmallIslandDualSweep(isl);
             ++isl.completedSweeps;
+            if (isl.contactJointClosure && iter + 1u >= isl.minIterations &&
+                checkSmallIslandConvergence(isl, primalStep, feasibilityTolerance, convergedSweeps))
+                break;
         }
-        PX_UNUSED(bStart);
-        PX_UNUSED(bEnd);
     }
 }
 
@@ -928,6 +875,8 @@ bool AvbdDynamicsContext::tryReuseCompiledTopology()
     {
         mSmallIslands[isl].topologyFailIter = PX_MAX_U32;
         mSmallIslands[isl].completedSweeps = 0;
+        mSmallIslands[isl].convergedSweeps = 0;
+        mSmallIslands[isl].topologyFailPrimalStep = 0.0f;
     }
     mStep.chebyOmega = 1.0f;
     if (mStep.useJointChebyshev)

@@ -18,6 +18,7 @@
 #include "avbd/DyAvbdVbd.h"
 #include "avbd/DyAvbdInternal.h"
 #include "avbd/DyAvbdJointCompile.h"
+#include "avbd/DyAvbdIterationOps.h"
 #include "avbd/DyAvbdContactGeometry.h"
 #include "avbd/DyAvbdCoupledDomain.h"
 
@@ -7217,34 +7218,13 @@ void AvbdDynamicsContext::advancePrimal()
 		++mStep.rigidDualSweeps;
 		if (mStep.useJointChebyshev && !mStep.pointNetworkRetired && mStep.iteration >= 2)
 		{
-			const PxReal rhoSq = AVBD_JOINT_CHEBYSHEV_RHO * AVBD_JOINT_CHEBYSHEV_RHO;
-			mStep.chebyOmega = mStep.iteration == 2 ? 2.0f / (2.0f - rhoSq)
-			                                        : 1.0f / (1.0f - rhoSq * mStep.chebyOmega * 0.25f);
-			mStep.chebyOmega = PxClamp(mStep.chebyOmega, 1.0f, 2.0f);
+			mStep.chebyOmega = avbdNextChebyshevOmega(mStep.iteration, mStep.chebyOmega);
 			for (PxU32 i = 0; i < mBodies.size(); ++i)
 			{
 				AvbdSolverBody &b = mBodies[i];
 				if (b.invMass <= 0.0f || b.isKinematic || (mStep.hasPointNetwork && (i >= mPointBodyMask.size() || mPointBodyMask[i] != 2)))
 					continue;
-				b.p = mChebyPrevPrevPosScratch[i] + (b.p - mChebyPrevPrevPosScratch[i]) * mStep.chebyOmega;
-				PxQuat qCurrent = b.q;
-				const PxQuat &qPrevious = mChebyPrevPrevRotScratch[i];
-				if (qPrevious.dot(qCurrent) < 0.0f)
-					qCurrent = -qCurrent;
-				b.q = PxQuat(qPrevious.x + mStep.chebyOmega * (qCurrent.x - qPrevious.x),
-				             qPrevious.y + mStep.chebyOmega * (qCurrent.y - qPrevious.y),
-				             qPrevious.z + mStep.chebyOmega * (qCurrent.z - qPrevious.z),
-				             qPrevious.w + mStep.chebyOmega * (qCurrent.w - qPrevious.w))
-				          .getNormalized();
-				if (b.core && b.core->lockFlags)
-				{
-					PxVec3 dp = b.p - b.pStart;
-					PxVec3 dth = avbdQuatLogWorld(b.qStart, b.q);
-					avbdProjectLockedDelta(b, dp, dth);
-					b.p = b.pStart;
-					b.q = b.qStart;
-					avbdApplyDelta(b, dp, dth);
-				}
+				avbdApplyChebyshevBodyStep(b, mChebyPrevPrevPosScratch[i], mChebyPrevPrevRotScratch[i], mStep.chebyOmega);
 			}
 		}
 		if (jointTopologyChanged && (mTopologyCache.valid = false, true))
@@ -7254,13 +7234,11 @@ void AvbdDynamicsContext::advancePrimal()
 			// NP normals are unilateral AL rows. Their stopping certificate is
 			// complementarity plus closing displacement, not a zero raw gap or
 			// a small pose step (the joint graph may still have a bending mode).
-			bool finiteNpState = true;
-			bool hasNpRow = false;
 			bool hasSpringObjective = false;
 			for(PxU32 ri = mStep.pointNetworkRetired ? mStep.retiredRowEnd : mContactRowCount; ri < mRows.size(); ++ri)
 				if((mRows[ri].header().flags & (eAVBD_ROW_DRIVE | eAVBD_ROW_INACTIVE)) == eAVBD_ROW_DRIVE)
 					hasSpringObjective = true;
-			PxReal residual = 0.0f, closing = 0.0f;
+			AvbdContactClosureAccum closure;
 			const PxReal feasibilityTolerance =
 			    AVBD_NP_JOINT_CLOSURE_REL_TOL * PxMax(getLengthScale(), 1.0e-6f);
 			const PxU32 npLimit = mStep.pointNetworkRetired ? mActiveContactRows.size() : mNpContactRowCount;
@@ -7268,24 +7246,13 @@ void AvbdDynamicsContext::advancePrimal()
 			{
 				const PxU32 ri = mStep.pointNetworkRetired ? mActiveContactRows[idx] : idx;
 				if (ri >= mNpContactRowCount) continue;
-				const AvbdRowConstRef&row = mRows[ri]; if(pointRowRetired(row.header().bodyA, row.header().bodyB)) continue;
-				if (row.header().flags & eAVBD_ROW_INACTIVE)
-					continue;
-				hasNpRow = true;
-				const PxReal C = avbdPrimalC(row, mBodies, getLengthScale());
-				const PxReal loadDistance = PxMax(0.0f, -row.scalar().lambda) / PxMax(row.scalar().rho, 1.0e-12f);
-				const PxReal relativeDisplacement = row.scalar().n.dot(avbdContactRelDisp(row, mBodies));
-				if (!PxIsFinite(C) || !PxIsFinite(loadDistance) || !PxIsFinite(relativeDisplacement))
-					finiteNpState = false;
-				residual = PxMax(residual, PxAbs(PxMin(C, loadDistance)));
-				if (C <= 0.0f || loadDistance > 0.0f)
-					closing = PxMax(closing, -relativeDisplacement);
+				const AvbdRowConstRef& row = mRows[ri];
+				if(pointRowRetired(row.header().bodyA, row.header().bodyB)) continue;
+				avbdAccumulateNpContactClosure(row, mBodies, getLengthScale(), closure);
 			}
 			// Contact complementarity cannot certify a finite spring optimum.
 			// Its local primal map must also close within the existing budget.
-			if (finiteNpState && (!hasSpringObjective || primalNormalizedStep <= 1.0f) &&
-			    (hasNpRow ? (residual <= feasibilityTolerance && closing <= feasibilityTolerance)
-			              : primalNormalizedStep <= 1.0f))
+			if (avbdIsContactJointSweepConverged(closure, hasSpringObjective, primalNormalizedStep, feasibilityTolerance))
 				++mStep.convergedContactJointSweeps;
 			else
 				mStep.convergedContactJointSweeps = 0;

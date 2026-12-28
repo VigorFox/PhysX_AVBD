@@ -660,7 +660,11 @@ private:
     void applyDualJointRange(PxU32 begin, PxU32 end);
     void finishJointRange(PxU32 begin, PxU32 end, bool syncDual);
     void finalizeRigidBodyRange(PxU32 begin, PxU32 end, PxReal dt);
+    struct AvbdSmallIsland;
     void buildSmallIslands(const PxArray<PxU32>& comp, const PxArray<PxU32>& compSize, PxArray<PxU8>& writable, const PxArray<PxU8>& jointPrograms);
+    PxReal runSmallIslandPrimalSweep(const AvbdSmallIsland& isl);
+    void runSmallIslandDualSweep(const AvbdSmallIsland& isl);
+    bool checkSmallIslandConvergence(const AvbdSmallIsland& isl, PxReal primalStep, PxReal feasibilityTolerance, PxU32& convergedSweeps) const;
     void solveSmallIsland(PxU32 islandIdx);
     void finishFallbackSmallIslands();
     bool tryReuseCompiledTopology();
@@ -854,7 +858,8 @@ private:
 		PxU32 jointStart, jointCount;
 		PxU32 articStart, articCount;
 		PxU32 pointIfStart, pointIfCount;
-		PxU32 minIterations, iterationLimit, topologyFailIter, completedSweeps;
+		PxU32 minIterations, iterationLimit, topologyFailIter, completedSweeps, convergedSweeps;
+		PxReal topologyFailPrimalStep;
 		bool contactJointClosure, useChebyshev, hasPointNetwork, hasSpring;
 	};
 	PxArray<AvbdSmallIsland> mSmallIslands;
