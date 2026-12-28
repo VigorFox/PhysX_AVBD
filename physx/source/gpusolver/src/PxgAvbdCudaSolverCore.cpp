@@ -1463,7 +1463,8 @@ void PxgAvbdCudaSolverCore::dispatchGraphAndColorStage()
 	const CUfunction graphFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_GRAPH_AND_COLOR_COOP);
 	const bool smallGraph = ((mGpuContext->mBodyCount + mTotalArtiLinks) <= 512u && mTotalManagers <= 1536u);
 	const PxU32 work = PxMax(mTotalBodies, mTotalManagers);
-	const PxU32 wantedBlocks = smallGraph ? 1u : PxClamp((work + AVBD_GPU_BLOCK_DIM - 1u) / AVBD_GPU_BLOCK_DIM, 1u, 64u);
+	const PxU32 maxGraphBlocks = (mTotalBodies <= 4096u) ? 24u : 64u;
+	const PxU32 wantedBlocks = smallGraph ? 1u : PxClamp((work + AVBD_GPU_BLOCK_DIM - 1u) / AVBD_GPU_BLOCK_DIM, 1u, maxGraphBlocks);
 	void* args[] = { &mSolverCoreDescd, &mSharedDescd };
 	launchCoop1D(graphFn, AVBD_GPU_BLOCK_DIM, wantedBlocks, mGraphResidentBlocks, args, "avbdGpuGraphAndColorCoopLaunch");
 #if AVBD_GPU_DEBUG
@@ -1925,7 +1926,8 @@ void PxgAvbdCudaSolverCore::ensureVelocitySharedMemoryBudget(CUfunction velSolve
 	cuDeviceGetAttribute(&maxOptIn, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, mCudaContextManager->getDevice());
 	cuFuncGetAttribute(&staticBytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, velSolveFn);
 	const int safeBudget = (maxOptIn > staticBytes + 1024) ? (maxOptIn - staticBytes - 1024) : (48 * 1024);
-	const PxU32 optInCap = AVBD_GPU_SHARED_VEL_OPTIN_MAX_BODIES * PxU32(sizeof(Dy::AvbdVelocityPair));
+	const PxU32 perBodyBytes = PxU32(sizeof(Dy::AvbdVelocityPair) + sizeof(PxU32));
+	const PxU32 optInCap = AVBD_GPU_SHARED_VEL_OPTIN_MAX_BODIES * perBodyBytes + 16u;
 	const PxU32 targetOptIn = PxMin(PxU32(safeBudget), optInCap);
 	if (targetOptIn > 48u * 1024u &&
 		cuFuncSetAttribute(velSolveFn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, int(targetOptIn)) == CUDA_SUCCESS)
@@ -1934,7 +1936,7 @@ void PxgAvbdCudaSolverCore::ensureVelocitySharedMemoryBudget(CUfunction velSolve
 	}
 	else
 	{
-		mVelMaxDynamicSharedBytes = AVBD_GPU_SHARED_VEL_MAX_BODIES * PxU32(sizeof(Dy::AvbdVelocityPair));
+		mVelMaxDynamicSharedBytes = PxMin(PxU32(safeBudget), AVBD_GPU_SHARED_VEL_MAX_BODIES * perBodyBytes + 16u);
 	}
 }
 
@@ -1968,8 +1970,10 @@ void PxgAvbdCudaSolverCore::dispatchVelocitySolveStage(const GpuStepPlan& plan)
 		ensureVelocitySharedMemoryBudget(velSolveFn);
 
 		const PxU32 numSolverBodies = plan.numSolverBodies;
-		const PxU32 sharedBytesNeeded = numSolverBodies * PxU32(sizeof(Dy::AvbdVelocityPair));
-		const bool singleBlockVel = (plan.nbDynamicBodies <= 768u && plan.totalManagers <= 3072u && sharedBytesNeeded <= mVelMaxDynamicSharedBytes);
+		const PxU32 velBytesAligned = (numSolverBodies * PxU32(sizeof(Dy::AvbdVelocityPair)) + 15u) & ~15u;
+		const PxU32 sharedBytesNeeded = velBytesAligned + numSolverBodies * PxU32(sizeof(PxU32));
+		const bool singleBlockVel = (plan.nbDynamicBodies <= AVBD_GPU_SHARED_VEL_OPTIN_MAX_BODIES &&
+			plan.totalManagers <= 16384u && sharedBytesNeeded <= mVelMaxDynamicSharedBytes);
 		const PxU32 useSharedVel = singleBlockVel ? 1u : 0u;
 		const PxU32 velBlockDim = singleBlockVel ? AVBD_GPU_VEL_SINGLE_BLOCK_DIM : AVBD_GPU_VEL_BLOCK_DIM;
 		const PxU32 sharedBytes = useSharedVel ? sharedBytesNeeded : 0u;
