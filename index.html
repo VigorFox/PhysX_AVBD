@@ -148,7 +148,7 @@
     <div class="sidebar-inner">
       <div class="header">
         <div class="header-top">
-          <h1>PhysX 5.9 WebGPU <span class="badge">WASM64</span></h1>
+          <h1>PhysX 5.9 WebGPU <span class="badge">WASM</span></h1>
           <button class="sidebar-collapse-btn" id="btnCollapseSidebar" type="button" aria-controls="sidebar" aria-expanded="true">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.5 3.5L6 8l4.5 4.5"/><path d="M5.5 3.5L1 8l4.5 4.5" opacity="0.55"/></svg>
             <span id="collapseLabel">Hide</span>
@@ -331,7 +331,7 @@ function buildViewerUrl(id, includeFirstOnly = true) {
       if (val) vq.set(key, val);
     }
   }
-  if (!isFileProto) vq.set('v', '1798455435');
+  if (!isFileProto) vq.set('v', '1798461363');
   return 'viewer.html?' + vq.toString();
 }
 
