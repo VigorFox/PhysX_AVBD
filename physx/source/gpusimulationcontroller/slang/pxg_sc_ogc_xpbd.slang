@@ -228,7 +228,7 @@ void cloth_ogcPrepareDistancesLaunch(
         const float hChar = max(info.y, 1.0e-4f);
 
         const float rContact = 2.0f * rOgc;
-        const float highSpeedThresh = 8.0f * rContact;
+        const float highSpeedThresh = (mode >= 2u) ? (3.0f * rContact) : (8.0f * rContact);
         const bool highSpeedFrame = (mode == 1u) && (spec > highSpeedThresh);
         highSpeed = highSpeed || spec > highSpeedThresh;
         float selfQuery;
@@ -2363,7 +2363,7 @@ void cloth_ogcSelfMidphaseLeafLaunch(
                 leafMin0 = sT1_bMin[0];
                 leafMax0 = sT1_bMax[0];
                 bv32Pad = fastLeafOnly
-                    ? max(0.5f * rContact, 0.50f * info.w - 0.70f * max(baseQuery - rContact, 0.0f) + 0.5f * rContact)
+                    ? max(rContact, 0.50f * info.w)
                     : (info.w * bv32PadScale + rContact);
                 const float qPad = selfQuery + bv32Pad;
                 qMin0 = leafMin0 - float3(qPad, qPad, qPad);
@@ -3184,8 +3184,8 @@ float ogcSupportedInvMass(
     if (support.w > 0.5f)
     {
         const float alignment = dot(weight > 0.0f ? normal : -normal, support.xyz);
-        if (alignment < -0.15f)
-            return invMass * (1.0f - 0.95f * clamp((-alignment - 0.15f) / 0.55f, 0.0f, 1.0f));
+        if (alignment < -0.25f)
+            return invMass * (1.0f - clamp((-alignment - 0.25f) / 0.45f, 0.0f, 1.0f));
     }
     return invMass;
 }
@@ -3209,7 +3209,8 @@ void cloth_ogcFilterActivePairsLaunch(
     uint maxOgcPairs,
     uint ogcWarmIndices,
     uint activeSlot,
-    uint warmMode
+    uint warmMode,
+    float dt
 #else
     PxgFEMCloth* femClothes,
     uint* ogcPairCounts,
@@ -3224,7 +3225,8 @@ void cloth_ogcFilterActivePairsLaunch(
     uint maxOgcPairs,
     uint* ogcWarmIndices,
     uint activeSlot,
-    uint warmMode
+    uint warmMode,
+    float dt
 #endif
 )
 {
@@ -3234,7 +3236,7 @@ void cloth_ogcFilterActivePairsLaunch(
         sOgcFilterCache[0] = (warmMode == 0u) ? pxgArenaU(ogcPairCounts + 0u) : ((warmMode <= 2u) ? pxgArenaU(ogcPairCounts + 16u) : pxgArenaU(ogcPairCounts + 28u));
         sOgcFilterCache[1] = (pxgArenaU(ogcPairCounts + 20u) & 1u) * maxOgcPairs;
         sOgcFilterCache[2] = pxgArenaU(femClothes + 16u);
-        sOgcFilterCache[3] = pxgArenaU(femClothes + 32u);
+        sOgcFilterCache[3] = pxgArenaU(femClothes + 8u);
         sOgcFilterCache[4] = pxgArenaU(femClothes + 48u);
         sOgcFilterCache[5] = pxgArenaU(ogcVertBase + 0u);
         sOgcFilterCache[6] = pxgArenaU(femClothes + 248u);
@@ -3244,7 +3246,7 @@ void cloth_ogcFilterActivePairsLaunch(
     const uint rawCount = sOgcFilterCache[0];
     const uint pairBankBase = sOgcFilterCache[1];
     const uint posPtrZero = sOgcFilterCache[2];
-    const uint prevPtrZero = sOgcFilterCache[3];
+    const uint velPtrZero = sOgcFilterCache[3];
     const uint fricPtrZero = sOgcFilterCache[4];
     const uint vbZero = sOgcFilterCache[5];
     const uint dZero = sOgcFilterCache[6];
@@ -3346,7 +3348,7 @@ void cloth_ogcFilterActivePairsLaunch(
             ? (-w.y > 1.0e-4f && -w.z > 1.0e-4f && -w.w > 1.0e-4f)
             : (w.x > 1.0e-4f && w.y > 1.0e-4f && -w.z > 1.0e-4f && -w.w > 1.0e-4f);
         const float tanSq = max(0.0f, dLen * dLen - dProj * dProj);
-        const bool latAligned = isInterior || (tanSq <= rContact * rContact) || (-dProj >= 0.35f * dLen);
+        const bool latAligned = isInterior || (tanSq <= 1.25f * rContact * rContact) || (-dProj >= 0.30f * dLen);
         const bool crossed = (dProj <= 0.0f) && latAligned;
         const bool useLiveDir = !crossed && (dLen > 1.0e-5f) && (dProj > 0.25f * dLen);
         const float gap = crossed ? dProj : (useLiveDir ? dLen : (latAligned ? dProj : dLen));
@@ -3385,7 +3387,10 @@ void cloth_ogcFilterActivePairsLaunch(
 
         const float3 n = useLiveDir ? (disp / dLen) : nDcd;
         const float pen = rContact - gap;
-        const float actW = crossed ? 4.0f : clamp(pen / max(0.25f * rContact, 1.0e-5f), 0.15f, 1.0f);
+        const float actW = crossed ? 4.0f
+            : ((gap < 0.5f * rContact)
+                ? (1.0f + 2.5f * (1.0f - max(gap, 0.0f) / max(0.5f * rContact, 1.0e-5f)))
+                : clamp(pen / max(0.25f * rContact, 1.0e-5f), 0.15f, 1.0f));
         const float ramp = crossed ? 1.0f : clamp(pen / max(0.10f * rContact, 1.0e-5f), 0.0f, 1.0f);
         const float pN = pen * ramp;
 
@@ -3407,43 +3412,60 @@ void cloth_ogcFilterActivePairsLaunch(
         if (imS0 * w.x * w.x + imS1 * w.y * w.y + imS2 * w.z * w.z + imS3 * w.w * w.w <= 1.0e-12f)
             continue;
 
-#if PXG_WGSL
-        const uint prevPtr0 = (c0 == 0u) ? prevPtrZero : pxgArenaU(femClothes + c0 * 400u + 32u);
-        const uint prevPtr1 = (c1 == c0) ? prevPtr0 : ((c1 == 0u) ? prevPtrZero : pxgArenaU(femClothes + c1 * 400u + 32u));
-        const uint prevPtr2 = (c2 == c1) ? prevPtr1 : ((c2 == 0u) ? prevPtrZero : pxgArenaU(femClothes + c2 * 400u + 32u));
-        const uint prevPtr3 = (c3 == c2) ? prevPtr2 : ((c3 == 0u) ? prevPtrZero : pxgArenaU(femClothes + c3 * 400u + 32u));
-        const uint fricPtr0 = (c0 == 0u) ? fricPtrZero : pxgArenaU(femClothes + c0 * 400u + 48u);
-        const uint fricPtr1 = (c1 == c0) ? fricPtr0 : ((c1 == 0u) ? fricPtrZero : pxgArenaU(femClothes + c1 * 400u + 48u));
-        const uint fricPtr2 = (c2 == c1) ? fricPtr1 : ((c2 == 0u) ? fricPtrZero : pxgArenaU(femClothes + c2 * 400u + 48u));
-        const uint fricPtr3 = (c3 == c2) ? fricPtr2 : ((c3 == 0u) ? fricPtrZero : pxgArenaU(femClothes + c3 * 400u + 48u));
-        const uint px0A = prevPtr0 + v0 * 16u;
-        const uint px1A = prevPtr1 + v1 * 16u;
-        const uint px2A = prevPtr2 + v2 * 16u;
-        const uint px3A = prevPtr3 + v3 * 16u;
-        const float3 px0 = (w.x != 0.0f) ? float3(pxgArenaF(px0A + 0u), pxgArenaF(px0A + 4u), pxgArenaF(px0A + 8u)) : float3(0.0f, 0.0f, 0.0f);
-        const float3 px1 = (w.y != 0.0f) ? float3(pxgArenaF(px1A + 0u), pxgArenaF(px1A + 4u), pxgArenaF(px1A + 8u)) : float3(0.0f, 0.0f, 0.0f);
-        const float3 px2 = (w.z != 0.0f) ? float3(pxgArenaF(px2A + 0u), pxgArenaF(px2A + 4u), pxgArenaF(px2A + 8u)) : float3(0.0f, 0.0f, 0.0f);
-        const float3 px3 = (w.w != 0.0f) ? float3(pxgArenaF(px3A + 0u), pxgArenaF(px3A + 4u), pxgArenaF(px3A + 8u)) : float3(0.0f, 0.0f, 0.0f);
-        const float mu = 0.25f * (pxgArenaF(fricPtr0 + v0 * 4u) + pxgArenaF(fricPtr1 + v1 * 4u) +
-                                  pxgArenaF(fricPtr2 + v2 * 4u) + pxgArenaF(fricPtr3 + v3 * 4u));
-#else
-        const float3 px0 = (w.x != 0.0f) ? fc0->mPrevPositionInContactOffset[v0].xyz : float3(0.0f, 0.0f, 0.0f);
-        const float3 px1 = (w.y != 0.0f) ? fc1->mPrevPositionInContactOffset[v1].xyz : float3(0.0f, 0.0f, 0.0f);
-        const float3 px2 = (w.z != 0.0f) ? fc2->mPrevPositionInContactOffset[v2].xyz : float3(0.0f, 0.0f, 0.0f);
-        const float3 px3 = (w.w != 0.0f) ? fc3->mPrevPositionInContactOffset[v3].xyz : float3(0.0f, 0.0f, 0.0f);
-        const float mu = 0.25f * (fc0->mDynamicFrictions[v0] + fc1->mDynamicFrictions[v1] +
-                                  fc2->mDynamicFrictions[v2] + fc3->mDynamicFrictions[v3]);
-#endif
-        const float3 relDelta = (x0.xyz - px0) * w.x + (x1.xyz - px1) * w.y +
-                                (x2.xyz - px2) * w.z + (x3.xyz - px3) * w.w;
-        float3 tanDir = relDelta - n * dot(relDelta, n);
-        const float tanMag = length(tanDir);
         float3 rhsVec = n * pN;
-        if (mu > 0.0f && tanMag > 1.0e-6f)
+        if (!crossed && dt > 0.0f)
         {
-            tanDir /= tanMag;
-            const float ct = max(0.0f, dot(relDelta, tanDir));
-            rhsVec -= tanDir * min(ct, mu * pN);
+#if PXG_WGSL
+            const uint fricPtr0 = (c0 == 0u) ? fricPtrZero : pxgArenaU(femClothes + c0 * 400u + 48u);
+            const uint fricPtr1 = (c1 == c0) ? fricPtr0 : ((c1 == 0u) ? fricPtrZero : pxgArenaU(femClothes + c1 * 400u + 48u));
+            const uint fricPtr2 = (c2 == c1) ? fricPtr1 : ((c2 == 0u) ? fricPtrZero : pxgArenaU(femClothes + c2 * 400u + 48u));
+            const uint fricPtr3 = (c3 == c2) ? fricPtr2 : ((c3 == 0u) ? fricPtrZero : pxgArenaU(femClothes + c3 * 400u + 48u));
+            const float mu = 0.25f * (pxgArenaF(fricPtr0 + v0 * 4u) + pxgArenaF(fricPtr1 + v1 * 4u) +
+                                      pxgArenaF(fricPtr2 + v2 * 4u) + pxgArenaF(fricPtr3 + v3 * 4u));
+            if (mu > 0.0f)
+            {
+                const uint velPtr0 = (c0 == 0u) ? velPtrZero : pxgArenaU(femClothes + c0 * 400u + 8u);
+                const uint velPtr1 = (c1 == c0) ? velPtr0 : ((c1 == 0u) ? velPtrZero : pxgArenaU(femClothes + c1 * 400u + 8u));
+                const uint velPtr2 = (c2 == c1) ? velPtr1 : ((c2 == 0u) ? velPtrZero : pxgArenaU(femClothes + c2 * 400u + 8u));
+                const uint velPtr3 = (c3 == c2) ? velPtr2 : ((c3 == 0u) ? velPtrZero : pxgArenaU(femClothes + c3 * 400u + 8u));
+                const uint vx0A = velPtr0 + v0 * 16u;
+                const uint vx1A = velPtr1 + v1 * 16u;
+                const uint vx2A = velPtr2 + v2 * 16u;
+                const uint vx3A = velPtr3 + v3 * 16u;
+                const float3 vel0 = (w.x != 0.0f) ? float3(pxgArenaF(vx0A + 0u), pxgArenaF(vx0A + 4u), pxgArenaF(vx0A + 8u)) : float3(0.0f, 0.0f, 0.0f);
+                const float3 vel1 = (w.y != 0.0f) ? float3(pxgArenaF(vx1A + 0u), pxgArenaF(vx1A + 4u), pxgArenaF(vx1A + 8u)) : float3(0.0f, 0.0f, 0.0f);
+                const float3 vel2 = (w.z != 0.0f) ? float3(pxgArenaF(vx2A + 0u), pxgArenaF(vx2A + 4u), pxgArenaF(vx2A + 8u)) : float3(0.0f, 0.0f, 0.0f);
+                const float3 vel3 = (w.w != 0.0f) ? float3(pxgArenaF(vx3A + 0u), pxgArenaF(vx3A + 4u), pxgArenaF(vx3A + 8u)) : float3(0.0f, 0.0f, 0.0f);
+                const float3 relDelta = (vel0 * w.x + vel1 * w.y + vel2 * w.z + vel3 * w.w) * dt;
+                float3 tanDir = relDelta - n * dot(relDelta, n);
+                const float tanMag = length(tanDir);
+                if (tanMag > 1.0e-6f)
+                {
+                    tanDir /= tanMag;
+                    const float ct = max(0.0f, dot(relDelta, tanDir));
+                    rhsVec -= tanDir * min(ct, mu * pN);
+                }
+            }
+#else
+            const float mu = 0.25f * (fc0->mDynamicFrictions[v0] + fc1->mDynamicFrictions[v1] +
+                                      fc2->mDynamicFrictions[v2] + fc3->mDynamicFrictions[v3]);
+            if (mu > 0.0f)
+            {
+                const float3 vel0 = (w.x != 0.0f) ? fc0->mVelocity_InvMass[v0].xyz : float3(0.0f, 0.0f, 0.0f);
+                const float3 vel1 = (w.y != 0.0f) ? fc1->mVelocity_InvMass[v1].xyz : float3(0.0f, 0.0f, 0.0f);
+                const float3 vel2 = (w.z != 0.0f) ? fc2->mVelocity_InvMass[v2].xyz : float3(0.0f, 0.0f, 0.0f);
+                const float3 vel3 = (w.w != 0.0f) ? fc3->mVelocity_InvMass[v3].xyz : float3(0.0f, 0.0f, 0.0f);
+                const float3 relDelta = (vel0 * w.x + vel1 * w.y + vel2 * w.z + vel3 * w.w) * dt;
+                float3 tanDir = relDelta - n * dot(relDelta, n);
+                const float tanMag = length(tanDir);
+                if (tanMag > 1.0e-6f)
+                {
+                    tanDir /= tanMag;
+                    const float ct = max(0.0f, dot(relDelta, tanDir));
+                    rhsVec -= tanDir * min(ct, mu * pN);
+                }
+            }
+#endif
         }
 
 #if PXG_WGSL
@@ -3632,41 +3654,34 @@ void cloth_ogcSolveContactsLaunch(
         const bool use2 = (imS.z > 0.0f && abs(w.z) > 1.0e-3f);
         const bool use3 = (imS.w > 0.0f && abs(w.w) > 1.0e-3f);
 
-#if PXG_WGSL
-        const float cnt0 = use0 ? pxgArenaF(d0 + v0 * 16u + 12u) : 0.0f;
-        const float cnt1 = use1 ? pxgArenaF(d1 + v1 * 16u + 12u) : 0.0f;
-        const float cnt2 = use2 ? pxgArenaF(d2 + v2 * 16u + 12u) : 0.0f;
-        const float cnt3 = use3 ? pxgArenaF(d3 + v3 * 16u + 12u) : 0.0f;
-#else
-        const float cnt0 = use0 ? fc0->mDeltaPos[v0].w : 0.0f;
-        const float cnt1 = use1 ? fc1->mDeltaPos[v1].w : 0.0f;
-        const float cnt2 = use2 ? fc2->mDeltaPos[v2].w : 0.0f;
-        const float cnt3 = use3 ? fc3->mDeltaPos[v3].w : 0.0f;
-#endif
-        const float im0 = use0 ? (max(abs(w.x), cnt0 / actW) * imS.x) : 0.0f;
-        const float im1 = use1 ? (max(abs(w.y), cnt1 / actW) * imS.y) : 0.0f;
-        const float im2 = use2 ? (max(abs(w.z), cnt2 / actW) * imS.z) : 0.0f;
-        const float im3 = use3 ? (max(abs(w.w), cnt3 / actW) * imS.w) : 0.0f;
-        const float denom = im0 * w.x * w.x + im1 * w.y * w.y + im2 * w.z * w.z + im3 * w.w * w.w;
+        const float denomRaw =
+            (use0 ? (imS.x * w.x * w.x) : 0.0f) +
+            (use1 ? (imS.y * w.y * w.y) : 0.0f) +
+            (use2 ? (imS.z * w.z * w.z) : 0.0f) +
+            (use3 ? (imS.w * w.w * w.w) : 0.0f);
+        const float denomFloor = 0.67f * max(
+            max(use0 ? (imS.x * abs(w.x)) : 0.0f, use1 ? (imS.y * abs(w.y)) : 0.0f),
+            max(use2 ? (imS.z * abs(w.z)) : 0.0f, use3 ? (imS.w * abs(w.w)) : 0.0f));
+        const float denom = max(denomRaw, denomFloor);
         if (denom <= 1.0e-12f)
             continue;
 
         const float3 commonVec = rhsAct.xyz / denom;
-        const float3 dx0 = commonVec * (actW * im0 * w.x);
-        const float3 dx1 = commonVec * (actW * im1 * w.y);
-        const float3 dx2 = commonVec * (actW * im2 * w.z);
-        const float3 dx3 = commonVec * (actW * im3 * w.w);
+        const float3 dx0 = commonVec * (actW * abs(w.x) * imS.x * w.x);
+        const float3 dx1 = commonVec * (actW * abs(w.y) * imS.y * w.y);
+        const float3 dx2 = commonVec * (actW * abs(w.z) * imS.z * w.z);
+        const float3 dx3 = commonVec * (actW * abs(w.w) * imS.w * w.w);
 
 #if PXG_WGSL
-        if (cnt0 > 0.0f && im0 > 0.0f) { pxgArenaAtomicAddF(d0 + v0 * 16u + 0u, dx0.x); pxgArenaAtomicAddF(d0 + v0 * 16u + 4u, dx0.y); pxgArenaAtomicAddF(d0 + v0 * 16u + 8u, dx0.z); }
-        if (cnt1 > 0.0f && im1 > 0.0f) { pxgArenaAtomicAddF(d1 + v1 * 16u + 0u, dx1.x); pxgArenaAtomicAddF(d1 + v1 * 16u + 4u, dx1.y); pxgArenaAtomicAddF(d1 + v1 * 16u + 8u, dx1.z); }
-        if (cnt2 > 0.0f && im2 > 0.0f) { pxgArenaAtomicAddF(d2 + v2 * 16u + 0u, dx2.x); pxgArenaAtomicAddF(d2 + v2 * 16u + 4u, dx2.y); pxgArenaAtomicAddF(d2 + v2 * 16u + 8u, dx2.z); }
-        if (cnt3 > 0.0f && im3 > 0.0f) { pxgArenaAtomicAddF(d3 + v3 * 16u + 0u, dx3.x); pxgArenaAtomicAddF(d3 + v3 * 16u + 4u, dx3.y); pxgArenaAtomicAddF(d3 + v3 * 16u + 8u, dx3.z); }
+        if (use0) { pxgArenaAtomicAddF(d0 + v0 * 16u + 0u, dx0.x); pxgArenaAtomicAddF(d0 + v0 * 16u + 4u, dx0.y); pxgArenaAtomicAddF(d0 + v0 * 16u + 8u, dx0.z); }
+        if (use1) { pxgArenaAtomicAddF(d1 + v1 * 16u + 0u, dx1.x); pxgArenaAtomicAddF(d1 + v1 * 16u + 4u, dx1.y); pxgArenaAtomicAddF(d1 + v1 * 16u + 8u, dx1.z); }
+        if (use2) { pxgArenaAtomicAddF(d2 + v2 * 16u + 0u, dx2.x); pxgArenaAtomicAddF(d2 + v2 * 16u + 4u, dx2.y); pxgArenaAtomicAddF(d2 + v2 * 16u + 8u, dx2.z); }
+        if (use3) { pxgArenaAtomicAddF(d3 + v3 * 16u + 0u, dx3.x); pxgArenaAtomicAddF(d3 + v3 * 16u + 4u, dx3.y); pxgArenaAtomicAddF(d3 + v3 * 16u + 8u, dx3.z); }
 #else
-        if (cnt0 > 0.0f && im0 > 0.0f) { pxgAtomicAdd(&fc0->mDeltaPos[v0].x, dx0.x); pxgAtomicAdd(&fc0->mDeltaPos[v0].y, dx0.y); pxgAtomicAdd(&fc0->mDeltaPos[v0].z, dx0.z); }
-        if (cnt1 > 0.0f && im1 > 0.0f) { pxgAtomicAdd(&fc1->mDeltaPos[v1].x, dx1.x); pxgAtomicAdd(&fc1->mDeltaPos[v1].y, dx1.y); pxgAtomicAdd(&fc1->mDeltaPos[v1].z, dx1.z); }
-        if (cnt2 > 0.0f && im2 > 0.0f) { pxgAtomicAdd(&fc2->mDeltaPos[v2].x, dx2.x); pxgAtomicAdd(&fc2->mDeltaPos[v2].y, dx2.y); pxgAtomicAdd(&fc2->mDeltaPos[v2].z, dx2.z); }
-        if (cnt3 > 0.0f && im3 > 0.0f) { pxgAtomicAdd(&fc3->mDeltaPos[v3].x, dx3.x); pxgAtomicAdd(&fc3->mDeltaPos[v3].y, dx3.y); pxgAtomicAdd(&fc3->mDeltaPos[v3].z, dx3.z); }
+        if (use0) { pxgAtomicAdd(&fc0->mDeltaPos[v0].x, dx0.x); pxgAtomicAdd(&fc0->mDeltaPos[v0].y, dx0.y); pxgAtomicAdd(&fc0->mDeltaPos[v0].z, dx0.z); }
+        if (use1) { pxgAtomicAdd(&fc1->mDeltaPos[v1].x, dx1.x); pxgAtomicAdd(&fc1->mDeltaPos[v1].y, dx1.y); pxgAtomicAdd(&fc1->mDeltaPos[v1].z, dx1.z); }
+        if (use2) { pxgAtomicAdd(&fc2->mDeltaPos[v2].x, dx2.x); pxgAtomicAdd(&fc2->mDeltaPos[v2].y, dx2.y); pxgAtomicAdd(&fc2->mDeltaPos[v2].z, dx2.z); }
+        if (use3) { pxgAtomicAdd(&fc3->mDeltaPos[v3].x, dx3.x); pxgAtomicAdd(&fc3->mDeltaPos[v3].y, dx3.y); pxgAtomicAdd(&fc3->mDeltaPos[v3].z, dx3.z); }
 #endif
     }
 }

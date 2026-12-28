@@ -439,8 +439,7 @@ namespace physx
 		const PxU32 numDiffClothTests = npCore ? npCore->getExistingContactManagers(GPU_BUCKET_ID::eFemCloths).mCpuContactManagerMapping.size() : 0u;
 		const PxU32 nbEpochs = mIsTGS ? PxMin<PxU32>(2u, PxMax<PxU32>(1u, maxIter)) : 1u;
 		const PxU32 refreshStride = mIsTGS ? PxMax<PxU32>(1u, maxIter / nbEpochs) : PxMax<PxU32>(1u, maxIter);
-		if (numDiffClothTests > 0u && !forceRefresh && ((iter % refreshStride) != 0u))
-			return;
+		const bool multiClothSubstepGate = (numDiffClothTests > 0u && !forceRefresh && ((iter % refreshStride) != 0u));
 
 		CUdeviceptr femClothsd = core->getFEMClothBuffer().getDevicePtr();
 		CUdeviceptr activeClothsd = core->getActiveFEMClothBuffer().getDevicePtr();
@@ -562,9 +561,13 @@ namespace physx
 		}
 
 		// 3. Full warp-per-primitive pass (iter == 0 with predicted-midpoint BV32, or multi-cloth mid-frame refit)
+		if (multiClothSubstepGate)
+		{
+			mCudaContext->memcpyDtoDAsync(updatePairsd, refreshModes, sizeof(PxU32), mStream);
+		}
 		const bool usePredMidphase = (iter == 0u && numDiffClothTests == 0u && mOgcNbLeaves > 0u);
 		const PxReal predDt = usePredMidphase ? (0.50f * epochDtSafe) : 0.0f;
-		const PxU32 predModeInit = (usePredMidphase ? 1u : 0u) | 4u;
+		const PxU32 predModeInit = multiClothSubstepGate ? 0u : ((usePredMidphase ? 1u : 0u) | 4u);
 		CUfunction initFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CLOTH_OGC_INIT_EPOCH);
 		{
 			PxCudaKernelParam iParams[] = {
@@ -751,7 +754,7 @@ namespace physx
 			return;
 
 		PxgSimulationCore* core = mSimController->getSimulationCore();
-		const PxU32 nbPasses = PxMax(numPasses, core->getMaxNbCollisionSubsteps());
+		const PxU32 nbPasses = (warmStartMode == 3u) ? numPasses : PxMax(numPasses, core->getMaxNbCollisionSubsteps());
 		CUdeviceptr femClothsd = core->getFEMClothBuffer().getDevicePtr();
 		CUdeviceptr ogcPairCountd = mOgcPairCountBuf.getDevicePtr();
 		CUdeviceptr ogcPairVertsd = mOgcPairVertsBuf.getDevicePtr();
@@ -789,7 +792,8 @@ namespace physx
 					PX_CUDA_KERNEL_PARAM(mOgcPairCapacity),
 					PX_CUDA_KERNEL_PARAM(ogcWarmIndicesd),
 					PX_CUDA_KERNEL_PARAM(mOgcActiveSlot),
-					PX_CUDA_KERNEL_PARAM(warmMode)
+					PX_CUDA_KERNEL_PARAM(warmMode),
+					PX_CUDA_KERNEL_PARAM(dt)
 				};
 				CUresult res = mCudaContext->launchKernel(filterFn, curFilterBlocks, 1, 1, 256u, 1, 1, 0, mStream, fParams, sizeof(fParams), 0, PX_FL);
 				PX_ASSERT(res == CUDA_SUCCESS);

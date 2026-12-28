@@ -7459,7 +7459,7 @@ bool pxgDefOgcSweptRestPass(PxgVec3 midpointGap, PxgVec3 startGap, float limitSq
 #if !PXG_WGSL
 void pxgDefOgcMidphaseVTTraversal(
     PxgBV32DataPacked* bv32PackedNodes, uint clothId, uint vertexIdx, PxgVec3 vertex,
-    float vPad, float fallbackQuery, bool useSnapNormal, float filterDistSq,
+    float vPad, float minPad, float rContact, float fallbackQuery, bool useSnapNormal, float filterDistSq,
     float4* posPtr, float4* snapPtr, float4* restPtr,
     uint4* triIndices, uint numTriangles, uint* contactCount, uint4* contactInfos, uint contactCapacity)
 {
@@ -7469,6 +7469,7 @@ void pxgDefOgcMidphaseVTTraversal(
     const PxgVec3 snapV = useSnapNormal ? pxgFloat4ToVec3(snapPtr[vertexIdx]) : pxgVec3(0.0f, 0.0f, 0.0f);
 
     const float vPadSq = vPad * vPad;
+    const float basePairQuerySq = (vPad + minPad) * (vPad + minPad);
 
     uint currentNodeIndex = 0u;
     uint2 dfsStack[16];
@@ -7521,6 +7522,7 @@ void pxgDefOgcMidphaseVTTraversal(
                 primitiveIdx = idxInWarp + primStartIndex;
 
             bool emitHit = false;
+            float emitQuery = pairQuery;
 
             if (primitiveIdx < numTriangles)
             {
@@ -7545,33 +7547,50 @@ void pxgDefOgcMidphaseVTTraversal(
 
                         if (distSq < pairQuerySq)
                         {
-                            bool restPass = true;
-                            const float wA = 1.0f - s - t;
-                            if (hasRest)
+                            float effPairQuery = pairQuery;
+                            bool padPass = true;
+                            if (useSnapNormal && distSq > basePairQuerySq)
                             {
-                                const PxgVec3 rA = pxgFloat4ToVec3(restPtr[triIdx1.x]);
-                                const PxgVec3 rB = pxgFloat4ToVec3(restPtr[triIdx1.y]);
-                                const PxgVec3 rC = pxgFloat4ToVec3(restPtr[triIdx1.z]);
-                                const float minVertSq = min(pxgMagnitudeSquared(rA - rv),
-                                    min(pxgMagnitudeSquared(rB - rv), pxgMagnitudeSquared(rC - rv)));
-                                if (!(minVertSq > filterDistSq))
-                                    restPass = false;
-
-                                if (restPass && speculativePair && distSq > 2.25f * filterDistSq)
+                                const PxgVec3 s1 = pxgFloat4ToVec3(snapPtr[triIdx1.x]);
+                                const PxgVec3 s2 = pxgFloat4ToVec3(snapPtr[triIdx1.y]);
+                                const PxgVec3 s3 = pxgFloat4ToVec3(snapPtr[triIdx1.z]);
+                                const float triDispSq = max(pxgMagnitudeSquared(x1 - s1),
+                                    max(pxgMagnitudeSquared(x2 - s2), pxgMagnitudeSquared(x3 - s3)));
+                                const float triPad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(triDispSq, 0.0f)));
+                                effPairQuery = min(pairQuery, vPad + triPad);
+                                padPass = (distSq < effPairQuery * effPairQuery);
+                            }
+                            if (padPass)
+                            {
+                                bool restPass = true;
+                                const float wA = 1.0f - s - t;
+                                if (hasRest)
                                 {
-                                    const PxgVec3 rClosest = rA * wA + rB * s + rC * t;
-                                    const float matRestSq = pxgMagnitudeSquared(rv - rClosest);
-                                    const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.90f : 0.65f;
-                                    if (!(distSq < ratioCap * matRestSq))
+                                    const PxgVec3 rA = pxgFloat4ToVec3(restPtr[triIdx1.x]);
+                                    const PxgVec3 rB = pxgFloat4ToVec3(restPtr[triIdx1.y]);
+                                    const PxgVec3 rC = pxgFloat4ToVec3(restPtr[triIdx1.z]);
+                                    const float minVertSq = min(pxgMagnitudeSquared(rA - rv),
+                                        min(pxgMagnitudeSquared(rB - rv), pxgMagnitudeSquared(rC - rv)));
+                                    if (!(minVertSq > filterDistSq))
+                                        restPass = false;
+
+                                    if (restPass && speculativePair && distSq > 2.25f * filterDistSq)
                                     {
-                                        restPass = useSnapNormal && pxgDefOgcSweptRestPass(gapVec,
-                                            snapV - (pxgFloat4ToVec3(snapPtr[triIdx1.x]) * wA +
-                                            pxgFloat4ToVec3(snapPtr[triIdx1.y]) * s + pxgFloat4ToVec3(snapPtr[triIdx1.z]) * t), ratioCap * matRestSq);
+                                        const PxgVec3 rClosest = rA * wA + rB * s + rC * t;
+                                        const float matRestSq = pxgMagnitudeSquared(rv - rClosest);
+                                        const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.90f : 0.65f;
+                                        if (!(distSq < ratioCap * matRestSq))
+                                        {
+                                            restPass = useSnapNormal && pxgDefOgcSweptRestPass(gapVec,
+                                                snapV - (pxgFloat4ToVec3(snapPtr[triIdx1.x]) * wA +
+                                                pxgFloat4ToVec3(snapPtr[triIdx1.y]) * s + pxgFloat4ToVec3(snapPtr[triIdx1.z]) * t), ratioCap * matRestSq);
+                                        }
                                     }
                                 }
-                            }
 
-                            emitHit = restPass;
+                                emitHit = restPass;
+                                emitQuery = effPairQuery;
+                            }
                         }
                     }
                 }
@@ -7582,7 +7601,7 @@ void pxgDefOgcMidphaseVTTraversal(
                 const uint ogcIdx = pxgDefGlobalScanExclusiveSingleWarp(emitHit, contactCount);
                 if (emitHit && ogcIdx < contactCapacity)
                 {
-                    const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, vertexIdx), asuint(pairQuery),
+                    const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, vertexIdx), asuint(emitQuery),
                         pxgDefEncodeClothIndex(clothId, primitiveIdx), 0u);
                     contactInfos[ogcIdx] = hit;
                 }
@@ -7616,7 +7635,7 @@ void pxgDefOgcMidphaseVTTraversal(
 void pxgDefOgcMidphaseEETraversal(
     PxgBV32DataPacked* bv32PackedNodes, uint clothId, uint t0_index, uint4 t0_triVerts,
     PxgVec3 t0p0, PxgVec3 t0p1, PxgVec3 t0p2,
-    PxgBounds3 t0RawBounds, PxgBounds3 t0Bv32Bounds, float t0Pad, float fallbackQuery,
+    PxgBounds3 t0RawBounds, PxgBounds3 t0Bv32Bounds, float t0Pad, float minPad, float rContact, float fallbackQuery,
     bool useSnapNormal, float filterDistSq, float4* posPtr,
     float4* snapPtr, float4* restPtr, uint4* triIndices, uint numTriangles, uint* contactCount,
     uint4* contactInfos, uint contactCapacity)
@@ -7685,6 +7704,7 @@ void pxgDefOgcMidphaseEETraversal(
                 primitiveIdx = idxInWarp + primStartIndex;
 
             uint edgeHitMask = 0u;
+            float emitQuery = pairQuery;
             uint4 tv1 = uint4(0u, 0u, 0u, 0u);
             PxgVec3 t1p0 = pxgVec3(0.0f, 0.0f, 0.0f);
             PxgVec3 t1p1 = pxgVec3(0.0f, 0.0f, 0.0f);
@@ -7705,7 +7725,20 @@ void pxgDefOgcMidphaseEETraversal(
 
                     if (pxgDefBoundsIntersect(t0LeafBounds, t1_bounds))
                     {
-                        const PxgVec3 qPad = pxgVec3(pairQuery, pairQuery, pairQuery);
+                        float effPairQuery = pairQuery;
+                        if (useSnapNormal && leafPad1 > minPad + 1.0e-5f)
+                        {
+                            const PxgVec3 s1_0 = pxgFloat4ToVec3(snapPtr[tv1.x]);
+                            const PxgVec3 s1_1 = pxgFloat4ToVec3(snapPtr[tv1.y]);
+                            const PxgVec3 s1_2 = pxgFloat4ToVec3(snapPtr[tv1.z]);
+                            const float triDispSq = max(pxgMagnitudeSquared(t1p0 - s1_0),
+                                max(pxgMagnitudeSquared(t1p1 - s1_1), pxgMagnitudeSquared(t1p2 - s1_2)));
+                            const float triPad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(triDispSq, 0.0f)));
+                            effPairQuery = min(pairQuery, t0Pad + triPad);
+                        }
+                        emitQuery = effPairQuery;
+                        const float effPairQuerySq = effPairQuery * effPairQuery;
+                        const PxgVec3 qPad = pxgVec3(effPairQuery, effPairQuery, effPairQuery);
                         [unroll]
                         for (uint e0 = 0u; e0 < 3u; ++e0)
                         {
@@ -7749,7 +7782,7 @@ void pxgDefOgcMidphaseEETraversal(
                                     continue;
                                 if (s < 1.0e-6f || s > 1.0f - 1.0e-6f || t < 1.0e-6f || t > 1.0f - 1.0e-6f)
                                     continue;
-                                if (distSq >= pairQuerySq)
+                                if (distSq >= effPairQuerySq)
                                     continue;
 
                                 if (hasRest)
@@ -7807,7 +7840,7 @@ void pxgDefOgcMidphaseEETraversal(
 
                         if (outIndex < contactCapacity)
                         {
-                            const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, t0_index), asuint(pairQuery),
+                            const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, t0_index), asuint(emitQuery),
                                 pxgDefEncodeClothIndex(clothId, primitiveIdx), PXG_DEF_PAIR_TYPE_FLAG_MASK | e0 | (e1 << 14u));
                             contactInfos[outIndex] = hit;
                         }
@@ -7876,11 +7909,11 @@ void cloth_ogcMidphaseVTLaunch(
     float4* posPtr = cloth.mPosition_InvMass;
     float4* snapPtr = cloth.mPrevPositionInContactOffset;
     const PxgVec3 vertex = pxgFloat4ToVec3(posPtr[globalWarpIdx]);
+    const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
     float vPad = info.z;
     if (useSnapNormal)
     {
         const PxgVec3 snapV = pxgFloat4ToVec3(snapPtr[globalWarpIdx]);
-        const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
         vPad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(pxgMagnitudeSquared(vertex - snapV), 0.0f)));
     }
 
@@ -7888,7 +7921,7 @@ void cloth_ogcMidphaseVTLaunch(
     PxgBV32DataPacked* bv32PackedNodes = (PxgBV32DataPacked*)(triMeshPtr + 16u);
 
     pxgDefOgcMidphaseVTTraversal(bv32PackedNodes, clothId, globalWarpIdx, vertex,
-        vPad, info.z, useSnapNormal, filterDist * filterDist,
+        vPad, minPad, rContact, info.z, useSnapNormal, filterDist * filterDist,
         posPtr, snapPtr, cloth.mRestPosition,
         cloth.mTriangleVertexIndices, cloth.mNbTriangles,
         contactCount, contactInfos, contactCapacity);
@@ -7936,6 +7969,7 @@ void cloth_ogcMidphaseEELaunch(
     const PxgVec3 t0p1 = pxgFloat4ToVec3(posPtr[t0_triVerts.y]);
     const PxgVec3 t0p2 = pxgFloat4ToVec3(posPtr[t0_triVerts.z]);
 
+    const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
     float t0Pad = info.z;
     if (useSnapNormal)
     {
@@ -7944,7 +7978,6 @@ void cloth_ogcMidphaseEELaunch(
         const PxgVec3 t0s2 = pxgFloat4ToVec3(snapPtr[t0_triVerts.z]);
         const float dSqMax = max(pxgMagnitudeSquared(t0p0 - t0s0),
             max(pxgMagnitudeSquared(t0p1 - t0s1), pxgMagnitudeSquared(t0p2 - t0s2)));
-        const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
         t0Pad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(dSqMax, 0.0f)));
     }
 
@@ -7959,7 +7992,7 @@ void cloth_ogcMidphaseEELaunch(
     PxgBV32DataPacked* bv32PackedNodes = (PxgBV32DataPacked*)(triMeshPtr + 16u);
 
     pxgDefOgcMidphaseEETraversal(bv32PackedNodes, clothId, t0, t0_triVerts,
-        t0p0, t0p1, t0p2, t0RawBounds, t0Bv32Bounds, t0Pad, info.z,
+        t0p0, t0p1, t0p2, t0RawBounds, t0Bv32Bounds, t0Pad, minPad, rContact, info.z,
         useSnapNormal, filterDist * filterDist,
         posPtr, snapPtr, cloth.mRestPosition,
         triIndices, cloth.mNbTriangles, contactCount, contactInfos, contactCapacity);
@@ -7969,7 +8002,7 @@ void cloth_ogcMidphaseEELaunch(
 #if PXG_WGSL
 void pxgDefOgcMidphaseVTTraversalWgsl<let singleWarpWorkgroup : bool>(
     uint bv32PackedNodes, uint clothId, uint vertexIdx, PxgVec3 vertex,
-    float vPad, float fallbackQuery, bool useSnapNormal, float filterDistSq,
+    float vPad, float minPad, float rContact, float fallbackQuery, bool useSnapNormal, float filterDistSq,
     uint posPtr, uint snapPtr, uint restPtr,
     uint triIndices, uint numTriangles, uint contactCount, uint contactInfos, uint contactCapacity)
 {
@@ -7979,6 +8012,7 @@ void pxgDefOgcMidphaseVTTraversalWgsl<let singleWarpWorkgroup : bool>(
     const PxgVec3 snapV = useSnapNormal ? pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + vertexIdx * 16u)) : pxgVec3(0.0f, 0.0f, 0.0f);
 
     const float vPadSq = vPad * vPad;
+    const float basePairQuerySq = (vPad + minPad) * (vPad + minPad);
 
     uint currentNodeIndex = 0u;
     uint2 dfsStack[16];
@@ -8035,6 +8069,7 @@ void pxgDefOgcMidphaseVTTraversalWgsl<let singleWarpWorkgroup : bool>(
                 primitiveIdx = idxInWarp + primStartIndex;
 
             bool emitHit = false;
+            float emitQuery = pairQuery;
 
             if (primitiveIdx < numTriangles)
             {
@@ -8059,33 +8094,50 @@ void pxgDefOgcMidphaseVTTraversalWgsl<let singleWarpWorkgroup : bool>(
 
                         if (distSq < pairQuerySq)
                         {
-                            bool restPass = true;
-                            const float wA = 1.0f - s - t;
-                            if (hasRest)
+                            float effPairQuery = pairQuery;
+                            bool padPass = true;
+                            if (useSnapNormal && distSq > basePairQuerySq)
                             {
-                                const PxgVec3 rA = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.x * 16u));
-                                const PxgVec3 rB = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.y * 16u));
-                                const PxgVec3 rC = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.z * 16u));
-                                const float minVertSq = min(pxgMagnitudeSquared(rA - rv),
-                                    min(pxgMagnitudeSquared(rB - rv), pxgMagnitudeSquared(rC - rv)));
-                                if (!(minVertSq > filterDistSq))
-                                    restPass = false;
-
-                                if (restPass && speculativePair && distSq > 2.25f * filterDistSq)
+                                const PxgVec3 s1 = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.x * 16u));
+                                const PxgVec3 s2 = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.y * 16u));
+                                const PxgVec3 s3 = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.z * 16u));
+                                const float triDispSq = max(pxgMagnitudeSquared(x1 - s1),
+                                    max(pxgMagnitudeSquared(x2 - s2), pxgMagnitudeSquared(x3 - s3)));
+                                const float triPad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(triDispSq, 0.0f)));
+                                effPairQuery = min(pairQuery, vPad + triPad);
+                                padPass = (distSq < effPairQuery * effPairQuery);
+                            }
+                            if (padPass)
+                            {
+                                bool restPass = true;
+                                const float wA = 1.0f - s - t;
+                                if (hasRest)
                                 {
-                                    const PxgVec3 rClosest = rA * wA + rB * s + rC * t;
-                                    const float matRestSq = pxgMagnitudeSquared(rv - rClosest);
-                                    const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.90f : 0.65f;
-                                    if (!(distSq < ratioCap * matRestSq))
+                                    const PxgVec3 rA = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.x * 16u));
+                                    const PxgVec3 rB = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.y * 16u));
+                                    const PxgVec3 rC = pxgFloat4ToVec3(pxgArenaLdFloat4(restPtr + triIdx1.z * 16u));
+                                    const float minVertSq = min(pxgMagnitudeSquared(rA - rv),
+                                        min(pxgMagnitudeSquared(rB - rv), pxgMagnitudeSquared(rC - rv)));
+                                    if (!(minVertSq > filterDistSq))
+                                        restPass = false;
+
+                                    if (restPass && speculativePair && distSq > 2.25f * filterDistSq)
                                     {
-                                        restPass = useSnapNormal && pxgDefOgcSweptRestPass(gapVec,
-                                            snapV - (pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.x * 16u)) * wA +
-                                            pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.y * 16u)) * s + pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.z * 16u)) * t), ratioCap * matRestSq);
+                                        const PxgVec3 rClosest = rA * wA + rB * s + rC * t;
+                                        const float matRestSq = pxgMagnitudeSquared(rv - rClosest);
+                                        const float ratioCap = (matRestSq <= 16.0f * filterDistSq) ? 0.90f : 0.65f;
+                                        if (!(distSq < ratioCap * matRestSq))
+                                        {
+                                            restPass = useSnapNormal && pxgDefOgcSweptRestPass(gapVec,
+                                                snapV - (pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.x * 16u)) * wA +
+                                                pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.y * 16u)) * s + pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + triIdx1.z * 16u)) * t), ratioCap * matRestSq);
+                                        }
                                     }
                                 }
-                            }
 
-                            emitHit = restPass;
+                                emitHit = restPass;
+                                emitQuery = effPairQuery;
+                            }
                         }
                     }
                 }
@@ -8104,7 +8156,7 @@ void pxgDefOgcMidphaseVTTraversalWgsl<let singleWarpWorkgroup : bool>(
                     const uint ogcIdx = base + countbits(hitMask & ((1u << idxInWarp) - 1u));
                     if (ogcIdx < contactCapacity)
                     {
-                        const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, vertexIdx), asuint(pairQuery),
+                        const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, vertexIdx), asuint(emitQuery),
                             pxgDefEncodeClothIndex(clothId, primitiveIdx), 0u);
                         pxgArenaStUint4(contactInfos + ogcIdx * 16u, hit);
                     }
@@ -8137,7 +8189,7 @@ void pxgDefOgcMidphaseVTTraversalWgsl<let singleWarpWorkgroup : bool>(
 void pxgDefOgcMidphaseEETraversalWgsl<let singleWarpWorkgroup : bool>(
     uint bv32PackedNodes, uint clothId, uint t0_index, uint4 t0_triVerts,
     PxgVec3 t0p0, PxgVec3 t0p1, PxgVec3 t0p2,
-    PxgBounds3 t0RawBounds, PxgBounds3 t0Bv32Bounds, float t0Pad, float fallbackQuery,
+    PxgBounds3 t0RawBounds, PxgBounds3 t0Bv32Bounds, float t0Pad, float minPad, float rContact, float fallbackQuery,
     bool useSnapNormal, float filterDistSq, uint posPtr,
     uint snapPtr, uint restPtr, uint triIndices, uint numTriangles, uint contactCount, uint contactInfos, uint contactCapacity)
 {
@@ -8210,6 +8262,7 @@ void pxgDefOgcMidphaseEETraversalWgsl<let singleWarpWorkgroup : bool>(
                 primitiveIdx = idxInWarp + primStartIndex;
 
             uint edgeHitMask = 0u;
+            float emitQuery = pairQuery;
             uint4 tv1 = uint4(0u, 0u, 0u, 0u);
             PxgVec3 t1p0 = pxgVec3(0.0f, 0.0f, 0.0f);
             PxgVec3 t1p1 = pxgVec3(0.0f, 0.0f, 0.0f);
@@ -8230,7 +8283,20 @@ void pxgDefOgcMidphaseEETraversalWgsl<let singleWarpWorkgroup : bool>(
 
                     if (pxgDefBoundsIntersect(t0LeafBounds, t1_bounds))
                     {
-                        const PxgVec3 qPad = pxgVec3(pairQuery, pairQuery, pairQuery);
+                        float effPairQuery = pairQuery;
+                        if (useSnapNormal && leafPad1 > minPad + 1.0e-5f)
+                        {
+                            const PxgVec3 s1_0 = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + tv1.x * 16u));
+                            const PxgVec3 s1_1 = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + tv1.y * 16u));
+                            const PxgVec3 s1_2 = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + tv1.z * 16u));
+                            const float triDispSq = max(pxgMagnitudeSquared(t1p0 - s1_0),
+                                max(pxgMagnitudeSquared(t1p1 - s1_1), pxgMagnitudeSquared(t1p2 - s1_2)));
+                            const float triPad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(triDispSq, 0.0f)));
+                            effPairQuery = min(pairQuery, t0Pad + triPad);
+                        }
+                        emitQuery = effPairQuery;
+                        const float effPairQuerySq = effPairQuery * effPairQuery;
+                        const PxgVec3 qPad = pxgVec3(effPairQuery, effPairQuery, effPairQuery);
                         [unroll]
                         for (uint e0 = 0u; e0 < 3u; ++e0)
                         {
@@ -8274,7 +8340,7 @@ void pxgDefOgcMidphaseEETraversalWgsl<let singleWarpWorkgroup : bool>(
                                     continue;
                                 if (s < 1.0e-6f || s > 1.0f - 1.0e-6f || t < 1.0e-6f || t > 1.0f - 1.0e-6f)
                                     continue;
-                                if (distSq >= pairQuerySq)
+                                if (distSq >= effPairQuerySq)
                                     continue;
 
                                 if (hasRest)
@@ -8330,7 +8396,7 @@ void pxgDefOgcMidphaseEETraversalWgsl<let singleWarpWorkgroup : bool>(
 
                     if (outIndex < contactCapacity)
                     {
-                        const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, t0_index), asuint(pairQuery),
+                        const uint4 hit = uint4(pxgDefEncodeClothIndex(clothId, t0_index), asuint(emitQuery),
                             pxgDefEncodeClothIndex(clothId, primitiveIdx), PXG_DEF_PAIR_TYPE_FLAG_MASK | e0 | (e1 << 14u));
                         pxgArenaStUint4(contactInfos + outIndex * 16u, hit);
                     }
@@ -8383,17 +8449,17 @@ void cloth_ogcMidphaseVTLaunch_WarpBodyWgsl<let singleWarpWorkgroup : bool>(
     const uint posPtr = cloth.mPosition_InvMass;
     const uint snapPtr = pxgArenaU(clothBase + 32u);
     const PxgVec3 vertex = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + globalWarpIdx * 16u));
+    const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
     float vPad = info.z;
     if (useSnapNormal)
     {
         const PxgVec3 snapV = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + globalWarpIdx * 16u));
-        const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
         vPad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(pxgMagnitudeSquared(vertex - snapV), 0.0f)));
     }
 
     const uint bv32PackedNodes = cloth.mTriMeshDataLo + 16u;
     pxgDefOgcMidphaseVTTraversalWgsl<singleWarpWorkgroup>(bv32PackedNodes, clothId, globalWarpIdx, vertex,
-        vPad, info.z, useSnapNormal, filterDist * filterDist,
+        vPad, minPad, rContact, info.z, useSnapNormal, filterDist * filterDist,
         posPtr, snapPtr, cloth.mRestPosition,
         cloth.mTriangleVertexIndices, cloth.mNbTriangles,
         contactCount, contactInfos, contactCapacity);
@@ -8479,6 +8545,7 @@ void cloth_ogcMidphaseEELaunch_WarpBodyWgsl<let singleWarpWorkgroup : bool>(
     const PxgVec3 t0p1 = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + t0_triVerts.y * 16u));
     const PxgVec3 t0p2 = pxgFloat4ToVec3(pxgArenaLdFloat4(posPtr + t0_triVerts.z * 16u));
 
+    const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
     float t0Pad = info.z;
     if (useSnapNormal)
     {
@@ -8487,7 +8554,6 @@ void cloth_ogcMidphaseEELaunch_WarpBodyWgsl<let singleWarpWorkgroup : bool>(
         const PxgVec3 t0s2 = pxgFloat4ToVec3(pxgArenaLdFloat4(snapPtr + t0_triVerts.z * 16u));
         const float dSqMax = max(pxgMagnitudeSquared(t0p0 - t0s0),
             max(pxgMagnitudeSquared(t0p1 - t0s1), pxgMagnitudeSquared(t0p2 - t0s2)));
-        const float minPad = 0.5f * clamp(min(0.85f * hChar, 2.35f * rContact), 2.0f * rContact, info.z);
         t0Pad = max(minPad, 0.5f * rContact + 1.15f * sqrt(max(dSqMax, 0.0f)));
     }
 
@@ -8500,7 +8566,7 @@ void cloth_ogcMidphaseEELaunch_WarpBodyWgsl<let singleWarpWorkgroup : bool>(
 
     const uint bv32PackedNodes = cloth.mTriMeshDataLo + 16u;
     pxgDefOgcMidphaseEETraversalWgsl<singleWarpWorkgroup>(bv32PackedNodes, clothId, t0, t0_triVerts,
-        t0p0, t0p1, t0p2, t0RawBounds, t0Bv32Bounds, t0Pad, info.z,
+        t0p0, t0p1, t0p2, t0RawBounds, t0Bv32Bounds, t0Pad, minPad, rContact, info.z,
         useSnapNormal, filterDist * filterDist,
         posPtr, snapPtr, cloth.mRestPosition,
         triIndices, cloth.mNbTriangles, contactCount, contactInfos, contactCapacity);
