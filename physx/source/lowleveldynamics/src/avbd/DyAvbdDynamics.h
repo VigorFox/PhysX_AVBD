@@ -29,6 +29,7 @@
 #include "foundation/PxMat33.h"
 #include "foundation/PxAtomic.h"
 #include "foundation/PxHashSet.h"
+#include "foundation/PxHashMap.h"
 #include "PxsIslandSim.h"
 #include "CmSpatialVector.h"
 #include <cstdlib>
@@ -794,6 +795,12 @@ private:
 	void solveFeatherstoneSelfLoops(PxReal dt, PxReal invDt, bool velocityIter);
 	bool stepFeatherstoneCoupling(bool allowPoseSnap);
 	void finalizeFeatherstoneCoupling();
+	PxU32 findFeatherstoneArticIndex(const FeatherstoneArticulation* artic) const;
+	bool gatherAndApplyFeatherstoneLinkImpulses(PxReal invDt, PxU32 nbArtics, bool& outAnyApplied);
+	void solveFeatherstoneInternalAndSelfSweeps(PxReal dt, PxReal invDt, PxU32 nbArtics, const PxU8* activeMask, bool useAppliedMask);
+	void evaluateAndAdaptFeatherstoneTrees(PxReal dt, PxU32 nbArtics, bool& outNeedResync, bool& outAnyScaleBoosted);
+	void reFloorBoostedFeatherstoneContacts(PxReal dt, PxReal invDt2);
+	bool syncFeatherstoneConsensusPoses(PxReal dt, PxReal invDt, PxReal invDt2, bool allowPoseSnap);
 	void retireParticleBlocks();
 	bool refreshArticJointRowsInPlace();
 	void prepareIslandDeformableVolumes(PxReal dt, const PxVec3& gravity);
@@ -952,6 +959,42 @@ private:
 	PxArray<AvbdFeatherstoneSelfLoopSource> mFeatherstoneSelfLoopSources;
 	PxArray<AvbdFeatherstoneSelfLoopRow> mFeatherstoneSelfLoopRows;
 	PxArray<AvbdFeatherstoneSelfContactRow> mFeatherstoneSelfContactRows;
+	struct AvbdFeatherstoneLinkRecord
+	{
+		PxU32 bodyIndex;
+		PxU32 articIndex;
+		PxVec3 prevFsPos;
+		PxQuat prevFsRot;
+		PxVec3 reqDp;
+		PxVec3 reqDth;
+		PxVec3 dJLin;
+		PxVec3 dJAng;
+		double reqWork;
+		double actWork;
+		double reqGeomSq;
+		double actGeomSq;
+		bool applied;
+	};
+	struct AvbdFeatherstoneTreeStats
+	{
+		PxU32 activeCount;
+		double reqWork;
+		double actWork;
+		double reqGeomSq;
+		double actGeomSq;
+	};
+	struct AvbdFeatherstoneCouplingScratch
+	{
+		PxHashMap<const FeatherstoneArticulation*, PxU32> articMap;
+		PxArray<AvbdFeatherstoneLinkRecord> records;
+		PxArray<AvbdFeatherstoneTreeStats> treeStats;
+		PxArray<PxU8> articApplied;
+		PxArray<PxU8> articHasSelf;
+		PxArray<PxU8> articResync;
+		PxArray<PxVec3> writebackLinImpulses;
+		PxArray<PxVec3> writebackAngImpulses;
+	};
+	AvbdFeatherstoneCouplingScratch mFeatherstoneScratch;
 	PxArray<AvbdContactWarm> mContactWarm, mPreviousCudaWarm;
 	AvbdContactWarmIndex mCudaWarmIndex;
 	PxU32 mReusableContactRows = 0;
