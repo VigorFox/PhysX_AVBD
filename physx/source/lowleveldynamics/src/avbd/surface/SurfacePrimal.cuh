@@ -96,6 +96,7 @@ extern "C" __global__ void beginSurfaceEpoch(SurfaceTable t,SurfaceView* cloths,
         const PxVec3 start=xyz(x);
         t.state[i]={start,x.w>0?start+xyz(fc.mVelocity_InvMass[i])*dt:start,start,x.w};
         t.heads[i]=PX_MAX_U32;
+        if(t.attachHeads) t.attachHeads[i]=PX_MAX_U32;
         surfaceElasticSeed(t,fc,i);
     }
 }
@@ -361,6 +362,24 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
         }
         ref=row.next[k];
     }
+    if(t.attachHeads && t.attachRows)
+    {
+        for(PxU32 ref=t.attachHeads[id];ref!=PX_MAX_U32;)
+        {
+            const auto& aRow=t.attachRows[ref/3];
+            const auto k=ref%3;
+            const float w=aRow.weights[k];
+            PxVec3 xc(0.f);
+            for(PxU32 m=0u;m<aRow.arity;++m)
+                xc+=xyz(fc.mPosition_InvMass[aRow.vertices[m]])*aRow.weights[m];
+            const PxVec3 err=xc-aRow.targetWorld;
+            const PxVec3 f=aRow.dual+err*aRow.rho;
+            g+=f*w;
+            if(residualOnly) extraStiff+=aRow.rho*(w*w);
+            else H+=PxMat33(PxIdentity)*(aRow.rho*(w*w));
+            ref=aRow.next[k];
+        }
+    }
     PxVec3 dp(0.f);
     PxVec3 staticNormal(0.f), staticResidual(0.f);
     bool hasStaticResidual=false;
@@ -482,6 +501,20 @@ AVBD_SHEET_FN void surfaceDual(const SurfaceTable& t,SurfaceView& fc,PxU32 tid,P
         r.dual=force;
         if(r.isDynamic && sn>0.f)
             r.rho=PxMin(r.rho*dynGrow,AVBD_CONTACT_PENALTY_MAX);
+    }
+    if(t.attachRows && t.attachCount)
+    {
+        for(PxU32 i=tid;i<end && i<t.attachCount;i+=stride)
+        {
+            auto& r=t.attachRows[i];
+            if(r.arity==0u || !(r.rho>0.f)) continue;
+            PxVec3 xc(0.f);
+            for(PxU32 m=0u;m<r.arity;++m)
+                xc+=xyz(fc.mPosition_InvMass[r.vertices[m]])*r.weights[m];
+            const PxVec3 err=xc-r.targetWorld;
+            r.dual+=err*r.rho;
+            r.rho=PxMin(r.rho*2.0f,AVBD_CONTACT_PENALTY_MAX);
+        }
     }
 }
 #if defined(__CUDACC__)

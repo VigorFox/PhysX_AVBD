@@ -327,6 +327,17 @@ __device__ __forceinline__ void refreshClothDynamicRows(const SurfaceTable& t,
 		row.rigidTravel = lp.p + lp.q.rotate(row.localAnchor) - row.startAnchor;
 		row.normal = lp.q.rotate(row.localNormal);
 	}
+	if (t.attachRows && t.attachCount)
+	{
+		for (PxU32 a = tid; a < t.attachCount; a += stride)
+		{
+			SurfaceAttachRow& row = t.attachRows[a];
+			if (row.arity == 0u || !row.isDynamic)
+				continue;
+			const AvbdGpuLivePose lp = iter.livePoses[row.body];
+			row.targetWorld = lp.p + lp.q.rotate(row.localAnchor);
+		}
+	}
 }
 
 __device__ __noinline__ void initClothSubstepRigids(const SurfaceTable& t,
@@ -338,6 +349,15 @@ __device__ __noinline__ void initClothSubstepRigids(const SurfaceTable& t,
 		const SurfaceRigidRow& row = t.rows[i];
 		if (row.arity != 0u && row.isDynamic && row.body < t.numRigidBodies)
 			atomicExch(&t.rigidAccum[row.body].touched, 1u);
+	}
+	if (t.attachRows && t.attachCount)
+	{
+		for (PxU32 a = tid; a < t.attachCount; a += stride)
+		{
+			const SurfaceAttachRow& row = t.attachRows[a];
+			if (row.arity != 0u && row.isDynamic && row.body < t.numRigidBodies)
+				atomicExch(&t.rigidAccum[row.body].touched, 1u);
+		}
 	}
 	avbdGridSync();
 	for (PxU32 b = 1u + tid; b < t.numRigidBodies; b += stride)
@@ -463,6 +483,40 @@ __device__ __noinline__ void beginClothSubstep(const SurfaceTable& t, const Surf
 		}
 		row.seedImpulseDt = PxVec3(0.0f);
 		row.seedInverseMobility = 0.0f;
+	}
+	if (t.attachRows && t.attachCount)
+	{
+		const float frac = float(s + 1u) * invSub;
+		const float invH2 = 1.0f / (h * h);
+		for (PxU32 a = tid; a < t.attachCount; a += stride)
+		{
+			SurfaceAttachRow& row = t.attachRows[a];
+			if (row.arity == 0u)
+				continue;
+			if (row.body == 0u)
+			{
+				row.targetWorld = row.localAnchor;
+			}
+			else if (row.isDynamic)
+			{
+				const AvbdGpuLivePose lp = iter.livePoses[row.body];
+				row.targetWorld = lp.p + lp.q.rotate(row.localAnchor);
+			}
+			else
+			{
+				const AvbdGpuBodyCold& bc = iter.bodiesCold[row.body];
+				const AvbdGpuLivePose lp = iter.livePoses[row.body];
+				const PxVec3 p0 = bc.startPose.p + bc.startPose.q.rotate(row.localAnchor);
+				const PxVec3 p1 = lp.p + lp.q.rotate(row.localAnchor);
+				row.targetWorld = p0 + (p1 - p0) * frac;
+			}
+			float wTot = row.rigidMobility;
+			for (PxU32 k = 0u; k < row.arity; ++k)
+				wTot += row.weights[k] * row.weights[k] * t.state[row.vertices[k]].invMass;
+			row.rho = (wTot > 1.e-12f) ? PxMin(32.0f * invH2 / wTot, AVBD_CONTACT_PENALTY_MAX) : 0.0f;
+			if (s > 0u)
+				row.dual *= 0.85f;
+		}
 	}
 	avbdGridSync();
 }
@@ -611,6 +665,23 @@ __device__ __noinline__ void accumulateClothDynamicRigids(const SurfaceTable& t,
 			atomicExch(&acc.touched, 1u);
 		}
 	}
+	if (t.attachRows && t.attachCount)
+	{
+		for (PxU32 a = tid; a < t.attachCount; a += stride)
+		{
+			const SurfaceAttachRow& row = t.attachRows[a];
+			if (row.arity == 0u || !row.isDynamic || row.body >= t.numRigidBodies || !(row.rho > 0.0f))
+				continue;
+			const AvbdGpuLivePose lp = iter.livePoses[row.body];
+			const PxVec3 rArm = lp.q.rotate(row.localAnchor);
+			PxVec3 xc(0.0f);
+			for (PxU32 k = 0u; k < row.arity; ++k)
+				xc += xyz(fc.mPosition_InvMass[row.vertices[k]]) * row.weights[k];
+			const PxVec3 err = xc - (lp.p + rArm);
+			const PxVec3 fOnRigid = row.dual + err * row.rho;
+			atomicAccumContact(t.rigidAccum[row.body], fOnRigid, rArm, PxVec3(1.0f, 0.0f, 0.0f), row.rho, row.rho);
+		}
+	}
 }
 
 __device__ __forceinline__ void refreshVolumeDynamicRows(const AvbdVolumeTable& t,
@@ -625,13 +696,25 @@ __device__ __forceinline__ void refreshVolumeDynamicRows(const AvbdVolumeTable& 
 		const AvbdGpuLivePose lp = iter.livePoses[row.body];
 		row.rigidDisp = (lp.p + lp.q.rotate(row.localArm)) - row.startPoint;
 	}
+	if (t.attachments && t.attachCount)
+	{
+		for (PxU32 a = tid; a < t.attachCount; a += stride)
+		{
+			AvbdVolumeAttach& att = t.attachments[a];
+			if (!att.active || !att.isDynamic || att.body >= t.numRigidBodies)
+				continue;
+			const AvbdGpuLivePose lp = iter.livePoses[att.body];
+			att.targetDisp = (lp.p + lp.q.rotate(att.localAnchor)) - att.startPoint;
+		}
+	}
 }
 
 __device__ __forceinline__ void accumulateVolumeDynamicRigids(const AvbdVolumeTable& t,
 	const PxgSoftBody& b, const IterativeSolveDataAvbd& iter, PxReal dt, PxU32 tid, PxU32 stride)
 {
 	const PxReal invDt2 = 1.0f / (dt * dt);
-	const PxU32 activeMask = t.activeCounts[t.nbColors];
+	const bool hasContacts = (t.rigidContacts != NULL) && (*t.rigidContacts != 0u);
+	const PxU32 activeMask = hasContacts ? t.activeCounts[t.nbColors] : 0u;
 
 	// 1) Embedded tet contacts (unique kept contacts per active sorted tet).
 	for (PxU32 mask = activeMask; mask; mask &= mask - 1u)
@@ -685,7 +768,7 @@ __device__ __forceinline__ void accumulateVolumeDynamicRigids(const AvbdVolumeTa
 	}
 
 	// 2) Vertex-exact contacts (one unique support row per active vertex).
-	const PxU32 vCount = t.activeCounts[t.nbColors + 1u];
+	const PxU32 vCount = hasContacts ? t.activeCounts[t.nbColors + 1u] : 0u;
 	for (PxU32 k = tid; k < vCount; k += stride)
 	{
 		const PxU32 v = t.activeVertices[k];
@@ -717,6 +800,37 @@ __device__ __forceinline__ void accumulateVolumeDynamicRigids(const AvbdVolumeTa
 		const PxReal sn = (fnOnSoft > 0.0f) ? kn : 0.0f;
 		const PxReal st = (cap > 0.0f) ? (kt * scale) : 0.0f;
 		atomicAccumContact(t.rigidAccum[row.body], fOnRigid, rArm, row.normal, sn, st);
+	}
+
+	// 3) Dynamic rigid-volume bilateral attachments.
+	if (t.attachments && t.attachCount)
+	{
+		for (PxU32 a = tid; a < t.attachCount; a += stride)
+		{
+			const AvbdVolumeAttach& att = t.attachments[a];
+			if (!att.active || !att.isDynamic || att.body >= t.numRigidBodies)
+				continue;
+			PxReal mobSoft = 0.0f;
+			PxVec3 softDisp(0.0f);
+			for (PxU32 k = 0u; k < 4u; ++k)
+			{
+				const PxReal w = att.weights[k];
+				if (w != 0.0f)
+				{
+					mobSoft += b.mSimPosition_InvMass[att.nodes[k]].w * w * w;
+					softDisp += t.motion[att.nodes[k]] * w;
+				}
+			}
+			const AvbdGpuLivePose lp = iter.livePoses[att.body];
+			const PxVec3 rArm = lp.q.rotate(att.localAnchor);
+			const PxVec3 rigidDisp = (lp.p + rArm) - att.startPoint;
+			const PxVec3 err = softDisp - rigidDisp;
+			const PxReal mobTot = PxMax(1.0e-9f, mobSoft + att.rigidMobility);
+			const PxReal kStiff = invDt2 / mobTot;
+			const PxVec3 dualSoft = att.reaction * invDt2;
+			const PxVec3 fOnRigid = -dualSoft + err * kStiff;
+			atomicAccumContact(t.rigidAccum[att.body], fOnRigid, rArm, PxVec3(1.0f, 0.0f, 0.0f), kStiff, kStiff);
+		}
 	}
 }
 

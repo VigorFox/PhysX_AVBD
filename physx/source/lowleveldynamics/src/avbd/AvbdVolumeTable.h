@@ -34,6 +34,10 @@ namespace physx
 struct PxgFemOtherContactInfo;
 struct PxsMaterialData;
 struct PxsDeformableVolumeMaterialData;
+class PxgFEMRigidAttachment;
+class PxgFEMFEMAttachment;
+class PxgFEMCloth;
+class PxgSoftBody;
 
 // A packed contact in the same displacement coordinates as the material.
 // reaction is dt times impulse. It belongs to this witness for one step.
@@ -51,6 +55,19 @@ struct AvbdVolumeContact
     PxReal rigidMobility;
     PxVec3 rigidDisp;
     PxU32 isDynamic;
+};
+struct AvbdVolumeAttach
+{
+    PxU32 nodes[4];
+    PxVec4 weights;
+    PxVec3 localAnchor;
+    PxU32 body;
+    PxVec3 startPoint;
+    PxU32 isDynamic;
+    PxVec3 targetDisp;
+    PxReal rigidMobility;
+    PxVec3 reaction;
+    PxU32 active;
 };
 struct AvbdVolumeNp
 {
@@ -85,6 +102,21 @@ struct AvbdVolumeTable
     PxU32 hasJoints;
     PxReal linearDamping;
     PxReal elasticityDamping;
+    const PxgFEMRigidAttachment* rawAttach;
+    const PxU32* activeAttachIds;
+    const PxgFEMFEMAttachment* rawVvAttach;
+    const PxU32* activeVvIds;
+    const PxgFEMFEMAttachment* rawCvAttach;
+    const PxU32* activeCvIds;
+    const PxgFEMCloth* cloths;
+    const PxgSoftBody* allSoftBodies;
+    AvbdVolumeAttach* attachments;
+    PxU32 attachCount;
+    PxU32 nbRigidAttach;
+    PxU32 nbVvAttach;
+    PxU32 nbCvAttach;
+    PxU32 numCloths;
+    PxU32 numSoftBodies;
 };
 }
 

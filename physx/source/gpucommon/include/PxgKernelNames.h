@@ -616,6 +616,7 @@ KERNEL_DEF(sdf_ApplyHoleCorrections, "sdfApplyHoleCorrections")
 KERNEL_DEF(sdf_CalculateDenseGridPointCloud, "sdfCalculateDenseGridPointCloud")
 
 KERNEL_DEF(AVBD_VOLUME_COOP, "avbdGpuVolumeCoopLaunch")
+KERNEL_DEF(AVBD_FEM_ATTACH_COUPLE, "avbdGpuFemFemAttachCoupleLaunch")
 KERNEL_DEF(AVBD_JOINT_SETUP_COOP, "avbdGpuJointSetupCoopLaunch")
 KERNEL_DEF(AVBD_ACTIVE_PAIRS, "avbdGpuActivePairs")
 KERNEL_DEF(AVBD_COUPLED_JOINT_COOP, "avbdGpuCoupledJointCoopLaunch")

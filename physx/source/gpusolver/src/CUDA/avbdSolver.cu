@@ -2172,6 +2172,248 @@ extern "C" __global__ __launch_bounds__(128, 6) void avbdGpuVolumeCoopLaunch(
 	solveAvbdPrimalDual<false, true>(solver, shared, 0u, NULL, NULL, &table, bodies + table.slot);
 }
 
+namespace
+{
+__device__ __forceinline__ bool avbdDecodeClothEnd(
+	const PxgFEMCloth& cloth, PxU32 elemIdx, const float4& bary,
+	PxU32* nodes, PxReal* weights, PxU32& arity, PxVec3& outPos, PxReal& outW)
+{
+	outPos = PxVec3(0.0f);
+	outW = 0.0f;
+	if (PxGetIsVertexType(bary))
+	{
+		if (elemIdx >= cloth.mNbVerts)
+			return false;
+		const float4 p = cloth.mPosition_InvMass[elemIdx];
+		arity = 1u;
+		nodes[0] = elemIdx;
+		weights[0] = 1.0f;
+		outPos = PxVec3(p.x, p.y, p.z);
+		outW = p.w;
+		return true;
+	}
+	if (elemIdx >= cloth.mNbTriangles)
+		return false;
+	const uint4 tri = cloth.mTriangleVertexIndices[elemIdx];
+	if (PxMax(tri.x, PxMax(tri.y, tri.z)) >= cloth.mNbVerts)
+		return false;
+	arity = 3u;
+	nodes[0] = tri.x; nodes[1] = tri.y; nodes[2] = tri.z;
+	weights[0] = bary.x; weights[1] = bary.y; weights[2] = bary.z;
+	for (PxU32 k = 0u; k < 3u; ++k)
+	{
+		const float4 p = cloth.mPosition_InvMass[nodes[k]];
+		outPos += PxVec3(p.x, p.y, p.z) * weights[k];
+		outW += weights[k] * weights[k] * p.w;
+	}
+	return true;
+}
+
+__device__ __forceinline__ bool avbdDecodeSoftEnd(
+	const PxgSoftBody& sb, PxU32 elemIdx, const float4& bary,
+	PxU32* nodes, PxReal* weights, PxU32& arity, PxVec3& outPos, PxReal& outW)
+{
+	outPos = PxVec3(0.0f);
+	outW = 0.0f;
+	if (PxGetIsVertexType(bary))
+	{
+		if (elemIdx >= sb.mNumVertsGM)
+			return false;
+		const float4 p = sb.mSimPosition_InvMass[elemIdx];
+		arity = 1u;
+		nodes[0] = elemIdx;
+		weights[0] = 1.0f;
+		outPos = PxVec3(p.x, p.y, p.z);
+		outW = p.w;
+		return true;
+	}
+	if (elemIdx >= sb.mNumTetsGM)
+		return false;
+	const uint4 tet = sb.mSimTetIndices[elemIdx];
+	if (PxMax(PxMax(tet.x, tet.y), PxMax(tet.z, tet.w)) >= sb.mNumVertsGM)
+		return false;
+	arity = 4u;
+	nodes[0] = tet.x; nodes[1] = tet.y; nodes[2] = tet.z; nodes[3] = tet.w;
+	weights[0] = bary.x; weights[1] = bary.y; weights[2] = bary.z; weights[3] = bary.w;
+	for (PxU32 k = 0u; k < 4u; ++k)
+	{
+		const float4 p = sb.mSimPosition_InvMass[nodes[k]];
+		outPos += PxVec3(p.x, p.y, p.z) * weights[k];
+		outW += weights[k] * weights[k] * p.w;
+	}
+	return true;
+}
+
+__device__ __forceinline__ void avbdApplyClothCorr(
+	PxgFEMCloth& cloth, const PxU32* nodes, const PxReal* weights, PxU32 arity,
+	const PxVec3& corr, PxReal invDt)
+{
+	for (PxU32 k = 0u; k < arity; ++k)
+	{
+		const PxU32 v = nodes[k];
+		const float4 p = cloth.mPosition_InvMass[v];
+		const PxReal s = weights[k] * p.w;
+		if (s == 0.0f)
+			continue;
+		const PxVec3 dx = corr * s;
+		const float4 pNew = make_float4(p.x + dx.x, p.y + dx.y, p.z + dx.z, p.w);
+		cloth.mPosition_InvMass[v] = pNew;
+		const float4 vel = cloth.mVelocity_InvMass[v];
+		cloth.mVelocity_InvMass[v] = make_float4(vel.x + dx.x * invDt, vel.y + dx.y * invDt, vel.z + dx.z * invDt, vel.w);
+		const float4 acc = cloth.mAccumulatedDeltaPos[v];
+		cloth.mAccumulatedDeltaPos[v] = make_float4(acc.x + dx.x, acc.y + dx.y, acc.z + dx.z, acc.w);
+		cloth.mPrevPositionInContactOffset[v] = pNew;
+	}
+}
+
+__device__ __forceinline__ void avbdApplySoftCorr(
+	PxgSoftBody& sb, const PxU32* nodes, const PxReal* weights, PxU32 arity,
+	const PxVec3& corr, PxReal invDt)
+{
+	for (PxU32 k = 0u; k < arity; ++k)
+	{
+		const PxU32 v = nodes[k];
+		const float4 p = sb.mSimPosition_InvMass[v];
+		const PxReal s = weights[k] * p.w;
+		if (s == 0.0f)
+			continue;
+		const PxVec3 dx = corr * s;
+		sb.mSimPosition_InvMass[v] = make_float4(p.x + dx.x, p.y + dx.y, p.z + dx.z, p.w);
+		const float4 vel = sb.mSimVelocity_InvMass[v];
+		sb.mSimVelocity_InvMass[v] = make_float4(vel.x + dx.x * invDt, vel.y + dx.y * invDt, vel.z + dx.z * invDt, vel.w);
+	}
+}
+} // anonymous namespace
+
+extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFemFemAttachCoupleLaunch(
+	PxgFEMCloth* cloths, PxU32 numCloths,
+	PxgSoftBody* softBodies, PxU32 numSoftBodies,
+	const PxgFEMFEMAttachment* ccAtt, const PxU32* ccActive, PxU32 nbCC,
+	const PxgFEMFEMAttachment* vvAtt, const PxU32* vvActive, PxU32 nbVV,
+	const PxgFEMFEMAttachment* cvAtt, const PxU32* cvActive, PxU32 nbCV,
+	PxReal dt, PxU32 iterations)
+{
+	__shared__ PxU32 shTouchedSb[64];
+	if (threadIdx.x < 64u)
+		shTouchedSb[threadIdx.x] = 0u;
+	__syncthreads();
+
+	if (threadIdx.x == 0u && dt > 0.0f)
+	{
+		const PxReal invDt = 1.0f / dt;
+		for (PxU32 it = 0u; it < iterations; ++it)
+		{
+			// 1) Cloth-Cloth bilateral welds
+			if (cloths && ccAtt && ccActive)
+			{
+				for (PxU32 i = 0u; i < nbCC; ++i)
+				{
+					const PxgFEMFEMAttachment& a = ccAtt[ccActive[i]];
+					const PxU32 id0 = PxU32(a.index0), id1 = a.index1;
+					const PxU32 c0 = PxGetClothId(id0), e0 = PxGetClothElementIndex(id0);
+					const PxU32 c1 = PxGetClothId(id1), e1 = PxGetClothElementIndex(id1);
+					if (c0 >= numCloths || c1 >= numCloths)
+						continue;
+					PxU32 n0[4], n1[4], ar0 = 0u, ar1 = 0u;
+					PxReal w0[4], w1[4], invW0 = 0.0f, invW1 = 0.0f;
+					PxVec3 p0, p1;
+					if (!avbdDecodeClothEnd(cloths[c0], e0, a.barycentricCoordinates0, n0, w0, ar0, p0, invW0) ||
+						!avbdDecodeClothEnd(cloths[c1], e1, a.barycentricCoordinates1, n1, w1, ar1, p1, invW1))
+						continue;
+					const PxReal wTot = invW0 + invW1;
+					if (!(wTot > 1.0e-12f))
+						continue;
+					const PxVec3 corr = (p1 - p0) / wTot;
+					avbdApplyClothCorr(cloths[c0], n0, w0, ar0, corr, invDt);
+					avbdApplyClothCorr(cloths[c1], n1, w1, ar1, -corr, invDt);
+				}
+			}
+
+			// 2) Volume-Volume bilateral welds
+			if (softBodies && vvAtt && vvActive)
+			{
+				for (PxU32 i = 0u; i < nbVV; ++i)
+				{
+					const PxgFEMFEMAttachment& a = vvAtt[vvActive[i]];
+					const PxU32 id0 = PxU32(a.index0), id1 = a.index1;
+					const PxU32 s0 = PxGetSoftBodyId(id0), e0 = PxGetSoftBodyElementIndex(id0);
+					const PxU32 s1 = PxGetSoftBodyId(id1), e1 = PxGetSoftBodyElementIndex(id1);
+					if (s0 >= numSoftBodies || s1 >= numSoftBodies)
+						continue;
+					PxU32 n0[4], n1[4], ar0 = 0u, ar1 = 0u;
+					PxReal w0[4], w1[4], invW0 = 0.0f, invW1 = 0.0f;
+					PxVec3 p0, p1;
+					if (!avbdDecodeSoftEnd(softBodies[s0], e0, a.barycentricCoordinates0, n0, w0, ar0, p0, invW0) ||
+						!avbdDecodeSoftEnd(softBodies[s1], e1, a.barycentricCoordinates1, n1, w1, ar1, p1, invW1))
+						continue;
+					const PxReal wTot = invW0 + invW1;
+					if (!(wTot > 1.0e-12f))
+						continue;
+					const PxVec3 corr = (p1 - p0) / wTot;
+					avbdApplySoftCorr(softBodies[s0], n0, w0, ar0, corr, invDt);
+					avbdApplySoftCorr(softBodies[s1], n1, w1, ar1, -corr, invDt);
+					if (s0 < 2048u) shTouchedSb[s0 >> 5] |= (1u << (s0 & 31u));
+					if (s1 < 2048u) shTouchedSb[s1 >> 5] |= (1u << (s1 & 31u));
+				}
+			}
+
+			// 3) Cloth-Volume bilateral welds (index0 = cloth, index1 = softBody)
+			if (cloths && softBodies && cvAtt && cvActive)
+			{
+				for (PxU32 i = 0u; i < nbCV; ++i)
+				{
+					const PxgFEMFEMAttachment& a = cvAtt[cvActive[i]];
+					const PxU32 id0 = PxU32(a.index0), id1 = a.index1;
+					const PxU32 c0 = PxGetClothId(id0), e0 = PxGetClothElementIndex(id0);
+					const PxU32 s1 = PxGetSoftBodyId(id1), e1 = PxGetSoftBodyElementIndex(id1);
+					if (c0 >= numCloths || s1 >= numSoftBodies)
+						continue;
+					PxU32 n0[4], n1[4], ar0 = 0u, ar1 = 0u;
+					PxReal w0[4], w1[4], invW0 = 0.0f, invW1 = 0.0f;
+					PxVec3 p0, p1;
+					if (!avbdDecodeClothEnd(cloths[c0], e0, a.barycentricCoordinates0, n0, w0, ar0, p0, invW0) ||
+						!avbdDecodeSoftEnd(softBodies[s1], e1, a.barycentricCoordinates1, n1, w1, ar1, p1, invW1))
+						continue;
+					const PxReal wTot = invW0 + invW1;
+					if (!(wTot > 1.0e-12f))
+						continue;
+					const PxVec3 corr = (p1 - p0) / wTot;
+					avbdApplyClothCorr(cloths[c0], n0, w0, ar0, corr, invDt);
+					avbdApplySoftCorr(softBodies[s1], n1, w1, ar1, -corr, invDt);
+					if (s1 < 2048u) shTouchedSb[s1 >> 5] |= (1u << (s1 & 31u));
+				}
+			}
+		}
+	}
+	__syncthreads();
+
+	// Re-sync embedded collision meshes for any soft body modified by FEM-FEM welds.
+	if (softBodies)
+	{
+		const PxU32 maxWords = PxMin(64u, (numSoftBodies + 31u) / 32u);
+		for (PxU32 w = 0u; w < maxWords; ++w)
+		{
+			PxU32 mask = shTouchedSb[w];
+			while (mask)
+			{
+				const PxU32 bit = PxU32(__ffs(int(mask)) - 1);
+				mask &= mask - 1u;
+				const PxU32 sbIdx = (w << 5) | bit;
+				if (sbIdx >= numSoftBodies)
+					continue;
+				PxgSoftBody& b = softBodies[sbIdx];
+				const float4* sp = b.mSimPosition_InvMass;
+				for (PxU32 v = threadIdx.x; v < b.mNumVerts; v += blockDim.x)
+				{
+					const uint4 tet = b.mSimTetIndices[b.mVertsRemapInGridModel[v]];
+					const float4 bc = b.mVertsBarycentricInGridModel[v];
+					b.mPosition_InvMass[v] = sp[tet.x] * bc.x + sp[tet.y] * bc.y + sp[tet.z] * bc.z + sp[tet.w] * bc.w;
+				}
+			}
+		}
+	}
+}
+
 extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuJointSetupCoopLaunch(
 	const PxgSolverCoreDesc* PX_RESTRICT solverCoreDesc,
 	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,

@@ -53,13 +53,23 @@ struct Errors : PxDefaultErrorCallback
 	}
 };
 
+PxFilterFlags weldFilterShader(
+	PxFilterObjectAttributes attributes0, PxFilterData filterData0,
+	PxFilterObjectAttributes attributes1, PxFilterData filterData1,
+	PxPairFlags& pairFlags, const void* constantBlock, PxU32 constantBlockSize)
+{
+	if (filterData0.word0 != 0u && filterData0.word0 == filterData1.word0)
+		return PxFilterFlag::eSUPPRESS;
+	return PxDefaultSimulationFilterShader(attributes0, filterData0, attributes1, filterData1, pairFlags, constantBlock, constantBlockSize);
+}
+
 PxSceneDesc makeSceneDesc(PxPhysics& physics, PxCpuDispatcher* disp, PxCudaContextManager* cuda,
 	PxVec3 gravity = PxVec3(0.0f, -9.81f, 0.0f))
 {
 	PxSceneDesc desc(physics.getTolerancesScale());
 	desc.gravity = gravity;
 	desc.cpuDispatcher = disp;
-	desc.filterShader = PxDefaultSimulationFilterShader;
+	desc.filterShader = weldFilterShader;
 	desc.solverType = PxSolverType::eAVBD;
 	desc.cudaContextManager = cuda;
 	desc.broadPhaseType = PxBroadPhaseType::eGPU;
@@ -639,6 +649,409 @@ bool testMixedClothVolumeAndLifecycle(PxPhysics& physics, PxMaterial& rmat, PxCp
 	return pass;
 }
 
+// 7. Rigid-Cloth two-way PxDeformableAttachment (dynamic rigid body dragging & coupled with cloth)
+bool testAttachRigidCloth(PxPhysics& physics, PxMaterial& rmat, PxCpuDispatcher* disp,
+	PxCudaContextManager* cuda, Errors& errors)
+{
+	const unsigned err0 = errors.count.load();
+	PxScene* scene = physics.createScene(makeSceneDesc(physics, disp, cuda, PxVec3(0.0f, -9.81f, 0.0f)));
+	PxRigidStatic* floor = PxCreatePlane(physics, PxPlane(0.0f, 1.0f, 0.0f, 0.0f), rmat);
+	scene->addActor(*floor);
+
+	// Dynamic bar suspended by a D6 spherical/hinge joint on the left, swinging under gravity + cloth weight
+	PxRigidDynamic* bar = PxCreateDynamic(physics, PxTransform(PxVec3(0.0f, 2.5f, 0.0f)),
+		PxBoxGeometry(0.6f, 0.08f, 0.08f), rmat, 1.0f);
+	PxRigidBodyExt::setMassAndUpdateInertia(*bar, 4.0f);
+	bar->setLinearVelocity(PxVec3(0.0f, 0.0f, 2.0f));
+	scene->addActor(*bar);
+	PxD6Joint* hinge = PxD6JointCreate(physics, NULL, PxTransform(PxVec3(0.0f, 3.3f, 0.0f)),
+		bar, PxTransform(PxVec3(0.0f, 0.8f, 0.0f)));
+	hinge->setMotion(PxD6Axis::eTWIST, PxD6Motion::eFREE);
+	hinge->setMotion(PxD6Axis::eSWING1, PxD6Motion::eFREE);
+	hinge->setMotion(PxD6Axis::eSWING2, PxD6Motion::eFREE);
+
+	// Hanging flat cloth (unpinned: held ONLY by PxDeformableAttachment to the dynamic bar!)
+	CurvedCloth cape;
+	bool ok = cape.initDome(physics, *scene, *cuda, 9, 1.0f, 0.0f,
+		PxTransform(PxVec3(0.0f, 2.5f, 0.5f)), 5.0e4f, 0.05f, 0.02f, 0.01f, false);
+	// Suppress rigid-cloth contact between the welded bar and cape (standard PhysX pattern)
+	{
+		PxShape* barShape = NULL;
+		bar->getShapes(&barShape, 1);
+		if (barShape) barShape->setSimulationFilterData(PxFilterData(1u, 0u, 0u, 0u));
+		if (cape.surface->getShape()) cape.surface->getShape()->setSimulationFilterData(PxFilterData(1u, 0u, 0u, 0u));
+	}
+
+	// Attach the row of vertices along z = 0 (iz == 0, ix = 0..8) to the dynamic bar
+	PxArray<PxU32> clothVerts;
+	PxArray<PxVec4> rigidCoords;
+	const PxU32 N = 9u;
+	for (PxU32 i = 0; i < cape.nbVerts; ++i)
+	{
+		if (PxAbs(cape.pos[i].z - 0.0f) < 0.02f)
+		{
+			clothVerts.pushBack(i);
+			const PxVec3 localP = bar->getGlobalPose().transformInv(cape.pos[i].getXYZ());
+			rigidCoords.pushBack(PxVec4(localP, 0.0f));
+		}
+	}
+	PxDeformableAttachmentData attData;
+	attData.actor[0] = bar;
+	attData.type[0] = PxDeformableAttachmentTargetType::eRIGID;
+	attData.coords[0].data = rigidCoords.begin();
+	attData.coords[0].count = rigidCoords.size();
+	attData.actor[1] = cape.surface;
+	attData.type[1] = PxDeformableAttachmentTargetType::eVERTEX;
+	attData.indices[1].data = clothVerts.begin();
+	attData.indices[1].count = clothVerts.size();
+	PxDeformableAttachment* att = physics.createDeformableAttachment(attData);
+	ok &= (att != NULL && clothVerts.size() == N);
+
+	const PxReal dt = 1.0f / 60.0f;
+	for (int f = 0; ok && f < 90; ++f)
+		ok &= stepScene(*scene, dt);
+	ok &= cape.readback(*cuda);
+
+	PxReal maxAttachErr = 0.0f, minClothY = 1e9f;
+	const PxTransform barPose = bar->getGlobalPose();
+	bool finite = barPose.isFinite();
+	for (PxU32 i = 0; i < cape.nbVerts; ++i)
+	{
+		finite &= cape.pos[i].isFinite();
+		minClothY = PxMin(minClothY, cape.pos[i].y);
+	}
+	for (PxU32 k = 0; k < clothVerts.size(); ++k)
+	{
+		const PxVec3 targetW = barPose.transform(rigidCoords[k].getXYZ());
+		const PxVec3 actualW = cape.pos[clothVerts[k]].getXYZ();
+		maxAttachErr = PxMax(maxAttachErr, (actualW - targetW).magnitude());
+	}
+	const bool pass = ok && finite && (errors.count.load() == err0) && (maxAttachErr < 0.02f) && (minClothY > 1.0f);
+	std::printf("[P1_1C] case=attach_rigid_cloth    attErr=%.4f minY=%.3f barZ=%.3f errs=%u pass=%u\n",
+		maxAttachErr, minClothY, barPose.p.z, errors.count.load() - err0, unsigned(pass));
+
+	if (att) att->release();
+	hinge->release();
+	bar->release();
+	cape.release(*cuda);
+	floor->release();
+	scene->release();
+	return pass;
+}
+
+// 8. Rigid-Volume two-way PxDeformableAttachment (zero-G momentum conservation + tight weld)
+bool testAttachRigidVolume(PxPhysics& physics, PxMaterial& rmat, PxCpuDispatcher* disp,
+	PxCudaContextManager* cuda, Errors& errors)
+{
+	const unsigned err0 = errors.count.load();
+	// Zero-G two-body test: dynamic rigid block (20 kg, vx=+2.0) attached to Neo-Hookean cube (~12.5 kg, vx=0)
+	PxScene* scene = physics.createScene(makeSceneDesc(physics, disp, cuda, PxVec3(0.0f)));
+
+	CubeVolume vol;
+	bool ok = vol.init(physics, *scene, *cuda, PxVec3(0.0f, 2.0f, 0.0f), 0.25f, 4.0e4f, 0.03f, 0.0f, 1.0f, PxVec3(0.0f), 1);
+
+	PxRigidDynamic* block = PxCreateDynamic(physics, PxTransform(PxVec3(0.0f, 2.45f, 0.0f)),
+		PxBoxGeometry(0.25f, 0.2f, 0.25f), rmat, 1.0f);
+	PxRigidBodyExt::setMassAndUpdateInertia(*block, 20.0f);
+	block->setLinearVelocity(PxVec3(2.0f, 0.0f, 0.0f));
+	scene->addActor(*block);
+
+	// Attach all 4 top vertices of the soft cube to the bottom face of the dynamic rigid block
+	PxArray<PxU32> volVerts;
+	PxArray<PxVec4> rigidCoords;
+	PxReal volMass = 0.0f;
+	for (PxU32 i = 0; i < vol.nbVerts; ++i)
+	{
+		if (vol.pos[i].w > 0.0f) volMass += 1.0f / vol.pos[i].w;
+		if (vol.pos[i].y > 2.2f)
+		{
+			volVerts.pushBack(i);
+			const PxVec3 lp = block->getGlobalPose().transformInv(vol.pos[i].getXYZ());
+			rigidCoords.pushBack(PxVec4(lp, 0.0f));
+		}
+	}
+	PxDeformableAttachmentData attData;
+	attData.actor[0] = block;
+	attData.type[0] = PxDeformableAttachmentTargetType::eRIGID;
+	attData.coords[0].data = rigidCoords.begin();
+	attData.coords[0].count = rigidCoords.size();
+	attData.actor[1] = vol.vol;
+	attData.type[1] = PxDeformableAttachmentTargetType::eVERTEX;
+	attData.indices[1].data = volVerts.begin();
+	attData.indices[1].count = volVerts.size();
+	PxDeformableAttachment* att = physics.createDeformableAttachment(attData);
+	ok &= (att != NULL && volVerts.size() == 4u);
+
+	const PxReal dt = 1.0f / 60.0f;
+	for (int f = 0; ok && f < 60; ++f)
+		ok &= stepScene(*scene, dt);
+	ok &= vol.readback(*cuda);
+
+	const PxTransform bp = block->getGlobalPose();
+	const PxVec3 bv = block->getLinearVelocity();
+	bool finite = bp.isFinite() && bv.isFinite();
+	PxReal maxAttachErr = 0.0f;
+	PxReal volAvgVx = 0.0f;
+	for (PxU32 i = 0; i < vol.nbVerts; ++i)
+	{
+		finite &= vol.pos[i].isFinite() && vol.vel[i].isFinite();
+		volAvgVx += vol.vel[i].x;
+	}
+	volAvgVx /= PxReal(vol.nbVerts);
+	for (PxU32 k = 0; k < volVerts.size(); ++k)
+	{
+		const PxVec3 targetW = bp.transform(rigidCoords[k].getXYZ());
+		maxAttachErr = PxMax(maxAttachErr, (vol.pos[volVerts[k]].getXYZ() - targetW).magnitude());
+	}
+	// Expected shared COM vx = (20 * 2.0) / (20 + volMass)
+	const PxReal expectedVx = (20.0f * 2.0f) / (20.0f + volMass);
+	// Block must decelerate from 2.0 toward expectedVx and drag volume along!
+	const bool pass = ok && finite && (errors.count.load() == err0) &&
+		(maxAttachErr < 0.015f) && (bv.x < 1.85f && bv.x > 0.8f) && (volAvgVx > 0.8f) &&
+		(PxAbs(bv.x - expectedVx) < 0.25f);
+	std::printf("[P1_1C] case=attach_rigid_volume   attErr=%.4f bVx=%.3f vVx=%.3f expVx=%.3f errs=%u pass=%u\n",
+		maxAttachErr, bv.x, volAvgVx, expectedVx, errors.count.load() - err0, unsigned(pass));
+
+	if (att) att->release();
+	block->release();
+	vol.release(*cuda);
+	scene->release();
+	return pass;
+}
+
+// 9. FEM-FEM PxDeformableAttachment: Cloth-Cloth, Cloth-Volume, and Volume-Volume + World-Volume
+bool testAttachFemFem(PxPhysics& physics, PxMaterial& rmat, PxCpuDispatcher* disp,
+	PxCudaContextManager* cuda, Errors& errors)
+{
+	const unsigned err0 = errors.count.load();
+	PxScene* scene = physics.createScene(makeSceneDesc(physics, disp, cuda));
+	PxRigidStatic* floor = PxCreatePlane(physics, PxPlane(0.0f, 1.0f, 0.0f, 0.0f), rmat);
+	scene->addActor(*floor);
+
+	// Part A: Cloth-Cloth stitch (panelA pinned at 4 corners? No: left edge pinned; panelB unpinned, stitched to panelA's right edge!)
+	CurvedCloth panelA, panelB;
+	bool ok = panelA.initDome(physics, *scene, *cuda, 7, 1.0f, 0.0f,
+		PxTransform(PxVec3(-3.0f, 3.0f, 0.0f)), 5.0e4f, 0.05f, 0.03f, 0.01f, true);
+	ok &= panelB.initDome(physics, *scene, *cuda, 7, 1.0f, 0.0f,
+		PxTransform(PxVec3(-2.0f, 3.0f, 0.0f)), 5.0e4f, 0.05f, 0.03f, 0.01f, false);
+
+	// Helper: find triangle + barycentric containing a vertex index on a triangle mesh
+	auto findTriForVert = [](const PxTriangleMesh& tm, PxU32 vIdx, PxU32& outTri, PxVec4& outBary) -> bool
+	{
+		const PxU32 nTri = tm.getNbTriangles();
+		const bool is16 = tm.getTriangleMeshFlags().isSet(PxTriangleMeshFlag::e16_BIT_INDICES);
+		const PxU16* t16 = reinterpret_cast<const PxU16*>(tm.getTriangles());
+		const PxU32* t32 = reinterpret_cast<const PxU32*>(tm.getTriangles());
+		for (PxU32 t = 0; t < nTri; ++t)
+		{
+			const PxU32 v[3] = {
+				is16 ? t16[3 * t] : t32[3 * t],
+				is16 ? t16[3 * t + 1] : t32[3 * t + 1],
+				is16 ? t16[3 * t + 2] : t32[3 * t + 2]
+			};
+			for (PxU32 k = 0; k < 3; ++k)
+			{
+				if (v[k] == vIdx)
+				{
+					outTri = t;
+					outBary = PxVec4(k == 0 ? 1.f : 0.f, k == 1 ? 1.f : 0.f, k == 2 ? 1.f : 0.f, 0.f);
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+	auto findTetForVert = [](const PxTetrahedronMesh& tm, PxU32 vIdx, PxU32& outTet, PxVec4& outBary) -> bool
+	{
+		const PxU32 nTet = tm.getNbTetrahedrons();
+		const bool is16 = tm.getTetrahedronMeshFlags().isSet(PxTetrahedronMeshFlag::e16_BIT_INDICES);
+		const PxU16* t16 = reinterpret_cast<const PxU16*>(tm.getTetrahedrons());
+		const PxU32* t32 = reinterpret_cast<const PxU32*>(tm.getTetrahedrons());
+		for (PxU32 t = 0; t < nTet; ++t)
+		{
+			const PxU32 v[4] = {
+				is16 ? t16[4 * t] : t32[4 * t],
+				is16 ? t16[4 * t + 1] : t32[4 * t + 1],
+				is16 ? t16[4 * t + 2] : t32[4 * t + 2],
+				is16 ? t16[4 * t + 3] : t32[4 * t + 3]
+			};
+			for (PxU32 k = 0; k < 4; ++k)
+			{
+				if (v[k] == vIdx)
+				{
+					outTet = t;
+					outBary = PxVec4(k == 0 ? 1.f : 0.f, k == 1 ? 1.f : 0.f, k == 2 ? 1.f : 0.f, k == 3 ? 1.f : 0.f);
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+
+	PxArray<PxU32> ccTriA, ccTriB, ccVertA, ccVertB;
+	PxArray<PxVec4> ccBaryA, ccBaryB;
+	for (PxU32 i = 0; i < panelA.nbVerts; ++i)
+	{
+		if (PxAbs(panelA.pos[i].x - (-2.5f)) < 0.02f)
+		{
+			for (PxU32 j = 0; j < panelB.nbVerts; ++j)
+			{
+				if ((panelA.pos[i].getXYZ() - panelB.pos[j].getXYZ()).magnitude() < 0.02f)
+				{
+					PxU32 tA = 0, tB = 0; PxVec4 bA, bB;
+					if (findTriForVert(*panelA.mesh, i, tA, bA) && findTriForVert(*panelB.mesh, j, tB, bB))
+					{
+						ccTriA.pushBack(tA); ccBaryA.pushBack(bA); ccVertA.pushBack(i);
+						ccTriB.pushBack(tB); ccBaryB.pushBack(bB); ccVertB.pushBack(j);
+					}
+				}
+			}
+		}
+	}
+	PxDeformableAttachmentData ccData;
+	ccData.actor[0] = panelA.surface; ccData.type[0] = PxDeformableAttachmentTargetType::eTRIANGLE;
+	ccData.indices[0].data = ccTriA.begin(); ccData.indices[0].count = ccTriA.size();
+	ccData.coords[0].data = ccBaryA.begin(); ccData.coords[0].count = ccBaryA.size();
+	ccData.actor[1] = panelB.surface; ccData.type[1] = PxDeformableAttachmentTargetType::eTRIANGLE;
+	ccData.indices[1].data = ccTriB.begin(); ccData.indices[1].count = ccTriB.size();
+	ccData.coords[1].data = ccBaryB.begin(); ccData.coords[1].count = ccBaryB.size();
+	PxDeformableAttachment* attCC = physics.createDeformableAttachment(ccData);
+	ok &= (attCC != NULL && ccTriA.size() == 7u);
+
+	// Part B: Cloth-Volume stitch (pinned 9x9 cloth canopy -> dx=0.125 hits +/-0.25 exactly + soft cube hanging underneath!)
+	CurvedCloth canopy;
+	CubeVolume hangVol;
+	ok &= canopy.initDome(physics, *scene, *cuda, 9, 1.0f, 0.0f,
+		PxTransform(PxVec3(0.0f, 3.0f, 0.0f)), 6.0e4f, 0.05f, 0.03f, 0.01f, true);
+	ok &= hangVol.init(physics, *scene, *cuda, PxVec3(0.0f, 2.75f, 0.0f), 0.25f, 4.0e4f, 0.03f, 0.0f, 1.0f, PxVec3(0.0f), 1);
+	if (canopy.surface->getShape()) canopy.surface->getShape()->setSimulationFilterData(PxFilterData(2u, 0u, 0u, 0u));
+	if (hangVol.vol->getShape()) hangVol.vol->getShape()->setSimulationFilterData(PxFilterData(2u, 0u, 0u, 0u));
+
+	PxArray<PxU32> cvTri, cvTet, cvVertC, cvVertV;
+	PxArray<PxVec4> cvBaryC, cvBaryV;
+	for (PxU32 j = 0; j < hangVol.nbVerts; ++j)
+	{
+		if (hangVol.pos[j].y > 2.95f)
+		{
+			PxU32 bestC = 0; PxReal bestD = 1e9f;
+			for (PxU32 i = 0; i < canopy.nbVerts; ++i)
+			{
+				const PxReal d = (canopy.pos[i].getXYZ() - hangVol.pos[j].getXYZ()).magnitude();
+				if (d < bestD) { bestD = d; bestC = i; }
+			}
+			PxU32 tC = 0, tV = 0; PxVec4 bC, bV;
+			if (findTriForVert(*canopy.mesh, bestC, tC, bC) && findTetForVert(*hangVol.mesh->getSimulationMesh(), j, tV, bV))
+			{
+				cvTri.pushBack(tC); cvBaryC.pushBack(bC); cvVertC.pushBack(bestC);
+				cvTet.pushBack(tV); cvBaryV.pushBack(bV); cvVertV.pushBack(j);
+			}
+		}
+	}
+	PxDeformableAttachmentData cvData;
+	cvData.actor[0] = canopy.surface; cvData.type[0] = PxDeformableAttachmentTargetType::eTRIANGLE;
+	cvData.indices[0].data = cvTri.begin(); cvData.indices[0].count = cvTri.size();
+	cvData.coords[0].data = cvBaryC.begin(); cvData.coords[0].count = cvBaryC.size();
+	cvData.actor[1] = hangVol.vol; cvData.type[1] = PxDeformableAttachmentTargetType::eTETRAHEDRON;
+	cvData.indices[1].data = cvTet.begin(); cvData.indices[1].count = cvTet.size();
+	cvData.coords[1].data = cvBaryV.begin(); cvData.coords[1].count = cvBaryV.size();
+	PxDeformableAttachment* attCV = physics.createDeformableAttachment(cvData);
+	ok &= (attCV != NULL && cvTri.size() == 4u);
+
+	// Part C: World-Volume + Volume-Volume weld (top cube anchored to world, bottom cube hanging from top cube!)
+	CubeVolume volTop, volBot;
+	ok &= volTop.init(physics, *scene, *cuda, PxVec3(3.0f, 3.0f, 0.0f), 0.25f, 4.0e4f, 0.03f, 0.0f, 1.0f, PxVec3(0.0f), 1);
+	ok &= volBot.init(physics, *scene, *cuda, PxVec3(3.0f, 2.5f, 0.0f), 0.25f, 4.0e4f, 0.03f, 0.0f, 1.0f, PxVec3(0.0f), 1);
+	if (volTop.vol->getShape()) volTop.vol->getShape()->setSimulationFilterData(PxFilterData(3u, 0u, 0u, 0u));
+	if (volBot.vol->getShape()) volBot.vol->getShape()->setSimulationFilterData(PxFilterData(3u, 0u, 0u, 0u));
+
+	PxArray<PxU32> wvVerts;
+	PxArray<PxVec4> wvCoords;
+	for (PxU32 i = 0; i < volTop.nbVerts; ++i)
+	{
+		if (volTop.pos[i].y > 3.2f)
+		{
+			wvVerts.pushBack(i);
+			wvCoords.pushBack(PxVec4(volTop.pos[i].getXYZ(), 0.0f));
+		}
+	}
+	PxDeformableAttachmentData wvData;
+	wvData.actor[0] = NULL; wvData.type[0] = PxDeformableAttachmentTargetType::eWORLD;
+	wvData.coords[0].data = wvCoords.begin(); wvData.coords[0].count = wvCoords.size();
+	wvData.actor[1] = volTop.vol; wvData.type[1] = PxDeformableAttachmentTargetType::eVERTEX;
+	wvData.indices[1].data = wvVerts.begin(); wvData.indices[1].count = wvVerts.size();
+	PxDeformableAttachment* attWV = physics.createDeformableAttachment(wvData);
+	ok &= (attWV != NULL && wvVerts.size() == 4u);
+
+	PxArray<PxU32> vvTet0, vvTet1, vvV0, vvV1;
+	PxArray<PxVec4> vvB0, vvB1;
+	for (PxU32 i = 0; i < volTop.nbVerts; ++i)
+	{
+		if (volTop.pos[i].y < 2.8f)
+		{
+			for (PxU32 j = 0; j < volBot.nbVerts; ++j)
+			{
+				if ((volTop.pos[i].getXYZ() - volBot.pos[j].getXYZ()).magnitude() < 0.02f)
+				{
+					PxU32 t0 = 0, t1 = 0; PxVec4 b0, b1;
+					if (findTetForVert(*volTop.mesh->getSimulationMesh(), i, t0, b0) &&
+						findTetForVert(*volBot.mesh->getSimulationMesh(), j, t1, b1))
+					{
+						vvTet0.pushBack(t0); vvB0.pushBack(b0); vvV0.pushBack(i);
+						vvTet1.pushBack(t1); vvB1.pushBack(b1); vvV1.pushBack(j);
+					}
+				}
+			}
+		}
+	}
+	PxDeformableAttachmentData vvData;
+	vvData.actor[0] = volTop.vol; vvData.type[0] = PxDeformableAttachmentTargetType::eTETRAHEDRON;
+	vvData.indices[0].data = vvTet0.begin(); vvData.indices[0].count = vvTet0.size();
+	vvData.coords[0].data = vvB0.begin(); vvData.coords[0].count = vvB0.size();
+	vvData.actor[1] = volBot.vol; vvData.type[1] = PxDeformableAttachmentTargetType::eTETRAHEDRON;
+	vvData.indices[1].data = vvTet1.begin(); vvData.indices[1].count = vvTet1.size();
+	vvData.coords[1].data = vvB1.begin(); vvData.coords[1].count = vvB1.size();
+	PxDeformableAttachment* attVV = physics.createDeformableAttachment(vvData);
+	ok &= (attVV != NULL && vvTet0.size() == 4u);
+
+	const PxReal dt = 1.0f / 60.0f;
+	for (int f = 0; ok && f < 90; ++f)
+		ok &= stepScene(*scene, dt);
+	ok &= panelA.readback(*cuda) && panelB.readback(*cuda) && canopy.readback(*cuda) &&
+		hangVol.readback(*cuda) && volTop.readback(*cuda) && volBot.readback(*cuda);
+
+	PxReal errCC = 0.0f, errCV = 0.0f, errVV = 0.0f;
+	for (PxU32 k = 0; k < ccVertA.size(); ++k)
+		errCC = PxMax(errCC, (panelA.pos[ccVertA[k]].getXYZ() - panelB.pos[ccVertB[k]].getXYZ()).magnitude());
+	for (PxU32 k = 0; k < cvVertC.size(); ++k)
+		errCV = PxMax(errCV, (canopy.pos[cvVertC[k]].getXYZ() - hangVol.pos[cvVertV[k]].getXYZ()).magnitude());
+	for (PxU32 k = 0; k < vvV0.size(); ++k)
+		errVV = PxMax(errVV, (volTop.pos[vvV0[k]].getXYZ() - volBot.pos[vvV1[k]].getXYZ()).magnitude());
+
+	PxReal minPanelBY = 1e9f, minHangVolY = 1e9f, minVolBotY = 1e9f;
+	bool finite = true;
+	for (PxU32 i = 0; i < panelB.nbVerts; ++i) { finite &= panelB.pos[i].isFinite(); minPanelBY = PxMin(minPanelBY, panelB.pos[i].y); }
+	for (PxU32 i = 0; i < hangVol.nbVerts; ++i) { finite &= hangVol.pos[i].isFinite(); minHangVolY = PxMin(minHangVolY, hangVol.pos[i].y); }
+	for (PxU32 i = 0; i < volBot.nbVerts; ++i) { finite &= volBot.pos[i].isFinite(); minVolBotY = PxMin(minVolBotY, volBot.pos[i].y); }
+
+	// All 3 suspended bodies must stay well above the floor (y > 1.2) with tight weld error (< 1 cm)!
+	const bool pass = ok && finite && (errors.count.load() == err0) &&
+		(errCC < 0.01f) && (errCV < 0.01f) && (errVV < 0.01f) &&
+		(minPanelBY > 1.2f) && (minHangVolY > 1.5f) && (minVolBotY > 1.8f);
+	std::printf("[P1_1C] case=attach_fem_fem        errCC=%.4f errCV=%.4f errVV=%.4f minY=(%.2f,%.2f,%.2f) errs=%u pass=%u\n",
+		errCC, errCV, errVV, minPanelBY, minHangVolY, minVolBotY, errors.count.load() - err0, unsigned(pass));
+
+	if (attCC) attCC->release();
+	if (attCV) attCV->release();
+	if (attWV) attWV->release();
+	if (attVV) attVV->release();
+	panelA.release(*cuda); panelB.release(*cuda);
+	canopy.release(*cuda); hangVol.release(*cuda);
+	volTop.release(*cuda); volBot.release(*cuda);
+	floor->release();
+	scene->release();
+	return pass;
+}
+
 } // anonymous namespace
 
 int main()
@@ -665,6 +1078,9 @@ int main()
 	run(testMultiClothCoexistence(*physics, *rmat, disp, cuda, errors));
 	run(testMultiVolumeCoexistence(*physics, *rmat, disp, cuda, errors));
 	run(testMixedClothVolumeAndLifecycle(*physics, *rmat, disp, cuda, errors));
+	run(testAttachRigidCloth(*physics, *rmat, disp, cuda, errors));
+	run(testAttachRigidVolume(*physics, *rmat, disp, cuda, errors));
+	run(testAttachFemFem(*physics, *rmat, disp, cuda, errors));
 
 	std::printf("[P1_1_SUMMARY] passed=%d total=%d errors=%u\n", passed, total, errors.count.load());
 

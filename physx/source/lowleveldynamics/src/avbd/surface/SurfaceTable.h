@@ -111,6 +111,9 @@ struct SurfaceTable
     float linearDamping;
     float elasticDamp;
     float bendDamp;
+    SurfaceAttachRow* attachRows;
+    PxU32* attachHeads;
+    PxU32 attachCount;
 };
 }
 

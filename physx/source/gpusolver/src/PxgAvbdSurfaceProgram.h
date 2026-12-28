@@ -125,10 +125,12 @@ public:
 
     PxgAvbdCudaSolverCore& solver;
     PxgHeapMemoryAllocator& deviceAlloc;
-    CUfunction compileRows = NULL, solveSurface = NULL, solveVolume = NULL, beginEpoch = NULL, writeRange = NULL;
+    CUfunction compileRows = NULL, solveSurface = NULL, solveVolume = NULL, beginEpoch = NULL, writeRange = NULL, femAttachCouple = NULL;
     PxgTypedCudaBuffer<float> queryDistances;
     PxgTypedCudaBuffer<SurfaceRigidRow> rows;
     PxgTypedCudaBuffer<AvbdSoftRigidAccum> rigidAccum;
+    PxgTypedCudaBuffer<SurfaceAttachRow> clothAttachRows;
+    PxgTypedCudaBuffer<AvbdVolumeAttach> volumeAttachRows;
     PxArray<ClothAsset*> mCloths;
     PxArray<VolumeAsset*> mVolumes;
     PxArray<PxU32> mActiveClothIndices;
@@ -237,6 +239,19 @@ public:
         return false;
     }
 
+    bool resolveFemAttachKernel()
+    {
+        if(femAttachCouple)
+            return !failed;
+        auto* wrangler = solver.mGpuKernelWranglerManager->getKernelWrangler();
+        femAttachCouple = wrangler->getCuFunction(PxgKernelIds::AVBD_FEM_ATTACH_COUPLE);
+        if(femAttachCouple)
+            return true;
+        failed = true;
+        PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD FEM-FEM attachment kernel is unavailable.");
+        return false;
+    }
+
     ClothAsset* findOrCreateCloth(PxU32 slot)
     {
         for(PxU32 i = 0u; i < mCloths.size(); ++i)
@@ -336,6 +351,7 @@ public:
             table.snapshot = allocateInto<PxVec3>(asset->allocations, table.count);
             table.nodeColor = allocateInto(asset->allocations, cook.colors.size(), cook.colors.begin());
             table.heads = allocateInto<PxU32>(asset->allocations, table.count);
+            table.attachHeads = allocateInto<PxU32>(asset->allocations, table.count);
             table.state = allocateInto<SurfaceState>(asset->allocations, table.count);
             table.residual = allocateInto<PxVec3>(asset->allocations, table.count);
             table.supportNormals = allocateInto<PxVec3>(asset->allocations, table.count);
@@ -384,9 +400,6 @@ public:
     bool bindVolumeSlot(PxgSimulationController& controller, PxU32 slot, PxU32& outAssetIndex)
     {
         auto& sim = *controller.getSimulationCore();
-        if(sim.getNbRigidSoftBodyAttachments() ||
-           sim.getNbSoftBodySoftBodyAttachments() || sim.getNbClothSoftBodyAttachments())
-            return false;
         auto* body = controller.getBodySimManager().mDeformableVolumes[slot];
         if(!body || !body->getSimulationMesh() || !body->getAuxData())
             return false;
@@ -491,6 +504,47 @@ public:
         volume.dynamicCount = reinterpret_cast<PxU32*>(asset->dynamicCount.getDevicePtr());
         volume.numRigidBodies = numRigid;
         volume.hasJoints = (solver.mPairs.count > 0u || solver.mNbActiveArticulations > 0u) ? 1u : 0u;
+        const PxU32 nbRigidVolAtt = sim.getNbRigidSoftBodyAttachments();
+        const PxU32 nbVvAtt = sim.getNbSoftBodySoftBodyAttachments();
+        const PxU32 nbCvAtt = sim.getNbClothSoftBodyAttachments();
+        const PxU32 totalVolAtt = nbRigidVolAtt + 2u * nbVvAtt + nbCvAtt;
+        if(totalVolAtt > 0u)
+        {
+            volumeAttachRows.allocate(size_t(totalVolAtt) * sizeof(AvbdVolumeAttach), PX_FL);
+            volume.rawAttach = nbRigidVolAtt ? reinterpret_cast<const PxgFEMRigidAttachment*>(sim.getRigidSoftBodyAttachments().mPtr) : NULL;
+            volume.activeAttachIds = nbRigidVolAtt ? reinterpret_cast<const PxU32*>(sim.getActiveRigidSoftBodyAttachments().mPtr) : NULL;
+            volume.rawVvAttach = nbVvAtt ? reinterpret_cast<const PxgFEMFEMAttachment*>(sim.getSoftBodySoftBodyAttachments().mPtr) : NULL;
+            volume.activeVvIds = nbVvAtt ? reinterpret_cast<const PxU32*>(sim.getActiveSoftBodySoftAttachments().mPtr) : NULL;
+            volume.rawCvAttach = nbCvAtt ? reinterpret_cast<const PxgFEMFEMAttachment*>(sim.getClothSoftBodyAttachments().mPtr) : NULL;
+            volume.activeCvIds = nbCvAtt ? reinterpret_cast<const PxU32*>(sim.getActiveClothSoftBodyAttachments().mPtr) : NULL;
+            volume.cloths = reinterpret_cast<const PxgFEMCloth*>(sim.getFEMClothBuffer().getDevicePtr());
+            volume.allSoftBodies = reinterpret_cast<const PxgSoftBody*>(sim.getSoftBodyBuffer().getDevicePtr());
+            volume.attachments = reinterpret_cast<AvbdVolumeAttach*>(volumeAttachRows.getDevicePtr());
+            volume.attachCount = totalVolAtt;
+            volume.nbRigidAttach = nbRigidVolAtt;
+            volume.nbVvAttach = nbVvAtt;
+            volume.nbCvAttach = nbCvAtt;
+            volume.numCloths = controller.getNbFEMCloths();
+            volume.numSoftBodies = controller.getNbSoftBodies();
+        }
+        else
+        {
+            volume.rawAttach = NULL;
+            volume.activeAttachIds = NULL;
+            volume.rawVvAttach = NULL;
+            volume.activeVvIds = NULL;
+            volume.rawCvAttach = NULL;
+            volume.activeCvIds = NULL;
+            volume.cloths = NULL;
+            volume.allSoftBodies = NULL;
+            volume.attachments = NULL;
+            volume.attachCount = 0u;
+            volume.nbRigidAttach = 0u;
+            volume.nbVvAttach = 0u;
+            volume.nbCvAttach = 0u;
+            volume.numCloths = 0u;
+            volume.numSoftBodies = 0u;
+        }
         return !failed && asset->grid > 0u;
     }
 
@@ -511,6 +565,8 @@ public:
         , queryDistances(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
         , rows(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
         , rigidAccum(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+        , clothAttachRows(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+        , volumeAttachRows(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
     {
     }
 
@@ -569,10 +625,17 @@ public:
         if(nbCloths > 0u)
         {
             auto* np = controller->getFEMClothCore();
-            clothBuffer = reinterpret_cast<const PxgFEMCloth*>(controller->getSimulationCore()->getFEMClothBuffer().getDevicePtr());
+            auto* simCore = controller->getSimulationCore();
+            clothBuffer = reinterpret_cast<const PxgFEMCloth*>(simCore->getFEMClothBuffer().getDevicePtr());
             synchronizeStreams(solver.mCudaContext, np->getStream(), solver.mStream);
             const PxU32 capacity = np->getMaxContacts();
             rows.allocate(size_t(capacity) * sizeof(SurfaceRigidRow), PX_FL);
+            const PxU32 nbRigidClothAtt = simCore->getNbActiveRigidClothAttachments();
+            const PxU32 nbCCAtt = simCore->getNbActiveClothClothAttachments();
+            const PxU32 nbCVAtt = simCore->getNbClothSoftBodyAttachments();
+            const PxU32 totalClothAtt = nbRigidClothAtt + 2u * nbCCAtt + nbCVAtt;
+            if(totalClothAtt > 0u)
+                clothAttachRows.allocate(size_t(totalClothAtt) * sizeof(SurfaceAttachRow), PX_FL);
 
             const PxU32* activeCloths = controller->getActiveFEMCloths();
             for(PxU32 i = 0u; i < nbCloths; ++i)
@@ -595,6 +658,8 @@ public:
                 asset.table.dynamicCount = reinterpret_cast<PxU32*>(asset.dynamicCount.getDevicePtr());
                 asset.table.numRigidBodies = numRigid;
                 asset.table.hasJoints = (solver.mPairs.count > 0u || solver.mNbActiveArticulations > 0u) ? 1u : 0u;
+                asset.table.attachRows = totalClothAtt ? reinterpret_cast<SurfaceAttachRow*>(clothAttachRows.getDevicePtr()) : NULL;
+                asset.table.attachCount = totalClothAtt;
                 mActiveClothIndices.pushBack(assetIdx);
             }
         }
@@ -645,6 +710,15 @@ public:
                 for(PxU32 k = 0u; k < mActiveVolumeIndices.size(); ++k)
                     if(mActiveVolumeIndices[k] > i) --mActiveVolumeIndices[k];
             }
+        }
+
+        auto* simCoreCheck = controller->getSimulationCore();
+        if(simCoreCheck && (simCoreCheck->getNbActiveClothClothAttachments() ||
+            simCoreCheck->getNbSoftBodySoftBodyAttachments() ||
+            simCoreCheck->getNbClothSoftBodyAttachments()))
+        {
+            if(!resolveFemAttachKernel())
+                return;
         }
 
         prepared = (!mActiveClothIndices.empty() || !mActiveVolumeIndices.empty()) && !failed;
@@ -698,8 +772,24 @@ public:
                 CUdeviceptr stats = asset.totals.getDevicePtr();
                 PxU32 capArg = capacity;
                 PxU32 slotsArg = slots;
+                auto* simCore = controller->getSimulationCore();
+                PxU32 nbAttArg = simCore->getNbActiveRigidClothAttachments();
+                CUdeviceptr rawAttArg = nbAttArg ? simCore->getRigidClothAttachments().mPtr : 0;
+                CUdeviceptr actAttArg = nbAttArg ? simCore->getActiveRigidClothAttachments().mPtr : 0;
+                PxU32 nbCCArg = simCore->getNbActiveClothClothAttachments();
+                CUdeviceptr rawCCArg = nbCCArg ? simCore->getClothClothAttachments().mPtr : 0;
+                CUdeviceptr actCCArg = nbCCArg ? simCore->getActiveClothClothAttachments().mPtr : 0;
+                PxU32 nbCVArg = simCore->getNbClothSoftBodyAttachments();
+                CUdeviceptr rawCVArg = nbCVArg ? simCore->getClothSoftBodyAttachments().mPtr : 0;
+                CUdeviceptr actCVArg = nbCVArg ? simCore->getActiveClothSoftBodyAttachments().mPtr : 0;
+                CUdeviceptr sbPtrArg = simCore->getSoftBodyBuffer().getDevicePtr();
+                PxU32 numSbArg = controller->getNbSoftBodies();
                 void* compileArgs[] = { &cloth, &slotsArg, &count, &capArg, &infos, &points, &normals, &weights, &map, &bodies, &out, &stats, &table, &solver.mSharedDescd,
-                    &rigidData, &rigidCount, &clothData, &clothCount };
+                    &rigidData, &rigidCount, &clothData, &clothCount,
+                    &rawAttArg, &actAttArg, &nbAttArg,
+                    &rawCCArg, &actCCArg, &nbCCArg,
+                    &rawCVArg, &actCVArg, &nbCVArg,
+                    &sbPtrArg, &numSbArg };
                 if(!check(solver.mCudaContext->launchKernel(compileRows, 128u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, compileArgs, NULL, PX_FL), "compile contacts"))
                     break;
 
@@ -727,10 +817,45 @@ public:
                 const CUresult res = (asset.grid == 1u)
                     ? CUresult(solver.mCudaContext->launchKernel(solveVolume, 1u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL))
                     : cuLaunchCooperativeKernel(solveVolume, asset.grid, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args);
-                if(check(res, "cooperative volume step"))
-                    ++asset.epochs;
+            if(check(res, "cooperative volume step"))
+                ++asset.epochs;
             }
             synchronizeStreams(solver.mCudaContext, solver.mStream, controller->getSoftBodyCore()->getStream());
+        }
+
+        auto* simCore = controller->getSimulationCore();
+        const PxU32 nbCC = simCore->getNbActiveClothClothAttachments();
+        const PxU32 nbVV = simCore->getNbSoftBodySoftBodyAttachments();
+        const PxU32 nbCV = simCore->getNbClothSoftBodyAttachments();
+        if(!failed && femAttachCouple && (nbCC > 0u || nbVV > 0u || nbCV > 0u))
+        {
+            CUdeviceptr clothsPtr = simCore->getFEMClothBuffer().getDevicePtr();
+            PxU32 numClothsArg = controller->getNbFEMCloths();
+            CUdeviceptr sbPtr = simCore->getSoftBodyBuffer().getDevicePtr();
+            PxU32 numSbArg = controller->getNbSoftBodies();
+            CUdeviceptr ccPtr = nbCC ? simCore->getClothClothAttachments().mPtr : 0;
+            CUdeviceptr ccAct = nbCC ? simCore->getActiveClothClothAttachments().mPtr : 0;
+            PxU32 nbCCArg = nbCC;
+            CUdeviceptr vvPtr = nbVV ? simCore->getSoftBodySoftBodyAttachments().mPtr : 0;
+            CUdeviceptr vvAct = nbVV ? simCore->getActiveSoftBodySoftAttachments().mPtr : 0;
+            PxU32 nbVVArg = nbVV;
+            CUdeviceptr cvPtr = nbCV ? simCore->getClothSoftBodyAttachments().mPtr : 0;
+            CUdeviceptr cvAct = nbCV ? simCore->getActiveClothSoftBodyAttachments().mPtr : 0;
+            PxU32 nbCVArg = nbCV;
+            float dtArg = solver.mGpuContext->getDt();
+            PxU32 itersArg = 12u;
+            void* femArgs[] = {
+                &clothsPtr, &numClothsArg, &sbPtr, &numSbArg,
+                &ccPtr, &ccAct, &nbCCArg,
+                &vvPtr, &vvAct, &nbVVArg,
+                &cvPtr, &cvAct, &nbCVArg,
+                &dtArg, &itersArg
+            };
+            check(solver.mCudaContext->launchKernel(femAttachCouple, 1u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, femArgs, NULL, PX_FL), "FEM-FEM attachment couple");
+            if(!mActiveClothIndices.empty())
+                synchronizeStreams(solver.mCudaContext, solver.mStream, controller->getFEMClothCore()->getStream());
+            if(!mActiveVolumeIndices.empty())
+                synchronizeStreams(solver.mCudaContext, solver.mStream, controller->getSoftBodyCore()->getStream());
         }
     }
 

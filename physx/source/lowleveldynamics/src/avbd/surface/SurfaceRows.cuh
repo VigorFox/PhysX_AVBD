@@ -44,6 +44,21 @@ struct SurfaceRigidRow
     PxVec3 startAnchor = PxVec3(0.f); PxReal rigidMobility = 0.f;
     PxVec3 localNormal = PxVec3(0.f); PxU32 isHalfSpace = 0u;
 };
+struct SurfaceAttachRow
+{
+    PxU32 vertices[3];
+    PxU32 arity;
+    PxU32 next[3];
+    PxU32 body;
+    PxVec3 weights;
+    PxU32 isDynamic;
+    PxVec3 localAnchor;
+    PxReal rho;
+    PxVec3 targetWorld;
+    PxReal rigidMobility;
+    PxVec3 dual;
+    PxReal pad;
+};
 }
 
 #endif // DY_AVBD_SURFACE_ROWS_CUH

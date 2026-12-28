@@ -353,6 +353,278 @@ __device__ __noinline__ void solveContacts(const AvbdVolumeTable& t,const PxgSof
     avbdGridSync();
 }
 
+__device__ __noinline__ void compileAttachments(const AvbdVolumeTable& t, const PxgSoftBody& b,
+    const IterativeSolveDataAvbd& iter, PxU32 tid, PxU32 stride)
+{
+    if(!t.attachments || !t.attachCount)
+        return;
+    if(t.rawAttach && t.activeAttachIds && t.nbRigidAttach)
+    {
+        for(PxU32 a=tid;a<t.nbRigidAttach;a+=stride)
+        {
+            AvbdVolumeAttach row = {};
+            row.active = 0u;
+            const PxgFEMRigidAttachment att = t.rawAttach[t.activeAttachIds[a]];
+            const PxU32 elemId = att.index1;
+            const PxU32 sbId = PxGetSoftBodyId(elemId);
+            const PxU32 elemIdx = PxGetSoftBodyElementIndex(elemId);
+            if(sbId != t.slot)
+            {
+                t.attachments[a] = row;
+                continue;
+            }
+            if(PxGetIsVertexType(att.baryOrType1))
+            {
+                if(elemIdx >= b.mNumVertsGM)
+                {
+                    atomicOr(t.invalid, 32u);
+                    t.attachments[a] = row;
+                    continue;
+                }
+                row.nodes[0] = elemIdx; row.nodes[1] = row.nodes[2] = row.nodes[3] = 0u;
+                row.weights = PxVec4(1.f, 0.f, 0.f, 0.f);
+            }
+            else
+            {
+                if(elemIdx >= b.mNumTetsGM)
+                {
+                    atomicOr(t.invalid, 32u);
+                    t.attachments[a] = row;
+                    continue;
+                }
+                const uint4 tet = b.mSimTetIndices[elemIdx];
+                if(PxMax(PxMax(tet.x, tet.y), PxMax(tet.z, tet.w)) >= b.mNumVertsGM)
+                {
+                    atomicOr(t.invalid, 32u);
+                    t.attachments[a] = row;
+                    continue;
+                }
+                row.nodes[0] = tet.x; row.nodes[1] = tet.y; row.nodes[2] = tet.z; row.nodes[3] = tet.w;
+                row.weights = PxVec4(att.baryOrType1.x, att.baryOrType1.y, att.baryOrType1.z, att.baryOrType1.w);
+            }
+            PxVec3 startP(0.f);
+            for(PxU32 k=0u;k<4u;++k)
+                if(row.weights[k] != 0.f)
+                    startP += vector3(b.mSimPosition_InvMass[row.nodes[k]]) * row.weights[k];
+            row.startPoint = startP;
+
+            const PxNodeIndex node(att.index0);
+            PxU32 rb = 0u;
+            if(node.isArticulation())
+            {
+                if(!iter.useFeatherstoneCoupling || !iter.artiCoreDesc || !iter.artiLinkBase)
+                {
+                    atomicOr(t.invalid, 1u);
+                    t.attachments[a] = row;
+                    continue;
+                }
+                const PxU32 artiRemapId = iter.artiCoreDesc->mBodySimBufferDeviceData[node.index()].articulationRemapId;
+                const PxU32 base = (artiRemapId < iter.totalArticulationCapacity) ? iter.artiLinkBase[artiRemapId] : 0xFFFFFFFFu;
+                if(base == 0xFFFFFFFFu)
+                {
+                    atomicOr(t.invalid, 1u);
+                    t.attachments[a] = row;
+                    continue;
+                }
+                rb = base + node.articulationLinkId();
+            }
+            else if(!node.isStaticBody())
+            {
+                rb = t.solverIndices ? t.solverIndices[node.index()] : 0u;
+            }
+            if(rb >= t.numRigidBodies)
+            {
+                atomicOr(t.invalid, 1u);
+                t.attachments[a] = row;
+                continue;
+            }
+            row.body = rb;
+            row.localAnchor = att.localPose0;
+            row.isDynamic = 0u;
+            row.rigidMobility = 0.f;
+            if(rb == 0u)
+            {
+                row.targetDisp = row.localAnchor - row.startPoint;
+            }
+            else
+            {
+                const AvbdGpuBodyCold& bcBody = iter.bodiesCold[rb];
+                const AvbdGpuLivePose lp = iter.livePoses[rb];
+                row.targetDisp = (lp.p + lp.q.rotate(row.localAnchor)) - row.startPoint;
+                if(bcBody.isDynamic)
+                {
+                    row.isDynamic = 1u;
+                    const PxVec3 rArm = lp.q.rotate(row.localAnchor);
+                    const PxReal maxInvI = PxMax(bcBody.invInertia.x, PxMax(bcBody.invInertia.y, bcBody.invInertia.z));
+                    row.rigidMobility = bcBody.invMass + rArm.magnitudeSquared() * maxInvI;
+                    if(t.dynamicCount) atomicAdd(t.dynamicCount, 1u);
+                }
+            }
+            row.reaction = PxVec3(0.f);
+            row.active = 1u;
+            t.attachments[a] = row;
+        }
+    }
+
+    auto fillSoftFemSide = [&](PxU32 outIdx, PxU32 elemId, const float4& bary, const PxVec3& targetW)
+    {
+        AvbdVolumeAttach row = {};
+        row.active = 0u;
+        const PxU32 sbId = PxGetSoftBodyId(elemId);
+        const PxU32 elemIdx = PxGetSoftBodyElementIndex(elemId);
+        if(sbId != t.slot)
+        {
+            t.attachments[outIdx] = row;
+            return;
+        }
+        if(PxGetIsVertexType(bary))
+        {
+            if(elemIdx >= b.mNumVertsGM) { t.attachments[outIdx] = row; return; }
+            row.nodes[0] = elemIdx; row.nodes[1] = row.nodes[2] = row.nodes[3] = 0u;
+            row.weights = PxVec4(1.f, 0.f, 0.f, 0.f);
+        }
+        else
+        {
+            if(elemIdx >= b.mNumTetsGM) { t.attachments[outIdx] = row; return; }
+            const uint4 tet = b.mSimTetIndices[elemIdx];
+            if(PxMax(PxMax(tet.x, tet.y), PxMax(tet.z, tet.w)) >= b.mNumVertsGM) { t.attachments[outIdx] = row; return; }
+            row.nodes[0] = tet.x; row.nodes[1] = tet.y; row.nodes[2] = tet.z; row.nodes[3] = tet.w;
+            row.weights = PxVec4(bary.x, bary.y, bary.z, bary.w);
+        }
+        PxVec3 startP(0.f);
+        for(PxU32 k=0u;k<4u;++k)
+            if(row.weights[k] != 0.f)
+                startP += vector3(b.mSimPosition_InvMass[row.nodes[k]]) * row.weights[k];
+        row.startPoint = startP;
+        row.body = 0u;
+        row.isDynamic = 0u;
+        row.localAnchor = targetW;
+        row.targetDisp = targetW - startP;
+        row.rigidMobility = 0.f;
+        row.reaction = PxVec3(0.f);
+        row.active = 1u;
+        t.attachments[outIdx] = row;
+    };
+
+    auto evalSoftWorld = [&](PxU32 elemId, const float4& bary, PxVec3& outP) -> bool
+    {
+        const PxU32 sbId = PxGetSoftBodyId(elemId), eIdx = PxGetSoftBodyElementIndex(elemId);
+        if(!t.allSoftBodies || sbId >= t.numSoftBodies) return false;
+        const PxgSoftBody& sb = t.allSoftBodies[sbId];
+        if(PxGetIsVertexType(bary))
+        {
+            if(eIdx >= sb.mNumVertsGM) return false;
+            outP = vector3(sb.mSimPosition_InvMass[eIdx]);
+            return true;
+        }
+        if(eIdx >= sb.mNumTetsGM) return false;
+        const uint4 tet = sb.mSimTetIndices[eIdx];
+        if(PxMax(PxMax(tet.x, tet.y), PxMax(tet.z, tet.w)) >= sb.mNumVertsGM) return false;
+        outP = vector3(sb.mSimPosition_InvMass[tet.x]) * bary.x + vector3(sb.mSimPosition_InvMass[tet.y]) * bary.y +
+               vector3(sb.mSimPosition_InvMass[tet.z]) * bary.z + vector3(sb.mSimPosition_InvMass[tet.w]) * bary.w;
+        return true;
+    };
+
+    const PxU32 baseVV = t.nbRigidAttach;
+    if(t.rawVvAttach && t.activeVvIds && t.nbVvAttach)
+    {
+        for(PxU32 i=tid;i<t.nbVvAttach;i+=stride)
+        {
+            const PxgFEMFEMAttachment a = t.rawVvAttach[t.activeVvIds[i]];
+            const PxU32 id0 = PxU32(a.index0), id1 = a.index1;
+            PxVec3 p0(0.f), p1(0.f);
+            if(evalSoftWorld(id0, a.barycentricCoordinates0, p0) && evalSoftWorld(id1, a.barycentricCoordinates1, p1))
+            {
+                fillSoftFemSide(baseVV + 2u * i, id0, a.barycentricCoordinates0, p1);
+                fillSoftFemSide(baseVV + 2u * i + 1u, id1, a.barycentricCoordinates1, p0);
+            }
+            else
+            {
+                t.attachments[baseVV + 2u * i].active = 0u;
+                t.attachments[baseVV + 2u * i + 1u].active = 0u;
+            }
+        }
+    }
+
+    const PxU32 baseCV = t.nbRigidAttach + 2u * t.nbVvAttach;
+    if(t.rawCvAttach && t.activeCvIds && t.nbCvAttach && t.cloths)
+    {
+        for(PxU32 i=tid;i<t.nbCvAttach;i+=stride)
+        {
+            const PxgFEMFEMAttachment a = t.rawCvAttach[t.activeCvIds[i]];
+            const PxU32 id0 = PxU32(a.index0), id1 = a.index1;
+            const PxU32 cId = PxGetClothId(id0), eIdx = PxGetClothElementIndex(id0);
+            PxVec3 p0(0.f); bool ok0 = false;
+            if(cId < t.numCloths)
+            {
+                const PxgFEMCloth& c = t.cloths[cId];
+                if(PxGetIsVertexType(a.barycentricCoordinates0))
+                {
+                    if(eIdx < c.mNbVerts) { p0 = vector3(c.mPosition_InvMass[eIdx]); ok0 = true; }
+                }
+                else if(eIdx < c.mNbTriangles)
+                {
+                    const uint4 tri = c.mTriangleVertexIndices[eIdx];
+                    if(PxMax(tri.x, PxMax(tri.y, tri.z)) < c.mNbVerts)
+                    {
+                        const float4 bc = a.barycentricCoordinates0;
+                        p0 = vector3(c.mPosition_InvMass[tri.x]) * bc.x + vector3(c.mPosition_InvMass[tri.y]) * bc.y +
+                             vector3(c.mPosition_InvMass[tri.z]) * bc.z;
+                        ok0 = true;
+                    }
+                }
+            }
+            if(ok0)
+                fillSoftFemSide(baseCV + i, id1, a.barycentricCoordinates1, p0);
+            else
+                t.attachments[baseCV + i].active = 0u;
+        }
+    }
+}
+
+__device__ __noinline__ void solveAttachments(const AvbdVolumeTable& t, const PxgSoftBody& b,
+    PxU32 tid, PxU32 passes)
+{
+    if(!t.attachments || !t.attachCount)
+        return;
+    if(tid == 0u)
+    {
+        for(PxU32 pass=0u;pass<passes;++pass)
+        {
+            for(PxU32 a=0u;a<t.attachCount;++a)
+            {
+                AvbdVolumeAttach& row = t.attachments[a];
+                if(!row.active)
+                    continue;
+                PxReal mobility = 0.f;
+                PxVec3 disp(0.f);
+                PxReal coeff[4] = {0.f, 0.f, 0.f, 0.f};
+                for(PxU32 k=0u;k<4u;++k)
+                {
+                    const PxReal w = row.weights[k];
+                    if(w != 0.f)
+                    {
+                        const PxReal invM = b.mSimPosition_InvMass[row.nodes[k]].w;
+                        coeff[k] = invM * w;
+                        mobility += coeff[k] * w;
+                        disp += t.motion[row.nodes[k]] * w;
+                    }
+                }
+                if(!(mobility > 1.e-12f))
+                    continue;
+                const PxVec3 free = (disp - row.targetDisp) - row.reaction * mobility;
+                const PxVec3 next = -free / mobility;
+                const PxVec3 delta = next - row.reaction;
+                row.reaction = next;
+                for(PxU32 k=0u;k<4u;++k)
+                    if(coeff[k] != 0.f)
+                        t.motion[row.nodes[k]] += delta * coeff[k];
+            }
+        }
+    }
+    avbdGridSync();
+}
+
 // Store the increment, not a rounded world coordinate that would be
 // subtracted again in BDF. BP did not advance these buffers.
 __device__ inline PxVec3 target(const AvbdVolumeTable& t, const PxgSoftBody& b, PxU32 i, PxReal dt)
@@ -371,10 +643,10 @@ __device__ __noinline__ void begin(const AvbdVolumeTable& t, const PxgSoftBody& 
     if(t.rigidAccum && t.numRigidBodies)
         softRigid::zeroAccum(t.rigidAccum,t.numRigidBodies,tid,stride,true);
     const PxU32 count=*t.rigidContacts;
+    if(tid<=t.nbColors+1)t.activeCounts[tid]=0;
     if(count)
     {
         for(PxU32 i=tid;i<t.count;i+=stride)t.support[i]=PX_MAX_U32;
-        if(tid<=t.nbColors+1)t.activeCounts[tid]=0;
         for(PxU32 i=tid;i<t.rows;i+=stride)t.heads[i]=PX_MAX_U32;
     }
     avbdGridSync();
@@ -386,14 +658,14 @@ __device__ __noinline__ void begin(const AvbdVolumeTable& t, const PxgSoftBody& 
         t.motion[i]=p.w>0 ? target(t,b,i,dt) : PxVec3(0);
     }
     if(count)
-    {
         compileContacts(t,b,iter,count,tid,stride);
-        avbdGridSync();
-        if(t.activeCounts[t.nbColors] || t.activeCounts[t.nbColors+1])
-            solveContacts(t,b,tid,stride,2u);
-    }
-    else
-        avbdGridSync();
+    if(t.attachCount)
+        compileAttachments(t,b,iter,tid,stride);
+    avbdGridSync();
+    if(count && (t.activeCounts[t.nbColors] || t.activeCounts[t.nbColors+1]))
+        solveContacts(t,b,tid,stride,2u);
+    if(t.attachCount)
+        solveAttachments(t,b,tid,4u);
 }
 
 // Evaluate material strain with the active vertex half-space eliminated.
@@ -621,16 +893,22 @@ __device__ __noinline__ void updateMaterialContacts(const AvbdVolumeTable& t, co
 __device__ inline void primal(const AvbdVolumeTable& t, const PxgSoftBody& b,
     IterativeSolveDataAvbd& iter, PxReal dt, PxU32 tid, PxU32 stride, PxU32 sweep)
 {
-    if(*t.rigidContacts)
+    const bool hasContacts = (*t.rigidContacts != 0u);
+    const bool hasAtt = (t.attachCount != 0u);
+    if(hasContacts || hasAtt)
     {
         const bool hasDyn=(t.dynamicCount!=NULL) && (*t.dynamicCount!=0u);
-        updateMaterialContacts(t,b,dt,tid,stride,sweep);
+        if(hasContacts)
+            updateMaterialContacts(t,b,dt,tid,stride,sweep);
+        else
+            updateMaterialFree(t,b,dt,tid,stride,sweep);
         if(hasDyn)
         {
             const PxU32 pairs=(sweep==3u) ? 8u : 4u;
             for(PxU32 p=0u;p<pairs;++p)
             {
-                solveContacts(t,b,tid,stride,2u);
+                if(hasContacts) solveContacts(t,b,tid,stride,2u);
+                if(hasAtt) solveAttachments(t,b,tid,2u);
                 softRigid::zeroAccum(t.rigidAccum,t.numRigidBodies,tid,stride,false);
                 avbdGridSync();
                 softRigid::accumulateVolumeDynamicRigids(t,b,iter,dt,tid,stride);
@@ -640,10 +918,14 @@ __device__ inline void primal(const AvbdVolumeTable& t, const PxgSoftBody& b,
                 softRigid::refreshVolumeDynamicRows(t,iter,tid,stride);
                 avbdGridSync();
             }
-            solveContacts(t,b,tid,stride,2u);
+            if(hasContacts) solveContacts(t,b,tid,stride,2u);
+            if(hasAtt) solveAttachments(t,b,tid,4u);
         }
         else
-            solveContacts(t,b,tid,stride,sweep==3u ? 16u : 2u);
+        {
+            if(hasContacts) solveContacts(t,b,tid,stride,sweep==3u ? 16u : 2u);
+            if(hasAtt) solveAttachments(t,b,tid,sweep==3u ? 8u : 2u);
+        }
     }
     else
         updateMaterialFree(t,b,dt,tid,stride,sweep);
