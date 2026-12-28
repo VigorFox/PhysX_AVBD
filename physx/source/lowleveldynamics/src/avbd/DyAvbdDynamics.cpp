@@ -6563,6 +6563,7 @@ bool AvbdDynamicsContext::finishCudaContactPreparation()
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL,
 				"AVBD CUDA step failed (%u); solver results were not published.",error);
 		mContactWarm.swap(previousWarm);
+		releaseLostTouchLifetime();
 		PxBaseTask* continuation = mStep.continuation;
 		mStep.continuation = NULL;
 		if(continuation) continuation->removeReference();
