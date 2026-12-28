@@ -3406,13 +3406,16 @@ __device__ __forceinline__ PxU32 avbdGenColorKey(PxU32 b, const PxU32* PX_RESTRI
 	return (PxMin(deg, 255u) << 24) | (h & 0x00FFFFFFu);
 }
 
-extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuGeneralJointCoopLaunch(
+extern "C" __global__ __launch_bounds__(128, 3) void avbdGpuGeneralJointCoopLaunch(
 	const PxgSolverCoreDesc* PX_RESTRICT solverCoreDesc,
 	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,
 	nativeJoint::Program jobs)
 {
 	if (loadVolatile(&jobs.state->mode) != nativeJoint::eMODE_GENERAL_COLORED)
 		return;
+
+	const PxU32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+	const PxU32 warpStripedTid = (((threadIdx.x >> 5) * gridDim.x + blockIdx.x) << 5) | (threadIdx.x & 31u);
 
 	__shared__ nativeJoint::Program shJobs;
 	if (threadIdx.x == 0u)
@@ -3425,7 +3428,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuGeneralJointCoopLaun
 	const PxReal dt = sharedDesc->dt;
 	const PxReal invDt = sharedDesc->invDtF32;
 	const PxReal invH2 = invDt * invDt;
-	const PxU32 tid = blockIdx.x * blockDim.x + threadIdx.x;
 	const PxU32 stride = gridDim.x * blockDim.x;
 	const PxU32 nbBlocks = gridDim.x;
 	AvbdGpuLivePose* PX_RESTRICT poses = iter.livePoses;
@@ -3856,7 +3858,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuGeneralJointCoopLaun
 
 	if (!hasArti)
 	{
-		for (PxU32 jid = tid; jid < jobs.count; jid += stride)
+		for (PxU32 k = warpStripedTid; k < numActive; k += stride)
+		{
+			const PxU32 b = jobs.genActiveBodies[k];
+			if (iter.bodiesCold[b].pairLane != 0u)
+				iter.bodiesCold[b].pairLane = 2u;
+		}
+		for (PxU32 jid = warpStripedTid; jid < jobs.count; jid += stride)
 		{
 			const nativeJoint::Work& w = jobs.work[jid];
 			if (!(w.flags & nativeJoint::eWORK_DISABLED) && !(w.flags & nativeJoint::eWORK_POINT_LOCK))
@@ -3865,7 +3873,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuGeneralJointCoopLaun
 		avbdGridSync();
 	}
 
-	for (PxU32 jid = tid; jid < jobs.count; jid += stride)
+	for (PxU32 jid = warpStripedTid; jid < jobs.count; jid += stride)
 	{
 		if (!nativeJoint::refreshGeneralJoint(shJobs, iter, jid, true, dt, invDt))
 		{
@@ -3876,6 +3884,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuGeneralJointCoopLaun
 		if (!(w.flags & nativeJoint::eWORK_DISABLED))
 		{
 			const nativeJoint::GeneralJointRows& jr = jobs.genRows[jid];
+			if (!hasArti && !(jr.jointFlags & nativeJoint::eGEN_JOINT_FAST_LOCK_ACTIVE))
+			{
+				if (!(w.flags & (nativeJoint::eWORK_STATIC_A | nativeJoint::eWORK_KIN_A)))
+					iter.bodiesCold[w.solver[0]].pairLane = 1u;
+				if (!(w.flags & (nativeJoint::eWORK_STATIC_B | nativeJoint::eWORK_KIN_B)))
+					iter.bodiesCold[w.solver[1]].pairLane = 1u;
+			}
 			for (PxU32 r = 0u; r < jr.numRows; ++r)
 			{
 				if ((jr.rowFlags[r] & nativeJoint::eGEN_ROW_ACTIVE) && !(jr.rowFlags[r] & nativeJoint::eGEN_ROW_DRIVE))
@@ -3944,16 +3959,16 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuGeneralJointCoopLaun
 		const bool solveFreeBodies = (it < AVBD_GPU_ITERATIONS);
 		bool localNotConv = false;
 
-		// Colored primal Gauss-Seidel pass.
+		// Colored primal Gauss-Seidel pass (warp-striped across all SMs for 100% SM occupancy on every color).
 		for (PxU32 c = 0u; c < numColors; ++c)
 		{
 			const PxU32 cBegin = jobs.genColorOffsets[c];
 			const PxU32 cEnd = jobs.genColorOffsets[c + 1u];
-			for (PxU32 k = cBegin + tid; k < cEnd; k += stride)
+			for (PxU32 k = cBegin + warpStripedTid; k < cEnd; k += stride)
 			{
 				const PxU32 b = jobs.genColorBodies[k];
-				const bool isCoupled = (iter.bodiesCold[b].pairLane != 0u);
-				if (!isCoupled)
+				const PxU32 laneKind = iter.bodiesCold[b].pairLane;
+				if (laneKind == 0u)
 				{
 					if (solveFreeBodies)
 						avbdSolvePrimalBodyNoInline(b, poses, iter);
@@ -3963,9 +3978,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuGeneralJointCoopLaun
 				if (checkConv)
 					before = poses[b];
 				const bool hasBodyContacts = (numRows != 0u) && (iter.bodyOffsets[b] != iter.bodyOffsets[b + 1u]);
-				const bool okPrimal = hasBodyContacts
-					? nativeJoint::solveGeneralPrimalBody<false, true>(shJobs, iter, b, poses, invH2)
-					: nativeJoint::solveGeneralPrimalBody<false, false>(shJobs, iter, b, poses, invH2);
+				const bool okPrimal = (laneKind == 2u)
+					? (hasBodyContacts
+						? nativeJoint::solveFastLockPrimalBody<true>(shJobs, iter, b, poses, invH2)
+						: nativeJoint::solveFastLockPrimalBody<false>(shJobs, iter, b, poses, invH2))
+					: (hasBodyContacts
+						? nativeJoint::solveGeneralPrimalBody<false, true>(shJobs, iter, b, poses, invH2)
+						: nativeJoint::solveGeneralPrimalBody<false, false>(shJobs, iter, b, poses, invH2));
 				if (!okPrimal)
 					atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
 				else if (checkConv && !localNotConv)
@@ -4003,7 +4022,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuGeneralJointCoopLaun
 						const AvbdGpuLivePose after = poses[b];
 						const PxReal dpSq = (after.p - before.p).magnitudeSquared();
 						const PxReal dq = 1.0f - PxAbs(after.q.dot(before.q));
-						if (dpSq > dpSqTol || dq > 2.0e-8f)
+						if (dpSq > dpSqTol || dq > dqTol)
 							localNotConv = true;
 					}
 				}
@@ -4019,26 +4038,48 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuGeneralJointCoopLaun
 
 		// Fused joint refresh + joint dual + contact dual in a single grid-sync phase (keeps genRows[jid] L1-hot
 		// and eliminates one global barrier per iteration).
-		for (PxU32 jid = tid; jid < jobs.count; jid += stride)
+		for (PxU32 jid = warpStripedTid; jid < jobs.count; jid += stride)
 		{
 			const PxU32 wf = jobs.work[jid].flags;
-			const bool isFastEveryIter = (wf & (nativeJoint::eWORK_POINT_LOCK | nativeJoint::eWORK_FAST_LOCK | nativeJoint::eWORK_CPU_PREPPED)) != 0u;
-			const bool didRefresh = doFullD6Refresh || isFastEveryIter;
-			if (didRefresh)
-			{
-				if (!nativeJoint::refreshGeneralJoint(shJobs, iter, jid, false, dt, invDt))
-					atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
-			}
-			const bool justRefreshed = didRefresh && !(wf & nativeJoint::eWORK_CPU_PREPPED);
 			bool jointViol = false;
 			const bool checkJoint = checkConv && !localNotConv;
-			if (!nativeJoint::updateGeneralJointDual(shJobs, iter, jid, invH2, checkJoint ? &jointViol : NULL, violTol, justRefreshed))
-				atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+			if (!hasArti && (wf & (nativeJoint::eWORK_POINT_LOCK | nativeJoint::eWORK_FAST_LOCK)) &&
+				(jobs.genRows[jid].jointFlags & nativeJoint::eGEN_JOINT_FAST_LOCK_ACTIVE))
+			{
+				const PxU8 st = nativeJoint::refreshAndUpdateFastLockDual<false>(shJobs, iter, jid, invH2, checkJoint ? &jointViol : NULL, violTol);
+				if (st == 0u)
+					atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+				else if (st == 2u)
+				{
+					const nativeJoint::Work& w = jobs.work[jid];
+					if (!(w.flags & (nativeJoint::eWORK_STATIC_A | nativeJoint::eWORK_KIN_A)))
+						iter.bodiesCold[w.solver[0]].pairLane = 1u;
+					if (!(w.flags & (nativeJoint::eWORK_STATIC_B | nativeJoint::eWORK_KIN_B)))
+						iter.bodiesCold[w.solver[1]].pairLane = 1u;
+					if (!nativeJoint::refreshGeneralJoint(shJobs, iter, jid, false, dt, invDt))
+						atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+					if (!nativeJoint::updateGeneralJointDual(shJobs, iter, jid, invH2, checkJoint ? &jointViol : NULL, violTol, true))
+						atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+				}
+			}
+			else
+			{
+				const bool isFastEveryIter = (wf & (nativeJoint::eWORK_POINT_LOCK | nativeJoint::eWORK_FAST_LOCK | nativeJoint::eWORK_CPU_PREPPED)) != 0u;
+				const bool didRefresh = doFullD6Refresh || isFastEveryIter;
+				if (didRefresh)
+				{
+					if (!nativeJoint::refreshGeneralJoint(shJobs, iter, jid, false, dt, invDt))
+						atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+				}
+				const bool justRefreshed = didRefresh && !(wf & nativeJoint::eWORK_CPU_PREPPED);
+				if (!nativeJoint::updateGeneralJointDual(shJobs, iter, jid, invH2, checkJoint ? &jointViol : NULL, violTol, justRefreshed))
+					atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+			}
 			if (jointViol)
 				localNotConv = true;
 		}
 
-		for (PxU32 r = tid; r < numRows; r += stride)
+		for (PxU32 r = warpStripedTid; r < numRows; r += stride)
 		{
 			const AvbdGpuRowPrimal& row = iter.rowsPrimal[r];
 			const bool coupledRow = (row.flags & eAVBD_GPU_ROW_COUPLED_JOINT) != 0u;
@@ -4096,12 +4137,12 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuGeneralJointCoopLaun
 	}
 
 	// Stage 6: Commit BDF pose-delta velocities for all joint-coupled bodies and publish joint writebacks/history.
-	for (PxU32 b = tid; b < numSolverBodies; b += stride)
+	for (PxU32 b = warpStripedTid; b < numSolverBodies; b += stride)
 	{
 		if (poses[b].isDynamic && iter.bodiesCold[b].pairLane != 0u)
 			nativeJoint::commitCoupledBodyVelocity(iter, b, invDt);
 	}
-	for (PxU32 jid = tid; jid < jobs.count; jid += stride)
+	for (PxU32 jid = warpStripedTid; jid < jobs.count; jid += stride)
 		nativeJoint::commitGeneralJointWriteback(shJobs, *solverCoreDesc, iter, jid, dt);
 }
 
@@ -4707,84 +4748,106 @@ extern "C" __global__ __launch_bounds__(512, 1) void avbdGpuVelocitySolveCoopLau
 	const PxU32 totalActiveAllRows = totalActiveDynRows + loadVolatile(&iter.counters->velActiveStaticRows);
 
 	// Stage 3: Coalesced active-only Velocity Solve.
+	const PxU32 bodyStripedTid = threadIdx.x * gridDim.x + blockIdx.x;
+	const PxU32 warpStripedTid = (((threadIdx.x >> 5) * gridDim.x + blockIdx.x) << 5) | (threadIdx.x & 31u);
 	if (nbActiveParts == 0u)
 	{
-		// Single-body static-contact components: coalesced span per body + immediate break.
-		for (PxU32 k = tid; k < numStaticVelBodies; k += stride)
+		// Single-body static-contact components: warp-striped across all SMs + conditional writeback + immediate break.
+		if (numStaticVelBodies > 0u)
 		{
-			const AvbdGpuSpan span = iter.velStaticBodySpans[k];
-			const PxU32 rBegin = span.x;
-			const PxU32 rEnd = rBegin + span.y;
-			if (rBegin == rEnd)
-				continue;
-			AvbdMaterialResidual unused;
-			bool dummyDirty = false;
-			for (PxU32 r = rBegin; r < rEnd; ++r)
+			for (PxU32 k = warpStripedTid; k < numStaticVelBodies; k += stride)
 			{
-				const AvbdGpuVelNormalCoreRO roCore = iter.velPackedNormalCoreRO[r];
-				AvbdGpuVelStateRW st = iter.velPackedStateRW[r];
-				if (roCore.flags & eAVBD_VEL_ISO_SPHERE)
+				const AvbdGpuSpan span = iter.velStaticBodySpans[k];
+				const PxU32 rBegin = span.x;
+				const PxU32 rEnd = rBegin + span.y;
+				if (rBegin == rEnd)
+					continue;
+				AvbdMaterialResidual unused;
+				bool dummyDirty = false;
+				for (PxU32 r = rBegin; r < rEnd; ++r)
 				{
-					const AvbdGpuVelIsoTangentRO& roIso = *reinterpret_cast<const AvbdGpuVelIsoTangentRO*>(&iter.velPackedNormalAngRO[r]);
-					avbdVisitVelIsoSphere<FullReplay, false>(velBuf, roCore, roIso, st, unused, dummyDirty, NULL, 0u);
+					const AvbdGpuVelNormalCoreRO roCore = iter.velPackedNormalCoreRO[r];
+					AvbdGpuVelStateRW st = iter.velPackedStateRW[r];
+					if (roCore.flags & eAVBD_VEL_ISO_SPHERE)
+					{
+						const AvbdGpuVelIsoTangentRO& roIso = *reinterpret_cast<const AvbdGpuVelIsoTangentRO*>(&iter.velPackedNormalAngRO[r]);
+						avbdVisitVelIsoSphere<FullReplay, false>(velBuf, roCore, roIso, st, unused, dummyDirty, NULL, 0u);
+					}
+					else
+					{
+						avbdVisitVelFull<FullReplay, false>(velBuf, roCore, iter.velPackedNormalAngRO[r], iter.velPackedTangentRO[r], st, unused, dummyDirty, NULL, 0u);
+					}
 				}
-				else
-				{
-					avbdVisitVelFull<FullReplay, false>(velBuf, roCore, iter.velPackedNormalAngRO[r], iter.velPackedTangentRO[r], st, unused, dummyDirty, NULL, 0u);
-				}
-			}
 
-			for (PxU32 phase = 1u; phase <= 2u; ++phase)
-			{
-				for (PxU32 sweep = 1u; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+				for (PxU32 phase = 1u; phase <= 2u; ++phase)
 				{
-					bool preDirty = false;
-					for (PxU32 r = rBegin; r < rEnd; ++r)
+					for (PxU32 sweep = 1u; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
 					{
-						const AvbdGpuVelNormalCoreRO roCore = iter.velPackedNormalCoreRO[r];
-						AvbdGpuVelStateRW st = iter.velPackedStateRW[r];
-						if (phase == 1u)
+						bool preDirty = false;
+						bool anyChanged = false;
+						for (PxU32 r = rBegin; r < rEnd; ++r)
 						{
-							avbdVisitVelNormal<false, true>(velBuf, roCore, iter.velPackedNormalAngRO, r, st, unused, preDirty, NULL, 0u);
+							const AvbdGpuVelNormalCoreRO roCore = iter.velPackedNormalCoreRO[r];
+							if (phase == 1u)
+							{
+								AvbdGpuVelStateRW st;
+								st.normalImpulse = iter.velPackedStateRW[r].normalImpulse;
+								if (avbdVisitVelNormal<false, true>(velBuf, roCore, iter.velPackedNormalAngRO, r, st, unused, preDirty, NULL, 0u))
+								{
+									iter.velPackedStateRW[r].normalImpulse = st.normalImpulse;
+									anyChanged = true;
+								}
+							}
+							else
+							{
+								AvbdGpuVelStateRW st = iter.velPackedStateRW[r];
+								bool changed = false;
+								if (roCore.flags & eAVBD_VEL_ISO_SPHERE)
+								{
+									const AvbdGpuVelIsoTangentRO& roIso = *reinterpret_cast<const AvbdGpuVelIsoTangentRO*>(&iter.velPackedNormalAngRO[r]);
+									changed = avbdVisitVelIsoSphere<FullUpdateFriction, true>(velBuf, roCore, roIso, st, unused, preDirty, NULL, 0u);
+								}
+								else
+								{
+									changed = avbdVisitVelFull<FullUpdateFriction, true>(velBuf, roCore, iter.velPackedNormalAngRO[r], iter.velPackedTangentRO[r], st, unused, preDirty, NULL, 0u);
+								}
+								if (changed)
+								{
+									iter.velPackedStateRW[r] = st;
+									anyChanged = true;
+								}
+							}
 						}
-						else if (roCore.flags & eAVBD_VEL_ISO_SPHERE)
+						if (preDirty && sweep < AVBD_MATERIAL_MAX_ITERS)
+							continue;
+						if (!preDirty && !anyChanged)
+							break;
+						AvbdMaterialResidual residual;
+						for (PxU32 r = rBegin; r < rEnd; ++r)
 						{
-							const AvbdGpuVelIsoTangentRO& roIso = *reinterpret_cast<const AvbdGpuVelIsoTangentRO*>(&iter.velPackedNormalAngRO[r]);
-							avbdVisitVelIsoSphere<FullUpdateFriction, true>(velBuf, roCore, roIso, st, unused, preDirty, NULL, 0u);
+							const AvbdGpuVelNormalCoreRO roCore = iter.velPackedNormalCoreRO[r];
+							AvbdGpuVelStateRW st = iter.velPackedStateRW[r];
+							if (phase == 1u)
+							{
+								avbdVisitVelNormal<true, false>(velBuf, roCore, iter.velPackedNormalAngRO, r, st, residual, dummyDirty, NULL, 0u);
+							}
+							else if (roCore.flags & eAVBD_VEL_ISO_SPHERE)
+							{
+								const AvbdGpuVelIsoTangentRO& roIso = *reinterpret_cast<const AvbdGpuVelIsoTangentRO*>(&iter.velPackedNormalAngRO[r]);
+								avbdVisitVelIsoSphere<FullCheckFriction, false>(velBuf, roCore, roIso, st, residual, dummyDirty, NULL, 0u);
+							}
+							else
+							{
+								avbdVisitVelFull<FullCheckFriction, false>(velBuf, roCore, iter.velPackedNormalAngRO[r], iter.velPackedTangentRO[r], st, residual, dummyDirty, NULL, 0u);
+							}
 						}
-						else
-						{
-							avbdVisitVelFull<FullUpdateFriction, true>(velBuf, roCore, iter.velPackedNormalAngRO[r], iter.velPackedTangentRO[r], st, unused, preDirty, NULL, 0u);
-						}
-						iter.velPackedStateRW[r] = st;
+						if (residual.converged())
+							break;
 					}
-					if (preDirty && sweep < AVBD_MATERIAL_MAX_ITERS)
-						continue;
-					AvbdMaterialResidual residual;
-					for (PxU32 r = rBegin; r < rEnd; ++r)
-					{
-						const AvbdGpuVelNormalCoreRO roCore = iter.velPackedNormalCoreRO[r];
-						AvbdGpuVelStateRW st = iter.velPackedStateRW[r];
-						if (phase == 1u)
-						{
-							avbdVisitVelNormal<true, false>(velBuf, roCore, iter.velPackedNormalAngRO, r, st, residual, dummyDirty, NULL, 0u);
-						}
-						else if (roCore.flags & eAVBD_VEL_ISO_SPHERE)
-						{
-							const AvbdGpuVelIsoTangentRO& roIso = *reinterpret_cast<const AvbdGpuVelIsoTangentRO*>(&iter.velPackedNormalAngRO[r]);
-							avbdVisitVelIsoSphere<FullCheckFriction, false>(velBuf, roCore, roIso, st, residual, dummyDirty, NULL, 0u);
-						}
-						else
-						{
-							avbdVisitVelFull<FullCheckFriction, false>(velBuf, roCore, iter.velPackedNormalAngRO[r], iter.velPackedTangentRO[r], st, residual, dummyDirty, NULL, 0u);
-						}
-					}
-					if (residual.converged())
-						break;
 				}
 			}
+			avbdGridSync();
 		}
-		avbdGridSync();
 	}
 	else
 	{
@@ -4852,9 +4915,6 @@ extern "C" __global__ __launch_bounds__(512, 1) void avbdGpuVelocitySolveCoopLau
 					iter.velPackedStateRW[r] = st;
 			}
 		};
-
-		const PxU32 bodyStripedTid = threadIdx.x * gridDim.x + blockIdx.x;
-		const PxU32 warpStripedTid = (((threadIdx.x >> 5) * gridDim.x + blockIdx.x) << 5) | (threadIdx.x & 31u);
 
 		auto runPartitionedPass = [&](PxU32 mode, PxU32 dirtyEpoch, PxU32 sweepTag, bool useEpochSkip) -> bool
 		{

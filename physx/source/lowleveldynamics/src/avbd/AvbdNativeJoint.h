@@ -227,7 +227,9 @@ enum GeneralJointFlags : PxU32
 {
 	eGEN_JOINT_HAS_DRIVE = 1u << 0,
 	eGEN_JOINT_POINT_LOCK = 1u << 1,
-	eGEN_JOINT_ARTIC_INTERNAL = 1u << 2
+	eGEN_JOINT_ARTIC_INTERNAL = 1u << 2,
+	eGEN_JOINT_FAST_LOCK_ACTIVE = 1u << 3,
+	eGEN_JOINT_FIXED_ANG = 1u << 4
 };
 
 // Mode C general D6 joint state (all 64 lock masks, static/kinematic endpoints, limits, drives, chains/loops).

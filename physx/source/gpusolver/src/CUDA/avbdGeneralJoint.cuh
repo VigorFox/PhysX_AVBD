@@ -453,7 +453,9 @@ __device__ __forceinline__ void buildJointEvalCache(
 		if (!staticA)
 		{
 			out.dPosA = tA.p - jr.pLinA;
-			out.dRotA = avbdQuatDeltaApply(jr.qLinA, tA.q);
+			const PxQuat qLinA = jr.qLinA;
+			out.dRotA = (tA.q.x == qLinA.x && tA.q.y == qLinA.y && tA.q.z == qLinA.z && tA.q.w == qLinA.w)
+				? PxVec3(0.0f) : avbdQuatDeltaApply(qLinA, tA.q);
 		}
 		else
 		{
@@ -463,7 +465,9 @@ __device__ __forceinline__ void buildJointEvalCache(
 		if (!staticB)
 		{
 			out.dPosB = tB.p - jr.pLinB;
-			out.dRotB = avbdQuatDeltaApply(jr.qLinB, tB.q);
+			const PxQuat qLinB = jr.qLinB;
+			out.dRotB = (tB.q.x == qLinB.x && tB.q.y == qLinB.y && tB.q.z == qLinB.z && tB.q.w == qLinB.w)
+				? PxVec3(0.0f) : avbdQuatDeltaApply(qLinB, tB.q);
 		}
 		else
 		{
@@ -588,7 +592,9 @@ __device__ __forceinline__ void buildJointEvalSlim(
 		if (!staticA)
 		{
 			out.dPosA = tA.p - jr.pLinA;
-			out.dRotA = avbdQuatDeltaApply(jr.qLinA, tA.q);
+			const PxQuat qLinA = jr.qLinA;
+			out.dRotA = (tA.q.x == qLinA.x && tA.q.y == qLinA.y && tA.q.z == qLinA.z && tA.q.w == qLinA.w)
+				? PxVec3(0.0f) : avbdQuatDeltaApply(qLinA, tA.q);
 		}
 		else
 		{
@@ -598,7 +604,9 @@ __device__ __forceinline__ void buildJointEvalSlim(
 		if (!staticB)
 		{
 			out.dPosB = tB.p - jr.pLinB;
-			out.dRotB = avbdQuatDeltaApply(jr.qLinB, tB.q);
+			const PxQuat qLinB = jr.qLinB;
+			out.dRotB = (tB.q.x == qLinB.x && tB.q.y == qLinB.y && tB.q.z == qLinB.z && tB.q.w == qLinB.w)
+				? PxVec3(0.0f) : avbdQuatDeltaApply(qLinB, tB.q);
 		}
 		else
 		{
@@ -1044,22 +1052,30 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 		jr.body0WorldOffset = (w.flags & eWORK_STATIC_A) ? jr.pointLocalA : armA;
 		jr.numRows = 3u;
 
+		const AvbdGpuBodyCold& bcA = iter.bodiesCold[bA];
+		const AvbdGpuBodyCold& bcB = iter.bodiesCold[bB];
+		const PxReal invMassA = bcA.isDynamic ? (bcA.invMass * w.invMassScale[0]) : 0.0f;
+		const PxReal invMassB = bcB.isDynamic ? (bcB.invMass * w.invMassScale[2]) : 0.0f;
+		PxReal minM = PX_MAX_F32, maxM = 0.0f;
+		if (invMassA > 0.0f) { const PxReal m = 1.0f / invMassA; minM = PxMin(minM, m); maxM = PxMax(maxM, m); }
+		if (invMassB > 0.0f) { const PxReal m = 1.0f / invMassB; minM = PxMin(minM, m); maxM = PxMax(maxM, m); }
+		jr.pointMinMass = (maxM > 0.0f) ? minM : 0.0f;
+		jr.pointMaxMass = maxM;
+
 		for (PxU32 r = 0u; r < 3u; ++r)
 		{
 			const PxVec3 axis(r == 0u ? 1.0f : 0.0f, r == 1u ? 1.0f : 0.0f, r == 2u ? 1.0f : 0.0f);
+			const PxVec3 jAngA = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : armA.cross(axis);
+			const PxVec3 jAngB = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : armB.cross(-axis);
 			jr.jLinA[r] = axis;
 			jr.jLinB[r] = -axis;
-			jr.jAngA[r] = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : armA.cross(axis);
-			jr.jAngB[r] = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : armB.cross(-axis);
+			jr.jAngA[r] = jAngA;
+			jr.jAngB[r] = jAngB;
 			jr.C[r] = diff[r];
-			if (initFromHistory)
-				jr.C0[r] = diff[r];
 			jr.minLambda[r] = -PX_MAX_F32;
 			jr.maxLambda[r] = PX_MAX_F32;
-			jr.driveK[r] = 0.0f;
-			jr.driveDOverDt[r] = 0.0f;
-			jr.driveVelTarget[r] = 0.0f;
 			jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_POINT_LOCK | eGEN_ROW_OUTPUT_FORCE;
+			jr.invMob[r] = computeJointRowInvMob(axis, jAngA, -axis, jAngB, bcA, bcB, w);
 			if (initFromHistory)
 			{
 				const PxReal lamWarm = (iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u) ? 0.5f : (AVBD_JOINT_ALPHA * AVBD_JOINT_GAMMA);
@@ -1069,7 +1085,7 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 			if (!PxIsFinite(jr.C[r]))
 				return false;
 		}
-		finalizeGeneralJointCache(jr, w, iter.bodiesCold);
+		jr.jointFlags = eGEN_JOINT_POINT_LOCK | eGEN_JOINT_FAST_LOCK_ACTIVE;
 		return true;
 	}
 
@@ -1111,7 +1127,7 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 			const PxVec3 pB = (w.flags & eWORK_STATIC_B) ? j.c2b[1].p : (poseB.p + armB);
 			const PxVec3 diff = pA - pB;
 
-			if (!initFromHistory && jr.numRows == nbRows)
+			if (!initFromHistory && jr.numRows == nbRows && (jr.jointFlags & eGEN_JOINT_FAST_LOCK_ACTIVE))
 			{
 				for (PxU32 r = 0u; r < 3u; ++r)
 				{
@@ -1177,26 +1193,30 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 			jr.body0WorldOffset = (w.flags & eWORK_STATIC_A) ? jr.pointLocalA : armA;
 			jr.numRows = nbRows;
 
+			const AvbdGpuBodyCold& bcA = iter.bodiesCold[bA];
+			const AvbdGpuBodyCold& bcB = iter.bodiesCold[bB];
+			jr.pointMinMass = 0.0f;
+			jr.pointMaxMass = 0.0f;
+
 			for (PxU32 r = 0u; r < 3u; ++r)
 			{
 				const PxVec3 axis(r == 0u ? 1.0f : 0.0f, r == 1u ? 1.0f : 0.0f, r == 2u ? 1.0f : 0.0f);
+				const PxVec3 jAngA = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : armA.cross(axis);
+				const PxVec3 jAngB = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : armB.cross(-axis);
 				jr.jLinA[r] = axis;
 				jr.jLinB[r] = -axis;
-				jr.jAngA[r] = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : armA.cross(axis);
-				jr.jAngB[r] = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : armB.cross(-axis);
+				jr.jAngA[r] = jAngA;
+				jr.jAngB[r] = jAngB;
 				jr.C[r] = diff[r];
 				if (initFromHistory)
 				{
-					jr.C0[r] = diff[r];
 					jr.lambda[r] = warm ? (hist.lambda[r] * lamWarm) : 0.0f;
 					jr.rho[r] = warm ? warmRho(hist.rho[r]) : AVBD_JOINT_RHO;
 				}
 				jr.minLambda[r] = -PX_MAX_F32;
 				jr.maxLambda[r] = PX_MAX_F32;
-				jr.driveK[r] = 0.0f;
-				jr.driveDOverDt[r] = 0.0f;
-				jr.driveVelTarget[r] = 0.0f;
 				jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_POINT_LOCK | eGEN_ROW_OUTPUT_FORCE;
+				jr.invMob[r] = computeJointRowInvMob(axis, jAngA, -axis, jAngB, bcA, bcB, w);
 				if (!PxIsFinite(jr.C[r]))
 					return false;
 			}
@@ -1208,23 +1228,22 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 				{
 					const PxU32 r = 3u + k;
 					const PxVec3 axis(k == 0u ? 1.0f : 0.0f, k == 1u ? 1.0f : 0.0f, k == 2u ? 1.0f : 0.0f);
+					const PxVec3 jAngA = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : axis;
+					const PxVec3 jAngB = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : -axis;
 					jr.jLinA[r] = PxVec3(0.0f);
 					jr.jLinB[r] = PxVec3(0.0f);
-					jr.jAngA[r] = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : axis;
-					jr.jAngB[r] = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : -axis;
+					jr.jAngA[r] = jAngA;
+					jr.jAngB[r] = jAngB;
 					jr.C[r] = angErr[k];
 					if (initFromHistory)
 					{
-						jr.C0[r] = angErr[k];
 						jr.lambda[r] = warm ? (hist.lambda[r] * lamWarm) : 0.0f;
 						jr.rho[r] = warm ? warmRho(hist.rho[r]) : AVBD_JOINT_RHO;
 					}
 					jr.minLambda[r] = -PX_MAX_F32;
 					jr.maxLambda[r] = PX_MAX_F32;
-					jr.driveK[r] = 0.0f;
-					jr.driveDOverDt[r] = 0.0f;
-					jr.driveVelTarget[r] = 0.0f;
 					jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_OUTPUT_FORCE;
+					jr.invMob[r] = computeJointRowInvMob(PxVec3(0.0f), jAngA, PxVec3(0.0f), jAngB, bcA, bcB, w);
 					if (!PxIsFinite(jr.C[r]))
 						return false;
 				}
@@ -1238,23 +1257,22 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 				PxVec3 jRow[3];
 				computeJacobianAxes(jRow, qWA, qWBN);
 				const PxU32 r = 3u;
+				const PxVec3 jAngA = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : jRow[0];
+				const PxVec3 jAngB = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : -jRow[0];
 				jr.jLinA[r] = PxVec3(0.0f);
 				jr.jLinB[r] = PxVec3(0.0f);
-				jr.jAngA[r] = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : jRow[0];
-				jr.jAngB[r] = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : -jRow[0];
+				jr.jAngA[r] = jAngA;
+				jr.jAngB[r] = jAngB;
 				jr.C[r] = -qB2qA.x;
 				if (initFromHistory)
 				{
-					jr.C0[r] = jr.C[r];
 					jr.lambda[r] = warm ? (hist.lambda[r] * lamWarm) : 0.0f;
 					jr.rho[r] = warm ? warmRho(hist.rho[r]) : AVBD_JOINT_RHO;
 				}
 				jr.minLambda[r] = -PX_MAX_F32;
 				jr.maxLambda[r] = PX_MAX_F32;
-				jr.driveK[r] = 0.0f;
-				jr.driveDOverDt[r] = 0.0f;
-				jr.driveVelTarget[r] = 0.0f;
 				jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_OUTPUT_FORCE;
+				jr.invMob[r] = computeJointRowInvMob(PxVec3(0.0f), jAngA, PxVec3(0.0f), jAngB, bcA, bcB, w);
 				if (!PxIsFinite(jr.C[r]) || !jRow[0].isFinite())
 					return false;
 			}
@@ -1272,28 +1290,27 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 				{
 					const PxU32 r = 3u + k;
 					const PxReal errK = -axes[k].dot(errVec);
+					const PxVec3 jAngA = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : axes[k];
+					const PxVec3 jAngB = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : -axes[k];
 					jr.jLinA[r] = PxVec3(0.0f);
 					jr.jLinB[r] = PxVec3(0.0f);
-					jr.jAngA[r] = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : axes[k];
-					jr.jAngB[r] = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : -axes[k];
+					jr.jAngA[r] = jAngA;
+					jr.jAngB[r] = jAngB;
 					jr.C[r] = errK;
 					if (initFromHistory)
 					{
-						jr.C0[r] = errK;
 						jr.lambda[r] = warm ? (hist.lambda[r] * lamWarm) : 0.0f;
 						jr.rho[r] = warm ? warmRho(hist.rho[r]) : AVBD_JOINT_RHO;
 					}
 					jr.minLambda[r] = -PX_MAX_F32;
 					jr.maxLambda[r] = PX_MAX_F32;
-					jr.driveK[r] = 0.0f;
-					jr.driveDOverDt[r] = 0.0f;
-					jr.driveVelTarget[r] = 0.0f;
 					jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_OUTPUT_FORCE;
+					jr.invMob[r] = computeJointRowInvMob(PxVec3(0.0f), jAngA, PxVec3(0.0f), jAngB, bcA, bcB, w);
 					if (!PxIsFinite(jr.C[r]))
 						return false;
 				}
 			}
-			finalizeGeneralJointCache(jr, w, iter.bodiesCold);
+			jr.jointFlags = eGEN_JOINT_POINT_LOCK | eGEN_JOINT_FAST_LOCK_ACTIVE | (isFixed ? eGEN_JOINT_FIXED_ANG : 0u);
 			return true;
 		}
 	}
@@ -1449,6 +1466,379 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 	return true;
 }
 
+__device__ __noinline__ void runGeneralBodyLineSearch(
+	const Program& p, const IterativeSolveDataAvbd& iter,
+	PxU32 b, PxU32 cBegin, PxU32 cEnd, PxU32 jBegin, PxU32 jEnd,
+	const PxTransform& pose, PxVec3 dp, PxVec3 dth, PxVec3 gradLin, PxVec3 gradAng,
+	PxReal initialEnergy, AvbdGpuLivePose* PX_RESTRICT poses, PxReal invH2)
+{
+	const AvbdGpuBodyPrimal& bp = iter.bodiesPrimal[b];
+	const PxMat33 inertiaF(
+		PxVec3(bp.i00, bp.i01, bp.i02),
+		PxVec3(bp.i01, bp.i11, bp.i12),
+		PxVec3(bp.i02, bp.i12, bp.i22));
+	const PxQuat qTargetF = bp.rotationTarget;
+	PxReal fraction = 1.0f;
+	for (PxU32 search = 0u; search < 4u; ++search)
+	{
+		PxTransform cand = pose;
+		avbdApplyDelta(cand, dp * fraction, dth * fraction);
+		if (cand.isFinite())
+		{
+			const PxVec3 accDp = cand.p - pose.p;
+			const PxVec3 accDth = avbdGenAcceptedRotDisp(pose.q, cand.q);
+			const PxReal slope = gradLin.dot(accDp) + gradAng.dot(accDth);
+			const PxReal trialEnergy = evalGeneralBodyScalarEnergy(p, iter, b, cBegin, cEnd, jBegin, jEnd,
+				bp, inertiaF, qTargetF, cand, poses, invH2);
+			if (PxIsFinite(trialEnergy) && (trialEnergy <= initialEnergy + 1.0e-4f * slope || trialEnergy <= initialEnergy))
+			{
+				poses[b].p = cand.p;
+				poses[b].q = cand.q;
+				return;
+			}
+		}
+		fraction *= 0.5f;
+	}
+}
+
+// Lean zero-spill primal solver for rigid bodies whose incident joints are all active fast-lock / point-lock joints.
+template<bool WithContacts>
+__device__ __noinline__ bool solveFastLockPrimalBody(const Program& p, const IterativeSolveDataAvbd& iter,
+	PxU32 b, AvbdGpuLivePose* PX_RESTRICT poses, PxReal invH2)
+{
+	const AvbdGpuLivePose lp = poses[b];
+	if (!lp.isDynamic)
+		return true;
+
+	const PxU32 cBegin = WithContacts ? iter.bodyOffsets[b] : 0u;
+	const PxU32 cEnd = WithContacts ? iter.bodyOffsets[b + 1u] : 0u;
+	const PxU32 jBegin = p.genBodyJointOffsets[b];
+	const PxU32 jEnd = p.genBodyJointOffsets[b + 1u];
+	if (cBegin == cEnd && jBegin == jEnd)
+		return true;
+
+	const AvbdGpuBodyPrimal& bp = iter.bodiesPrimal[b];
+	PxTransform pose(lp.p, lp.q);
+
+	PxReal h[21];
+	PxReal rhs[6];
+	PxReal initialEnergy;
+	{
+		const PxMat33 inertiaF(
+			PxVec3(bp.i00, bp.i01, bp.i02),
+			PxVec3(bp.i01, bp.i11, bp.i12),
+			PxVec3(bp.i02, bp.i12, bp.i22));
+		const AvbdRotationPotentialT<PxReal> rotation = avbdRotationInertialPotential<PxReal>(bp.rotationTarget, pose.q, inertiaF);
+		const PxReal massInvH2F = bp.massInvH2;
+		const PxVec3 dp0 = pose.p - bp.target;
+		rhs[0] = -dp0.x * massInvH2F;
+		rhs[1] = -dp0.y * massInvH2F;
+		rhs[2] = -dp0.z * massInvH2F;
+		rhs[3] = -rotation.gradient.x;
+		rhs[4] = -rotation.gradient.y;
+		rhs[5] = -rotation.gradient.z;
+		#pragma unroll
+		for (int k = 0; k < 21; ++k)
+			h[k] = 0.0f;
+		h[symIdx(0, 0)] = massInvH2F;
+		h[symIdx(1, 1)] = massInvH2F;
+		h[symIdx(2, 2)] = massInvH2F;
+		h[symIdx(3, 3)] = rotation.gaussNewton[0][0];
+		h[symIdx(3, 4)] = rotation.gaussNewton[0][1];
+		h[symIdx(3, 5)] = rotation.gaussNewton[0][2];
+		h[symIdx(4, 4)] = rotation.gaussNewton[1][1];
+		h[symIdx(4, 5)] = rotation.gaussNewton[1][2];
+		h[symIdx(5, 5)] = rotation.gaussNewton[2][2];
+		initialEnergy = 0.5f * massInvH2F * dp0.magnitudeSquared() + rotation.energy;
+	}
+
+	bool scalarObjective = true;
+	const bool anyNonlinearOrBound = WithContacts && (cBegin != cEnd);
+
+	if (WithContacts && cBegin != cEnd)
+	{
+		for (PxU32 slot = cBegin; slot != cEnd; ++slot)
+		{
+			const PxU32 rowIdx = iter.bodyRowIndices[slot];
+			const AvbdGpuRowPrimal& row = iter.rowsPrimal[rowIdx];
+			const AvbdGpuDual& dual = iter.duals[rowIdx];
+			const bool side = (row.bodyB == b);
+			const PxU32 other = side ? row.bodyA : row.bodyB;
+			const bool zeroNArms = (row.flags & eAVBD_GPU_ROW_ZERO_NORMAL_ARMS) != 0u;
+			const bool sameArms = (row.flags & eAVBD_GPU_ROW_SAME_ARMS) != 0u;
+			const bool hasFriction = (row.friction > 0.0f);
+			const PxVec3 t1 = hasFriction ? row.n.cross(row.t0) : PxVec3(0.0f);
+
+			AvbdGpuLivePose otherPose;
+			const bool hasOther = (other != PX_MAX_U32);
+			if (hasOther)
+				otherPose = poses[other];
+
+			PxVec3 normalArm(0.0f);
+			PxVec3 myNormalPt = pose.p;
+			PxVec3 otherNormalPt;
+			if (zeroNArms)
+			{
+				otherNormalPt = (hasOther && other != 0u) ? otherPose.p : (side ? row.normalArmA : row.normalArmB);
+			}
+			else
+			{
+				normalArm = pose.q.rotate(side ? row.normalArmB : row.normalArmA);
+				myNormalPt = pose.p + normalArm;
+				const PxVec3& otherLocalNArm = side ? row.normalArmA : row.normalArmB;
+				otherNormalPt = hasOther ? (otherPose.p + otherPose.q.rotate(otherLocalNArm)) : otherLocalNArm;
+			}
+
+			const PxVec3 nDiff = side ? (otherNormalPt - myNormalPt) : (myNormalPt - otherNormalPt);
+			PxVec3 tangentArm = normalArm;
+			PxVec3 coord(row.n.dot(nDiff) + row.normalBias, 0.0f, 0.0f);
+			if (hasFriction)
+			{
+				scalarObjective = false;
+				if (sameArms)
+				{
+					coord.y = row.t0.dot(nDiff) + row.tangentBias0;
+					coord.z = t1.dot(nDiff) + row.tangentBias1;
+				}
+				else
+				{
+					tangentArm = pose.q.rotate(side ? row.tangentArmB : row.tangentArmA);
+					const PxVec3 myTPt = pose.p + tangentArm;
+					const PxVec3& otherLocalTArm = side ? row.tangentArmA : row.tangentArmB;
+					const PxVec3 otherTPt = hasOther ? (otherPose.p + otherPose.q.rotate(otherLocalTArm)) : otherLocalTArm;
+					const PxVec3 tDiff = side ? (otherTPt - myTPt) : (myTPt - otherTPt);
+					coord.y = row.t0.dot(tDiff) + row.tangentBias0;
+					coord.z = t1.dot(tDiff) + row.tangentBias1;
+				}
+			}
+			else if (scalarObjective)
+			{
+				initialEnergy += avbdBoundedRowEnergyFloat(coord.x, dual.penalty.x, dual.force.x, row.minForce, 0.0f);
+			}
+
+			bool stick = false;
+			const PxVec3 f = avbdRowForce(row, dual, coord, stick);
+			const PxVec3 vn = side ? -row.n : row.n;
+			if (zeroNArms)
+				avbdAccumPrimalRow3(h, rhs, vn, dual.penalty.x, f.x);
+			else
+				avbdAccumPrimalRow6(h, rhs, vn, normalArm, dual.penalty.x, f.x);
+
+			if (hasFriction)
+			{
+				const PxVec3 vt0 = side ? -row.t0 : row.t0;
+				const PxVec3 vt1 = side ? -t1 : t1;
+				avbdAccumPrimalRow6(h, rhs, vt0, tangentArm, dual.penalty.y, f.y);
+				avbdAccumPrimalRow6(h, rhs, vt1, tangentArm, dual.penalty.z, f.z);
+			}
+		}
+	}
+
+	const bool allPointLock = (p.state->genAllPointLock != 0u);
+	for (PxU32 slot = jBegin; slot < jEnd; ++slot)
+	{
+		const PxU32 jid = p.genBodyJointIds[slot];
+		const Work& w = p.work[jid];
+		const GeneralJointRows& jr = p.genRows[jid];
+		const bool isA = (w.solver[0] == b);
+		const PxReal linScale = isA ? w.invMassScale[0] : w.invMassScale[2];
+		const PxReal angScale = isA ? w.invMassScale[1] : w.invMassScale[3];
+		const PxU32 nbRows = jr.numRows;
+		if ((linScale <= 0.0f && angScale <= 0.0f) || nbRows == 0u)
+			continue;
+		if (linScale != angScale)
+			scalarObjective = false;
+		const PxReal crossScale = (linScale == angScale) ? linScale : sqrtf(linScale * angScale);
+
+		const bool staticA = (w.flags & eWORK_STATIC_A) != 0u;
+		const bool staticB = (w.flags & eWORK_STATIC_B) != 0u;
+		const PxVec3 ptLocalA = jr.pointLocalA;
+		const PxVec3 ptLocalB = jr.pointLocalB;
+		PxQuat qOther(0.0f, 0.0f, 0.0f, 1.0f);
+		PxVec3 selfArm(0.0f);
+		PxVec3 diff;
+		if (isA)
+		{
+			selfArm = pose.q.rotate(ptLocalA);
+			const PxVec3 pA = pose.p + selfArm;
+			PxVec3 pB = ptLocalB;
+			if (!staticB)
+			{
+				const AvbdGpuLivePose lpB = poses[w.solver[1]];
+				qOther = lpB.q;
+				pB = lpB.p + lpB.q.rotate(ptLocalB);
+			}
+			diff = pA - pB;
+		}
+		else
+		{
+			selfArm = pose.q.rotate(ptLocalB);
+			const PxVec3 pB = pose.p + selfArm;
+			PxVec3 pA = ptLocalA;
+			if (!staticA)
+			{
+				const AvbdGpuLivePose lpA = poses[w.solver[0]];
+				qOther = lpA.q;
+				pA = lpA.p + lpA.q.rotate(ptLocalA);
+			}
+			diff = pA - pB;
+		}
+
+		const PxReal ptMinM = jr.pointMinMass;
+		const PxReal ptMaxM = jr.pointMaxMass;
+		const PxReal pen0 = generalHardJointPenaltyCached(allPointLock, jr.rho[0], jr.invMob[0], ptMinM, ptMaxM, invH2);
+		const PxReal pen1 = generalHardJointPenaltyCached(allPointLock, jr.rho[1], jr.invMob[1], ptMinM, ptMaxM, invH2);
+		const PxReal pen2 = generalHardJointPenaltyCached(allPointLock, jr.rho[2], jr.invMob[2], ptMinM, ptMaxM, invH2);
+		const PxReal lam0 = jr.lambda[0];
+		const PxReal lam1 = jr.lambda[1];
+		const PxReal lam2 = jr.lambda[2];
+		const PxReal f0 = lam0 + pen0 * diff.x;
+		const PxReal f1 = lam1 + pen1 * diff.y;
+		const PxReal f2 = lam2 + pen2 * diff.z;
+		if (scalarObjective)
+		{
+			initialEnergy += linScale * (
+				(pen0 > 0.0f ? (0.5f * f0 * f0 / pen0) : (lam0 * diff.x)) +
+				(pen1 > 0.0f ? (0.5f * f1 * f1 / pen1) : (lam1 * diff.y)) +
+				(pen2 > 0.0f ? (0.5f * f2 * f2 / pen2) : (lam2 * diff.z)));
+		}
+
+		const PxReal s = isA ? 1.0f : -1.0f;
+		if (linScale > 0.0f)
+		{
+			const PxReal fl = s * linScale;
+			rhs[0] -= f0 * fl;
+			rhs[1] -= f1 * fl;
+			rhs[2] -= f2 * fl;
+			h[symIdx(0, 0)] += pen0 * linScale;
+			h[symIdx(1, 1)] += pen1 * linScale;
+			h[symIdx(2, 2)] += pen2 * linScale;
+		}
+		const PxReal rx = selfArm.x, ry = selfArm.y, rz = selfArm.z;
+		if (angScale > 0.0f)
+		{
+			const PxReal fa = s * angScale;
+			const PxReal fa0 = f0 * fa, fa1 = f1 * fa, fa2 = f2 * fa;
+			rhs[3] -= ry * fa2 - rz * fa1;
+			rhs[4] -= rz * fa0 - rx * fa2;
+			rhs[5] -= rx * fa1 - ry * fa0;
+
+			const PxReal pa0 = pen0 * angScale;
+			const PxReal pa1 = pen1 * angScale;
+			const PxReal pa2 = pen2 * angScale;
+			h[symIdx(3, 3)] += pa1 * (rz * rz) + pa2 * (ry * ry);
+			h[symIdx(3, 4)] -= pa2 * (rx * ry);
+			h[symIdx(3, 5)] -= pa1 * (rx * rz);
+			h[symIdx(4, 4)] += pa0 * (rz * rz) + pa2 * (rx * rx);
+			h[symIdx(4, 5)] -= pa0 * (ry * rz);
+			h[symIdx(5, 5)] += pa0 * (ry * ry) + pa1 * (rx * rx);
+		}
+		if (linScale > 0.0f && crossScale > 0.0f)
+		{
+			const PxReal pc0 = pen0 * crossScale;
+			const PxReal pc1 = pen1 * crossScale;
+			const PxReal pc2 = pen2 * crossScale;
+			h[symIdx(0, 4)] += pc0 * rz;
+			h[symIdx(0, 5)] -= pc0 * ry;
+			h[symIdx(1, 3)] -= pc1 * rz;
+			h[symIdx(1, 5)] += pc1 * rx;
+			h[symIdx(2, 3)] += pc2 * ry;
+			h[symIdx(2, 4)] -= pc2 * rx;
+		}
+
+		if (nbRows > 3u && angScale > 0.0f)
+		{
+			const PxQuat qLinSelf = isA ? jr.qLinA : jr.qLinB;
+			const PxVec3 dRotSelf = (pose.q.x == qLinSelf.x && pose.q.y == qLinSelf.y && pose.q.z == qLinSelf.z && pose.q.w == qLinSelf.w)
+				? PxVec3(0.0f) : avbdQuatDeltaApply(qLinSelf, pose.q);
+			PxVec3 dRotOther(0.0f);
+			const bool otherStatic = isA ? staticB : staticA;
+			if (!otherStatic)
+			{
+				const PxQuat qLinOther = isA ? jr.qLinB : jr.qLinA;
+				if (qOther.x != qLinOther.x || qOther.y != qLinOther.y || qOther.z != qLinOther.z || qOther.w != qLinOther.w)
+					dRotOther = avbdQuatDeltaApply(qLinOther, qOther);
+			}
+			const PxVec3 dRotDiff = dRotSelf - dRotOther;
+
+			if (jr.jointFlags & eGEN_JOINT_FIXED_ANG)
+			{
+				#pragma unroll
+				for (PxU32 k = 0u; k < 3u; ++k)
+				{
+					const PxU32 r = 3u + k;
+					const PxReal C = jr.C[r] + s * dRotDiff[k];
+					const PxReal pen = generalHardJointPenaltyCached(false, jr.rho[r], jr.invMob[r], ptMinM, ptMaxM, invH2);
+					const PxReal lam = jr.lambda[r];
+					const PxReal f = lam + pen * C;
+					if (scalarObjective)
+						initialEnergy += linScale * (pen > 0.0f ? (0.5f * f * f / pen) : (lam * C));
+					rhs[3u + k] -= s * f * angScale;
+					h[symIdx(3 + int(k), 3 + int(k))] += pen * angScale;
+				}
+			}
+			else
+			{
+				for (PxU32 r = 3u; r < nbRows; ++r)
+				{
+					const PxVec3 ja = isA ? jr.jAngA[r] : jr.jAngB[r];
+					const PxReal C = jr.C[r] + ja.dot(dRotDiff);
+					const PxReal pen = generalHardJointPenaltyCached(false, jr.rho[r], jr.invMob[r], ptMinM, ptMaxM, invH2);
+					const PxReal lam = jr.lambda[r];
+					const PxReal f = lam + pen * C;
+					if (scalarObjective)
+						initialEnergy += linScale * (pen > 0.0f ? (0.5f * f * f / pen) : (lam * C));
+					const PxReal fAng = f * angScale;
+					const PxReal pAng = pen * angScale;
+					rhs[3] -= ja.x * fAng;
+					rhs[4] -= ja.y * fAng;
+					rhs[5] -= ja.z * fAng;
+					const PxReal px = pAng * ja.x;
+					const PxReal py = pAng * ja.y;
+					const PxReal pz = pAng * ja.z;
+					h[symIdx(3, 3)] += px * ja.x;
+					h[symIdx(3, 4)] += px * ja.y;
+					h[symIdx(3, 5)] += px * ja.z;
+					h[symIdx(4, 4)] += py * ja.y;
+					h[symIdx(4, 5)] += py * ja.z;
+					h[symIdx(5, 5)] += pz * ja.z;
+				}
+			}
+		}
+	}
+
+	const PxVec3 gradLin(-rhs[0], -rhs[1], -rhs[2]);
+	const PxVec3 gradAng(-rhs[3], -rhs[4], -rhs[5]);
+	PxReal x[6];
+	if (!avbdGeneralLdlt6Float(h, rhs, bp.lockFlags, x))
+		return false;
+
+	PxVec3 dp(x[0], x[1], x[2]);
+	PxVec3 dth(x[3], x[4], x[5]);
+	const PxReal angMag = dth.magnitude();
+	if (angMag > AVBD_GEN_MAX_ROT_STEP)
+	{
+		const PxReal sc = AVBD_GEN_MAX_ROT_STEP / angMag;
+		dp *= sc;
+		dth *= sc;
+	}
+
+	const bool fastQuadraticAccept = !anyNonlinearOrBound && angMag <= 0.04f &&
+		dp.magnitudeSquared() <= (4.0e-4f * iter.lengthScale * iter.lengthScale);
+	if (scalarObjective && !fastQuadraticAccept)
+	{
+		runGeneralBodyLineSearch(p, iter, b, cBegin, cEnd, jBegin, jEnd, pose, dp, dth, gradLin, gradAng, initialEnergy, poses, invH2);
+		return true;
+	}
+
+	avbdApplyDelta(pose, dp, dth);
+	if (!pose.isFinite())
+		return false;
+	poses[b].p = pose.p;
+	poses[b].q = pose.q;
+	return true;
+}
+
 template<bool WithFeatherstone = true, bool WithContacts = true>
 __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const IterativeSolveDataAvbd& iter,
 	PxU32 b, AvbdGpuLivePose* PX_RESTRICT poses, PxReal invH2)
@@ -1529,7 +1919,7 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 	bool scalarObjective = true;
 	bool anyNonlinearOrBound = WithContacts && (cBegin != cEnd);
 
-	// 1) Incident contact rows.
+	// 1) Incident contact rows (single-pose-load, single-arm-rotate, unrolled 3/6-DOF accumulator).
 	if (WithContacts && cBegin != cEnd)
 	{
 		for (PxU32 slot = cBegin; slot != cEnd; ++slot)
@@ -1539,40 +1929,74 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 			if (WithFeatherstone && (row.flags & eAVBD_GPU_ROW_FS_SELF))
 				continue;
 			const AvbdGpuDual& dual = iter.duals[rowIdx];
-			const PxVec3 t1 = row.n.cross(row.t0);
-			bool stick = false;
-			const PxVec3 coord = avbdRowCoordinates(poses, row, t1);
-			const PxVec3 f = avbdRowForce(row, dual, coord, stick);
-
 			const bool side = (row.bodyB == b);
-			const PxU32 numAxes = (row.friction > 0.0f) ? 3u : 1u;
-			if (row.friction > 0.0f)
-				scalarObjective = false;
-			else
-				initialEnergy += avbdBoundedRowEnergyFloat(coord.x, dual.penalty.x, dual.force.x, row.minForce, 0.0f);
-			const PxVec3 axes[3] = { row.n, row.t0, t1 };
-			const PxVec3& localNArm = side ? row.normalArmB : row.normalArmA;
-			const PxVec3 rotNArm = pose.q.rotate(localNArm);
-			const PxVec3 normalArm = (row.flags & eAVBD_GPU_ROW_ZERO_NORMAL_ARMS) ? PxVec3(0.0f) : rotNArm;
-			const PxVec3 tangentArm = (row.flags & eAVBD_GPU_ROW_SAME_ARMS)
-				? rotNArm
-				: pose.q.rotate(side ? row.tangentArmB : row.tangentArmA);
-			for (PxU32 axis = 0u; axis < numAxes; ++axis)
+			const PxU32 other = side ? row.bodyA : row.bodyB;
+			const bool zeroNArms = (row.flags & eAVBD_GPU_ROW_ZERO_NORMAL_ARMS) != 0u;
+			const bool sameArms = (row.flags & eAVBD_GPU_ROW_SAME_ARMS) != 0u;
+			const bool hasFriction = (row.friction > 0.0f);
+			const PxVec3 t1 = hasFriction ? row.n.cross(row.t0) : PxVec3(0.0f);
+
+			AvbdGpuLivePose otherPose;
+			const bool hasOther = (other != PX_MAX_U32);
+			if (hasOther)
+				otherPose = poses[other];
+
+			PxVec3 normalArm(0.0f);
+			PxVec3 myNormalPt = pose.p;
+			PxVec3 otherNormalPt;
+			if (zeroNArms)
 			{
-				const PxVec3 v = side ? -axes[axis] : axes[axis];
-				const PxVec3 w = (axis ? tangentArm : normalArm).cross(v);
-				const PxReal jv[6] = { v.x, v.y, v.z, w.x, w.y, w.z };
-				const PxReal pen = dual.penalty[axis];
-				const PxReal fAxis = f[axis];
-				#pragma unroll
-				for (int a = 0; a < 6; ++a)
+				otherNormalPt = (hasOther && other != 0u) ? otherPose.p : (side ? row.normalArmA : row.normalArmB);
+			}
+			else
+			{
+				normalArm = pose.q.rotate(side ? row.normalArmB : row.normalArmA);
+				myNormalPt = pose.p + normalArm;
+				const PxVec3& otherLocalNArm = side ? row.normalArmA : row.normalArmB;
+				otherNormalPt = hasOther ? (otherPose.p + otherPose.q.rotate(otherLocalNArm)) : otherLocalNArm;
+			}
+
+			const PxVec3 nDiff = side ? (otherNormalPt - myNormalPt) : (myNormalPt - otherNormalPt);
+			PxVec3 tangentArm = normalArm;
+			PxVec3 coord(row.n.dot(nDiff) + row.normalBias, 0.0f, 0.0f);
+			if (hasFriction)
+			{
+				scalarObjective = false;
+				if (sameArms)
 				{
-					rhs[a] -= jv[a] * fAxis;
-					const PxReal penJa = pen * jv[a];
-					#pragma unroll
-					for (int k = a; k < 6; ++k)
-						h[symIdx(a, k)] += penJa * jv[k];
+					coord.y = row.t0.dot(nDiff) + row.tangentBias0;
+					coord.z = t1.dot(nDiff) + row.tangentBias1;
 				}
+				else
+				{
+					tangentArm = pose.q.rotate(side ? row.tangentArmB : row.tangentArmA);
+					const PxVec3 myTPt = pose.p + tangentArm;
+					const PxVec3& otherLocalTArm = side ? row.tangentArmA : row.tangentArmB;
+					const PxVec3 otherTPt = hasOther ? (otherPose.p + otherPose.q.rotate(otherLocalTArm)) : otherLocalTArm;
+					const PxVec3 tDiff = side ? (otherTPt - myTPt) : (myTPt - otherTPt);
+					coord.y = row.t0.dot(tDiff) + row.tangentBias0;
+					coord.z = t1.dot(tDiff) + row.tangentBias1;
+				}
+			}
+			else if (scalarObjective)
+			{
+				initialEnergy += avbdBoundedRowEnergyFloat(coord.x, dual.penalty.x, dual.force.x, row.minForce, 0.0f);
+			}
+
+			bool stick = false;
+			const PxVec3 f = avbdRowForce(row, dual, coord, stick);
+			const PxVec3 vn = side ? -row.n : row.n;
+			if (zeroNArms)
+				avbdAccumPrimalRow3(h, rhs, vn, dual.penalty.x, f.x);
+			else
+				avbdAccumPrimalRow6(h, rhs, vn, normalArm, dual.penalty.x, f.x);
+
+			if (hasFriction)
+			{
+				const PxVec3 vt0 = side ? -row.t0 : row.t0;
+				const PxVec3 vt1 = side ? -t1 : t1;
+				avbdAccumPrimalRow6(h, rhs, vt0, tangentArm, dual.penalty.y, f.y);
+				avbdAccumPrimalRow6(h, rhs, vt1, tangentArm, dual.penalty.z, f.z);
 			}
 		}
 	}
@@ -1587,17 +2011,204 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 		const bool isA = (w.solver[0] == b);
 		const PxReal linScale = isA ? w.invMassScale[0] : w.invMassScale[2];
 		const PxReal angScale = isA ? w.invMassScale[1] : w.invMassScale[3];
-		if ((linScale <= 0.0f && angScale <= 0.0f) || jr.numRows == 0u)
+		const PxU32 nbRows = jr.numRows;
+		if ((linScale <= 0.0f && angScale <= 0.0f) || nbRows == 0u)
 			continue;
 		if (linScale != angScale)
 			scalarObjective = false;
 		const PxReal crossScale = (linScale == angScale) ? linScale : sqrtf(linScale * angScale);
 
+		// Fast analytical path for pure point-lock (3), universal-twist (4), revolute (5), and fixed (6) D6 joints:
+		// skips jLinA/B, jAngA/B[0..2], pLinA/B, min/maxLambda, and rowFlags loads and collapses rows 0..2 into 24 FLOPs.
+		const PxU32 jFlags = jr.jointFlags;
+		if (jFlags & eGEN_JOINT_FAST_LOCK_ACTIVE)
+		{
+			const bool staticA = (w.flags & eWORK_STATIC_A) != 0u;
+			const bool staticB = (w.flags & eWORK_STATIC_B) != 0u;
+			const PxVec3 ptLocalA = jr.pointLocalA;
+			const PxVec3 ptLocalB = jr.pointLocalB;
+			PxQuat qOther(0.0f, 0.0f, 0.0f, 1.0f);
+			PxVec3 selfArm(0.0f);
+			PxVec3 diff;
+			if (isA)
+			{
+				selfArm = pose.q.rotate(ptLocalA);
+				const PxVec3 pA = pose.p + selfArm;
+				PxVec3 pB = ptLocalB;
+				if (!staticB)
+				{
+					const AvbdGpuLivePose lpB = poses[w.solver[1]];
+					qOther = lpB.q;
+					pB = lpB.p + lpB.q.rotate(ptLocalB);
+				}
+				diff = pA - pB;
+			}
+			else
+			{
+				selfArm = pose.q.rotate(ptLocalB);
+				const PxVec3 pB = pose.p + selfArm;
+				PxVec3 pA = ptLocalA;
+				if (!staticA)
+				{
+					const AvbdGpuLivePose lpA = poses[w.solver[0]];
+					qOther = lpA.q;
+					pA = lpA.p + lpA.q.rotate(ptLocalA);
+				}
+				diff = pA - pB;
+			}
+
+			const PxReal pen0 = generalHardJointPenaltyCached(allPointLock, jr.rho[0], jr.invMob[0], jr.pointMinMass, jr.pointMaxMass, invH2);
+			const PxReal pen1 = generalHardJointPenaltyCached(allPointLock, jr.rho[1], jr.invMob[1], jr.pointMinMass, jr.pointMaxMass, invH2);
+			const PxReal pen2 = generalHardJointPenaltyCached(allPointLock, jr.rho[2], jr.invMob[2], jr.pointMinMass, jr.pointMaxMass, invH2);
+			const PxReal lam0 = jr.lambda[0];
+			const PxReal lam1 = jr.lambda[1];
+			const PxReal lam2 = jr.lambda[2];
+			const PxReal f0 = lam0 + pen0 * diff.x;
+			const PxReal f1 = lam1 + pen1 * diff.y;
+			const PxReal f2 = lam2 + pen2 * diff.z;
+			if (scalarObjective)
+			{
+				initialEnergy += linScale * (
+					(pen0 > 0.0f ? (0.5f * f0 * f0 / pen0) : (lam0 * diff.x)) +
+					(pen1 > 0.0f ? (0.5f * f1 * f1 / pen1) : (lam1 * diff.y)) +
+					(pen2 > 0.0f ? (0.5f * f2 * f2 / pen2) : (lam2 * diff.z)));
+			}
+
+			const PxReal s = isA ? 1.0f : -1.0f;
+			if (linScale > 0.0f)
+			{
+				const PxReal fl = s * linScale;
+				rhs[0] -= f0 * fl;
+				rhs[1] -= f1 * fl;
+				rhs[2] -= f2 * fl;
+				h[symIdx(0, 0)] += pen0 * linScale;
+				h[symIdx(1, 1)] += pen1 * linScale;
+				h[symIdx(2, 2)] += pen2 * linScale;
+			}
+			const PxReal rx = selfArm.x, ry = selfArm.y, rz = selfArm.z;
+			if (angScale > 0.0f)
+			{
+				const PxReal fa = s * angScale;
+				const PxReal fa0 = f0 * fa, fa1 = f1 * fa, fa2 = f2 * fa;
+				rhs[3] -= ry * fa2 - rz * fa1;
+				rhs[4] -= rz * fa0 - rx * fa2;
+				rhs[5] -= rx * fa1 - ry * fa0;
+
+				const PxReal pa0 = pen0 * angScale;
+				const PxReal pa1 = pen1 * angScale;
+				const PxReal pa2 = pen2 * angScale;
+				h[symIdx(3, 3)] += pa1 * (rz * rz) + pa2 * (ry * ry);
+				h[symIdx(3, 4)] -= pa2 * (rx * ry);
+				h[symIdx(3, 5)] -= pa1 * (rx * rz);
+				h[symIdx(4, 4)] += pa0 * (rz * rz) + pa2 * (rx * rx);
+				h[symIdx(4, 5)] -= pa0 * (ry * rz);
+				h[symIdx(5, 5)] += pa0 * (ry * ry) + pa1 * (rx * rx);
+
+				if (WithFeatherstone && iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u)
+				{
+					const PxReal rSq = selfArm.magnitudeSquared();
+					if (rSq > 1.0e-12f)
+					{
+						PxReal gStiffSum = 0.0f;
+						const PxReal g0 = -s * f0 * rx; if (g0 > 0.0f) gStiffSum += g0;
+						const PxReal g1 = -s * f1 * ry; if (g1 > 0.0f) gStiffSum += g1;
+						const PxReal g2 = -s * f2 * rz; if (g2 > 0.0f) gStiffSum += g2;
+						if (gStiffSum > 0.0f)
+						{
+							const PxReal gs = gStiffSum * angScale;
+							const PxReal invRSq = 1.0f / rSq;
+							const PxReal u[3] = { rx, ry, rz };
+							#pragma unroll
+							for (int a = 0; a < 3; ++a)
+							{
+								#pragma unroll
+								for (int k = a; k < 3; ++k)
+									h[symIdx(3 + a, 3 + k)] += gs * ((a == k ? 1.0f : 0.0f) - u[a] * u[k] * invRSq);
+							}
+						}
+					}
+				}
+			}
+			if (linScale > 0.0f && crossScale > 0.0f)
+			{
+				const PxReal pc0 = pen0 * crossScale;
+				const PxReal pc1 = pen1 * crossScale;
+				const PxReal pc2 = pen2 * crossScale;
+				h[symIdx(0, 4)] += pc0 * rz;
+				h[symIdx(0, 5)] -= pc0 * ry;
+				h[symIdx(1, 3)] -= pc1 * rz;
+				h[symIdx(1, 5)] += pc1 * rx;
+				h[symIdx(2, 3)] += pc2 * ry;
+				h[symIdx(2, 4)] -= pc2 * rx;
+			}
+
+			if (nbRows > 3u && angScale > 0.0f)
+			{
+				const PxQuat qLinSelf = isA ? jr.qLinA : jr.qLinB;
+				const PxVec3 dRotSelf = (pose.q.x == qLinSelf.x && pose.q.y == qLinSelf.y && pose.q.z == qLinSelf.z && pose.q.w == qLinSelf.w)
+					? PxVec3(0.0f) : avbdQuatDeltaApply(qLinSelf, pose.q);
+				PxVec3 dRotOther(0.0f);
+				const bool otherStatic = isA ? staticB : staticA;
+				if (!otherStatic)
+				{
+					const PxQuat qLinOther = isA ? jr.qLinB : jr.qLinA;
+					if (qOther.x != qLinOther.x || qOther.y != qLinOther.y || qOther.z != qLinOther.z || qOther.w != qLinOther.w)
+						dRotOther = avbdQuatDeltaApply(qLinOther, qOther);
+				}
+				const PxVec3 dRotDiff = dRotSelf - dRotOther;
+
+				if (jFlags & eGEN_JOINT_FIXED_ANG)
+				{
+					#pragma unroll
+					for (PxU32 k = 0u; k < 3u; ++k)
+					{
+						const PxU32 r = 3u + k;
+						const PxReal C = jr.C[r] + s * dRotDiff[k];
+						const PxReal pen = generalHardJointPenaltyCached(false, jr.rho[r], jr.invMob[r], jr.pointMinMass, jr.pointMaxMass, invH2);
+						const PxReal lam = jr.lambda[r];
+						const PxReal f = lam + pen * C;
+						if (scalarObjective)
+							initialEnergy += linScale * (pen > 0.0f ? (0.5f * f * f / pen) : (lam * C));
+						rhs[3u + k] -= s * f * angScale;
+						h[symIdx(3 + int(k), 3 + int(k))] += pen * angScale;
+					}
+				}
+				else
+				{
+					for (PxU32 r = 3u; r < nbRows; ++r)
+					{
+						const PxVec3 ja = isA ? jr.jAngA[r] : jr.jAngB[r];
+						const PxReal C = jr.C[r] + ja.dot(dRotDiff);
+						const PxReal pen = generalHardJointPenaltyCached(false, jr.rho[r], jr.invMob[r], jr.pointMinMass, jr.pointMaxMass, invH2);
+						const PxReal lam = jr.lambda[r];
+						const PxReal f = lam + pen * C;
+						if (scalarObjective)
+							initialEnergy += linScale * (pen > 0.0f ? (0.5f * f * f / pen) : (lam * C));
+						const PxReal fAng = f * angScale;
+						const PxReal pAng = pen * angScale;
+						rhs[3] -= ja.x * fAng;
+						rhs[4] -= ja.y * fAng;
+						rhs[5] -= ja.z * fAng;
+						const PxReal px = pAng * ja.x;
+						const PxReal py = pAng * ja.y;
+						const PxReal pz = pAng * ja.z;
+						h[symIdx(3, 3)] += px * ja.x;
+						h[symIdx(3, 4)] += px * ja.y;
+						h[symIdx(3, 5)] += px * ja.z;
+						h[symIdx(4, 4)] += py * ja.y;
+						h[symIdx(4, 5)] += py * ja.z;
+						h[symIdx(5, 5)] += pz * ja.z;
+					}
+				}
+			}
+			continue;
+		}
+
 		JointEvalSlim jc;
 		PxVec3 selfArm(0.0f);
 		buildJointEvalSlim(jr, w, poses, b, &pose, jc, WithFeatherstone ? &selfArm : NULL);
 
-		for (PxU32 r = 0u; r < jr.numRows; ++r)
+		for (PxU32 r = 0u; r < nbRows; ++r)
 		{
 			const PxU8 rFlags = jr.rowFlags[r];
 			if (!(rFlags & eGEN_ROW_ACTIVE))
@@ -1711,7 +2322,8 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 		}
 	}
 
-	const PxReal grad[6] = { -rhs[0], -rhs[1], -rhs[2], -rhs[3], -rhs[4], -rhs[5] };
+	const PxVec3 gradLin(-rhs[0], -rhs[1], -rhs[2]);
+	const PxVec3 gradAng(-rhs[3], -rhs[4], -rhs[5]);
 	PxReal x[6];
 	if (!avbdGeneralLdlt6Float(h, rhs, bp.lockFlags, x))
 		return false;
@@ -1730,34 +2342,7 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 		dp.magnitudeSquared() <= (4.0e-4f * iter.lengthScale * iter.lengthScale);
 	if (scalarObjective && !fastQuadraticAccept)
 	{
-		const PxMat33 inertiaF(
-			PxVec3(bp.i00, bp.i01, bp.i02),
-			PxVec3(bp.i01, bp.i11, bp.i12),
-			PxVec3(bp.i02, bp.i12, bp.i22));
-		const PxQuat qTargetF = bp.rotationTarget;
-		PxReal fraction = 1.0f;
-		for (PxU32 search = 0u; search < 4u; ++search)
-		{
-			PxTransform cand = pose;
-			avbdApplyDelta(cand, dp * fraction, dth * fraction);
-			if (cand.isFinite())
-			{
-				const PxVec3 accDp = cand.p - pose.p;
-				const PxVec3 accDth = avbdGenAcceptedRotDisp(pose.q, cand.q);
-				const PxReal slope =
-					grad[0] * accDp.x + grad[1] * accDp.y + grad[2] * accDp.z +
-					grad[3] * accDth.x + grad[4] * accDth.y + grad[5] * accDth.z;
-				const PxReal trialEnergy = evalGeneralBodyScalarEnergy(p, iter, b, cBegin, cEnd, jBegin, jEnd,
-					bp, inertiaF, qTargetF, cand, poses, invH2);
-				if (PxIsFinite(trialEnergy) && (trialEnergy <= initialEnergy + 1.0e-4f * slope || trialEnergy <= initialEnergy))
-				{
-					poses[b].p = cand.p;
-					poses[b].q = cand.q;
-					return true;
-				}
-			}
-			fraction *= 0.5f;
-		}
+		runGeneralBodyLineSearch(p, iter, b, cBegin, cEnd, jBegin, jEnd, pose, dp, dth, gradLin, gradAng, initialEnergy, poses, invH2);
 		return true;
 	}
 
@@ -1767,6 +2352,182 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 	poses[b].p = pose.p;
 	poses[b].q = pose.q;
 	return true;
+}
+
+// Fused per-iteration refresh + AL dual update for active fast-lock & pure point-lock joints.
+// Returns: 0 = numerical fault, 1 = updated, 2 = fallback to full refreshGeneralJoint + updateGeneralJointDual.
+template<bool WithFeatherstone = false>
+__device__ __noinline__ PxU8 refreshAndUpdateFastLockDual(const Program& p, const IterativeSolveDataAvbd& iter,
+	PxU32 jid, PxReal invH2, bool* violatedOut = NULL, PxReal violTol = 0.0f)
+{
+	if (violatedOut)
+		*violatedOut = false;
+	const Work& w = p.work[jid];
+	GeneralJointRows& jr = p.genRows[jid];
+	if ((w.flags & eWORK_DISABLED) || jr.numRows == 0u)
+		return 1u;
+
+	const PxU32 bA = w.solver[0];
+	const PxU32 bB = w.solver[1];
+	const bool staticA = (w.flags & eWORK_STATIC_A) != 0u;
+	const bool staticB = (w.flags & eWORK_STATIC_B) != 0u;
+
+	PxTransform poseA(PxIdentity);
+	PxTransform poseB(PxIdentity);
+	if (!staticA)
+	{
+		const AvbdGpuLivePose lpA = iter.livePoses[bA];
+		poseA = PxTransform(lpA.p, lpA.q);
+	}
+	if (!staticB)
+	{
+		const AvbdGpuLivePose lpB = iter.livePoses[bB];
+		poseB = PxTransform(lpB.p, lpB.q);
+	}
+	if (!poseA.isValid() || !poseB.isValid())
+		return 0u;
+
+	const PxVec3 ptLocalA = jr.pointLocalA;
+	const PxVec3 ptLocalB = jr.pointLocalB;
+	const PxVec3 pA = staticA ? ptLocalA : (poseA.p + poseA.q.rotate(ptLocalA));
+	const PxVec3 pB = staticB ? ptLocalB : (poseB.p + poseB.q.rotate(ptLocalB));
+	const PxVec3 diff = pA - pB;
+	if (!diff.isFinite())
+		return 0u;
+
+	PxReal angC[3];
+	PxU32 nbRows = 3u;
+	if (w.flags & eWORK_FAST_LOCK)
+	{
+		const PxgD6JointData& j = p.pre->rigidJointData[w.slot];
+		const bool isFixed = (j.locked == 63u);
+		const bool isTwistLock = (j.locked == 15u);
+		const PxQuat qWA = staticA ? j.c2b[0].q : (poseA.q * j.c2b[0].q);
+		const PxQuat qWB = staticB ? j.c2b[1].q : (poseB.q * j.c2b[1].q);
+		if (isFixed)
+		{
+			nbRows = 6u;
+			const PxVec3 angErr = avbdGpuQuatLogWorld(qWB, qWA);
+			if (!angErr.isFinite())
+				return 0u;
+			angC[0] = angErr.x;
+			angC[1] = angErr.y;
+			angC[2] = angErr.z;
+			jr.C[3] = angErr.x;
+			jr.C[4] = angErr.y;
+			jr.C[5] = angErr.z;
+		}
+		else if (isTwistLock)
+		{
+			nbRows = 4u;
+			PxQuat qWBN = qWB;
+			if (!(w.flags & eWORK_EXTENDED_LIMITS) && qWA.dot(qWBN) < 0.0f)
+				qWBN = -qWBN;
+			const PxQuat qB2qA = qWA.getConjugate() * qWBN;
+			PxVec3 jRow[3];
+			computeJacobianAxes(jRow, qWA, qWBN);
+			if (!PxIsFinite(qB2qA.x) || !jRow[0].isFinite())
+				return 0u;
+			const PxVec3 jAngA3 = staticA ? PxVec3(0.0f) : jRow[0];
+			const PxVec3 jAngB3 = staticB ? PxVec3(0.0f) : -jRow[0];
+			jr.jAngA[3] = jAngA3;
+			jr.jAngB[3] = jAngB3;
+			angC[0] = -qB2qA.x;
+			jr.C[3] = angC[0];
+			jr.invMob[3] = computeJointRowInvMob(PxVec3(0.0f), jAngA3, PxVec3(0.0f), jAngB3,
+				iter.bodiesCold[bA], iter.bodiesCold[bB], w);
+		}
+		else
+		{
+			const PxU32 freeIdx = (j.locked == 55u) ? 0u : ((j.locked == 47u) ? 1u : 2u);
+			const PxVec3 freeA = (freeIdx == 0u) ? qWA.getBasisVector0() : ((freeIdx == 1u) ? qWA.getBasisVector1() : qWA.getBasisVector2());
+			const PxVec3 freeB = (freeIdx == 0u) ? qWB.getBasisVector0() : ((freeIdx == 1u) ? qWB.getBasisVector1() : qWB.getBasisVector2());
+			if (!(freeA.dot(freeB) > 0.25f))
+				return 2u;
+			nbRows = 5u;
+			const PxU32 lock0 = (freeIdx + 1u) % 3u;
+			const PxU32 lock1 = (freeIdx + 2u) % 3u;
+			const PxVec3 a0 = (lock0 == 0u) ? qWA.getBasisVector0() : ((lock0 == 1u) ? qWA.getBasisVector1() : qWA.getBasisVector2());
+			const PxVec3 a1 = (lock1 == 0u) ? qWA.getBasisVector0() : ((lock1 == 1u) ? qWA.getBasisVector1() : qWA.getBasisVector2());
+			const PxVec3 crossAB = freeA.cross(freeB);
+			const PxReal sinTh = crossAB.magnitude();
+			const PxVec3 errVec = (sinTh > 1.0e-6f) ? (crossAB * (asinf(PxMin(sinTh, 1.0f)) / sinTh)) : crossAB;
+			angC[0] = -a0.dot(errVec);
+			angC[1] = -a1.dot(errVec);
+			if (!PxIsFinite(angC[0]) || !PxIsFinite(angC[1]))
+				return 0u;
+			jr.jAngA[3] = staticA ? PxVec3(0.0f) : a0;
+			jr.jAngB[3] = staticB ? PxVec3(0.0f) : -a0;
+			jr.jAngA[4] = staticA ? PxVec3(0.0f) : a1;
+			jr.jAngB[4] = staticB ? PxVec3(0.0f) : -a1;
+			jr.C[3] = angC[0];
+			jr.C[4] = angC[1];
+		}
+		jr.qLinA = poseA.q;
+		jr.qLinB = poseB.q;
+	}
+
+	const bool allPointLock = (p.state->genAllPointLock != 0u);
+	const PxReal ptMinM = jr.pointMinMass;
+	const PxReal ptMaxM = jr.pointMaxMass;
+	const PxReal retention = allPointLock ? AVBD_POINT_LOCK_DUAL_DECAY : 1.0f;
+	PxReal linMob = 0.0f;
+	if (WithFeatherstone && iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u)
+	{
+		const AvbdGpuBodyCold& bcA = iter.bodiesCold[bA];
+		const AvbdGpuBodyCold& bcB = iter.bodiesCold[bB];
+		linMob = (bcA.isDynamic ? (bcA.invMass * w.invMassScale[0]) : 0.0f) +
+			(bcB.isDynamic ? (bcB.invMass * w.invMassScale[2]) : 0.0f);
+	}
+
+	bool anyViol = false;
+	#pragma unroll
+	for (PxU32 r = 0u; r < 3u; ++r)
+	{
+		const PxReal C = diff[r];
+		if (violatedOut && !anyViol && PxAbs(C) > violTol)
+			anyViol = true;
+		const PxReal rhoOld = jr.rho[r];
+		PxReal dualStep = rhoOld;
+		(void)generalHardJointPenaltyCached(allPointLock, rhoOld, jr.invMob[r], ptMinM, ptMaxM, invH2, &dualStep);
+		if (WithFeatherstone && linMob > 1.0e-12f && invH2 > 0.0f)
+			dualStep = dualStep / (1.0f + (dualStep / invH2) * linMob);
+		const PxReal next = PxMin(PX_MAX_F32, PxMax(-PX_MAX_F32, jr.lambda[r] * retention + dualStep * C));
+		jr.lambda[r] = next;
+		PxReal rhoNew = rhoOld;
+		if (!allPointLock && next > -PX_MAX_F32 && next < PX_MAX_F32)
+		{
+			rhoNew = PxMin(AVBD_JOINT_RHO_MAX, rhoOld + AVBD_JOINT_BETA * PxAbs(C));
+			jr.rho[r] = rhoNew;
+		}
+		if (!PxIsFinite(next) || !PxIsFinite(rhoNew))
+			return 0u;
+	}
+
+	const PxReal angBeta = AVBD_JOINT_BETA * AVBD_JOINT_BETA_ANGULAR_SCALE;
+	for (PxU32 r = 3u; r < nbRows; ++r)
+	{
+		const PxReal C = angC[r - 3u];
+		if (violatedOut && !anyViol && PxAbs(C) > violTol)
+			anyViol = true;
+		const PxReal rhoOld = jr.rho[r];
+		PxReal dualStep = rhoOld;
+		(void)generalHardJointPenaltyCached(false, rhoOld, jr.invMob[r], ptMinM, ptMaxM, invH2, &dualStep);
+		const PxReal next = PxMin(PX_MAX_F32, PxMax(-PX_MAX_F32, jr.lambda[r] + dualStep * C));
+		jr.lambda[r] = next;
+		PxReal rhoNew = rhoOld;
+		if (next > -PX_MAX_F32 && next < PX_MAX_F32)
+		{
+			rhoNew = PxMin(AVBD_JOINT_RHO_MAX, rhoOld + angBeta * PxAbs(C));
+			jr.rho[r] = rhoNew;
+		}
+		if (!PxIsFinite(next) || !PxIsFinite(rhoNew))
+			return 0u;
+	}
+
+	if (violatedOut)
+		*violatedOut = anyViol;
+	return 1u;
 }
 
 __device__ __noinline__ bool updateGeneralJointDual(const Program& p, const IterativeSolveDataAvbd& iter,
@@ -1833,15 +2594,13 @@ __device__ __noinline__ bool updateGeneralJointDual(const Program& p, const Iter
 	return true;
 }
 
-__device__ __forceinline__ void commitGeneralJointWriteback(const Program& p, const PxgSolverCoreDesc& sc,
+__device__ __noinline__ void commitGeneralJointWriteback(const Program& p, const PxgSolverCoreDesc& sc,
 	const IterativeSolveDataAvbd& iter, PxU32 jid, PxReal dt)
 {
 	const Work& w = p.work[jid];
 	if (w.flags & eWORK_HYBRID_SKIP)
 		return;
 	const GeneralJointRows& jr = p.genRows[jid];
-	const AvbdGpuBodyCold& bcA = iter.bodiesCold[w.solver[0]];
-	const AvbdGpuBodyCold& bcB = iter.bodiesCold[w.solver[1]];
 	const bool isCpuPrepped = (w.flags & eWORK_CPU_PREPPED) != 0u;
 	const bool isArtiExt = (w.flags & eWORK_ARTIC_EXTERNAL) != 0u;
 	const PxU32 histSlot = isArtiExt ? (p.pre->nbD6RigidJoints + w.slot) : w.slot;
@@ -1863,34 +2622,70 @@ __device__ __forceinline__ void commitGeneralJointWriteback(const Program& p, co
 	}
 
 	PxVec3 lin(0.0f), ang(0.0f);
-	for (PxU32 r = 0u; r < kMaxGenRowsPerJoint; ++r)
+	if ((jr.jointFlags & eGEN_JOINT_FAST_LOCK_ACTIVE) && !(w.flags & eWORK_DISABLED))
 	{
-		if (r < jr.numRows)
+		const PxU32 nbRows = jr.numRows;
+		for (PxU32 r = 0u; r < kMaxGenRowsPerJoint; ++r)
 		{
-			if (!isCpuPrepped)
+			if (r < nbRows)
 			{
-				p.history[histSlot].lambda[r] = jr.lambda[r];
-				p.history[histSlot].rho[r] = jr.rho[r];
-			}
-			const PxU8 rFlags = jr.rowFlags[r];
-			if ((rFlags & (eGEN_ROW_ACTIVE | eGEN_ROW_OUTPUT_FORCE)) == (eGEN_ROW_ACTIVE | eGEN_ROW_OUTPUT_FORCE))
-			{
-				PxReal force = jr.lambda[r];
-				if (rFlags & eGEN_ROW_DRIVE)
+				const PxReal lam = jr.lambda[r];
+				if (!isCpuPrepped)
 				{
-					const PxReal drivePen = generalDrivePenalty(jr, w, r, bcA, bcB);
-					const PxReal C = evalGeneralRowC(jr, w, r, iter.livePoses, iter.bodiesCold);
-					force = PxMin(jr.maxLambda[r], PxMax(jr.minLambda[r], drivePen * C));
+					p.history[histSlot].lambda[r] = lam;
+					p.history[histSlot].rho[r] = jr.rho[r];
 				}
-				const PxReal impulse = -force * dt;
-				lin += jr.jLinA[r] * impulse;
-				ang += jr.jAngA[r] * impulse;
+				const PxReal impulse = -lam * dt;
+				if (r < 3u)
+					lin[r] = impulse;
+				else if (!(w.flags & eWORK_STATIC_A))
+					ang += jr.jAngA[r] * impulse;
+			}
+			else if (!isCpuPrepped)
+			{
+				p.history[histSlot].lambda[r] = 0.0f;
+				p.history[histSlot].rho[r] = 0.0f;
 			}
 		}
-		else if (!isCpuPrepped)
+		if (!(w.flags & eWORK_STATIC_A))
 		{
-			p.history[histSlot].lambda[r] = 0.0f;
-			p.history[histSlot].rho[r] = 0.0f;
+			const PxVec3 armA = iter.livePoses[w.solver[0]].q.rotate(jr.pointLocalA);
+			ang += armA.cross(lin);
+		}
+	}
+	else
+	{
+		for (PxU32 r = 0u; r < kMaxGenRowsPerJoint; ++r)
+		{
+			if (r < jr.numRows)
+			{
+				if (!isCpuPrepped)
+				{
+					p.history[histSlot].lambda[r] = jr.lambda[r];
+					p.history[histSlot].rho[r] = jr.rho[r];
+				}
+				const PxU8 rFlags = jr.rowFlags[r];
+				if ((rFlags & (eGEN_ROW_ACTIVE | eGEN_ROW_OUTPUT_FORCE)) == (eGEN_ROW_ACTIVE | eGEN_ROW_OUTPUT_FORCE))
+				{
+					PxReal force = jr.lambda[r];
+					if (rFlags & eGEN_ROW_DRIVE)
+					{
+						const AvbdGpuBodyCold& bcA = iter.bodiesCold[w.solver[0]];
+						const AvbdGpuBodyCold& bcB = iter.bodiesCold[w.solver[1]];
+						const PxReal drivePen = generalDrivePenalty(jr, w, r, bcA, bcB);
+						const PxReal C = evalGeneralRowC(jr, w, r, iter.livePoses, iter.bodiesCold);
+						force = PxMin(jr.maxLambda[r], PxMax(jr.minLambda[r], drivePen * C));
+					}
+					const PxReal impulse = -force * dt;
+					lin += jr.jLinA[r] * impulse;
+					ang += jr.jAngA[r] * impulse;
+				}
+			}
+			else if (!isCpuPrepped)
+			{
+				p.history[histSlot].lambda[r] = 0.0f;
+				p.history[histSlot].rho[r] = 0.0f;
+			}
 		}
 	}
 
