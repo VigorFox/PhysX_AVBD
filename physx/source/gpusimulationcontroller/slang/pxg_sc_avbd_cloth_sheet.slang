@@ -326,7 +326,7 @@ uint avbdSupportRange(AVBD_TABLE a, uint v, out uint first)
     return first + (enabled ? min(AVBD_U(a,vertContactCounts,mVertContactCounts,v),capacity) : 0u);
 }
 
-float3 avbdProjectSupports(AVBD_TABLE a, uint v, float3 p, float invMass, bool seed)
+float3 avbdProjectSupports(AVBD_TABLE a, uint v, float3 p, float invMass, bool seed, bool useHat = false)
 {
     uint first;
     const uint last = avbdSupportRange(a,v,first);
@@ -350,13 +350,45 @@ float3 avbdProjectSupports(AVBD_TABLE a, uint v, float3 p, float invMass, bool s
     }
     for (uint j=first; j<last; ++j)
     {
-        const uint i = AVBD_U(a,vertContactRefs,mVertContactRefs,j) >> 2u;
+        const uint ref = AVBD_U(a,vertContactRefs,mVertContactRefs,j);
+        const uint i = ref >> 2u;
         const float kind = AVBD_F4(a,ogcRigidSlipStiff,mOgcRigidSlipStiff,i).w;
         if (kind == 0.0f) break;
         if (kind != AVBD_PRESCRIBED_ROW) continue;
-        if ((AVBD_U4(a,ogcRigidMeta,mOgcRigidMeta,i).y & 0x80000000u) != 0u) continue;
+        const uint4 meta = AVBD_U4(a,ogcRigidMeta,mOgcRigidMeta,i);
+        if ((meta.y & 0x80000000u) != 0u) continue;
         const float4 plane = AVBD_F4(a,ogcNormalC0,mOgcNormalC0,i);
-        p += plane.xyz*max(0.0f,plane.w-dot(plane.xyz,p));
+        if (meta.w == 1u || (meta.y & 0x40000000u) != 0u)
+        {
+            p += plane.xyz*max(0.0f,plane.w-dot(plane.xyz,p));
+        }
+        else if (meta.w == 3u)
+        {
+            // Overhanging triangle on a sharp rigid corner/edge (SurfaceSupport.cuh):
+            // project only the barycentric contact point with minimum-norm weights.
+            const uint slot = ref & 3u;
+            const float4 w4 = AVBD_F4(a,ogcWeights,mOgcWeights,i);
+            const float wk = w4[slot];
+            if (wk > 0.0f)
+            {
+                const uint4 vs = AVBD_U4(a,ogcVerts,mOgcVerts,i);
+                float3 cp = float3(0.0f);
+                float w2 = 0.0f;
+                [unroll]
+                for (uint k=0u; k<3u; ++k)
+                {
+                    const float wj = w4[k];
+                    w2 += wj * wj;
+                    const float3 xj = (k == slot) ? p
+                        : (useHat ? AVBD_F4(a,xHat,mXHat,vs[k]).xyz
+                                  : AVBD_F4(a,xColorSnap,mXColorSnap,vs[k]).xyz);
+                    cp += xj * wj;
+                }
+                const float pen = dot(plane.xyz, cp) - plane.w;
+                if (pen < 0.0f && w2 > 0.0f)
+                    p -= plane.xyz * (pen * (wk / w2));
+            }
+        }
     }
     return p;
 }
@@ -939,7 +971,10 @@ void avbdCertify(AVBD_TABLE a, uint4 ia, uint4 ib)
     }
     if (!(best.gap>0.0f)) { avbdRowError(a,16u); return; }
 
-    const float margin = 0.5f*min(best.gap,material ? radius : eps);
+    // Keep the hard geometric plane margin well inside the smooth OGC barrier
+    // radius (0.5 * radius) so resting layers settle smoothly under the OGC
+    // potential instead of locking against floor == 0 walls (SurfacePairDomain.cuh).
+    const float margin = 0.5f*min(best.gap,material ? max(eps, 0.05f*radius) : eps);
     const float plane = clamp(0.5f*(best.ends.z+best.ends.w),best.ends.y+margin,best.ends.x-margin);
     const AvbdSideBounds ba = avbdSideBounds(p,ia.w,best.n,plane,margin,best.ends.x,radius,eps);
     const AvbdSideBounds bb = avbdSideBounds(q,ib.w,-best.n,-plane,margin,-best.ends.y,radius,eps);
@@ -1058,6 +1093,26 @@ float avbdSheetMotion(AVBD_TABLE a, uint row, float3 n, uint dest, float3 curren
     return dot(n,motion);
 }
 
+// Sum |w_a| over corners sharing myColor so parallel same-color OGC updates
+// majorize (sum_{same} w_a dx_a)^2 and cannot ping-pong on folded piles (SurfacePrimal.cuh).
+float avbdSheetSameColorWeight(AVBD_TABLE a, uint row, uint myColor)
+{
+    const uint4 ia = AVBD_U4(a,ogcVerts,mOgcVerts,row);
+    const uint4 ib = AVBD_U4(a,ogcRigidMeta,mOgcRigidMeta,row);
+    const float3 wa = AVBD_F4(a,ogcWeights,mOgcWeights,row).xyz;
+    const float3 wb = AVBD_F4(a,ogcTan0Mu,mOgcTan0Mu,row).xyz;
+    float sameW = 0.0f;
+    [unroll]
+    for (uint k = 0u; k < 3u; ++k)
+    {
+        if (k < ia.w && wa[k] != 0.0f && AVBD_U(a,vertColors,mVertColors,ia[k]) == myColor)
+            sameW += abs(wa[k]);
+        if (k < ib.w && wb[k] != 0.0f && AVBD_U(a,vertColors,mVertColors,ib[k]) == myColor)
+            sameW += abs(wb[k]);
+    }
+    return sameW;
+}
+
 void avbdSheetUpdate(AVBD_TABLE a, uint row, bool dual, bool recenter)
 {
     const float4 axis = AVBD_F4(a,ogcNormalC0,mOgcNormalC0,row);
@@ -1162,7 +1217,33 @@ float3 avbdClipSurfaceCapsule(float3 start, float3 travel, float travelSq, float
     return len > radius ? (foot + corr * (radius / len)) : p;
 }
 
-float3 avbdProjectFeaturePlanes(AVBD_TABLE a, uint v, float3 start, float3 p, float3 accepted)
+float avbdSheetFeatureLower(AVBD_TABLE a, uint i, uint corner, bool second, bool seedOnly, float curProj)
+{
+#if PXG_WGSL
+    const uint floors = second ? a.ogcRigidSlipStiff : a.ogcTan1Radius;
+    float lower = pxgArenaF(floors + 16u*i + 4u*corner);
+#else
+    const float4 floors = second ? a->mOgcRigidSlipStiff[i] : a->mOgcTan1Radius[i];
+    float lower = floors[corner];
+#endif
+    if (seedOnly)
+    {
+        // Keep kinematic initial seeding from crushing resting layers inside
+        // the smooth OGC barrier; primal solves smoothly below (SurfaceOgc.cuh).
+        const uint iaW = AVBD_U4(a,ogcVerts,mOgcVerts,i).w;
+        const float rho = AVBD_F4(a,ogcDualState,mOgcDualState,i).y;
+        if (iaW == 3u && rho > 0.0f)
+        {
+            const float fGap = AVBD_F4(a,ogcNormalC0,mOgcNormalC0,i).w;
+            const float r = AVBD_SCALAR(a,sheetRadius,mSheetRadius);
+            const float pad = 0.5f * (min(fGap, 0.5f * r) - min(fGap, 0.05f * r));
+            lower = min(max(lower, curProj), lower + max(0.0f, pad));
+        }
+    }
+    return lower;
+}
+
+float3 avbdProjectFeaturePlanes(AVBD_TABLE a, uint v, float3 start, float3 p, float3 accepted, bool seedOnly = false)
 {
     const float4 seed = AVBD_F4(a,xDcd,mXDcd,v);
     const float3 travel = seed.xyz - start;
@@ -1189,14 +1270,9 @@ float3 avbdProjectFeaturePlanes(AVBD_TABLE a, uint v, float3 start, float3 p, fl
         const float value = dot(n, disp);
         if (value < 0.0f)
         {
-#if PXG_WGSL
-            const uint floors = second ? a.ogcRigidSlipStiff : a.ogcTan1Radius;
-            const float lower = pxgArenaF(floors + 16u*i + 4u*(ref & 3u));
-#else
-            const float4 floors = second ? a->mOgcRigidSlipStiff[i] : a->mOgcTan1Radius[i];
-            const float lower = floors[ref & 3u];
-#endif
-            const float slack = dot(n, accRel) - lower;
+            const float accProj = dot(n, accRel);
+            const float lower = avbdSheetFeatureLower(a, i, ref & 3u, second, seedOnly, accProj);
+            const float slack = accProj - lower;
             if (slack + value < guard)
             {
                 const float frac = max(0.0f, slack - guard) / (-value);
@@ -1218,7 +1294,7 @@ float3 avbdProjectFeaturePlanes(AVBD_TABLE a, uint v, float3 start, float3 p, fl
     const float3 remT = rem - hitNormal * dot(hitNormal, rem);
     if (dot(remT, remT) <= guard * guard) return hitP;
 
-    float3 slideCand = avbdProjectSupports(a, v, hitP + remT, 0.0f, false);
+    float3 slideCand = avbdProjectSupports(a, v, hitP + remT, 0.0f, false, seedOnly);
     slideCand = avbdClipSurfaceCapsule(start, travel, travelSq, seed.w, slideCand);
     const float3 slideDisp = slideCand - hitP;
     if (dot(slideDisp, disp) <= 0.0f) return hitP;
@@ -1235,14 +1311,9 @@ float3 avbdProjectFeaturePlanes(AVBD_TABLE a, uint v, float3 start, float3 p, fl
         const float value = dot(n, slideDisp);
         if (value < 0.0f)
         {
-#if PXG_WGSL
-            const uint floors = second ? a.ogcRigidSlipStiff : a.ogcTan1Radius;
-            const float lower = pxgArenaF(floors + 16u*i + 4u*(ref & 3u));
-#else
-            const float4 floors = second ? a->mOgcRigidSlipStiff[i] : a->mOgcTan1Radius[i];
-            const float lower = floors[ref & 3u];
-#endif
-            const float slack = dot(n, hitRel) - lower;
+            const float hitProj = dot(n, hitRel);
+            const float lower = avbdSheetFeatureLower(a, i, ref & 3u, second, seedOnly, hitProj);
+            const float slack = hitProj - lower;
             if (slack + value < 0.0f)
             {
                 const float frac = max(0.0f, slack) / (-value);
@@ -1310,7 +1381,7 @@ void avbdSheetSeed(AVBD_TABLE a, uint v, uint phase)
                 slip += a->mBasisScratch[2u*count + 3u*ids[k]].xyz * weights[k];
 #endif
         }
-        float3 seed = start.w>0.0f ? avbdProjectSupports(a,v,hat.xyz+slip,start.w,false) : start.xyz;
+        float3 seed = start.w>0.0f ? avbdProjectSupports(a,v,hat.xyz+slip,start.w,false,true) : start.xyz;
         if (start.w > 0.0f)
         {
             // Expand OGC swept capsule to cover predicted dynamic-rigid impact travel.
@@ -1337,7 +1408,7 @@ void avbdSheetSeed(AVBD_TABLE a, uint v, uint phase)
     }
     const float3 accepted = phase==1u ? start.xyz : AVBD_F4(a,xColorSnap,mXColorSnap,v).xyz;
     const float3 seed = AVBD_F4(a,xDcd,mXDcd,v).xyz;
-    const float3 p = start.w>0.0f ? avbdProjectFeaturePlanes(a,v,start.xyz,seed,accepted) : start.xyz;
+    const float3 p = start.w>0.0f ? avbdProjectFeaturePlanes(a,v,start.xyz,seed,accepted,true) : start.xyz;
     AVBD_STORE(a,xColorSnap,mXColorSnap,v,float4(p,start.w));
 #if PXG_WGSL
     pxgArenaStFloat4(avbdContactChart.posPtr+16u*v,float4(p,start.w));
@@ -2113,7 +2184,19 @@ void avbd_clothOgcCompileRigidContactsLaunch(
             avbdRowError(AVBD_DESC,1u);
             continue;
         }
-        const uint metaSlotFlags = slot | (isDynRigid ? 0x80000000u : 0u);
+        bool isHalfSpace = true;
+        if (arity == 3u)
+        {
+            const float3 aAbs = abs(anchor);
+            const float tol = 1.0e-3f * (1.0f + max(aAbs.x, max(aAbs.y, aAbs.z)));
+            for (uint k=0u; k<3u; ++k)
+            {
+                const float3 xk = AVBD_F4(AVBD_DESC,xStart,mXStart,verts[k]).xyz;
+                if (dot(normalPen.xyz, xk - anchor) < -tol)
+                    isHalfSpace = false;
+            }
+        }
+        const uint metaSlotFlags = slot | (isDynRigid ? 0x80000000u : 0u) | (isHalfSpace ? 0x40000000u : 0u);
 #if PXG_WGSL
         pxgArenaStUint4(d.ogcVerts + 16u*i, verts);
         pxgArenaStFloat4(d.ogcWeights + 16u*i, weights);

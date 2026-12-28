@@ -44,78 +44,110 @@ DEFAULT_CHROME = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
 SNIPPETS: list[dict] = [
     {
         "id": "articulation_coupling",
-        "title": "ArticulationCoupling · 6 仓多求解器耦合竞技场",
-        "subtitle": "RC + MC + Rigid + Cloth · GPU/CPU AVBD / TGS / PGS 热切换",
-        "desc": "6 个同步耦合试验仓：RC 机械臂撞塔与 MC 链帘、RC+5 节 MC 链锤、40kg 重载与 RC 在 MC 弹簧桥上、MC 闭环剪刀升降台托浮 RC 机器人、饱和推墙、RC 球臂与 GPU 布料耦合；支持 1-6 热切 6 种后端与 F 键切换 eFORCE_AVBD_SOLVER。",
+        "title": "ArticulationCoupling · 6-Bay Multi-Solver Coupling Arena",
+        "title_zh": "ArticulationCoupling · 6 仓多求解器耦合竞技场",
+        "subtitle": "RC + MC + Rigid + Cloth · Live GPU/CPU AVBD / TGS / PGS Switch",
+        "subtitle_zh": "RC + MC + Rigid + Cloth · GPU/CPU AVBD / TGS / PGS 热切换",
+        "desc": "6 synchronized coupling bays: RC fighter arm vs rigid tower & MC chain curtain, RC arm wielding 5-link MC flail, 40kg load & floating RC rig on MC spring bridge, closed-loop MC scissor lift carrying RC bot, saturated wall ram, and RC sphere arm with GPU cloth. Press 1-6 to hot-switch 6 backends and F to toggle eFORCE_AVBD_SOLVER.",
+        "desc_zh": "6 个同步耦合试验仓：RC 机械臂撞塔与 MC 链帘、RC+5 节 MC 链锤、40kg 重载与 RC 在 MC 弹簧桥上、MC 闭环剪刀升降台托浮 RC 机器人、饱和推墙、RC 球臂与 GPU 布料耦合；支持 1-6 热切 6 种后端与 F 键切换 eFORCE_AVBD_SOLVER。",
         "tags": ["GPU AVBD", "RC + MC Coupling", "6-Bay Arena", "Hot-Switch"],
         "sources": [
             "snippetarticulationcoupling/SnippetArticulationCoupling.cpp",
             "snippetarticulationcoupling/SnippetArticulationCouplingRender.cpp",
         ],
         "actions": [
-            {"key": "1", "label": "1·GPU AVBD"},
-            {"key": "2", "label": "2·CPU AVBD"},
-            {"key": "3", "label": "3·GPU TGS"},
-            {"key": "4", "label": "4·CPU TGS"},
-            {"key": "5", "label": "5·GPU PGS"},
-            {"key": "6", "label": "6·CPU PGS"},
-            {"key": "F", "label": "F·ForceAVBD: ON"},
-            {"key": "R", "label": "R·重置"},
-            {"key": "0", "label": "0·全览"},
-            {"key": "U", "label": "U·Bay1 臂/帘"},
-            {"key": "I", "label": "I·Bay2 链锤"},
-            {"key": "O", "label": "O·Bay3 40kg桥"},
-            {"key": "J", "label": "J·Bay4 剪刀台"},
-            {"key": "K", "label": "K·Bay5 推墙"},
-            {"key": "L", "label": "L·Bay6 布料"},
+            {"key": "1", "label": "1·GPU AVBD", "label_zh": "1·GPU AVBD"},
+            {"key": "2", "label": "2·CPU AVBD", "label_zh": "2·CPU AVBD"},
+            {"key": "3", "label": "3·GPU TGS", "label_zh": "3·GPU TGS"},
+            {"key": "4", "label": "4·CPU TGS", "label_zh": "4·CPU TGS"},
+            {"key": "5", "label": "5·GPU PGS", "label_zh": "5·GPU PGS"},
+            {"key": "6", "label": "6·CPU PGS", "label_zh": "6·CPU PGS"},
+            {"key": "F", "label": "F·ForceAVBD: ON", "label_zh": "F·ForceAVBD: ON"},
+            {"key": "R", "label": "R·Reset", "label_zh": "R·重置"},
+            {"key": "0", "label": "0·Overview", "label_zh": "0·全览"},
+            {"key": "U", "label": "U·Bay1 Arm/Curtain", "label_zh": "U·Bay1 臂/帘"},
+            {"key": "I", "label": "I·Bay2 Flail", "label_zh": "I·Bay2 链锤"},
+            {"key": "O", "label": "O·Bay3 40kg Bridge", "label_zh": "O·Bay3 40kg桥"},
+            {"key": "J", "label": "J·Bay4 Scissor", "label_zh": "J·Bay4 剪刀台"},
+            {"key": "K", "label": "K·Bay5 Wall Ram", "label_zh": "K·Bay5 推墙"},
+            {"key": "L", "label": "L·Bay6 Cloth", "label_zh": "L·Bay6 布料"},
         ],
     },
     {
         "id": "hellogrb",
-        "title": "HelloGRB · GPU 刚体堆栈",
-        "subtitle": "PxRigidDynamic + GPU 宽相/窄相/TGS 求解器",
-        "desc": "40 座 20 层金字塔刚体方块堆与大质量撞击球（8,401 个动态刚体，完整官方 CUDA 规模），支持相机视角发射球体与动态新增方块堆。",
+        "title": "HelloGRB · GPU Rigid Body Stacks",
+        "title_zh": "HelloGRB · GPU 刚体堆栈",
+        "subtitle": "PxRigidDynamic + GPU Broadphase / Narrowphase / TGS",
+        "subtitle_zh": "PxRigidDynamic + GPU 宽相/窄相/TGS 求解器",
+        "desc": "40 20-layer rigid box pyramids with a heavy impact sphere (8,401 dynamic rigid bodies, full official CUDA scale). Shoot spheres from the camera or spawn new stacks.",
+        "desc_zh": "40 座 20 层金字塔刚体方块堆与大质量撞击球（8,401 个动态刚体，完整官方 CUDA 规模），支持相机视角发射球体与动态新增方块堆。",
         "tags": ["GPU Broadphase", "GPU PGS/TGS", "Rigid Bodies"],
         "sources": [
             "snippethellogrb/SnippetHelloGRB.cpp",
             "snippethellogrb/SnippetHelloGRBRender.cpp",
         ],
         "actions": [
-            {"key": " ", "label": "Space · 发射撞击球"},
-            {"key": "B", "label": "B · 新增方块堆"},
+            {"key": " ", "label": "Space · Shoot Sphere", "label_zh": "Space · 发射撞击球"},
+            {"key": "B", "label": "B · Add Stack", "label_zh": "B · 新增方块堆"},
         ],
     },
     {
         "id": "rb_direct_gpu",
-        "title": "RBDirectGPUAPI · GPU 直接刚体接口",
+        "title": "RBDirectGPUAPI · Direct GPU Rigid Body API",
+        "title_zh": "RBDirectGPUAPI · GPU 直接刚体接口",
         "subtitle": "getRigidDynamicData / setRigidDynamicData",
-        "desc": "开启 eENABLE_DIRECT_GPU_API 直接从 GPU 读取 8,401 个刚体位姿渲染，按 R 通过 GPU 接口原地重置所有方块位置与速度。",
+        "subtitle_zh": "getRigidDynamicData / setRigidDynamicData",
+        "desc": "Enables eENABLE_DIRECT_GPU_API to read 8,401 rigid body poses directly from GPU memory for rendering. Press R to reset all poses and velocities in place via the GPU API.",
+        "desc_zh": "开启 eENABLE_DIRECT_GPU_API 直接从 GPU 读取 8,401 个刚体位姿渲染，按 R 通过 GPU 接口原地重置所有方块位置与速度。",
         "tags": ["Direct GPU API", "Zero-Actor Readback"],
         "sources": [
             "snippetrbdirectgpuapi/SnippetRBDirectGPUAPI.cpp",
             "snippetrbdirectgpuapi/SnippetRBDirectGPUAPIRender.cpp",
         ],
         "actions": [
-            {"key": "R", "label": "R · GPU 直接重置"},
+            {"key": "R", "label": "R · GPU Direct Reset", "label_zh": "R · GPU 直接重置"},
         ],
     },
     {
         "id": "articulation_direct_gpu",
-        "title": "Articulation · 剪刀升降台 + D6 闭环",
-        "subtitle": "PxArticulationReducedCoordinate Direct GPU API",
-        "desc": "多连杆剪刀式升降机构（含 D6 闭环约束与滑动驱动器），在 GPU 上驱动升降平台托起 8 个货箱。",
-        "tags": ["ArticulationRC", "D6 Loop", "Direct GPU API"],
+        "title": "Articulation · All-Joints Gallery (RC & MC)",
+        "title_zh": "Articulation · 全关节展台 (RC & MC)",
+        "subtitle": "RC + MC All Joint Types · Live MC AVBD / TGS / PGS Switching",
+        "subtitle_zh": "RC + MC 全类型关节 · MC 支持 AVBD / TGS / PGS 实现切换",
+        "desc": "6 side-by-side stations covering Fix, Revolute, Multi-Turn Unwrapped, 2-Axis Prismatic, 3-Link Spherical, Native 6-DOF D6, Closed-Loop Scissor Lift & 4-Bar Linkage, plus RC Mimic & Tendon. Switch between RC+MC / RC / MC views and hot-switch MC across GPU AVBD, GPU TGS (Native / Embedded AVBD), and GPU PGS (Native / Embedded AVBD).",
+        "desc_zh": "6 组同步对比展台完整覆盖 Fix、Revolute、多圈 Unwrapped、2 轴 Prismatic、3 节 Spherical、原生 6-DOF D6、闭环剪刀升降台与四连杆、RC Mimic/Tendon；支持 RC+MC 同屏对比或单显，以及 MC 在 GPU AVBD、GPU TGS（原生/嵌入 AVBD）与 GPU PGS（原生/嵌入 AVBD）间一键热切换。",
+        "tags": ["RC + MC", "All Joint Types", "AVBD / TGS / PGS", "Closed Loop"],
         "sources": [
             "snippetdirectgpuapiarticulation/SnippetDirectGPUAPIArticulation.cpp",
             "snippetdirectgpuapiarticulation/SnippetDirectGPUAPIArticulationRender.cpp",
         ],
-        "actions": [],
+        "actions": [
+            {"key": "1", "label": "1·GPU AVBD (MC=AVBD)", "label_zh": "1·GPU AVBD (MC=AVBD)"},
+            {"key": "2", "label": "2·GPU TGS (MC=TGS)", "label_zh": "2·GPU TGS (MC=TGS)"},
+            {"key": "3", "label": "3·GPU TGS (MC=AVBD)", "label_zh": "3·GPU TGS (MC=AVBD)"},
+            {"key": "4", "label": "4·GPU PGS (MC=PGS)", "label_zh": "4·GPU PGS (MC=PGS)"},
+            {"key": "5", "label": "5·GPU PGS (MC=AVBD)", "label_zh": "5·GPU PGS (MC=AVBD)"},
+            {"key": "7", "label": "7·RC+MC Compare", "label_zh": "7·RC+MC 对比"},
+            {"key": "8", "label": "8·RC Only", "label_zh": "8·仅 RC"},
+            {"key": "9", "label": "9·MC Only", "label_zh": "9·仅 MC"},
+            {"key": "R", "label": "R·Reset", "label_zh": "R·重置"},
+            {"key": "0", "label": "0·Overview", "label_zh": "0·全览"},
+            {"key": "U", "label": "U·S1 Scissor", "label_zh": "U·S1 剪刀台"},
+            {"key": "I", "label": "I·S2 Rev/MultiTurn", "label_zh": "I·S2 旋转/多圈"},
+            {"key": "O", "label": "O·S3 Prismatic XY", "label_zh": "O·S3 平移天车"},
+            {"key": "J", "label": "J·S4 Spherical", "label_zh": "J·S4 球铰链"},
+            {"key": "K", "label": "K·S5 Fix Beam", "label_zh": "K·S5 固定悬臂"},
+            {"key": "L", "label": "L·S6 4-Bar/D6", "label_zh": "L·S6 四连杆/D6"},
+        ],
     },
     {
         "id": "deformable_volume",
-        "title": "DeformableVolume · 有限元四面体软体",
+        "title": "DeformableVolume · Tetrahedral FEM Soft Bodies",
+        "title_zh": "DeformableVolume · 有限元四面体软体",
         "subtitle": "PxDeformableVolume + Tetrahedral FEM",
-        "desc": "四面体网格构成的立方体、球体与圆锥体软体在重力下相互碰撞、大变形与弹性回弹。",
+        "subtitle_zh": "PxDeformableVolume + Tetrahedral FEM",
+        "desc": "Tetrahedral FEM cube, sphere, and cone soft bodies colliding, deforming, and rebounding elastically under gravity on GPU.",
+        "desc_zh": "四面体网格构成的立方体、球体与圆锥体软体在重力下相互碰撞、大变形与弹性回弹。",
         "tags": ["FEM Soft Body", "Tetrahedral Mesh", "GPU Solver"],
         "sources": [
             "snippetdeformablevolume/SnippetDeformableVolume.cpp",
@@ -125,9 +157,12 @@ SNIPPETS: list[dict] = [
     },
     {
         "id": "deformable_surface",
-        "title": "DeformableSurface · XPBD 有限元布料 (OGC 防穿透)",
-        "subtitle": "PxSolverType::eTGS FEMCloth XPBD + GPU OGC 自碰撞（200×200）",
-        "desc": "200×200 有限元布料（40,000 顶点）采用原生 GPU FEMCloth XPBD（TGS）膜与弯曲求解及刚体摩擦，支持按 O 键实时切换 OGC 与原生 XPBD 自碰撞，按 R 键重置布料。",
+        "title": "DeformableSurface · XPBD FEM Cloth (OGC Anti-Penetration)",
+        "title_zh": "DeformableSurface · XPBD 有限元布料 (OGC 防穿透)",
+        "subtitle": "PxSolverType::eTGS FEMCloth XPBD + GPU OGC Self-Collision (200×200)",
+        "subtitle_zh": "PxSolverType::eTGS FEMCloth XPBD + GPU OGC 自碰撞（200×200）",
+        "desc": "200×200 FEM cloth (40,000 vertices) solved with native GPU XPBD (TGS) membrane/bending and rigid friction. Press O to toggle between OGC and native XPBD self-collision, or R to reset.",
+        "desc_zh": "200×200 有限元布料（40,000 顶点）采用原生 GPU FEMCloth XPBD（TGS）膜与弯曲求解及刚体摩擦，支持按 O 键实时切换 OGC 与原生 XPBD 自碰撞，按 R 键重置布料。",
         "tags": ["FEM Cloth", "XPBD TGS", "OGC / Native Toggle"],
         "sources": [
             "snippetdeformablesurface/SnippetDeformablesurface.cpp",
@@ -135,15 +170,18 @@ SNIPPETS: list[dict] = [
             "snippetdeformablesurface/SnippetDeformableSurfaceHeadless.cpp",
         ],
         "actions": [
-            {"key": "O", "label": "O · 自碰撞: OGC"},
-            {"key": "R", "label": "R · 重置布料"},
+            {"key": "O", "label": "O · Self-Collision: OGC", "label_zh": "O · 自碰撞: OGC"},
+            {"key": "R", "label": "R · Reset Cloth", "label_zh": "R · 重置布料"},
         ],
     },
     {
         "id": "deformable_surface_skinning",
-        "title": "DeformableSurfaceSkinning · GPU AVBD + OGC 蒙皮防穿透",
-        "subtitle": "PxSolverType::eAVBD + OGC 保守防穿透 + 高清蒙皮曲面",
-        "desc": "双层叠放布料通过 GPU AVBD + OGC 求解器垂落在旋转球体上，驱动高细分蒙皮网格无穿透自然垂坠与搓动。",
+        "title": "DeformableSurfaceSkinning · GPU AVBD + OGC Skinned Cloth",
+        "title_zh": "DeformableSurfaceSkinning · GPU AVBD + OGC 蒙皮防穿透",
+        "subtitle": "PxSolverType::eAVBD + Conservative OGC Anti-Penetration + High-Res Skinning",
+        "subtitle_zh": "PxSolverType::eAVBD + OGC 保守防穿透 + 高清蒙皮曲面",
+        "desc": "Dual stacked cloth layers solved by GPU AVBD + OGC draping over a rotating sphere and driving high-resolution skinned meshes without penetration.",
+        "desc_zh": "双层叠放布料通过 GPU AVBD + OGC 求解器垂落在旋转球体上，驱动高细分蒙皮网格无穿透自然垂坠与搓动。",
         "tags": ["AVBD OGC", "Anti-Penetration", "Deformable Skinning"],
         "sources": [
             "snippetdeformablesurfaceskinning/SnippetDeformableSurfaceSkinning.cpp",
@@ -154,24 +192,30 @@ SNIPPETS: list[dict] = [
     },
     {
         "id": "pbf",
-        "title": "PBF · GPU 粒子流体与泡沫",
-        "subtitle": "PxPBDParticleSystem + Diffuse Foam + 造波挡板",
-        "desc": "位置动力学流体粒子（45 万流体粒子 + 50 万泡沫白水粒子，总计 95 万粒子）与表面张力/粘性模拟，搭配运动造波墙、悬浮刚体木箱与官方点云渲染。",
+        "title": "PBF · GPU Particle Fluid & Foam",
+        "title_zh": "PBF · GPU 粒子流体与泡沫",
+        "subtitle": "PxPBDParticleSystem + Diffuse Foam + Wave Maker",
+        "subtitle_zh": "PxPBDParticleSystem + Diffuse Foam + 造波挡板",
+        "desc": "Position-Based Fluid simulation (450k fluid + 500k diffuse foam = 950k particles) with surface tension, viscosity, moving wave-maker wall, buoyant crates, and point-cloud rendering.",
+        "desc_zh": "位置动力学流体粒子（45 万流体粒子 + 50 万泡沫白水粒子，总计 95 万粒子）与表面张力/粘性模拟，搭配运动造波墙、悬浮刚体木箱与官方点云渲染。",
         "tags": ["PBD Fluid", "Diffuse Particles", "Fluid-Rigid Coupling"],
         "sources": [
             "snippetpbf/SnippetPBF.cpp",
             "snippetpbf/SnippetPBFRender.cpp",
         ],
         "actions": [
-            {"key": "P", "label": "P · 切换流体运行"},
-            {"key": "O", "label": "O · 流体单步"},
+            {"key": "P", "label": "P · Toggle Fluid", "label_zh": "P · 切换流体运行"},
+            {"key": "O", "label": "O · Step Fluid", "label_zh": "O · 流体单步"},
         ],
     },
     {
         "id": "sdf",
-        "title": "SDF · GPU 有向距离场凹面碗堆叠",
+        "title": "SDF · GPU Signed Distance Field Concave Bowls",
+        "title_zh": "SDF · GPU 有向距离场凹面碗堆叠",
         "subtitle": "PxTriangleMesh SDF + eENABLE_GYROSCOPIC_FORCES",
-        "desc": "24 个精细凹面三角网格碗通过烘焙后的 GPU SDF 精确嵌套与碰撞堆叠。",
+        "subtitle_zh": "PxTriangleMesh SDF + eENABLE_GYROSCOPIC_FORCES",
+        "desc": "24 detailed concave triangle-mesh bowls nesting and stacking accurately using baked GPU SDF collision.",
+        "desc_zh": "24 个精细凹面三角网格碗通过烘焙后的 GPU SDF 精确嵌套与碰撞堆叠。",
         "tags": ["GPU SDF", "Triangle Mesh", "Concave Dynamic"],
         "sources": [
             "snippetsdf/SnippetSDF.cpp",
@@ -316,7 +360,7 @@ def build_all(empp: Path, out_dir: Path, wgsl_dir: Path, target_ids: set[str] | 
 
 
 INDEX_HTML = """<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -347,17 +391,31 @@ INDEX_HTML = """<!doctype html>
     display: flex; flex-direction: column; overflow: hidden;
   }
   .header {
-    padding: 16px 18px 12px; border-bottom: 1px solid var(--border);
+    padding: 14px 16px 12px; border-bottom: 1px solid var(--border);
+  }
+  .header-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px;
   }
   .header h1 {
-    margin: 0 0 4px; font-size: 16px; font-weight: 700; letter-spacing: 0.2px;
-    display: flex; align-items: center; gap: 8px;
+    margin: 0; font-size: 15.5px; font-weight: 700; letter-spacing: 0.2px;
+    display: flex; align-items: center; gap: 7px; white-space: nowrap;
   }
   .badge {
-    font-size: 11px; padding: 2px 7px; border-radius: 999px;
+    font-size: 10.5px; padding: 2px 6px; border-radius: 999px;
     background: rgba(76, 194, 255, 0.16); color: var(--accent); font-weight: 600;
   }
-  .header p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.45; }
+  .lang-switch {
+    display: inline-flex; border: 1px solid var(--border); border-radius: 6px;
+    overflow: hidden; background: var(--card); flex-shrink: 0;
+  }
+  .lang-btn {
+    border: 0; background: transparent; color: var(--muted); cursor: pointer;
+    font-size: 10.5px; font-weight: 650; padding: 3px 7px; line-height: 1.2;
+    transition: background 0.12s, color 0.12s;
+  }
+  .lang-btn:hover { color: var(--text); }
+  .lang-btn.active { background: #1e4b6e; color: #ffffff; }
+  .header p { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
   .list { flex: 1; overflow-y: auto; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 8px; }
   .card {
     background: var(--card); border: 1px solid var(--border); border-radius: 10px;
@@ -388,13 +446,19 @@ INDEX_HTML = """<!doctype html>
 <div class="layout">
   <aside class="sidebar">
     <div class="header">
-      <h1>PhysX 5.9 WebGPU <span class="badge">WASM64</span></h1>
-      <p>官方 GPU Snippets 直接通过 Slang → WGSL + WebGPU 运行，支持本地双击（file://）与静态 CDN 托管。</p>
+      <div class="header-top">
+        <h1>PhysX 5.9 WebGPU <span class="badge">WASM64</span></h1>
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button class="lang-btn" id="btnLangEn" type="button">EN</button>
+          <button class="lang-btn" id="btnLangZh" type="button">中文</button>
+        </div>
+      </div>
+      <p id="headerDesc"></p>
     </div>
     <div class="list" id="snippetList"></div>
     <div class="footer">
-      <span id="gpuSupportText">检测浏览器 WebGPU…</span>
-      <a id="standaloneLink" href="#" target="_blank" rel="noopener">新标签页打开 ↗</a>
+      <span id="gpuSupportText"></span>
+      <a id="standaloneLink" href="#" target="_blank" rel="noopener"></a>
     </div>
   </aside>
   <main class="main">
@@ -407,23 +471,131 @@ const listEl = document.getElementById('snippetList');
 const frameEl = document.getElementById('viewerFrame');
 const standaloneEl = document.getElementById('standaloneLink');
 const supportEl = document.getElementById('gpuSupportText');
+const headerDescEl = document.getElementById('headerDesc');
+const btnLangEn = document.getElementById('btnLangEn');
+const btnLangZh = document.getElementById('btnLangZh');
 const isFileProto = location.protocol === 'file:';
 const params = new URLSearchParams(location.search);
 const hasCdn = !!(params.get('cdn') || params.get('assetBase') || globalThis.__PX_ASSET_BASE__);
-const modeLabel = isFileProto ? (hasCdn ? '本地+CDN' : '本地离线') : (hasCdn ? 'CDN 托管' : '静态网页');
 
-if (navigator.gpu) {
-  supportEl.textContent = 'WebGPU 就绪 · ' + modeLabel;
-  supportEl.style.color = '#76e4a8';
-} else {
-  supportEl.textContent = '当前浏览器未开启 navigator.gpu';
-  supportEl.style.color = '#ff7b7b';
+const I18N_INDEX = {
+  en: {
+    htmlLang: 'en',
+    pageTitle: 'PhysX 5.9 WebGPU GPU Snippets Gallery',
+    headerDesc: 'Official GPU Snippets running via Slang -> WGSL + WebGPU, supporting direct local double-click (file://) and static CDN hosting.',
+    modeFileCdn: 'Local + CDN',
+    modeFileLocal: 'Local Offline',
+    modeHttpCdn: 'CDN Hosted',
+    modeHttpStatic: 'Static Web',
+    gpuReady: 'WebGPU Ready · ',
+    gpuMissing: 'WebGPU (navigator.gpu) unavailable',
+    openTab: 'Open in New Tab ↗',
+  },
+  zh: {
+    htmlLang: 'zh-CN',
+    pageTitle: 'PhysX 5.9 WebGPU GPU 示例画廊',
+    headerDesc: '官方 GPU Snippets 直接通过 Slang → WGSL + WebGPU 运行，支持本地双击（file://）与静态 CDN 托管。',
+    modeFileCdn: '本地+CDN',
+    modeFileLocal: '本地离线',
+    modeHttpCdn: 'CDN 托管',
+    modeHttpStatic: '静态网页',
+    gpuReady: 'WebGPU 就绪 · ',
+    gpuMissing: '当前浏览器未开启 navigator.gpu',
+    openTab: '新标签页打开 ↗',
+  },
+};
+
+function normalizeLang(v) {
+  if (!v) return null;
+  const s = String(v).trim().toLowerCase();
+  if (s.startsWith('zh')) return 'zh';
+  if (s.startsWith('en')) return 'en';
+  return null;
 }
 
+function detectInitialLang() {
+  const fromQuery = normalizeLang(params.get('lang'));
+  if (fromQuery) return fromQuery;
+  try {
+    const saved = normalizeLang(localStorage.getItem('pxWebGpuLang'));
+    if (saved) return saved;
+  } catch (_e) {}
+  const navLang = (Array.isArray(navigator.languages) && navigator.languages.length > 0)
+    ? navigator.languages[0]
+    : (navigator.language || '');
+  return normalizeLang(navLang) === 'zh' ? 'zh' : 'en';
+}
+
+let currentLang = detectInitialLang();
+let activeSnippetId = null;
+
+function pickText(obj, field) {
+  return (currentLang === 'zh' && obj[field + '_zh']) ? obj[field + '_zh'] : obj[field];
+}
+
+function renderIndexLanguage() {
+  const t = I18N_INDEX[currentLang] || I18N_INDEX.en;
+  document.documentElement.lang = t.htmlLang;
+  document.title = t.pageTitle;
+  headerDescEl.textContent = t.headerDesc;
+  standaloneEl.textContent = t.openTab;
+  btnLangEn.classList.toggle('active', currentLang === 'en');
+  btnLangZh.classList.toggle('active', currentLang === 'zh');
+
+  const modeLabel = isFileProto
+    ? (hasCdn ? t.modeFileCdn : t.modeFileLocal)
+    : (hasCdn ? t.modeHttpCdn : t.modeHttpStatic);
+  if (navigator.gpu) {
+    supportEl.textContent = t.gpuReady + modeLabel;
+    supportEl.style.color = '#76e4a8';
+  } else {
+    supportEl.textContent = t.gpuMissing;
+    supportEl.style.color = '#ff7b7b';
+  }
+
+  for (const el of document.querySelectorAll('.card')) {
+    const s = SNIPPETS.find((x) => x.id === el.dataset.id);
+    if (!s) continue;
+    el.querySelector('.card-title').textContent = pickText(s, 'title');
+    el.querySelector('.card-sub').textContent = pickText(s, 'subtitle');
+    el.querySelector('.card-desc').textContent = pickText(s, 'desc');
+  }
+  if (activeSnippetId) {
+    standaloneEl.href = buildViewerUrl(activeSnippetId, false);
+  }
+}
+
+function setLanguage(lang, notifyChild = true) {
+  const norm = normalizeLang(lang) || 'en';
+  currentLang = norm;
+  try { localStorage.setItem('pxWebGpuLang', currentLang); } catch (_e) {}
+  try {
+    if (!isFileProto && history.replaceState) {
+      const nextUrl = new URL(location.href);
+      nextUrl.searchParams.set('lang', currentLang);
+      history.replaceState(null, '', nextUrl.pathname + nextUrl.search);
+    }
+  } catch (_e) {}
+  renderIndexLanguage();
+  if (notifyChild && frameEl && frameEl.contentWindow) {
+    try { frameEl.contentWindow.postMessage({ type: 'pxSetLang', lang: currentLang }, '*'); } catch (_e) {}
+  }
+}
+
+btnLangEn.addEventListener('click', () => setLanguage('en', true));
+btnLangZh.addEventListener('click', () => setLanguage('zh', true));
+window.addEventListener('message', (ev) => {
+  if (ev && ev.data && ev.data.type === 'pxSetLang') {
+    const norm = normalizeLang(ev.data.lang);
+    if (norm && norm !== currentLang) setLanguage(norm, false);
+  }
+});
+
 let isFirstSelect = true;
-function buildViewerUrl(id) {
+function buildViewerUrl(id, includeFirstOnly = true) {
   const vq = new URLSearchParams();
   vq.set('snippet', id);
+  vq.set('lang', currentLang);
   for (const key of ['cdn', 'assetBase', 'mode', 'noprewarm']) {
     const val = params.get(key);
     if (val) vq.set(key, val);
@@ -431,8 +603,8 @@ function buildViewerUrl(id) {
   if (!vq.get('cdn') && !vq.get('assetBase') && globalThis.__PX_ASSET_BASE__) {
     vq.set('cdn', String(globalThis.__PX_ASSET_BASE__));
   }
-  if (isFirstSelect) {
-    for (const key of ['solver', 'forceAvbd', 'selfCollision', 'autorun']) {
+  if (includeFirstOnly && isFirstSelect) {
+    for (const key of ['solver', 'forceAvbd', 'coord', 'selfCollision', 'autorun']) {
       const val = params.get(key);
       if (val) vq.set(key, val);
     }
@@ -442,12 +614,13 @@ function buildViewerUrl(id) {
 }
 
 function selectSnippet(id) {
-  const url = buildViewerUrl(id);
+  activeSnippetId = id;
+  const url = buildViewerUrl(id, true);
   isFirstSelect = false;
   // Force full reload of iframe so WASM64 module tears down cleanly between demos
   frameEl.src = 'about:blank';
   setTimeout(() => { frameEl.src = url; }, 30);
-  standaloneEl.href = url;
+  standaloneEl.href = buildViewerUrl(id, false);
   try {
     if (!isFileProto && history.replaceState) {
       const nextUrl = new URL(location.href);
@@ -465,14 +638,15 @@ for (const s of SNIPPETS) {
   btn.className = 'card';
   btn.dataset.id = s.id;
   btn.innerHTML =
-    '<div class="card-title">' + s.title + '</div>' +
-    '<div class="card-sub">' + s.subtitle + '</div>' +
-    '<div class="card-desc">' + s.desc + '</div>' +
+    '<div class="card-title"></div>' +
+    '<div class="card-sub"></div>' +
+    '<div class="card-desc"></div>' +
     '<div class="tags">' + s.tags.map((t) => '<span class="tag">' + t + '</span>').join('') + '</div>';
   btn.addEventListener('click', () => selectSnippet(s.id));
   listEl.appendChild(btn);
 }
 
+renderIndexLanguage();
 const initId = params.get('snippet') || (SNIPPETS[0] && SNIPPETS[0].id) || 'hellogrb';
 selectSnippet(SNIPPETS.some((s) => s.id === initId) ? initId : SNIPPETS[0].id);
 </script>
@@ -481,7 +655,7 @@ selectSnippet(SNIPPETS.some((s) => s.id === initId) ? initId : SNIPPETS[0].id);
 """
 
 VIEWER_HTML = """<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -530,6 +704,17 @@ VIEWER_HTML = """<!doctype html>
   }
   button.ctrl:hover { background: rgba(45, 65, 102, 0.96); border-color: #4cc2ff; }
   button.ctrl.active { background: #1e4b6e; border-color: #4cc2ff; color: #ffffff; }
+  .lang-switch {
+    pointer-events: auto; display: inline-flex; border: 1px solid rgba(120, 160, 225, 0.35);
+    border-radius: 7px; overflow: hidden; background: rgba(20, 29, 46, 0.92);
+  }
+  .lang-btn {
+    border: 0; background: transparent; color: #9db0ce; cursor: pointer;
+    font-size: 11px; font-weight: 650; padding: 5px 8px; line-height: 1.1;
+    transition: background 0.12s, color 0.12s;
+  }
+  .lang-btn:hover { color: #ffffff; }
+  .lang-btn.active { background: #1e4b6e; color: #ffffff; }
   .hud-bottom {
     position: fixed; bottom: 12px; left: 12px; right: 12px;
     display: flex; justify-content: space-between; align-items: center;
@@ -555,7 +740,7 @@ VIEWER_HTML = """<!doctype html>
 <div class="hud-top">
   <div class="hud-left">
     <div class="pill">
-      <div class="title-main" id="snippetTitle">加载中…</div>
+      <div class="title-main" id="snippetTitle">Loading…</div>
       <div class="stats-grid">
         <span>FPS: <b class="val" id="sFps">--</b></span>
         <span>Step: <b class="val" id="sStepMs">--</b></span>
@@ -570,24 +755,28 @@ VIEWER_HTML = """<!doctype html>
     <pre class="pill hud-extra hidden" id="hudExtra"></pre>
   </div>
   <div class="pill controls" id="ctrlBar">
-    <button class="ctrl" id="btnPause">暂停</button>
-    <button class="ctrl" id="btnStep">单步</button>
-    <button class="ctrl" id="btnWire">线框</button>
-    <button class="ctrl" id="btnResetCam">重置视角</button>
-    <button class="ctrl" id="btnReload">重载场景</button>
+    <div class="lang-switch" role="group" aria-label="Language">
+      <button class="lang-btn" id="btnLangEn" type="button">EN</button>
+      <button class="lang-btn" id="btnLangZh" type="button">中文</button>
+    </div>
+    <button class="ctrl" id="btnPause">Pause</button>
+    <button class="ctrl" id="btnStep">Step</button>
+    <button class="ctrl" id="btnWire">Wireframe</button>
+    <button class="ctrl" id="btnResetCam">Reset Cam</button>
+    <button class="ctrl" id="btnReload">Reload</button>
   </div>
 </div>
 
 <div class="hud-bottom">
   <div class="pill" style="font-size:11.5px; color:#9db0ce;" id="helpText">
-    操作：左键拖拽旋转视角 · 右键/中键拖拽平移 · 滚轮缩放 · WASD/QE 飞行 · 适配器：<b id="sAdapter" style="color:#4cc2ff">-</b> · 模式：<b id="sMode" style="color:#7ae5b0">-</b>
+    <span id="helpLead">Controls: LMB drag rotate · RMB/MMB pan · Wheel zoom · WASD/QE fly · Adapter: </span><b id="sAdapter" style="color:#4cc2ff">-</b><span id="helpModeSep"> · Mode: </span><b id="sMode" style="color:#7ae5b0">-</b>
   </div>
 </div>
 
 <div class="overlay" id="overlay">
   <div class="spinner" id="spinner"></div>
-  <div style="font-size:15px; font-weight:650; margin-bottom:6px;" id="ovTitle">正在初始化 WebGPU &amp; WASM64…</div>
-  <div style="font-size:12.5px; color:#95a6c4; max-width:520px;" id="ovSub">正在预热 WGSL Compute 管线并加载物理场景，请稍候</div>
+  <div style="font-size:15px; font-weight:650; margin-bottom:6px;" id="ovTitle">Initializing WebGPU &amp; WASM64…</div>
+  <div style="font-size:12.5px; color:#95a6c4; max-width:520px;" id="ovSub">Prewarming WGSL compute pipelines and loading physics scene…</div>
 </div>
 
 <script>
@@ -611,36 +800,151 @@ if (canPostTelemetry) {
 const wantScreenshot = qs.get('screenshot') === '1';
 const snippetCfg = SNIPPETS.find((s) => s.id === snippetId) || SNIPPETS[0];
 
+const I18N = {
+  en: {
+    htmlLang: 'en',
+    pause: 'Pause',
+    resume: 'Resume',
+    step: 'Step',
+    wire: 'Wireframe',
+    resetCam: 'Reset Cam',
+    reload: 'Reload',
+    helpLead: 'Controls: LMB drag rotate · RMB/MMB pan · Wheel zoom · WASD/QE fly · Adapter: ',
+    helpModeSep: ' · Mode: ',
+    avbdSheetTitle: 'DeformableSurface · AVBD + OGC (Experimental)',
+    avbdSheetBtn: 'AVBD (Exp.)',
+    xpbdSheetBtn: 'XPBD / TGS',
+    clothOgc: 'O · Self-Collision: OGC',
+    clothNative: 'O · Self-Collision: Native XPBD',
+    modeCdnRaw: 'CDN (raw)',
+    modeStaticRaw: 'Static (raw)',
+    modeFileCdn: 'Local + CDN (file://)',
+    modeFileLocal: 'Local Offline (file://)',
+    modeCdnGz: 'CDN (gzip-js)',
+    modeStaticGz: 'Static (gzip-js)',
+    ovInitTitle: 'Initializing WebGPU & WASM64…',
+    ovInitSub: 'Prewarming WGSL compute pipelines and loading physics scene…',
+    ovNoGpuTitle: 'WebGPU Not Enabled',
+    ovNoGpuSub: 'Please open this page in Chrome / Edge 113+ with JSPI and WebGPU enabled.',
+    ovLoadBundles: (w, d) => 'Loading compressed asset bundles (' + w + '.js + ' + d + '.js)…',
+    ovDecompress: 'Decompressing WASM64 and WGSL shader bundles in browser…',
+    ovPrewarm: (n, id) => 'Parallel-prewarming ' + n + ' WGSL pipelines and initializing ' + id + '…',
+    ovNoPrewarm: (id) => 'Initializing ' + id + ' (unprewarmed shaders will compile on first use)…',
+    ovAbortTitle: 'WASM Runtime Aborted',
+    ovLoadErrTitle: 'Load Failed',
+    ovLoadErrSub: (src) => 'Could not find ' + src + '. Please verify static asset paths.',
+    ovInitErrTitle: 'Initialization Error',
+    errNoAdapter: 'Failed to acquire WebGPU GPUAdapter',
+    errNoDecomp: 'Browser lacks DecompressionStream(gzip); please use Chrome / Edge 113+',
+    errBundleMissing: 'Compressed asset bundle content missing',
+    errFileBundle: (w, d, msg) => 'Local file:// mode requires ' + w + '.js and ' + d + '.js: ' + msg,
+    errScriptLoad: (u) => 'Failed to load script: ' + u,
+  },
+  zh: {
+    htmlLang: 'zh-CN',
+    pause: '暂停',
+    resume: '继续',
+    step: '单步',
+    wire: '线框',
+    resetCam: '重置视角',
+    reload: '重载场景',
+    helpLead: '操作：左键拖拽旋转视角 · 右键/中键拖拽平移 · 滚轮缩放 · WASD/QE 飞行 · 适配器：',
+    helpModeSep: ' · 模式：',
+    avbdSheetTitle: 'DeformableSurface · AVBD + OGC（实验）',
+    avbdSheetBtn: 'AVBD（实验）',
+    xpbdSheetBtn: 'XPBD / TGS',
+    clothOgc: 'O · 自碰撞: OGC',
+    clothNative: 'O · 自碰撞: 原生 XPBD',
+    modeCdnRaw: 'CDN (raw)',
+    modeStaticRaw: '静态托管 (raw)',
+    modeFileCdn: '本地+CDN (file://)',
+    modeFileLocal: '本地离线 (file://)',
+    modeCdnGz: 'CDN (gzip-js)',
+    modeStaticGz: '静态网页 (gzip-js)',
+    ovInitTitle: '正在初始化 WebGPU & WASM64…',
+    ovInitSub: '正在预热 WGSL Compute 管线并加载物理场景，请稍候',
+    ovNoGpuTitle: '浏览器未启用 WebGPU',
+    ovNoGpuSub: '请使用 Chrome / Edge 113+（支持 JSPI 与 WebGPU）打开本页面。',
+    ovLoadBundles: (w, d) => '正在加载压缩资源包（' + w + '.js + ' + d + '.js）…',
+    ovDecompress: '正在浏览器端解压 WASM64 与 WGSL 着色器包…',
+    ovPrewarm: (n, id) => '正在并行预热 ' + n + ' 条 WGSL 管线并初始化 ' + id + '…',
+    ovNoPrewarm: (id) => '正在初始化 ' + id + '（首次未预热着色器会在运行初期延迟编译）…',
+    ovAbortTitle: 'WASM 运行中止',
+    ovLoadErrTitle: '加载失败',
+    ovLoadErrSub: (src) => '找不到 ' + src + '，请确认静态资源路径是否完整。',
+    ovInitErrTitle: '初始化错误',
+    errNoAdapter: '未能获取 WebGPU GPUAdapter',
+    errNoDecomp: '当前浏览器不支持 DecompressionStream(gzip)，请使用 Chrome / Edge 113+',
+    errBundleMissing: '压缩资源包内容缺失',
+    errFileBundle: (w, d, msg) => '本地 file:// 双击模式需要 ' + w + '.js 与 ' + d + '.js：' + msg,
+    errScriptLoad: (u) => '无法加载脚本: ' + u,
+  },
+};
+
+function normalizeLang(v) {
+  if (!v) return null;
+  const s = String(v).trim().toLowerCase();
+  if (s.startsWith('zh')) return 'zh';
+  if (s.startsWith('en')) return 'en';
+  return null;
+}
+
+function detectInitialLang() {
+  const fromQuery = normalizeLang(qs.get('lang'));
+  if (fromQuery) return fromQuery;
+  try {
+    const saved = normalizeLang(localStorage.getItem('pxWebGpuLang'));
+    if (saved) return saved;
+  } catch (_e) {}
+  const navLang = (Array.isArray(navigator.languages) && navigator.languages.length > 0)
+    ? navigator.languages[0]
+    : (navigator.language || '');
+  return normalizeLang(navLang) === 'zh' ? 'zh' : 'en';
+}
+
+let currentLang = detectInitialLang();
+const tr = () => I18N[currentLang] || I18N.en;
+function pickText(obj, field) {
+  return (currentLang === 'zh' && obj[field + '_zh']) ? obj[field + '_zh'] : obj[field];
+}
+
 const ov = document.getElementById('overlay');
 const ovTitle = document.getElementById('ovTitle');
 const ovSub = document.getElementById('ovSub');
 const spinnerEl = document.getElementById('spinner');
+const btnLangEn = document.getElementById('btnLangEn');
+const btnLangZh = document.getElementById('btnLangZh');
+const helpLeadEl = document.getElementById('helpLead');
+const helpModeSepEl = document.getElementById('helpModeSep');
 const sheetDemo = snippetId === 'deformable_surface';
 const avbdSheet = sheetDemo && qs.get('solver') === 'avbd';
-document.getElementById('snippetTitle').textContent = avbdSheet
-  ? 'DeformableSurface · AVBD + OGC（实验）' : snippetCfg.title;
 
 const ctrlBar = document.getElementById('ctrlBar');
 const pendingKeys = [];
 const actionButtons = {};
+const actionMeta = {};
+let sheetToggleBtn = null;
+let clothSelfCollisionMode = 'OGC';
+let loadModeKey = null;
+let overlayState = { kind: 'init' };
+
 if (sheetDemo) {
-  const toggle = document.createElement('button');
-  toggle.className = 'ctrl';
-  toggle.textContent = avbdSheet ? 'XPBD / TGS' : 'AVBD（实验）';
-  toggle.addEventListener('click', () => {
+  sheetToggleBtn = document.createElement('button');
+  sheetToggleBtn.className = 'ctrl';
+  sheetToggleBtn.addEventListener('click', () => {
     const target = new URL(location.href);
+    target.searchParams.set('lang', currentLang);
     if (avbdSheet) target.searchParams.delete('solver');
     else target.searchParams.set('solver', 'avbd');
     target.searchParams.delete('selfCollision');
     location.assign(target.href);
   });
-  ctrlBar.appendChild(toggle);
+  ctrlBar.appendChild(sheetToggleBtn);
 }
 for (const act of (snippetCfg.actions || [])) {
   if (avbdSheet && act.key === 'O') continue;
   const b = document.createElement('button');
   b.className = 'ctrl';
-  b.textContent = act.label;
   if (snippetId === 'deformable_surface' && act.key === 'O') {
     b.classList.add('active');
   }
@@ -648,6 +952,7 @@ for (const act of (snippetCfg.actions || [])) {
     pendingKeys.push(act.key.charCodeAt(0));
   });
   actionButtons[act.key] = b;
+  actionMeta[act.key] = act;
   ctrlBar.appendChild(b);
 }
 if (sheetDemo && !avbdSheet && qs.get('selfCollision') === 'native') {
@@ -665,14 +970,104 @@ const btnWire = document.getElementById('btnWire');
 const btnResetCam = document.getElementById('btnResetCam');
 const btnReload = document.getElementById('btnReload');
 
+function updateOverlayText() {
+  const t = tr();
+  const st = overlayState;
+  if (st.kind === 'init') {
+    ovTitle.textContent = t.ovInitTitle;
+    ovSub.textContent = t.ovInitSub;
+  } else if (st.kind === 'loadBundles') {
+    ovTitle.textContent = t.ovInitTitle;
+    ovSub.textContent = t.ovLoadBundles(st.w, st.d);
+  } else if (st.kind === 'decompress') {
+    ovTitle.textContent = t.ovInitTitle;
+    ovSub.textContent = t.ovDecompress;
+  } else if (st.kind === 'prewarm') {
+    ovTitle.textContent = t.ovInitTitle;
+    ovSub.textContent = st.n > 0 ? t.ovPrewarm(st.n, st.id) : t.ovNoPrewarm(st.id);
+  } else if (st.kind === 'noGpu') {
+    ovTitle.textContent = t.ovNoGpuTitle;
+    ovSub.textContent = t.ovNoGpuSub;
+  } else if (st.kind === 'abort') {
+    ovTitle.textContent = t.ovAbortTitle;
+    ovSub.textContent = st.msg;
+  } else if (st.kind === 'loadErr') {
+    ovTitle.textContent = t.ovLoadErrTitle;
+    ovSub.textContent = t.ovLoadErrSub(st.src);
+  } else if (st.kind === 'initErr') {
+    ovTitle.textContent = t.ovInitErrTitle;
+    ovSub.textContent = st.msg;
+  }
+}
+
+function renderViewerLanguage() {
+  const t = tr();
+  document.documentElement.lang = t.htmlLang;
+  const titleText = avbdSheet ? t.avbdSheetTitle : pickText(snippetCfg, 'title');
+  document.getElementById('snippetTitle').textContent = titleText;
+  document.title = titleText;
+  btnLangEn.classList.toggle('active', currentLang === 'en');
+  btnLangZh.classList.toggle('active', currentLang === 'zh');
+  btnPause.textContent = paused ? t.resume : t.pause;
+  btnStep.textContent = t.step;
+  btnWire.textContent = t.wire;
+  btnResetCam.textContent = t.resetCam;
+  btnReload.textContent = t.reload;
+  if (helpLeadEl) helpLeadEl.textContent = t.helpLead;
+  if (helpModeSepEl) helpModeSepEl.textContent = t.helpModeSep;
+  if (sheetToggleBtn) sheetToggleBtn.textContent = avbdSheet ? t.xpbdSheetBtn : t.avbdSheetBtn;
+  for (const [k, b] of Object.entries(actionButtons)) {
+    if (snippetId === 'deformable_surface' && k === 'O') {
+      b.textContent = clothSelfCollisionMode === 'NATIVE' ? t.clothNative : t.clothOgc;
+    } else if (snippetId === 'articulation_coupling' && k === 'F') {
+      b.textContent = b.classList.contains('active') ? 'F·ForceAVBD: ON' : 'F·ForceAVBD: OFF';
+    } else if (actionMeta[k]) {
+      b.textContent = pickText(actionMeta[k], 'label');
+    }
+  }
+  const modeEl = document.getElementById('sMode');
+  if (modeEl && loadModeKey && t[loadModeKey]) {
+    modeEl.textContent = t[loadModeKey];
+  }
+  updateOverlayText();
+}
+
+function setViewerLanguage(lang, notifyParent = true) {
+  const norm = normalizeLang(lang) || 'en';
+  currentLang = norm;
+  try { localStorage.setItem('pxWebGpuLang', currentLang); } catch (_e) {}
+  try {
+    if (!isFileProto && history.replaceState) {
+      const nextUrl = new URL(location.href);
+      nextUrl.searchParams.set('lang', currentLang);
+      history.replaceState(null, '', nextUrl.pathname + nextUrl.search);
+    }
+  } catch (_e) {}
+  renderViewerLanguage();
+  if (notifyParent && window.parent && window.parent !== window) {
+    try { window.parent.postMessage({ type: 'pxSetLang', lang: currentLang }, '*'); } catch (_e) {}
+  }
+}
+
+btnLangEn.addEventListener('click', () => setViewerLanguage('en', true));
+btnLangZh.addEventListener('click', () => setViewerLanguage('zh', true));
+window.addEventListener('message', (ev) => {
+  if (ev && ev.data && ev.data.type === 'pxSetLang') {
+    const norm = normalizeLang(ev.data.lang);
+    if (norm && norm !== currentLang) setViewerLanguage(norm, false);
+  }
+});
+
+renderViewerLanguage();
+
 btnPause.addEventListener('click', () => {
   paused = !paused;
-  btnPause.textContent = paused ? '继续' : '暂停';
+  btnPause.textContent = paused ? tr().resume : tr().pause;
   btnPause.classList.toggle('active', paused);
 });
 btnStep.addEventListener('click', () => {
   paused = true;
-  btnPause.textContent = '继续';
+  btnPause.textContent = tr().resume;
   btnPause.classList.add('active');
   stepOnce = true;
 });
@@ -1201,6 +1596,27 @@ const camKeyMap = {
   'Bay 5: Saturated RC Ram vs Wall + Block': 'K',
   'Bay 6: RC Sphere Arm + Deformable Cloth': 'L',
 };
+const articPresetKeyMap = {
+  GPU_AVBD: '1',
+  GPU_TGS_MC_TGS: '2',
+  GPU_TGS_MC_AVBD: '3',
+  GPU_PGS_MC_PGS: '4',
+  GPU_PGS_MC_AVBD: '5',
+};
+const articCoordKeyMap = {
+  'RC+MC': '7',
+  'RC': '8',
+  'MC': '9',
+};
+const articCamKeyMap = {
+  'Overview (All 6 Joint Stations)': '0',
+  'S1: Scissor Lift + Cargo (RC vs MC)': 'U',
+  'S2: Revolute + Unwrapped Multi-Turn': 'I',
+  'S3: Prismatic 2-Axis XY Gantry + 12kg': 'O',
+  'S4: Spherical 3-Link Gimbal Chain': 'J',
+  'S5: Fix Cantilever + 15kg Anvil': 'K',
+  'S6: 4-Bar Loop + MC D6 + RC Mimic': 'L',
+};
 
 globalThis.__pxSnippetViewer = {
   configure: (title, eye, dir, nearClip, farClip, fov) => {
@@ -1237,6 +1653,28 @@ globalThis.__pxSnippetViewer = {
         const mCam = txt.match(/Cam:\[[^\]]+\]\s*\(([^)]+)\)/);
         if (mCam) {
           const activeCam = camKeyMap[mCam[1]];
+          for (const k of ['0', 'U', 'I', 'O', 'J', 'K', 'L']) {
+            if (actionButtons[k]) actionButtons[k].classList.toggle('active', k === activeCam);
+          }
+        }
+      } else if (snippetId === 'articulation_direct_gpu') {
+        const mPreset = txt.match(/PRESET:\s*([A-Z0-9_]+)/);
+        if (mPreset) {
+          const activeKey = articPresetKeyMap[mPreset[1]];
+          for (const k of ['1', '2', '3', '4', '5']) {
+            if (actionButtons[k]) actionButtons[k].classList.toggle('active', k === activeKey);
+          }
+        }
+        const mCoord = txt.match(/COORD:\s*(RC\+MC|RC|MC)/);
+        if (mCoord) {
+          const activeCoord = articCoordKeyMap[mCoord[1]];
+          for (const k of ['7', '8', '9']) {
+            if (actionButtons[k]) actionButtons[k].classList.toggle('active', k === activeCoord);
+          }
+        }
+        const mCam = txt.match(/Cam:\[[^\]]+\]\s*\(([^)]+)\)/);
+        if (mCam) {
+          const activeCam = articCamKeyMap[mCam[1]];
           for (const k of ['0', 'U', 'I', 'O', 'J', 'K', 'L']) {
             if (actionButtons[k]) actionButtons[k].classList.toggle('active', k === activeCam);
           }
@@ -1636,7 +2074,7 @@ function loadScript(url) {
     s.src = url;
     s.async = true;
     s.onload = () => resolve();
-    s.onerror = () => reject(new Error('无法加载脚本: ' + url));
+    s.onerror = () => reject(new Error(tr().errScriptLoad(url)));
     document.head.appendChild(s);
   });
 }
@@ -1655,7 +2093,7 @@ function decodeBase64ToUint8(b64) {
 async function gunzipBase64(b64) {
   const gz = decodeBase64ToUint8(b64);
   if (typeof DecompressionStream !== 'function') {
-    throw new Error('当前浏览器不支持 DecompressionStream(gzip)，请使用 Chrome / Edge 113+');
+    throw new Error(tr().errNoDecomp);
   }
   const stream = new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'));
   return await new Response(stream).arrayBuffer();
@@ -1665,12 +2103,12 @@ async function gunzipBase64(b64) {
   try {
     if (!navigator.gpu) {
       spinnerEl.style.display = 'none';
-      ovTitle.textContent = '浏览器未启用 WebGPU';
-      ovSub.textContent = '请使用 Chrome / Edge 113+（支持 JSPI 与 WebGPU）打开本页面。';
+      overlayState = { kind: 'noGpu' };
+      updateOverlayText();
       return;
     }
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) throw new Error('未能获取 WebGPU GPUAdapter');
+    if (!adapter) throw new Error(tr().errNoAdapter);
     const info = adapter.info || {};
     const wantSg = !!(adapter.features && adapter.features.has('subgroups') &&
       info.subgroupMinSize === 32 && info.subgroupMaxSize === 32);
@@ -1721,12 +2159,13 @@ async function gunzipBase64(b64) {
 
     let preloadedWasm = null;
     let preloadedData = null;
-    let loadModeLabel = assetBase ? 'CDN (raw)' : '静态托管 (raw)';
+    loadModeKey = assetBase ? 'modeCdnRaw' : 'modeStaticRaw';
 
     if (!forceRawAssets) {
       const wasmKey = snippetCfg.id + '.wasm';
       const dataKey = 'pxg_wgsl.data';
-      ovSub.textContent = '正在加载压缩资源包（' + wasmKey + '.js + ' + dataKey + '.js）…';
+      overlayState = { kind: 'loadBundles', w: wasmKey, d: dataKey };
+      updateOverlayText();
       try {
         await Promise.all([
           loadScript(bustUrl(assetBase + wasmKey + '.js')),
@@ -1736,37 +2175,37 @@ async function gunzipBase64(b64) {
         const wasmB64 = bundles[wasmKey];
         const dataB64 = bundles[dataKey];
         if (!wasmB64 || !dataB64) {
-          throw new Error('压缩资源包内容缺失');
+          throw new Error(tr().errBundleMissing);
         }
         delete bundles[wasmKey];
         delete bundles[dataKey];
-        ovSub.textContent = '正在浏览器端解压 WASM64 与 WGSL 着色器包…';
+        overlayState = { kind: 'decompress' };
+        updateOverlayText();
         const [wasmBuf, dataBuf] = await Promise.all([
           gunzipBase64(wasmB64),
           gunzipBase64(dataB64),
         ]);
         preloadedWasm = new Uint8Array(wasmBuf);
         preloadedData = dataBuf;
-        loadModeLabel = isFileProto
-          ? (assetBase ? '本地+CDN' : '本地离线 (file://)')
-          : (assetBase ? 'CDN (gzip-js)' : '静态网页 (gzip-js)');
+        loadModeKey = isFileProto
+          ? (assetBase ? 'modeFileCdn' : 'modeFileLocal')
+          : (assetBase ? 'modeCdnGz' : 'modeStaticGz');
       } catch (bundleErr) {
         if (isFileProto) {
-          throw new Error(
-            '本地 file:// 双击模式需要 ' + wasmKey + '.js 与 ' + dataKey + '.js：' +
-            (bundleErr && bundleErr.message ? bundleErr.message : String(bundleErr))
-          );
+          throw new Error(tr().errFileBundle(
+            wasmKey, dataKey,
+            bundleErr && bundleErr.message ? bundleErr.message : String(bundleErr)
+          ));
         }
         console.warn('[PX_LOADER] Bundle scripts unavailable, falling back to raw fetch:', bundleErr);
       }
     }
 
     const modeEl = document.getElementById('sMode');
-    if (modeEl) modeEl.textContent = loadModeLabel;
+    if (modeEl && loadModeKey && tr()[loadModeKey]) modeEl.textContent = tr()[loadModeKey];
 
-    ovSub.textContent = prewarmList
-      ? ('正在并行预热 ' + prewarmList.length + ' 条 WGSL 管线并初始化 ' + snippetCfg.id + '…')
-      : ('正在初始化 ' + snippetCfg.id + '（首次未预热着色器会在运行初期延迟编译）…');
+    overlayState = { kind: 'prewarm', n: prewarmList ? prewarmList.length : 0, id: snippetCfg.id };
+    updateOverlayText();
 
     globalThis.Module = {
       locateFile: (p, prefix) => {
@@ -1783,10 +2222,12 @@ async function gunzipBase64(b64) {
         console.log('[PX]', t);
         if (snippetId === 'deformable_surface' && actionButtons['O']) {
           if (t.includes('[SELF_COLLISION]') && t.includes('mode=OGC')) {
-            actionButtons['O'].textContent = 'O · 自碰撞: OGC';
+            clothSelfCollisionMode = 'OGC';
+            actionButtons['O'].textContent = tr().clothOgc;
             actionButtons['O'].classList.add('active');
           } else if (t.includes('[SELF_COLLISION]') && t.includes('mode=NATIVE')) {
-            actionButtons['O'].textContent = 'O · 自碰撞: 原生 XPBD';
+            clothSelfCollisionMode = 'NATIVE';
+            actionButtons['O'].textContent = tr().clothNative;
             actionButtons['O'].classList.remove('active');
           }
         }
@@ -1799,8 +2240,8 @@ async function gunzipBase64(b64) {
       onAbort: (w) => {
         spinnerEl.style.display = 'none';
         ov.classList.remove('hidden');
-        ovTitle.textContent = 'WASM 运行中止';
-        ovSub.textContent = String(w);
+        overlayState = { kind: 'abort', msg: String(w) };
+        updateOverlayText();
         document.documentElement.dataset.pxAutorun = JSON.stringify({ snippet: snippetCfg.id, ok: false, abort: String(w) });
         if (canPostTelemetry) {
           fetch('/report', {
@@ -1815,15 +2256,15 @@ async function gunzipBase64(b64) {
     s.src = bustUrl(assetBase + snippetCfg.id + '.js');
     s.onerror = () => {
       spinnerEl.style.display = 'none';
-      ovTitle.textContent = '加载失败';
-      ovSub.textContent = '找不到 ' + (assetBase + snippetCfg.id + '.js') + '，请确认静态资源路径是否完整。';
+      overlayState = { kind: 'loadErr', src: assetBase + snippetCfg.id + '.js' };
+      updateOverlayText();
     };
     document.body.appendChild(s);
   } catch (e) {
     spinnerEl.style.display = 'none';
     ov.classList.remove('hidden');
-    ovTitle.textContent = '初始化错误';
-    ovSub.textContent = String(e && e.stack ? e.stack : e);
+    overlayState = { kind: 'initErr', msg: String(e && e.stack ? e.stack : e) };
+    updateOverlayText();
     document.documentElement.dataset.pxAutorun = JSON.stringify({
       snippet: snippetCfg.id,
       ok: false,

@@ -301,6 +301,7 @@ void avbdClothNode(uint3 dispatchThreadId, AVBD_GLOBAL_ARG avbdDescPtr, uint col
     bool hasStaticPlane = false;
     const uint firstForce = sheet ? AVBD_U(AVBD_DESC,minBoundBits,mMinBoundBits,3u*gVert) : 0u;
     const uint endForce = sheet ? AVBD_U(AVBD_DESC,minBoundBits,mMinBoundBits,3u*gVert+2u) : 0u;
+    const uint myColorForce = (!residualOnly && firstForce < endForce) ? AVBD_U(AVBD_DESC,vertColors,mVertColors,gVert) : 0u;
     for (uint ic=firstForce;ic<endForce;++ic)
     {
         const uint ref = AVBD_U(AVBD_DESC,vertContactRefs,mVertContactRefs,ic);
@@ -321,8 +322,8 @@ void avbdClothNode(uint3 dispatchThreadId, AVBD_GLOBAL_ARG avbdDescPtr, uint col
         }
         else
         {
-            // Majorize parallel same-color OGC updates (same side sum |w| <= 1, both sides <= 2)
-            HOther = avbdMat3Add(HOther, avbdMat3OuterScale(axis.xyz, axis.xyz, abs(weight) * hessian));
+            const float sameW = avbdSheetSameColorWeight(AVBD_DESC, row, myColorForce);
+            HOther = avbdMat3Add(HOther, avbdMat3OuterScale(axis.xyz, axis.xyz, abs(weight) * sameW * hessian));
         }
     }
     for (uint ic = 0u; ic < vc; ++ic)
@@ -1190,6 +1191,7 @@ void avbdClothNodeSheet<let residualOnly : bool>(
     const uint firstForce = AVBD_U(AVBD_DESC,minBoundBits,mMinBoundBits,3u*gVert);
     const uint endForce = AVBD_U(AVBD_DESC,minBoundBits,mMinBoundBits,3u*gVert+2u);
     const float halfSheetR = 0.5f * dcd4.w;
+    const uint myColorForce = (!residualOnly && firstForce < endForce) ? AVBD_U(AVBD_DESC,vertColors,mVertColors,gVert) : 0u;
     for (uint ic = firstForce; ic < endForce; ++ic)
     {
         const uint ref = AVBD_U(AVBD_DESC,vertContactRefs,mVertContactRefs,ic);
@@ -1203,8 +1205,16 @@ void avbdClothNodeSheet<let residualOnly : bool>(
         float force, hessian;
         avbdOgcNormalEnvelope(gap, state.x, state.y, halfSheetR, state.y, force, hessian);
         grad -= axis.xyz * (weight * force);
-        if (residualOnly) extraStiff += abs(weight) * hessian;
-        if (needH) avbdSym3AddOuter(H, axis.xyz, abs(weight) * hessian);
+        if (residualOnly)
+        {
+            extraStiff += abs(weight) * hessian;
+            if (needH) avbdSym3AddOuter(H, axis.xyz, abs(weight) * hessian);
+        }
+        else if (needH)
+        {
+            const float sameW = avbdSheetSameColorWeight(AVBD_DESC, row, myColorForce);
+            avbdSym3AddOuter(H, axis.xyz, abs(weight) * sameW * hessian);
+        }
     }
 
     // 4. NP rigid support contacts

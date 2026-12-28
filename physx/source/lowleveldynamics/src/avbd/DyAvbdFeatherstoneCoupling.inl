@@ -216,44 +216,52 @@ void AvbdDynamicsContext::prepareFeatherstoneCoupling(PxReal dt, const PxVec3& g
 		for(PxU32 d = 0; d < 6; ++d)
 			maxEval = PxMax(maxEval, evals[d]);
 
-		const double rawInvM = double(b.core->inverseMass);
-		const double rawInvI = double(b.core->inverseInertia.x + b.core->inverseInertia.y + b.core->inverseInertia.z) / 3.0;
+		if(maxEval <= 1.0e-10)
+		{
+			// Zero spatial mobility (e.g. eFIX link rigidly welded to a fixed base):
+			// no external impulse can accelerate this link, so treat it as immovable
+			// (infinite effective mass) rather than falling back to its raw link mass.
+			avbdReadFsVelocity(*b.artic, b.linkIndex, b.linVel, b.angVel);
+			b.outputLinVel = b.linVel;
+			b.outputAngVel = b.angVel;
+			b.invMass = 0.0f;
+			b.invInertia = PxVec3(0.0f);
+			b.isKinematic = 1;
+			b.hasArticEffMass = 0;
+			b.articEffScale = 1.0f;
+			b.articFsPos = b.pStart + b.linVel * dt;
+			b.articFsRot = (avbdExpWorldQuat(b.angVel * dt) * b.qStart).getNormalized();
+			b.pHat = b.articFsPos;
+			b.qHat = b.articFsRot;
+			b.p = b.articFsPos;
+			b.q = b.articFsRot;
+			b.articImpLin = PxVec3(0.0f);
+			b.articImpAng = PxVec3(0.0f);
+			PxMemZero(b.articForceBias, sizeof(b.articForceBias));
+			continue;
+		}
+
 		const double movableTol = PxMax(maxEval * 1.0e-4, 1.0e-10);
 		const double lockedEps = PxMax(maxEval * 1.0e-3, 1.0e-8);
 
 		double Wreg[6][6] = {};
 		double M0[6][6] = {};
 		double Mmov[6][6] = {};
-		if(maxEval > 1.0e-10)
+		for(PxU32 k = 0; k < 6; ++k)
 		{
-			for(PxU32 k = 0; k < 6; ++k)
+			const bool movable = (evals[k] > movableTol);
+			const double lamReg = movable ? evals[k] : lockedEps;
+			const double invLam0 = 1.0 / lamReg;
+			const double invLamMov = movable ? (1.0 / evals[k]) : 0.0;
+			for(PxU32 r = 0; r < 6; ++r)
 			{
-				const bool movable = (evals[k] > movableTol);
-				const double lamReg = movable ? evals[k] : lockedEps;
-				const double invLam0 = 1.0 / lamReg;
-				const double invLamMov = movable ? (1.0 / evals[k]) : 0.0;
-				for(PxU32 r = 0; r < 6; ++r)
+				for(PxU32 c = 0; c < 6; ++c)
 				{
-					for(PxU32 c = 0; c < 6; ++c)
-					{
-						const double qrk = Q[r][k] * Q[c][k];
-						Wreg[r][c] += lamReg * qrk;
-						M0[r][c] += invLam0 * qrk;
-						Mmov[r][c] += invLamMov * qrk;
-					}
+					const double qrk = Q[r][k] * Q[c][k];
+					Wreg[r][c] += lamReg * qrk;
+					M0[r][c] += invLam0 * qrk;
+					Mmov[r][c] += invLamMov * qrk;
 				}
-			}
-		}
-		else
-		{
-			const double invM = PxMax(rawInvM, 1.0e-6);
-			const double invI = PxMax(rawInvI, 1.0e-6);
-			for(PxU32 d = 0; d < 3; ++d)
-			{
-				Wreg[d][d] = invM;
-				M0[d][d] = 1.0 / invM;
-				Wreg[d + 3][d + 3] = invI;
-				M0[d + 3][d + 3] = 1.0 / invI;
 			}
 		}
 

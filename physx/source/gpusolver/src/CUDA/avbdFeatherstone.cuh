@@ -557,44 +557,73 @@ extern "C" __global__ void avbdGpuFeatherstonePrepareLaunch(
 	for (PxU32 d = 0u; d < 6u; ++d)
 		maxEval = fmax(maxEval, evals[d]);
 
-	const double rawInvM = double(invInertiaInvMass.w);
-	const double rawInvI = (double(invInertiaInvMass.x) + double(invInertiaInvMass.y) + double(invInertiaInvMass.z)) / 3.0;
+	const PxReal dt = sharedDesc->dt;
+	const PxReal invDt = sharedDesc->invDtF32;
+	const PxReal invDt2 = invDt * invDt;
+
+	PxVec3 linVel, angVel;
+	avbdFs::readFsLinkVelocity(linkBlock, lane, linVel, angVel, iter.counters);
+	proxy.fsPos = startPose.p + linVel * dt;
+	proxy.fsRot = (avbdGpuExpWorldQuat(angVel * dt) * startPose.q).getNormalized();
+
+	if (maxEval <= 1.0e-10)
+	{
+		// Zero spatial mobility (e.g. eFIX link rigidly welded to a fixed base):
+		// treat as immovable (infinite effective mass) so contacts cannot phase through it.
+		proxy.hasEffMass = 0u;
+		AvbdGpuLivePose lp;
+		lp.p = proxy.fsPos;
+		lp.isDynamic = 0u;
+		lp.q = proxy.fsRot;
+		iter.livePoses[b] = lp;
+
+		AvbdGpuBodyPrimal bp = {};
+		bp.target = proxy.fsPos;
+		bp.rotationTarget = proxy.fsRot;
+		iter.bodiesPrimal[b] = bp;
+
+		AvbdGpuBodyCold bc = {};
+		bc.startPose = startPose;
+		bc.velocity = linVel;
+		bc.angularVelocity = angVel;
+		bc.maxContactImpulse = PX_MAX_REAL;
+		bc.limits.linearDecay = 1.0f;
+		bc.limits.angularDecay = 1.0f;
+		bc.limits.linearLimitSq = PX_MAX_REAL;
+		bc.limits.angularLimitSq = PX_MAX_REAL;
+		bc.nodeIndex = nodeIndex;
+		bc.isDynamic = 0u;
+		bc.hasContact = 0u;
+		bc.pairLane = 0u;
+		bc.reserved = artiRemapId;
+		iter.bodiesCold[b] = bc;
+
+		iter.artiProxies[linkSlot] = proxy;
+		iter.velocities[b] = { linVel, angVel };
+		return;
+	}
+
 	const double movableTol = fmax(maxEval * 1.0e-4, 1.0e-10);
 	const double lockedEps = fmax(maxEval * 1.0e-3, 1.0e-8);
 
 	double Wreg[6][6] = {};
 	double M0[6][6] = {};
 	double Mmov[6][6] = {};
-	if (maxEval > 1.0e-10)
+	for (PxU32 k = 0u; k < 6u; ++k)
 	{
-		for (PxU32 k = 0u; k < 6u; ++k)
+		const bool movable = (evals[k] > movableTol);
+		const double lamReg = movable ? evals[k] : lockedEps;
+		const double invLam0 = 1.0 / lamReg;
+		const double invLamMov = movable ? (1.0 / evals[k]) : 0.0;
+		for (PxU32 r = 0u; r < 6u; ++r)
 		{
-			const bool movable = (evals[k] > movableTol);
-			const double lamReg = movable ? evals[k] : lockedEps;
-			const double invLam0 = 1.0 / lamReg;
-			const double invLamMov = movable ? (1.0 / evals[k]) : 0.0;
-			for (PxU32 r = 0u; r < 6u; ++r)
+			for (PxU32 c = 0u; c < 6u; ++c)
 			{
-				for (PxU32 c = 0u; c < 6u; ++c)
-				{
-					const double qrk = Q[r][k] * Q[c][k];
-					Wreg[r][c] += lamReg * qrk;
-					M0[r][c] += invLam0 * qrk;
-					Mmov[r][c] += invLamMov * qrk;
-				}
+				const double qrk = Q[r][k] * Q[c][k];
+				Wreg[r][c] += lamReg * qrk;
+				M0[r][c] += invLam0 * qrk;
+				Mmov[r][c] += invLamMov * qrk;
 			}
-		}
-	}
-	else
-	{
-		const double invM = fmax(rawInvM, 1.0e-6);
-		const double invI = fmax(rawInvI, 1.0e-6);
-		for (PxU32 d = 0u; d < 3u; ++d)
-		{
-			Wreg[d][d] = invM;
-			M0[d][d] = 1.0 / invM;
-			Wreg[d + 3u][d + 3u] = invI;
-			M0[d + 3u][d + 3u] = 1.0 / invI;
 		}
 	}
 
@@ -624,15 +653,6 @@ extern "C" __global__ void avbdGpuFeatherstonePrepareLaunch(
 	}
 	proxy.baseInvInertia = localInvI;
 	proxy.hasEffMass = 1u;
-
-	const PxReal dt = sharedDesc->dt;
-	const PxReal invDt = sharedDesc->invDtF32;
-	const PxReal invDt2 = invDt * invDt;
-
-	PxVec3 linVel, angVel;
-	avbdFs::readFsLinkVelocity(linkBlock, lane, linVel, angVel, iter.counters);
-	proxy.fsPos = startPose.p + linVel * dt;
-	proxy.fsRot = (avbdGpuExpWorldQuat(angVel * dt) * startPose.q).getNormalized();
 
 	AvbdGpuLivePose lp;
 	lp.p = proxy.fsPos;

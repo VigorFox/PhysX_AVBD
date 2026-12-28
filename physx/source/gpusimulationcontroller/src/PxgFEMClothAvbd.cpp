@@ -1138,9 +1138,11 @@ namespace physx
 			PxgAvbdAnalyticObstacle ao;
 		};
 
-		// The sheet program consumes NP witnesses for planes and spheres. All
-		// shapes of a single node have the same prescribed rigid motion.
-		bool prescribed = mAvbdBasisCount[0] != 0;
+		// Single-sheet cooked cloth consumes PhysX GPU NP witnesses for every
+		// static and kinematic rigid shape (plane, sphere, capsule, box, convex,
+		// mesh, heightfield). All shapes of a node share one rigid motion.
+		// Analytic obstacles are only used by the non-sheet multi-cloth fallback.
+		const bool prescribed = (mAvbdBasisCount[0] != 0);
 		PxArray<AvbdNodeStatus> nodeStatuses;
 		PxArray<AvbdCandObs> candidates;
 		PxArray<PxgAvbdAnalyticObstacle> obs;
@@ -1185,7 +1187,7 @@ namespace physx
 				if (PxU32(tc) >= tcCache.getTotalSize())
 					continue;
 				wp = tcCache.getTransformCache(PxU32(tc)).transform;
-				comPos = wp.p;
+				comPos = prescribed ? PxVec3(0.0f) : wp.p;
 			}
 			else
 			{
@@ -1236,6 +1238,30 @@ namespace physx
 				ns.allAnalytic = true;
 				nodeStatuses.pushBack(ns);
 			}
+			else if (prescribed)
+			{
+				// All shapes of a static/kinematic node share one rigid motion;
+				// NP supplies per-shape geometry and material witnesses.
+				continue;
+			}
+
+			if (prescribed)
+			{
+				const PxReal speed = angVel.magnitude();
+				const PxQuat dq = speed > 0.f ? PxQuat(speed * dt, angVel / speed) : PxQuat(PxIdentity);
+				PxgAvbdAnalyticObstacle ao;
+				PxMemZero(&ao, sizeof(ao));
+				ao.mQuat = float4{ dq.x, dq.y, dq.z, dq.w };
+				ao.mLinVelRest = float4{ linVel.x, linVel.y, linVel.z, 0.0f };
+				const PxU32 flagBits = isKinematic ? 1u : 0u;
+				PxReal flagAsFloat = 0.0f;
+				PxMemCopy(&flagAsFloat, &flagBits, sizeof(flagAsFloat));
+				ao.mAngVelFlags = float4{ angVel.x, angVel.y, angVel.z, flagAsFloat };
+				ao.mComPad = float4{ comPos.x, comPos.y, comPos.z, 0.0f };
+				obs.pushBack(ao);
+				mAvbdHandledObsNodesHost.pushBack(nodeIdx);
+				continue;
+			}
 
 			const PxGeometry& geom = shapeCore->mGeometry.getGeometry();
 			const PxGeometryType::Enum gt = geom.getType();
@@ -1269,7 +1295,6 @@ namespace physx
 				continue;
 			}
 
-			prescribed = prescribed && typeCode <= 1u;
 			PxReal friction = 0.5f;
 			const PxU32 gpuShapeId = npCore->getShapeIndex(*shapeCore);
 			if (gpuShapeId < sm.mHostShapesMapped.capacity() && matDataBase)
@@ -1298,37 +1323,28 @@ namespace physx
 			candidates.pushBack(cand);
 		}
 
-		for (PxU32 n = 0; n < nodeStatuses.size(); ++n)
+		if (!prescribed)
 		{
-			if (!nodeStatuses[n].allAnalytic)
-				continue;
-			PxU32 countForNode = 0u;
-			for (PxU32 k = 0; k < candidates.size(); ++k)
+			for (PxU32 n = 0; n < nodeStatuses.size(); ++n)
 			{
-				if (candidates[k].nodeSlot == n)
-					++countForNode;
-			}
-			if (countForNode == 0u || (!prescribed && obs.size() + countForNode > 32u))
-				continue;
-			for (PxU32 k = 0; k < candidates.size(); ++k)
-			{
-				if (candidates[k].nodeSlot != n)
+				if (!nodeStatuses[n].allAnalytic)
 					continue;
-				PxgAvbdAnalyticObstacle ao = candidates[k].ao;
-				if (prescribed)
+				PxU32 countForNode = 0u;
+				for (PxU32 k = 0; k < candidates.size(); ++k)
 				{
-					// Store one start-to-end rotation per support, indexed by
-					// mHandledObsNodes. The NP witness supplies the geometry.
-					const PxVec3 omega(ao.mAngVelFlags.x, ao.mAngVelFlags.y, ao.mAngVelFlags.z);
-					const PxReal speed = omega.magnitude();
-					const PxQuat dq = speed > 0.f ? PxQuat(speed * dt, omega / speed) : PxQuat(PxIdentity);
-					ao.mQuat = float4{dq.x, dq.y, dq.z, dq.w};
+					if (candidates[k].nodeSlot == n)
+						++countForNode;
 				}
-				obs.pushBack(ao);
-				if (prescribed)
-					break;
+				if (countForNode == 0u || obs.size() + countForNode > 32u)
+					continue;
+				for (PxU32 k = 0; k < candidates.size(); ++k)
+				{
+					if (candidates[k].nodeSlot != n)
+						continue;
+					obs.pushBack(candidates[k].ao);
+				}
+				mAvbdHandledObsNodesHost.pushBack(nodeStatuses[n].node);
 			}
-			mAvbdHandledObsNodesHost.pushBack(nodeStatuses[n].node);
 		}
 
 		// With NP supports there are no per-vertex analytic forces or duals.
