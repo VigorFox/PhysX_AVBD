@@ -81,6 +81,7 @@ public:
 	const char* backendName() const { return mBackendName; }
 	bool isIntegrated() const { return mIsIntegrated; }
 	bool supportsNativeSubgroups() const { return mSupportsNativeSubgroups; }
+	bool supportsAtomicCas() const { return mSupportsAtomicCas; }
 	void exportArenaBuffer(const WebGpuBuffer& buf);
 	size_t minStorageBufferOffsetAlignment() const { return mMinStorageOffsetAlign; }
 	size_t minUniformBufferOffsetAlignment() const { return mMinUniformOffsetAlign; }
@@ -158,6 +159,7 @@ private:
 	uint32_t mErrorCount = 0;
 	bool mIsIntegrated = false;
 	bool mSupportsNativeSubgroups = false;
+	bool mSupportsAtomicCas = true;
 };
 
 } } // namespace physx::gpudevice

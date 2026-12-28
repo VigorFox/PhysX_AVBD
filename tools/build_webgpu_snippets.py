@@ -1073,20 +1073,35 @@ function formatDiagLine(raw) {
       rest = rest.slice(0, wgslIdx);
     }
     const lines = rest.split(/\\r?\\n/);
-    const errRe = /(?:program_source:\\d+|:\\d+:\\d+:\\s*(?:error|fatal error|warning|note):|\\bfatal error:|\\berror:|\\bMTLCompiler|\\bCompiler encountered)/i;
-    const errLines = [];
+    const hardErrRe = /:\\d+:\\d+:\\s*(?:fatal\\s+)?error:|\\bfatal error:|\\bMTLCompiler|\\bCompiler encountered/i;
+    const noteRe = /:\\d+:\\d+:\\s*note:/i;
+    const warnRe = /:\\d+:\\d+:\\s*warning:/i;
+    const hardLines = [];
+    const warnLines = [];
     const ctxNums = [];
+    const recordLineNo = (ln) => {
+      const lm = ln.match(/(?:program_source)?:(\\d+):\\d+:/);
+      if (lm) {
+        const n = parseInt(lm[1], 10);
+        if (n > 0 && n <= lines.length && ctxNums.indexOf(n) < 0 && ctxNums.length < 3) ctxNums.push(n);
+      }
+    };
+    let inHardNote = false;
     for (let i = 0; i < lines.length; i++) {
       const ln = lines[i];
-      if (errRe.test(ln)) {
-        errLines.push(ln.trim());
-        const lm = ln.match(/(?:program_source)?:(\\d+):\\d+:/);
-        if (lm) {
-          const n = parseInt(lm[1], 10);
-          if (n > 0 && n <= lines.length && ctxNums.indexOf(n) < 0 && ctxNums.length < 3) ctxNums.push(n);
-        }
+      if (hardErrRe.test(ln)) {
+        hardLines.push(ln.trim());
+        recordLineNo(ln);
+        inHardNote = true;
+      } else if (inHardNote && noteRe.test(ln)) {
+        hardLines.push(ln.trim());
+        recordLineNo(ln);
+      } else {
+        inHardNote = false;
+        if (warnRe.test(ln) && warnLines.length < 6) warnLines.push(ln.trim());
       }
     }
+    const errLines = hardLines.length > 0 ? hardLines : warnLines;
     const out = [head + ' [mslLines=' + lines.length + ', chars=' + rest.length + ']'];
     if (errLines.length > 0) {
       for (const el of errLines.slice(0, 14)) out.push('  ' + el);
@@ -2593,7 +2608,7 @@ async function gunzipBase64(b64) {
     const wantSg = !simIos && !!(adapter.features && adapter.features.has('subgroups') &&
       info.subgroupMinSize === 32 && info.subgroupMaxSize === 32);
     const al = adapter.limits || {};
-    const iosCapBytes = simIos === '128' ? 134217728 : (simIos ? 268435456 : 2147483648);
+    const iosCapBytes = simIos === '128' ? 134217728 : (simIos === '1024' ? 1073741824 : (simIos ? 268435456 : 2147483648));
     const safeMaxBuf = Math.min(al.maxBufferSize || 268435456, iosCapBytes);
     const safeMaxBind = Math.min(al.maxStorageBufferBindingSize || 134217728, safeMaxBuf);
     const reqLimits = {
@@ -2733,6 +2748,7 @@ async function gunzipBase64(b64) {
       ...(preloadedData ? { getPreloadedPackage: () => preloadedData } : {}),
       preinitializedWebGPUDevice: dev,
       preinitializedWebGPUAdapterInfo: preInfo,
+      ...(simIos ? { forceDisableAtomicCas: true } : {}),
       prewarmWebGPUKernels: prewarmList,
       print: (t) => {
         console.log('[PX]', t);

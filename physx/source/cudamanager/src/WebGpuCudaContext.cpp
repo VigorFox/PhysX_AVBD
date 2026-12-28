@@ -168,6 +168,7 @@ struct WebGpuKernelEntry
 	std::string wgslPath;
 	std::string wgsl;
 	gpudevice::WebGpuPipelineSet pipes;
+	bool wgslPrepared = false;
 	bool pipelineReady = false;
 	bool pipelineFailed = false;
 	bool bindGroupsReady = false;
@@ -286,6 +287,8 @@ static bool hasUnescapedLoopJump(const std::string& s, size_t start, size_t end)
 static void uniformizeNonSubgroupBarriers(std::string& wgsl, const std::string& linTidExpr)
 {
 	if(wgsl.find("pxgWarpScratch_0") == std::string::npos)
+		return;
+	if(wgsl.find("_pxgUniLinTid") != std::string::npos)
 		return;
 
 	struct FnSpan
@@ -715,6 +718,77 @@ static void upgradeWgslForSubgroups(std::string& wgsl)
 	});
 	replaceWgslFnBody(wgsl, ballotSigRe, [](const std::smatch& m) {
 		return "return subgroupBallot(" + m[1].str() + ").x;";
+	});
+}
+
+// On WebGPU backends whose WGSL->MSL compiler fails on atomicCompareExchangeWeak
+// (e.g. iOS Safari 27.2.1 WebKit instantiating __atomic_compare_exchange_result
+// with `thread unsigned int`), lower the two Slang arena CAS helpers and the
+// non-negative float atomicMax wrappers to lockstep-SIMT-safe atomicExchange /
+// atomicMax so zero atomicCompareExchangeWeak calls remain in the shader.
+static void lowerAtomicCasFallback(std::string& wgsl)
+{
+	if(wgsl.find("atomicCompareExchangeWeak") == std::string::npos)
+		return;
+
+	static const std::regex maxFloatSigRe(
+		R"(fn\s+(?:pxgFcAtomicMaxFloatWgsl|pxgSbAtomicMaxFloatWgsl)_\d+\(\s*(\w+)\s*:\s*u32\s*,\s*(\w+)\s*:\s*f32\s*\)\s*\{)");
+	replaceWgslFnBody(wgsl, maxFloatSigRe, [](const std::smatch& m) {
+		const std::string a = m[1].str();
+		const std::string v = m[2].str();
+		return "if ((" + v + " > 0.0f)) {\n"
+			"        var _pxgPrevMax : u32 = atomicMax(&(gPxgArena_0[(" + a + " >> u32(2))]), bitcast<u32>(" + v + "));\n"
+			"    }\n"
+			"    return;";
+	});
+
+	static const std::regex addFSigRe(
+		R"(fn\s+pxgArenaAtomicAddF_\d+\(\s*(\w+)\s*:\s*u32\s*,\s*(\w+)\s*:\s*f32\s*\)\s*->\s*f32\s*\{)");
+	replaceWgslFnBody(wgsl, addFSigRe, [](const std::smatch& m) {
+		const std::string w = m[1].str();
+		const std::string v = m[2].str();
+		return "var _word : u32 = (" + w + " >> u32(2));\n"
+			"    var _done : bool = false;\n"
+			"    var _res : f32 = 0.0f;\n"
+			"    loop {\n"
+			"        if (!_done) {\n"
+			"            var _old : u32 = atomicExchange(&(gPxgArena_0[_word]), u32(2143338223));\n"
+			"            if (_old != u32(2143338223)) {\n"
+			"                var _nf : f32 = bitcast<f32>(_old) + " + v + ";\n"
+			"                var _nb : u32 = bitcast<u32>(_nf);\n"
+			"                if (_nb == u32(2143338223)) { _nb = u32(2143289344); }\n"
+			"                atomicStore(&(gPxgArena_0[_word]), _nb);\n"
+			"                _res = _nf;\n"
+			"                _done = true;\n"
+			"            }\n"
+			"        }\n"
+			"        if (_done) { break; }\n"
+			"    }\n"
+			"    return _res;";
+	});
+
+	static const std::regex casUSigRe(
+		R"(fn\s+pxgArenaAtomicCompareExchangeU_\d+\(\s*(\w+)\s*:\s*u32\s*,\s*(\w+)\s*:\s*u32\s*,\s*(\w+)\s*:\s*u32\s*\)\s*->\s*u32\s*\{)");
+	replaceWgslFnBody(wgsl, casUSigRe, [](const std::smatch& m) {
+		const std::string w = m[1].str();
+		const std::string cmp = m[2].str();
+		const std::string v = m[3].str();
+		return "var _word : u32 = (" + w + " >> u32(2));\n"
+			"    var _done : bool = false;\n"
+			"    var _prev : u32 = u32(0);\n"
+			"    loop {\n"
+			"        if (!_done) {\n"
+			"            var _cur : u32 = atomicExchange(&(gPxgArena_0[_word]), u32(4294967295));\n"
+			"            if (_cur != u32(4294967295)) {\n"
+			"                var _next : u32 = select(_cur, " + v + ", _cur == " + cmp + ");\n"
+			"                atomicStore(&(gPxgArena_0[_word]), _next);\n"
+			"                _prev = _cur;\n"
+			"                _done = true;\n"
+			"            }\n"
+			"        }\n"
+			"        if (_done) { break; }\n"
+			"    }\n"
+			"    return _prev;";
 	});
 }
 
@@ -1925,9 +1999,10 @@ public:
 		shadowBump = kArenaAlign;
 		bump = kArenaAlign;
 		valid = true;
-		std::fprintf(stderr, "[PXG_WEBGPU] device=\"%s\" backend=%s arena=%zuMB storageBufs=%u sharedMem=%u\n",
+		std::fprintf(stderr, "[PXG_WEBGPU] device=\"%s\" backend=%s arena=%zuMB storageBufs=%u sharedMem=%u atomicCas=%u\n",
 			device.deviceName(), device.backendName(), arenaBytes / (1024u * 1024u),
-			device.maxStorageBuffersPerShaderStage(), device.maxComputeSharedMemorySize());
+			device.maxStorageBuffersPerShaderStage(), device.maxComputeSharedMemorySize(),
+			device.supportsAtomicCas() ? 1u : 0u);
 		std::fflush(stderr);
 		return true;
 	}
@@ -3499,6 +3574,8 @@ public:
 			return true;
 		if(e.pipelineFailed)
 			return false;
+		if(e.wgslPrepared)
+			return true;
 		if(e.wgsl.empty() && (e.wgslPath.empty() || !readTextFile(e.wgslPath, e.wgsl)))
 		{
 			e.pipelineFailed = true;
@@ -3509,6 +3586,8 @@ public:
 			e.pipelineFailed = true;
 			return false;
 		}
+		if(!device.supportsAtomicCas())
+			lowerAtomicCasFallback(e.wgsl);
 		const bool is1dFullWaves =
 			(e.workgroup[0] >= 32u) && ((e.workgroup[0] % 32u) == 0u) &&
 			(e.workgroup[1] == 1u) && (e.workgroup[2] == 1u);
@@ -3517,6 +3596,7 @@ public:
 		else
 			stripSubgroupBuiltin(e.wgsl, e.workgroup);
 		optimizeWgslArenaAccess(e.wgsl, device.supportsNativeSubgroups());
+		e.wgslPrepared = true;
 		if(const char* dumpDir = std::getenv("PXG_WGSL_DUMP"))
 		{
 			std::ofstream o(std::string(dumpDir) + "\\" + e.name + ".wgsl", std::ios::binary);

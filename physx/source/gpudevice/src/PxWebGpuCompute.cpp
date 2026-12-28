@@ -95,6 +95,50 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsInit, (char* devNameOut, int devNameMax, char* b
 
 	const sg32 = !!(device.features && device.features.has('subgroups') &&
 		info && info.subgroupMinSize === 32 && info.subgroupMaxSize === 32);
+
+	// Probe whether atomicCompareExchangeWeak compiles cleanly on this WebGPU
+	// backend. iOS Safari 27.2.1 WebKit emits invalid MSL
+	// (__atomic_compare_exchange_result<thread unsigned int>) for any WGSL
+	// atomicCompareExchangeWeak call; detect this once at init so the runtime
+	// can automatically switch to a lockstep-safe atomicExchange/atomicMax path.
+	let supportsAtomicCas = !(typeof Module !== 'undefined' && Module.forceDisableAtomicCas);
+	if (supportsAtomicCas) {
+		const hasErrScope = typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function';
+		try {
+			if (hasErrScope) {
+				device.pushErrorScope('validation');
+				device.pushErrorScope('internal');
+			}
+			const probeWgsl =
+				'@group(0) @binding(0) var<storage, read_write> b : array<atomic<u32>>;\n' +
+				'@compute @workgroup_size(1, 1, 1)\n' +
+				'fn main() {\n' +
+				'    let p = &(b[0]);\n' +
+				'    var c : u32 = atomicLoad(p);\n' +
+				'    let cmp = c;\n' +
+				'    let val = c + u32(1);\n' +
+				'    var r = atomicCompareExchangeWeak(p, cmp, val);\n' +
+				'    if (r.exchanged) { atomicStore(p, r.old_value); }\n' +
+				'}\n';
+			const psm = device.createShaderModule({ code: probeWgsl });
+			await device.createComputePipelineAsync({
+				layout: 'auto',
+				compute: { module: psm, entryPoint: 'main' }
+			});
+			if (hasErrScope) {
+				const eInt = await device.popErrorScope();
+				const eVal = await device.popErrorScope();
+				if (eInt || eVal) supportsAtomicCas = false;
+			}
+		} catch (_casProbeErr) {
+			supportsAtomicCas = false;
+			if (hasErrScope) {
+				try { await device.popErrorScope(); } catch (_e1) {}
+				try { await device.popErrorScope(); } catch (_e2) {}
+			}
+		}
+	}
+
 	const devId = st.nextDevId++;
 	const rawLabel = (info && (info.description || info.device || info.vendor || info.architecture)) || 'Browser WebGPU';
 	const rec = {
@@ -103,6 +147,7 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsInit, (char* devNameOut, int devNameMax, char* b
 		queue: device.queue,
 		ownsDevice: ownsDevice,
 		subgroups32: sg32,
+		supportsAtomicCas: supportsAtomicCas,
 		subgroupMinSize: (info && info.subgroupMinSize) || 0,
 		subgroupMaxSize: (info && info.subgroupMaxSize) || 0,
 		adapterLabel: String(rawLabel),
@@ -177,6 +222,7 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsInit, (char* devNameOut, int devNameMax, char* b
 			return r ? {
 				adapter: r.adapterLabel,
 				subgroups: r.subgroups32,
+				atomicCas: r.supportsAtomicCas,
 				subgroupMinSize: r.subgroupMinSize,
 				subgroupMaxSize: r.subgroupMaxSize,
 				arenaBytes: r.arenaSize,
@@ -201,6 +247,7 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsInit, (char* devNameOut, int devNameMax, char* b
 	const flBase = Number(outFlagsU32) >>> 2;
 	HEAPU32[flBase + 0] = sg32 ? 1 : 0;
 	HEAPU32[flBase + 1] = (info && info.type === 'integrated-gpu') ? 1 : 0;
+	HEAPU32[flBase + 2] = supportsAtomicCas ? 1 : 0;
 	return devId;
 });
 
@@ -677,7 +724,7 @@ bool WebGpuComputeDevice::initialize()
 	release();
 
 	double limits[6] = {};
-	uint32_t flags[2] = {};
+	uint32_t flags[3] = { 0u, 0u, 1u };
 	const uint32_t devId = pxWebGpuJsInit(
 		mDeviceName, static_cast<int>(sizeof(mDeviceName)),
 		mBackendName, static_cast<int>(sizeof(mBackendName)),
@@ -698,6 +745,7 @@ bool WebGpuComputeDevice::initialize()
 	mMaxStorageBuffers = static_cast<uint32_t>(limits[5]);
 	mSupportsNativeSubgroups = (flags[0] != 0u);
 	mIsIntegrated = (flags[1] != 0u);
+	mSupportsAtomicCas = (flags[2] != 0u);
 	mErrorCount = pxWebGpuJsGetErrorCount(devId);
 	return true;
 }
@@ -711,6 +759,7 @@ void WebGpuComputeDevice::release()
 	mImpl = nullptr;
 	mDevice = 0;
 	mSupportsNativeSubgroups = false;
+	mSupportsAtomicCas = true;
 }
 
 bool WebGpuComputeDevice::createBuffer(WebGpuBuffer& out, size_t bytes, uint32_t usageFlags)

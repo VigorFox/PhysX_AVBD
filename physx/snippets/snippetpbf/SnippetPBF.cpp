@@ -274,9 +274,10 @@ void initPhysics(bool /*interactive*/)
 	bool useMovingWall = true;
 
 	const PxReal fluidDensity = 1000.0f;
-
-	const PxU32 maxDiffuseParticles = 500000;
-	initParticles(50, 300, 30, PxVec3(-2.5f, 3.f, 0.5f), 0.1f, fluidDensity, maxDiffuseParticles);
+	const size_t arenaBytes = gCudaContextManager ? gCudaContextManager->getDeviceTotalMemBytes() : 0;
+	const bool canFitLarge = (arenaBytes >= size_t(1500) * 1024u * 1024u);
+	const PxU32 maxDiffuseParticles = canFitLarge ? 500000u : 100000u;
+	initParticles(50, canFitLarge ? 300u : 120u, 30, PxVec3(-2.5f, 3.f, 0.5f), 0.1f, fluidDensity, maxDiffuseParticles);
 #else
 	bool useLargeFluid = true;
 	bool useMovingWall = true;
