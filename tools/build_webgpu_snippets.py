@@ -404,17 +404,6 @@ INDEX_HTML = """<!doctype html>
     font-size: 10.5px; padding: 2px 6px; border-radius: 999px;
     background: rgba(76, 194, 255, 0.16); color: var(--accent); font-weight: 600;
   }
-  .lang-switch {
-    display: inline-flex; border: 1px solid var(--border); border-radius: 6px;
-    overflow: hidden; background: var(--card); flex-shrink: 0;
-  }
-  .lang-btn {
-    border: 0; background: transparent; color: var(--muted); cursor: pointer;
-    font-size: 10.5px; font-weight: 650; padding: 3px 7px; line-height: 1.2;
-    transition: background 0.12s, color 0.12s;
-  }
-  .lang-btn:hover { color: var(--text); }
-  .lang-btn.active { background: #1e4b6e; color: #ffffff; }
   .header p { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.45; }
   .list { flex: 1; overflow-y: auto; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 8px; }
   .card {
@@ -448,10 +437,6 @@ INDEX_HTML = """<!doctype html>
     <div class="header">
       <div class="header-top">
         <h1>PhysX 5.9 WebGPU <span class="badge">WASM64</span></h1>
-        <div class="lang-switch" role="group" aria-label="Language">
-          <button class="lang-btn" id="btnLangEn" type="button">EN</button>
-          <button class="lang-btn" id="btnLangZh" type="button">中文</button>
-        </div>
       </div>
       <p id="headerDesc"></p>
     </div>
@@ -472,8 +457,6 @@ const frameEl = document.getElementById('viewerFrame');
 const standaloneEl = document.getElementById('standaloneLink');
 const supportEl = document.getElementById('gpuSupportText');
 const headerDescEl = document.getElementById('headerDesc');
-const btnLangEn = document.getElementById('btnLangEn');
-const btnLangZh = document.getElementById('btnLangZh');
 const isFileProto = location.protocol === 'file:';
 const params = new URLSearchParams(location.search);
 const hasCdn = !!(params.get('cdn') || params.get('assetBase') || globalThis.__PX_ASSET_BASE__);
@@ -539,8 +522,6 @@ function renderIndexLanguage() {
   document.title = t.pageTitle;
   headerDescEl.textContent = t.headerDesc;
   standaloneEl.textContent = t.openTab;
-  btnLangEn.classList.toggle('active', currentLang === 'en');
-  btnLangZh.classList.toggle('active', currentLang === 'zh');
 
   const modeLabel = isFileProto
     ? (hasCdn ? t.modeFileCdn : t.modeFileLocal)
@@ -582,8 +563,6 @@ function setLanguage(lang, notifyChild = true) {
   }
 }
 
-btnLangEn.addEventListener('click', () => setLanguage('en', true));
-btnLangZh.addEventListener('click', () => setLanguage('zh', true));
 window.addEventListener('message', (ev) => {
   if (ev && ev.data && ev.data.type === 'pxSetLang') {
     const norm = normalizeLang(ev.data.lang);
