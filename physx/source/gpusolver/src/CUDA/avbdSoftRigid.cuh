@@ -281,15 +281,13 @@ __device__ __noinline__ void commitCoupledRigids(IterativeSolveDataAvbd& iter,
 		const PxReal rate = useSubstep ? invH : invDt;
 		const PxVec3 vLin = maskLockedLinear((lp.p - refP) * rate, bc.lockFlags);
 		const PxVec3 vAng = maskLockedAngular(avbdQuatDeltaApply(refQ, lp.q) * rate, bc.lockFlags);
-		if (hasJoints)
-		{
-			// Transfer solved soft-body contact impulse into unconstrained target so Mode A/B/C enforces joints on top.
-			iter.bodiesPrimal[b].target = lp.p;
-			iter.bodiesPrimal[b].rotationTarget = lp.q;
-			bc.velocity = vLin;
-			bc.angularVelocity = vAng;
-		}
-		else
+		// Always update unconstrained target/velocity so subsequent deformables in a multi-actor
+		// scene (or Mode A/B/C joints) compose cleanly on top of this impulse.
+		iter.bodiesPrimal[b].target = lp.p;
+		iter.bodiesPrimal[b].rotationTarget = lp.q;
+		bc.velocity = vLin;
+		bc.angularVelocity = vAng;
+		if (!hasJoints)
 		{
 			bc.pairLane = 1u;
 			iter.velocities[b] = { vLin, vAng };

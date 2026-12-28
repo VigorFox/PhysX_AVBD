@@ -1691,9 +1691,15 @@ namespace physx
 			}
 
 			const Dy::DeformableVolumeCore& core = deformableVolume->getCore();
+			const PxU32 nbVolMaterials = core.materialHandles.size();
+			PxArray<PxU16> mappedVolHandles;
+			mappedVolHandles.resize(nbVolMaterials);
+			if(nbVolMaterials > 0)
+				mDynamicContext->getNarrowphaseCore()->mapMaterialIndices<PxsDeformableVolumeMaterialData>(
+					mappedVolHandles.begin(), core.materialHandles.begin(), nbVolMaterials);
 
 			PxgSoftBodyUtil::initialTetData(gpuSoftBody, colTetMesh, simTetMesh, softBodyAuxData, 
-				core.materialHandles.begin(), hostAlloc);
+				mappedVolHandles.begin(), hostAlloc);
 
 			PxU8* tMem = reinterpret_cast<PxU8*>(hostAlloc.allocate(byteSize, PxsHeapStats::eSIMULATION_SOFTBODY, PX_FL));
 			mNewTetMeshByteSizePool[i] = byteSize;
@@ -1802,8 +1808,12 @@ namespace physx
 			gpuFEMCloth.mDynamicFrictions = reinterpret_cast<float*>(
 				hostAlloc.allocate(sizeof(float) * nbVerts, PxsHeapStats::eSIMULATION_FEMCLOTH, PX_FL));
 
-			const PxU16* materialHandles = core.materialHandles.begin();
 			const PxU32 nbMaterials = core.materialHandles.size();
+			PxArray<PxU16> mappedMaterialHandles;
+			mappedMaterialHandles.resize(nbMaterials);
+			if(nbMaterials > 0)
+				npCore->mapMaterialIndices<PxsDeformableSurfaceMaterialData>(mappedMaterialHandles.begin(), core.materialHandles.begin(), nbMaterials);
+			const PxU16* materialHandles = mappedMaterialHandles.begin();
 
 			PxU8* tMem = reinterpret_cast<PxU8*>(
 				hostAlloc.allocate(sizeof(PxU8) * byteSize, PxsHeapStats::eSIMULATION_FEMCLOTH, PX_FL));

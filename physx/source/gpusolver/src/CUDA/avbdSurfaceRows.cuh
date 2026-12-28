@@ -126,7 +126,7 @@ extern "C" __global__ void compileNativeSurfaceRows(
             atomicAdd(totals + 3, 1u);
             continue;
         }
-        if(slot!=table.slot){atomicAdd(totals+3,1u);continue;}
+        if(slot!=table.slot) continue;
         const PxU32 rigidMaterialId = info.getRigidMaterialIndex();
         if (rigidMaterialId >= rigidMaterialCount ||
             (row.arity == 3 && cloth.mMaterialIndices[element] >= clothMaterialCount))

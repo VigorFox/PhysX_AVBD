@@ -212,12 +212,9 @@ template<class T> PX_CUDA_CALLABLE inline bool avbdVolumeStressStepMetrics(
     const M C=avbdVolumeCofactor(R);
     const T J=R.column0.dot(C.column0), bulk=lambda+mu;
     if(!PxIsFinite(J) || (!allowInvertedIterate && !(J>T(0)))) return false;
-    const T dampScale = (xStart && viscosity > T(0)) ? (T(1) + viscosity) : T(1);
-    const T muEff = mu * dampScale;
-    const T bulkEff = bulk * dampScale;
-    AvbdSym3T<T> Bt;
-    if(!At.invertShifted(muEff, Bt)) return false;
     M viscStress(PxZero);
+    T muEff = mu;
+    T bulkEff = bulk;
     if(xStart && viscosity > T(0))
     {
         // Rotation-invariant Kelvin-Voigt viscous 1st Piola stress: F * (2*mu*dE + lambda*tr(dE)*I) * visc
@@ -229,7 +226,14 @@ template<class T> PX_CUDA_CALLABLE inline bool avbdVolumeStressStepMetrics(
         S.column1.y += lambda * tr;
         S.column2.z += lambda * tr;
         viscStress = (R * S) * viscosity;
+        // Exact SPD upper-bound tangent for F * S(F) so Gauss-Seidel never overshoots under impact.
+        const T f2 = PxMax(T(1), (R.column0.magnitudeSquared() + R.column1.magnitudeSquared() + R.column2.magnitudeSquared()) * T(1.0 / 3.0));
+        const T sFrob = PxSqrt(avbdVolumeDot(S, S));
+        muEff = mu + (T(2) * mu * f2 + sFrob) * viscosity;
+        bulkEff = bulk + (lambda + T(2) * mu) * f2 * viscosity;
     }
+    AvbdSym3T<T> Bt;
+    if(!At.invertShifted(muEff, Bt)) return false;
     // Reuse R in place for residual P(F) + P_visc(F, F0) - previous.
     const T cScale=bulk*(J-T(1))-mu;
     R.column0=R.column0*mu+C.column0*cScale+viscStress.column0-previous.column0;

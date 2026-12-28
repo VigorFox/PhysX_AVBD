@@ -639,6 +639,8 @@ namespace physx
 		template <class MaterialData>
 		void mapMaterialIndices(PxU16* gpuMaterialIndices, const PxU16* materialIndices, PxU32 numMaterialIndices);
 
+		PxU16 findFEMClothMaterialIndex(PxU16 sdkMaterialIndex) const;
+
 	private:
 
 		void compactLostFoundPairs(PxgGpuContactManagers& gpuManagers, const PxU32 numTests, PxU32* touchChangeFlags, PxsContactManagerOutput* cmOutputs);
@@ -717,6 +719,32 @@ namespace physx
 		for(PxU32 i = 0; i < numMaterialIndices; ++i)
 		{
 			const PxU16 gpuIndex = mapMaterialIndex<PxsPBDMaterialData>(materialIndices[i], map, manager);
+			gpuMaterialIndices[i] = gpuIndex;
+		}
+	}
+
+	template <>
+	PX_FORCE_INLINE void PxgGpuNarrowphaseCore::mapMaterialIndices<PxsDeformableSurfaceMaterialData>(PxU16* gpuMaterialIndices,
+		const PxU16* materialIndices, PxU32 numMaterialIndices)
+	{
+		PxgGpuNarrowphaseCore::RefcountedRecordsMap* map = mFEMClothMaterialsMap;
+		PxgFEMClothMaterialManager& manager = mGpuFEMClothMaterialManager;
+		for(PxU32 i = 0; i < numMaterialIndices; ++i)
+		{
+			const PxU16 gpuIndex = mapMaterialIndex<PxsDeformableSurfaceMaterialData>(materialIndices[i], map, manager);
+			gpuMaterialIndices[i] = gpuIndex;
+		}
+	}
+
+	template <>
+	PX_FORCE_INLINE void PxgGpuNarrowphaseCore::mapMaterialIndices<PxsDeformableVolumeMaterialData>(PxU16* gpuMaterialIndices,
+		const PxU16* materialIndices, PxU32 numMaterialIndices)
+	{
+		PxgGpuNarrowphaseCore::RefcountedRecordsMap* map = mFEMMaterialsMap;
+		PxgFEMSoftBodyMaterialManager& manager = mGpuFEMMaterialManager;
+		for(PxU32 i = 0; i < numMaterialIndices; ++i)
+		{
+			const PxU16 gpuIndex = mapMaterialIndex<PxsDeformableVolumeMaterialData>(materialIndices[i], map, manager);
 			gpuMaterialIndices[i] = gpuIndex;
 		}
 	}

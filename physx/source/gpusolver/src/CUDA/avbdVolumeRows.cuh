@@ -134,10 +134,7 @@ __device__ __noinline__ void compileContacts(const AvbdVolumeTable& t,const PxgS
         const PxNodeIndex node(info.pairInd0);
         const PxU32 key=PxU32(info.pairInd1), origTet=PxGetSoftBodyElementIndex(key);
         if(PxGetSoftBodyId(key)!=t.slot)
-        {
-            atomicOr(t.invalid,1u);
             continue;
-        }
         if(node.isArticulation() && (!iter.useFeatherstoneCoupling || !iter.artiCoreDesc || !iter.artiLinkBase))
         {
             atomicOr(t.invalid,1u);
@@ -669,7 +666,7 @@ __device__ __noinline__ void publish(const AvbdVolumeTable& t, PxgSoftBody& b, P
     avbdGridSync();
     if(*t.invalid)
     {
-        if(!tid) { *t.failure=*t.invalid; __threadfence_system(); }
+        if(!tid) { *t.failure = (*t.failure) | (*t.invalid); __threadfence_system(); }
         return;
     }
     for(PxU32 i=tid;i<t.count;i+=stride)

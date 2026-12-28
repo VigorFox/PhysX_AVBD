@@ -7861,6 +7861,14 @@ PxU16 PxgGpuNarrowphaseCore::mapMaterialIndexInternal(PxU16 sdkMaterialIndex, Re
 	return gpuIndex;
 }
 
+PxU16 PxgGpuNarrowphaseCore::findFEMClothMaterialIndex(PxU16 sdkMaterialIndex) const
+{
+	const RefcountedRecordsMap::Entry* me = mFEMClothMaterialsMap ? mFEMClothMaterialsMap->find(sdkMaterialIndex) : NULL;
+	if (!me || me->second.idx == PX_INVALID_U32)
+		return PX_INVALID_U16;
+	return PxTo16(me->second.idx);
+}
+
 //we expect no removals before adds, this should be handled at a higher level
 void PxgGpuNarrowphaseCore::registerMaterial(const PxsMaterialCore& materialCore)
 {

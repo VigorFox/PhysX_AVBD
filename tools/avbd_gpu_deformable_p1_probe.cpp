@@ -258,17 +258,31 @@ struct CubeVolume
 
 	bool init(PxPhysics& physics, PxScene& scene, PxCudaContextManager& cuda,
 		PxVec3 center, PxReal halfSide, PxReal youngs, PxReal elasticDamp, PxReal linDamp,
-		PxReal initialStretchX, PxVec3 initVel)
+		PxReal initialStretchX, PxVec3 initVel, PxU32 div = 1)
 	{
 		PxArray<PxVec3> verts;
 		PxArray<PxU32> tets;
-		for (PxU32 ix = 0; ix < 2; ++ix)
-			for (PxU32 iy = 0; iy < 2; ++iy)
-				for (PxU32 iz = 0; iz < 2; ++iz)
-					verts.pushBack(PxVec3(ix ? halfSide : -halfSide, iy ? halfSide : -halfSide, iz ? halfSide : -halfSide));
-		const PxU32 t5[5][4] = { {0,6,3,5}, {0,1,3,5}, {0,2,6,3}, {0,4,5,6}, {7,5,3,6} };
-		for (PxU32 t = 0; t < 5; ++t)
-			for (PxU32 k = 0; k < 4; ++k) tets.pushBack(t5[t][k]);
+		const PxU32 n = div + 1u;
+		for (PxU32 z = 0; z < n; ++z)
+			for (PxU32 y = 0; y < n; ++y)
+				for (PxU32 x = 0; x < n; ++x)
+					verts.pushBack(center + PxVec3(-halfSide, -halfSide, -halfSide) +
+						PxVec3(PxReal(x), PxReal(y), PxReal(z)) * (2.0f * halfSide / PxReal(div)));
+		for (PxU32 z = 0; z < div; ++z)
+			for (PxU32 y = 0; y < div; ++y)
+				for (PxU32 x = 0; x < div; ++x)
+				{
+					const PxU32 a = (z * n + y) * n + x;
+					const PxU32 end = a + 1u + n + n * n;
+					const PxU32 ring[7] = { 1u, 1u + n, n, n + n * n, n * n, 1u + n * n, 1u };
+					for (PxU32 j = 0; j < 6u; ++j)
+					{
+						tets.pushBack(a);
+						tets.pushBack(a + ring[j]);
+						tets.pushBack(a + ring[j + 1u]);
+						tets.pushBack(end);
+					}
+				}
 
 		PxTetrahedronMeshDesc td;
 		td.points.count = verts.size(); td.points.stride = sizeof(PxVec3); td.points.data = verts.begin();
@@ -285,6 +299,8 @@ struct CubeVolume
 		if (!vol) return false;
 		PxShape* shape = physics.createShape(PxTetrahedronMeshGeometry(mesh->getCollisionMesh()), &mat, 1, true, PxShapeFlag::eSIMULATION_SHAPE);
 		if (!shape) return false;
+		shape->setContactOffset(0.06f);
+		shape->setRestOffset(0.0f);
 		vol->attachShape(*shape);
 		vol->attachSimulationMesh(*mesh->getSimulationMesh(), *mesh->getDeformableVolumeAuxData());
 		shape->release();
@@ -297,7 +313,7 @@ struct CubeVolume
 		PxDeformableVolumeExt::updateMass(*vol, 100.0f, 50.0f, pos);
 		for (PxU32 i = 0; i < nbVerts; ++i)
 		{
-			PxVec3 p = pos[i].getXYZ();
+			PxVec3 p = pos[i].getXYZ() - center;
 			p.x *= initialStretchX;
 			pos[i] = PxVec4(p + center, pos[i].w);
 			vel[i] = PxVec4(initVel, pos[i].w);
@@ -472,6 +488,157 @@ bool testVolumeDamping(PxPhysics& physics, PxMaterial& /*rmat*/, PxCpuDispatcher
 	return pass;
 }
 
+// 4. Multiple simultaneous GPU cloths (flat + 3D cylinder + 3D dome) + dynamic spheres
+bool testMultiClothCoexistence(PxPhysics& physics, PxMaterial& rmat, PxCpuDispatcher* disp,
+	PxCudaContextManager* cuda, Errors& errors)
+{
+	const unsigned err0 = errors.count.load();
+	PxScene* scene = physics.createScene(makeSceneDesc(physics, disp, cuda));
+	PxRigidStatic* floor = PxCreatePlane(physics, PxPlane(0.0f, 1.0f, 0.0f, 0.0f), rmat);
+	scene->addActor(*floor);
+
+	CurvedCloth dome0, dome1, cyl;
+	bool ok = dome0.initDome(physics, *scene, *cuda, 9, 1.4f, 0.0f,
+		PxTransform(PxVec3(-2.5f, 2.0f, 0.0f)), 4.0e4f, 0.04f, 0.02f, 0.01f, true);
+	ok &= dome1.initDome(physics, *scene, *cuda, 9, 1.4f, 0.25f,
+		PxTransform(PxVec3(0.0f, 2.0f, 0.0f)), 6.0e4f, 0.06f, 0.03f, 0.01f, true);
+	ok &= cyl.initCylinder(physics, *scene, *cuda, 16, 10, 0.45f, 1.0f,
+		PxTransform(PxVec3(2.5f, 1.2f, 0.0f)), 5.0e4f, 0.05f, 0.02f, 0.01f, true);
+
+	PxRigidDynamic* ball0 = PxCreateDynamic(physics, PxTransform(PxVec3(-2.5f, 2.7f, 0.0f)), PxSphereGeometry(0.25f), rmat, 1.0f);
+	PxRigidDynamic* ball1 = PxCreateDynamic(physics, PxTransform(PxVec3(0.0f, 2.9f, 0.0f)), PxSphereGeometry(0.25f), rmat, 1.0f);
+	PxRigidBodyExt::setMassAndUpdateInertia(*ball0, 2.0f);
+	PxRigidBodyExt::setMassAndUpdateInertia(*ball1, 2.0f);
+	scene->addActor(*ball0);
+	scene->addActor(*ball1);
+
+	const PxReal dt = 1.0f / 60.0f;
+	for (int f = 0; ok && f < 90; ++f)
+		ok &= stepScene(*scene, dt);
+	ok &= dome0.readback(*cuda) && dome1.readback(*cuda) && cyl.readback(*cuda);
+
+	const PxReal y0 = ball0->getGlobalPose().p.y;
+	const PxReal y1 = ball1->getGlobalPose().p.y;
+	bool finite = ball0->getGlobalPose().isFinite() && ball1->getGlobalPose().isFinite();
+	for (PxU32 i = 0; i < dome0.nbVerts; ++i) finite &= dome0.pos[i].isFinite();
+	for (PxU32 i = 0; i < dome1.nbVerts; ++i) finite &= dome1.pos[i].isFinite();
+	for (PxU32 i = 0; i < cyl.nbVerts; ++i) finite &= cyl.pos[i].isFinite();
+
+	// Both spheres must be caught above the floor by their respective cloth trampolines
+	const bool pass = ok && finite && (errors.count.load() == err0) && (y0 > 0.8f && y0 < 2.5f) && (y1 > 0.8f && y1 < 2.6f);
+	std::printf("[P1_1B] case=multi_cloth_coexist   y0=%.3f y1=%.3f errs=%u pass=%u\n",
+		y0, y1, errors.count.load() - err0, unsigned(pass));
+
+	ball0->release(); ball1->release();
+	dome0.release(*cuda); dome1.release(*cuda); cyl.release(*cuda);
+	floor->release();
+	scene->release();
+	return pass;
+}
+
+// 5. Multiple simultaneous GPU Neo-Hookean volumes + dynamic boxes
+bool testMultiVolumeCoexistence(PxPhysics& physics, PxMaterial& rmat, PxCpuDispatcher* disp,
+	PxCudaContextManager* cuda, Errors& errors)
+{
+	const unsigned err0 = errors.count.load();
+	PxScene* scene = physics.createScene(makeSceneDesc(physics, disp, cuda));
+	PxRigidStatic* floor = PxCreatePlane(physics, PxPlane(0.0f, 1.0f, 0.0f, 0.0f), rmat);
+	scene->addActor(*floor);
+
+	CubeVolume v0, v1, v2;
+	bool ok = v0.init(physics, *scene, *cuda, PxVec3(-3.0f, 0.50f, 0.0f), 0.5f, 2.5e4f, 0.03f, 0.0f, 1.0f, PxVec3(0.0f), 2);
+	ok &= v1.init(physics, *scene, *cuda, PxVec3(0.0f, 0.50f, 0.0f), 0.5f, 6.0e4f, 0.05f, 0.1f, 1.0f, PxVec3(0.0f), 2);
+	ok &= v2.init(physics, *scene, *cuda, PxVec3(3.0f, 0.50f, 0.0f), 0.5f, 2.0e4f, 0.02f, 0.0f, 1.0f, PxVec3(0.0f), 2);
+
+	PxRigidDynamic* box0 = PxCreateDynamic(physics, PxTransform(PxVec3(-3.0f, 1.25f, 0.0f)), PxBoxGeometry(0.4f, 0.2f, 0.4f), rmat, 1.0f);
+	PxRigidDynamic* box1 = PxCreateDynamic(physics, PxTransform(PxVec3(0.0f, 1.25f, 0.0f)), PxBoxGeometry(0.4f, 0.2f, 0.4f), rmat, 1.0f);
+	PxRigidBodyExt::setMassAndUpdateInertia(*box0, 40.0f);
+	PxRigidBodyExt::setMassAndUpdateInertia(*box1, 40.0f);
+	scene->addActor(*box0);
+	scene->addActor(*box1);
+
+	const PxReal dt = 1.0f / 60.0f;
+	for (int f = 0; ok && f < 90; ++f)
+		ok &= stepScene(*scene, dt);
+	ok &= v0.readback(*cuda) && v1.readback(*cuda) && v2.readback(*cuda);
+
+	const PxVec3 p0 = box0->getGlobalPose().p;
+	const PxVec3 p1 = box1->getGlobalPose().p;
+	const PxReal by0 = p0.y;
+	const PxReal by1 = p1.y;
+	PxReal v0MaxY = -1e9f, v1MaxY = -1e9f;
+	bool finite = box0->getGlobalPose().isFinite() && box1->getGlobalPose().isFinite();
+	for (PxU32 i = 0; i < v0.nbVerts; ++i)
+	{
+		finite &= v0.pos[i].isFinite() && v1.pos[i].isFinite() && v2.pos[i].isFinite();
+		v0MaxY = PxMax(v0MaxY, v0.pos[i].y);
+		v1MaxY = PxMax(v1MaxY, v1.pos[i].y);
+	}
+	// Stiffer volume v1 (6e4) should hold box1 higher than softer v0 (2.5e4), both clearly above floor!
+	const bool pass = ok && finite && (errors.count.load() == err0) && (by0 > 0.7f && by0 < 1.35f) && (by1 > by0 && by1 < 1.35f);
+	std::printf("[P1_1B] case=multi_volume_coexist  by0=%.3f by1=%.3f vMaxY=(%.3f,%.3f) errs=%u pass=%u\n",
+		by0, by1, v0MaxY, v1MaxY, errors.count.load() - err0, unsigned(pass));
+
+	box0->release(); box1->release();
+	v0.release(*cuda); v1.release(*cuda); v2.release(*cuda);
+	floor->release();
+	scene->release();
+	return pass;
+}
+
+// 6. Mixed Cloth + Volume coexistence in the SAME scene + mid-sim actor remove/add lifecycle
+bool testMixedClothVolumeAndLifecycle(PxPhysics& physics, PxMaterial& rmat, PxCpuDispatcher* disp,
+	PxCudaContextManager* cuda, Errors& errors)
+{
+	const unsigned err0 = errors.count.load();
+	PxScene* scene = physics.createScene(makeSceneDesc(physics, disp, cuda));
+	PxRigidStatic* floor = PxCreatePlane(physics, PxPlane(0.0f, 1.0f, 0.0f, 0.0f), rmat);
+	scene->addActor(*floor);
+
+	CurvedCloth clothA, clothB;
+	CubeVolume volA, volB;
+	bool ok = clothA.initDome(physics, *scene, *cuda, 9, 1.4f, 0.15f,
+		PxTransform(PxVec3(-2.0f, 1.8f, 0.0f)), 4.0e4f, 0.04f, 0.02f, 0.01f, true);
+	ok &= volA.init(physics, *scene, *cuda, PxVec3(2.0f, 0.6f, 0.0f), 0.45f, 2.5e4f, 0.02f, 0.0f, 1.0f, PxVec3(0.0f));
+
+	PxRigidDynamic* ball = PxCreateDynamic(physics, PxTransform(PxVec3(-2.0f, 2.5f, 0.0f)), PxSphereGeometry(0.22f), rmat, 1.0f);
+	PxRigidBodyExt::setMassAndUpdateInertia(*ball, 2.0f);
+	scene->addActor(*ball);
+
+	const PxReal dt = 1.0f / 60.0f;
+	for (int f = 0; ok && f < 40; ++f)
+		ok &= stepScene(*scene, dt);
+
+	// Mid-simulation: add a second cloth and a second volume, then remove the first volume!
+	ok &= clothB.initCylinder(physics, *scene, *cuda, 14, 8, 0.4f, 0.9f,
+		PxTransform(PxVec3(0.0f, 1.4f, 2.5f)), 5.0e4f, 0.04f, 0.02f, 0.01f, true);
+	ok &= volB.init(physics, *scene, *cuda, PxVec3(4.5f, 0.6f, 0.0f), 0.45f, 3.0e4f, 0.02f, 0.0f, 1.0f, PxVec3(0.0f));
+	for (int f = 0; ok && f < 25; ++f)
+		ok &= stepScene(*scene, dt);
+
+	// Remove volA mid-sim and verify remaining actors step cleanly without leaks or crashes
+	scene->removeActor(*volA.vol);
+	volA.release(*cuda);
+	for (int f = 0; ok && f < 25; ++f)
+		ok &= stepScene(*scene, dt);
+
+	ok &= clothA.readback(*cuda) && clothB.readback(*cuda) && volB.readback(*cuda);
+	bool finite = ball->getGlobalPose().isFinite();
+	for (PxU32 i = 0; i < clothA.nbVerts; ++i) finite &= clothA.pos[i].isFinite();
+	for (PxU32 i = 0; i < clothB.nbVerts; ++i) finite &= clothB.pos[i].isFinite();
+	for (PxU32 i = 0; i < volB.nbVerts; ++i) finite &= volB.pos[i].isFinite();
+	const PxReal by = ball->getGlobalPose().p.y;
+	const bool pass = ok && finite && (errors.count.load() == err0) && (by > 0.7f && by < 2.3f);
+	std::printf("[P1_1B] case=mixed_cloth_vol_life  ballY=%.3f errs=%u pass=%u\n",
+		by, errors.count.load() - err0, unsigned(pass));
+
+	ball->release();
+	clothA.release(*cuda); clothB.release(*cuda); volB.release(*cuda);
+	floor->release();
+	scene->release();
+	return pass;
+}
+
 } // anonymous namespace
 
 int main()
@@ -495,6 +662,9 @@ int main()
 	run(test3DCylindricalCloth(*physics, *rmat, disp, cuda, errors));
 	run(testClothMaterialDamping(*physics, *rmat, disp, cuda, errors));
 	run(testVolumeDamping(*physics, *rmat, disp, cuda, errors));
+	run(testMultiClothCoexistence(*physics, *rmat, disp, cuda, errors));
+	run(testMultiVolumeCoexistence(*physics, *rmat, disp, cuda, errors));
+	run(testMixedClothVolumeAndLifecycle(*physics, *rmat, disp, cuda, errors));
 
 	std::printf("[P1_1_SUMMARY] passed=%d total=%d errors=%u\n", passed, total, errors.count.load());
 
