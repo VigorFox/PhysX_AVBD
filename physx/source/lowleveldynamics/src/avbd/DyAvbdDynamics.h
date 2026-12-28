@@ -591,6 +591,9 @@ private:
         eAVBD_RESEARCH_STEP_DONE = 3,
         eAVBD_RESEARCH_STEP_FAILED = 4
     };
+    bool parseStepConfig(bool nativeParticles);
+    struct AvbdStepProfileScratch;
+    AvbdStepProfileScratch& ensureStepProfileScratch();
     AvbdResearchCommonState& ensureResearchCommonState();
     void releaseResearchCommonState();
     AvbdResearchStepStatus beginResearchCommonSweep();
@@ -679,6 +682,7 @@ private:
     bool checkSmallIslandConvergence(const AvbdSmallIsland& isl, PxReal primalStep, PxReal feasibilityTolerance, PxU32& convergedSweeps) const;
     void solveSmallIsland(PxU32 islandIdx);
     void finishFallbackSmallIslands();
+    bool isTopologyCacheEligible() const;
     bool tryReuseCompiledTopology();
     void saveCompiledTopology();
     PxVec3 warmParticleTarget(const AvbdBlock& block,PxU32 index) const;
@@ -1094,7 +1098,7 @@ private:
         // Opt-in, per-job scratch; the coordinator reads it only after fan-in.
         bool profile=false,localTimeline=false;
         PxU32 profileJobs=0;
-        PxU64 jobTicks[32]={},groupStart=0,callerDone=0,responseStart=0;
+        PxU64 groupStart=0,callerDone=0,responseStart=0;
         PxU64 jobTotal=0,jobMaximum=0,groupTicks=0,tailTicks=0;
         PxU64 compileTicks=0,setupTicks=0,responseTicks=0,admissionTicks=0;
         PxU64 backendStart=0,packTicks=0,contactPackTicks=0,cpuAssemblyStart=0;
@@ -1120,6 +1124,18 @@ private:
         StepContract stepContract = eCONTRACT_RIGID;
         ResearchMode researchMode = eRESEARCH_NONE;
         bool researchEnvRequested = false;
+        struct AvbdStepConfig
+        {
+            bool hasLocalIterationOverride = false;
+            bool commonStats = false;
+            bool surfaceStats = false;
+            bool scheduleStats = false;
+            bool groupTrace = false;
+            bool unifiedPrimalTrace = false;
+            bool disableTopologyCache = false;
+            bool npGeometryCertActive = false;
+        };
+        AvbdStepConfig config;
         PX_FORCE_INLINE bool usesCommonStepContract() const { return stepContract == eCONTRACT_COMMON; }
         PX_FORCE_INLINE bool usesResearchCommonSolver() const
         {
@@ -1142,14 +1158,12 @@ private:
         PxU64 colorTicks=0;
         PxI64 localTaskTicks[LocalStageCount]={};
         PxU64 localWaveTicks[LocalStageCount]={},localCapacityTicks[LocalStageCount]={},localWaves[LocalStageCount]={},localWaveStart=0;
-        PxU64 localWorkBoundTicks[LocalStageCount]={},localLongestTicks[LocalStageCount]={},localWaveTaskTicks[128]={};
+        PxU64 localWorkBoundTicks[LocalStageCount]={},localLongestTicks[LocalStageCount]={};
         PxU32 bakedColorPlans=0,reusedColorPlans=0,bakedColorWaves=0,splitPrimalBlocks=0,splitRowLeaves=0;
         struct HotItem {PxU64 ticks;PxU32 kind,rows;};
-        HotItem hotItems[128]={};
         PxU64 criticalItemTicks[4]={},criticalItemRows[4]={},criticalItemCount[4]={};
-        PxU64 localWaveTaskStarts[128]={},localStartupTicks[LocalStageCount]={},localDrainTicks[LocalStageCount]={},localLptTicks[LocalStageCount]={};
-        PxU64 localWaveTaskReady[128]={},localWaveTaskThreads[128]={};
-        PxU64 localReadyIdleTicks[LocalStageCount]={},localWidthIdleTicks[LocalStageCount]={},localTrace[128][4]={};
+        PxU64 localStartupTicks[LocalStageCount]={},localDrainTicks[LocalStageCount]={},localLptTicks[LocalStageCount]={};
+        PxU64 localReadyIdleTicks[LocalStageCount]={},localWidthIdleTicks[LocalStageCount]={};
         PxU64 localTraceSpan=0,localTraceLpt=0,localTraceLoss=0;
         PxU32 localTraceStage=0,localTraceJobs=0,localTraceLanes=0;
         PxU32 localWaveTaskCount=0;
@@ -1215,6 +1229,17 @@ private:
 	AvbdAdvanceTask* mColorContinuation=NULL;
 	PxArray<AvbdBlockSolveTask*> mBlockTasks;
     PxArray<AvbdColorLane*> mColorLanes;
+    struct AvbdStepProfileScratch : public PxUserAllocated
+    {
+        PxU64 jobTicks[32] = {};
+        PxU64 localWaveTaskTicks[128] = {};
+        StepState::HotItem hotItems[128] = {};
+        PxU64 localWaveTaskStarts[128] = {};
+        PxU64 localWaveTaskReady[128] = {};
+        PxU64 localWaveTaskThreads[128] = {};
+        PxU64 localTrace[128][4] = {};
+    };
+    AvbdStepProfileScratch* mProfileScratch=NULL;
     AvbdResearchCommonState* mResearchCommon=NULL;
     AvbdLocalWork* mLocalWork=NULL;
 	PxArray<PxU32> mColorOffsets,mColorBlocks;

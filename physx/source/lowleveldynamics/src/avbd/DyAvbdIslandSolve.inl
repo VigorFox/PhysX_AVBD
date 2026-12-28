@@ -780,12 +780,63 @@ void AvbdDynamicsContext::finishFallbackSmallIslands()
     }
 }
 
+namespace
+{
+static PX_FORCE_INLINE PxU32 avbdComputeBodyTopologySig(const AvbdSolverBody& b)
+{
+    return (avbdBodyResponds(b) ? 1u : 0u) |
+        (b.artic ? 2u : 0u) |
+        ((b.core && b.core->lockFlags) ? 4u : 0u) |
+        ((!b.invInertia.x || !b.invInertia.y || !b.invInertia.z) ? 8u : 0u) |
+        ((b.core ? PxU32(b.core->solverIterationCounts & 0xff) : 0u) << 8);
+}
+
+static PX_FORCE_INLINE PxU64 avbdComputeRowTopologySig(const AvbdRowConstRef& row)
+{
+    const PxU32 maskBits = eAVBD_ROW_INACTIVE | eAVBD_ROW_CONTACT | eAVBD_ROW_DRIVE |
+        eAVBD_ROW_POINT_LOCK | eAVBD_ROW_UNILATERAL;
+    const AvbdRow& h = row.header();
+    const PxU64 a = h.bodyA == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(h.bodyA);
+    const PxU64 b = h.bodyB == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(h.bodyB);
+    const PxU64 fl = PxU64(h.flags & maskBits);
+    const PxU64 kn = PxU64(h.kernelId & 0xfu);
+    const PxU64 eq = (row.hasScalar() && row.scalar().minLambda <= -PX_MAX_F32 && row.scalar().maxLambda >= PX_MAX_F32) ? 1ull : 0ull;
+    const PxU64 rad = (row.hasScalar() && row.scalar().contactRadius > 0.0f) ? 1ull : 0ull;
+    return a | (b << 22) | (fl << 44) | (kn << 52) | (eq << 56) | (rad << 57);
+}
+
+static PX_FORCE_INLINE PxU64 avbdComputeJointTopologySig(
+    const AvbdJointSrc& src, const PxArray<AvbdJointState>& jointStates)
+{
+    const PxU64 a = src.bodyA == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.bodyA);
+    const PxU64 b = src.bodyB == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.bodyB);
+    const bool multi = src.constraint->multiBody != NULL;
+    const bool ef = src.constraint->elasticFramePrep != NULL;
+    const bool pl = !multi && !ef && src.payloadIndex < jointStates.size() && jointStates[src.payloadIndex].pointLock != 0;
+    return a | (b << 22) | (PxU64(src.nbRows & 0x3fu) << 44) |
+        (PxU64(pl) << 50) | (PxU64(multi) << 51) | (PxU64(ef) << 52);
+}
+
+static PX_FORCE_INLINE PxU64 avbdComputeArticTopologySig(const AvbdArticJointSrc& src)
+{
+    const PxU64 pa = src.parentBody == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.parentBody);
+    const PxU64 ch = src.childBody == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.childBody);
+    return pa | (ch << 22) | (PxU64(src.nbRows & 0x3fu) << 44);
+}
+} // namespace
+
+bool AvbdDynamicsContext::isTopologyCacheEligible() const
+{
+    return !mStep.config.disableTopologyCache && mStep.iteration == 0 &&
+        !mStep.usesCommonStepContract() && !mStep.localBudget &&
+        !mStep.hasParticleBlocks && mTetrahedronMaterials.empty() && mElasticFrameMaterials.empty() &&
+        mRowSupports.empty() && mSurfacePrefix.empty() && mBlocks.size() == mBodies.size() &&
+        mBodies.size() < (1u << 22);
+}
+
 bool AvbdDynamicsContext::tryReuseCompiledTopology()
 {
-    if (!mTopologyCache.valid || mStep.iteration != 0 || mStep.usesCommonStepContract() || mStep.localBudget ||
-        mStep.hasParticleBlocks || !mTetrahedronMaterials.empty() || !mElasticFrameMaterials.empty() ||
-        !mRowSupports.empty() || !mSurfacePrefix.empty() || mBlocks.size() != mBodies.size() ||
-        mBodies.size() >= (1u << 22))
+    if (!mTopologyCache.valid || !isTopologyCacheEligible())
         return false;
 
     const AvbdTopologyCache& c = mTopologyCache;
@@ -800,58 +851,20 @@ bool AvbdDynamicsContext::tryReuseCompiledTopology()
         return false;
 
     for (PxU32 i = 0; i < mBodies.size(); ++i)
-    {
-        const AvbdSolverBody& b = mBodies[i];
-        const PxU32 sig =
-            (avbdBodyResponds(b) ? 1u : 0u) |
-            (b.artic ? 2u : 0u) |
-            ((b.core && b.core->lockFlags) ? 4u : 0u) |
-            ((!b.invInertia.x || !b.invInertia.y || !b.invInertia.z) ? 8u : 0u) |
-            ((b.core ? PxU32(b.core->solverIterationCounts & 0xff) : 0u) << 8);
-        if (sig != c.bodySig[i])
+        if (avbdComputeBodyTopologySig(mBodies[i]) != c.bodySig[i])
             return false;
-    }
 
-    const PxU32 maskBits = eAVBD_ROW_INACTIVE | eAVBD_ROW_CONTACT | eAVBD_ROW_DRIVE |
-        eAVBD_ROW_POINT_LOCK | eAVBD_ROW_UNILATERAL;
     for (PxU32 r = 0; r < mRows.size(); ++r)
-    {
-        const AvbdRowConstRef row = mRows[r];
-        const AvbdRow& h = row.header();
-        const PxU64 a = h.bodyA == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(h.bodyA);
-        const PxU64 b = h.bodyB == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(h.bodyB);
-        const PxU64 fl = PxU64(h.flags & maskBits);
-        const PxU64 kn = PxU64(h.kernelId & 0xfu);
-        const PxU64 eq = (row.hasScalar() && row.scalar().minLambda <= -PX_MAX_F32 && row.scalar().maxLambda >= PX_MAX_F32) ? 1ull : 0ull;
-        const PxU64 rad = (row.hasScalar() && row.scalar().contactRadius > 0.0f) ? 1ull : 0ull;
-        const PxU64 sig = a | (b << 22) | (fl << 44) | (kn << 52) | (eq << 56) | (rad << 57);
-        if (sig != c.rowSig[r])
+        if (avbdComputeRowTopologySig(mRows[r]) != c.rowSig[r])
             return false;
-    }
 
     for (PxU32 j = 0; j < mJoints.size(); ++j)
-    {
-        const AvbdJointSrc& src = mJoints[j];
-        const PxU64 a = src.bodyA == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.bodyA);
-        const PxU64 b = src.bodyB == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.bodyB);
-        const bool multi = src.constraint->multiBody != NULL;
-        const bool ef = src.constraint->elasticFramePrep != NULL;
-        const bool pl = !multi && !ef && src.payloadIndex < mJointStates.size() && mJointStates[src.payloadIndex].pointLock != 0;
-        const PxU64 sig = a | (b << 22) | (PxU64(src.nbRows & 0x3fu) << 44) |
-            (PxU64(pl) << 50) | (PxU64(multi) << 51) | (PxU64(ef) << 52);
-        if (sig != c.jointSig[j])
+        if (avbdComputeJointTopologySig(mJoints[j], mJointStates) != c.jointSig[j])
             return false;
-    }
 
     for (PxU32 aIdx = 0; aIdx < mArticJoints.size(); ++aIdx)
-    {
-        const AvbdArticJointSrc& src = mArticJoints[aIdx];
-        const PxU64 pa = src.parentBody == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.parentBody);
-        const PxU64 ch = src.childBody == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.childBody);
-        const PxU64 sig = pa | (ch << 22) | (PxU64(src.nbRows & 0x3fu) << 44);
-        if (sig != c.articSig[aIdx])
+        if (avbdComputeArticTopologySig(mArticJoints[aIdx]) != c.articSig[aIdx])
             return false;
-    }
 
     mStep.rowProgramValid = true;
     mStep.iterationLimit = c.iterationLimit;
@@ -897,10 +910,7 @@ bool AvbdDynamicsContext::tryReuseCompiledTopology()
 void AvbdDynamicsContext::saveCompiledTopology()
 {
     mTopologyCache.valid = false;
-    if (mLocalDomainFailed || mStep.iteration != 0 || mStep.usesCommonStepContract() || mStep.localBudget ||
-        mStep.hasParticleBlocks || !mTetrahedronMaterials.empty() || !mElasticFrameMaterials.empty() ||
-        !mRowSupports.empty() || !mSurfacePrefix.empty() || mBlocks.size() != mBodies.size() ||
-        mBodies.size() >= (1u << 22))
+    if (mLocalDomainFailed || !isTopologyCacheEligible())
         return;
 
     AvbdTopologyCache& c = mTopologyCache;
@@ -926,52 +936,18 @@ void AvbdDynamicsContext::saveCompiledTopology()
 
     c.bodySig.resizeUninitialized(mBodies.size());
     for (PxU32 i = 0; i < mBodies.size(); ++i)
-    {
-        const AvbdSolverBody& b = mBodies[i];
-        c.bodySig[i] =
-            (avbdBodyResponds(b) ? 1u : 0u) |
-            (b.artic ? 2u : 0u) |
-            ((b.core && b.core->lockFlags) ? 4u : 0u) |
-            ((!b.invInertia.x || !b.invInertia.y || !b.invInertia.z) ? 8u : 0u) |
-            ((b.core ? PxU32(b.core->solverIterationCounts & 0xff) : 0u) << 8);
-    }
+        c.bodySig[i] = avbdComputeBodyTopologySig(mBodies[i]);
 
-    const PxU32 maskBits = eAVBD_ROW_INACTIVE | eAVBD_ROW_CONTACT | eAVBD_ROW_DRIVE |
-        eAVBD_ROW_POINT_LOCK | eAVBD_ROW_UNILATERAL;
     c.rowSig.resizeUninitialized(mRows.size());
     for (PxU32 r = 0; r < mRows.size(); ++r)
-    {
-        const AvbdRowConstRef row = mRows[r];
-        const AvbdRow& h = row.header();
-        const PxU64 a = h.bodyA == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(h.bodyA);
-        const PxU64 b = h.bodyB == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(h.bodyB);
-        const PxU64 fl = PxU64(h.flags & maskBits);
-        const PxU64 kn = PxU64(h.kernelId & 0xfu);
-        const PxU64 eq = (row.hasScalar() && row.scalar().minLambda <= -PX_MAX_F32 && row.scalar().maxLambda >= PX_MAX_F32) ? 1ull : 0ull;
-        const PxU64 rad = (row.hasScalar() && row.scalar().contactRadius > 0.0f) ? 1ull : 0ull;
-        c.rowSig[r] = a | (b << 22) | (fl << 44) | (kn << 52) | (eq << 56) | (rad << 57);
-    }
+        c.rowSig[r] = avbdComputeRowTopologySig(mRows[r]);
 
     c.jointSig.resizeUninitialized(mJoints.size());
     for (PxU32 j = 0; j < mJoints.size(); ++j)
-    {
-        const AvbdJointSrc& src = mJoints[j];
-        const PxU64 a = src.bodyA == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.bodyA);
-        const PxU64 b = src.bodyB == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.bodyB);
-        const bool multi = src.constraint->multiBody != NULL;
-        const bool ef = src.constraint->elasticFramePrep != NULL;
-        const bool pl = !multi && !ef && src.payloadIndex < mJointStates.size() && mJointStates[src.payloadIndex].pointLock != 0;
-        c.jointSig[j] = a | (b << 22) | (PxU64(src.nbRows & 0x3fu) << 44) |
-            (PxU64(pl) << 50) | (PxU64(multi) << 51) | (PxU64(ef) << 52);
-    }
+        c.jointSig[j] = avbdComputeJointTopologySig(mJoints[j], mJointStates);
 
     c.articSig.resizeUninitialized(mArticJoints.size());
     for (PxU32 aIdx = 0; aIdx < mArticJoints.size(); ++aIdx)
-    {
-        const AvbdArticJointSrc& src = mArticJoints[aIdx];
-        const PxU64 pa = src.parentBody == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.parentBody);
-        const PxU64 ch = src.childBody == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.childBody);
-        c.articSig[aIdx] = pa | (ch << 22) | (PxU64(src.nbRows & 0x3fu) << 44);
-    }
+        c.articSig[aIdx] = avbdComputeArticTopologySig(mArticJoints[aIdx]);
     c.valid = true;
 }

@@ -1538,7 +1538,7 @@ void AvbdDynamicsContext::solveBoundedBatch(PxU32 begin,PxU32 end,PxU32 slot)
         cursor=next;
     }
     PxAtomicDecrement(&mActivePrimalTasks);
-    if(mStep.profile)mStep.jobTicks[slot]=PxTime::getCurrentCounterValue()-started;
+    if(mStep.profile)mProfileScratch->jobTicks[slot]=PxTime::getCurrentCounterValue()-started;
 }
 
 AvbdDynamicsContext::AvbdResearchStepStatus AvbdDynamicsContext::beginResearchCommonSweep()
