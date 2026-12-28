@@ -4616,12 +4616,7 @@ void AvbdDynamicsContext::publishNpContactImpulses()
     // one original NP point, so initialize the entire host span before scatter.
     for(const auto& output : mNpImpulseOutputs)
         PxMemZero(output.impulses,sizeof(PxReal)*output.count);
-    if(mStep.deviceMaterialImpulses)
-    {
-        for(PxU32 i=0; i<mNpContactRowCount; ++i)
-            if(PxReal* slot=mRows[i].scalar().reactionOutput) *slot=mStep.deviceMaterialImpulses[i];
-    }
-    else if(mStep.usesCommonStepContract())
+    if(mStep.usesCommonStepContract())
     {
         for(PxU32 i=0;i<mNpContactRowCount;++i)
         {

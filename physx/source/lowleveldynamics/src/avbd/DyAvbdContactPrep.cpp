@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "avbd/DyAvbdInternal.h"
-#include "avbd/DyAvbdPredictionBatch.h"
 #include "foundation/PxHash.h"
 #include "avbd/DyAvbdOgc.h"
 #include "avbd/DyAvbdContactWarmIndex.h"
@@ -59,8 +58,7 @@ static bool avbdCompileNpShape(AvbdNpDomain& domain,PxU32 side,
 }
 
 PX_FORCE_INLINE void AvbdDynamicsContext::writeContactPoint(const NpPoint& in, const PxArray<AvbdContactWarm>& prev,
-    const AvbdContactWarmIndex& warmIndex, PxArray<PxU8>& prevUsed, bool deviceHistory,
-    PxU64& candidates, PxU64& matchTicks, PxU32& samples)
+    const AvbdContactWarmIndex& warmIndex, PxArray<PxU8>& prevUsed, PxU64& candidates)
 {
     const PxU32 ia = in.a, ib = in.b, materialKey = in.material;
     const PxVec3& n = in.n;
@@ -151,8 +149,6 @@ PX_FORCE_INLINE void AvbdDynamicsContext::writeContactPoint(const NpPoint& in, c
 	}
 	const PxVec3 detectionRA = scalar.rA, detectionRB = scalar.rB;
 	bool persistentPointMatched = false;
-	const bool sampleMatch = mProfileCudaHost && !(slot % 16);
-	const PxU64 matchBegin = sampleMatch ? PxTime::getCurrentCounterValue() : 0;
 	PxU32 matchedWarm = PX_MAX_U32;
 	PxReal matchedScore = PX_MAX_F32;
 
@@ -216,14 +212,8 @@ PX_FORCE_INLINE void AvbdDynamicsContext::writeContactPoint(const NpPoint& in, c
 		}
 		// demo3d Eq. 19: lambda <- alpha*gamma*lambda through the
 		// geometric persistence gate only.
-		if(!deviceHistory || prev[w].deviceSlot == PX_MAX_U32)
-			avbdRestoreHostContactDual(row.scalar(), prev[w]);
+		avbdRestoreHostContactDual(row.scalar(), prev[w]);
 		persistentPointMatched = true;
-	}
-	if(sampleMatch)
-	{
-	    matchTicks += PxTime::getCurrentCounterValue() - matchBegin;
-	    ++samples;
 	}
 	if(!persistentPointMatched)
 	    row.header().flags = PxU8(row.header().flags | eAVBD_ROW_FRESH);
@@ -258,7 +248,6 @@ PX_FORCE_INLINE void AvbdDynamicsContext::writeContactPoint(const NpPoint& in, c
 	scalar.tangentC1 = initialDelta.dot(scalar.t1);
 	auto& warm = mContactWarm[slot];
 	warm.proofAxis = PxVec3d(0);
-	warm.deviceSlot = deviceHistory && persistentPointMatched ? prev[matchedWarm].deviceSlot : PX_MAX_U32;
 	warm.cm = in.manager;
 	warm.materialKey = materialKey;
 	warm.n = scalar.n;
@@ -281,18 +270,13 @@ PX_FORCE_INLINE void AvbdDynamicsContext::writeContactPoint(const NpPoint& in, c
 void AvbdDynamicsContext::packContactRange(PxU32 id)
 {
     auto& range = mNpPackRanges[id];
-    if(mProfileCudaHost) range.started = PxTime::getCurrentCounterValue();
     PxU64 candidates = 0;
     for(PxU32 i=range.begin; i<range.end; ++i)
     {
         auto& point = range.gathered ? range.gathered[i] : mNpPackPoints[i];
         if(range.gathered) point.slot=range.base+i;
-        writeContactPoint(point,mPreviousCudaWarm,mCudaWarmIndex,mNpPackUsed,mStep.cudaContactsPending,
-            candidates,range.matchTicks,range.samples);
-        if(mStep.cudaContactsPending)
-            avbdStageCudaRow(mCudaPrediction,mBodies,mRows,mContactWarm[point.slot],point.slot);
+        writeContactPoint(point,mPreviousContactWarm,mContactWarmIndex,mNpPackUsed,candidates);
     }
-    if(mProfileCudaHost) range.finished = PxTime::getCurrentCounterValue();
 }
 
 template<class CoreAt>
@@ -458,17 +442,14 @@ void AvbdDynamicsContext::recordBodyTouch(PxU32 ia,PxU32 ib)
     }
 }
 
-void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
+void AvbdDynamicsContext::buildContactRows()
 {
-	mContactMatchTicks = 0;
-    mContactMatchSamples = 0;
-	const bool cudaPath = (previous != NULL);
 	AvbdBodyIndex bodyIndices;
     bool haveBodyIndex = false;
 	PxArray<AvbdContactWarm> prev;
 	prev.swap(mContactWarm);
-	mContactWarm.swap(cudaPath ? *previous : mPreviousCudaWarm);
-    auto& warmIndex = mCudaWarmIndex;
+	mContactWarm.swap(mPreviousContactWarm);
+    auto& warmIndex = mContactWarmIndex;
     warmIndex.update(prev);
     PxU64 warmCandidates=0,warmGlobalCandidates=0;
     auto& prevUsed = mNpPackUsed;
@@ -487,9 +468,7 @@ void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
 	// explicitly requested; nodal cloth/volume contacts remain OGC-validated.
 	const bool explicitDomain2 = domainMode && domainMode[0]=='2';
 	mNpDomainMode=((mStep.hasParticleBlocks && !mStep.featherstoneCoupling) || explicitDomain2)?2u:(domainMode && domainMode[0]=='1'?1u:0u);
-	// Only an accepted ordinary CUDA program leaves plain writable scalar slots.
-	// Refresh every per-step witness, material and warm seed even when the slot survives.
-	mRows.truncate(cudaPath && !mNpDomainMode ? PxMin(mReusableContactRows,mRows.size()) : 0);
+	mRows.truncate(0);
 	// Each island edge occurs once. Keep a manager's points together so only
     // one task consumes its previous witnesses. Oversized manifolds use the
     // same scalar writer inline. Row tasks only read the captured facts.
@@ -497,19 +476,18 @@ void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
     mNpPackRanges.clear();
 	const PxU32 nb = mContactList.size();
     const bool parallel = !mNpDomainMode && mStep.workers > 1 && nb >= 2*NpPointsPerRange &&
-        (cudaPath ? (mReusableContactRows != 0) : (mStep.continuation && !mStep.hasParticleBlocks));
+        mStep.continuation && !mStep.hasParticleBlocks;
     if(parallel)
     {
-        const PxU32 packNeed = cudaPath ? mReusableContactRows : nb * 2u + 16u;
+        const PxU32 packNeed = nb * 2u + 16u;
         if(packNeed > mNpPackPoints.capacity())
             mNpPackPoints.reserve(PxMax(packNeed, mNpPackPoints.capacity() * 2u));
-        if(!cudaPath) mContactWarm.clear();
+        mContactWarm.clear();
     }
     else
         mContactWarm.clear();
-    PxU32 captured = 0, gathered = 0;
+    PxU32 captured = 0;
     PxU32 rangeStart = 0;
-    mReusableContactRows = 0;
 	PxU32 jointRows=0;
     for(const auto& src:mJoints)
         jointRows+=(src.constraint->elasticFramePrep || src.constraint->multiBody)?1:AVBD_MAX_JOINT_ROWS;
@@ -534,7 +512,7 @@ void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
                     mNpPackRanges.pushBack(range);
                     first=stop;
                 }
-                captured+=first; gathered+=first;
+                captured+=first;
                 if(mContactWarm.size()<captured) mContactWarm.resize(captured);
                 while(mRows.size()<captured) mRows.appendScalar();
                 i=part.capturedEnd-1;
@@ -612,8 +590,7 @@ void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
             if(deferManager) mNpPackPoints.pushBack(point);
             warmGlobalCandidates += prev.size();
             if(!deferManager)
-                writeContactPoint(point,prev,warmIndex,prevUsed,cudaPath && !mNpDomainMode,
-                    warmCandidates,mContactMatchTicks,mContactMatchSamples);
+                writeContactPoint(point,prev,warmIndex,prevUsed,warmCandidates);
         });
         if((parallel ? captured : mContactWarm.size()) > firstRow) recordBodyTouch(ia,ib);
 		if(!mNpDomainMode) continue;
@@ -744,15 +721,6 @@ void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
 				mRows[r].scalar().contactStiffness=mOgc.contactStiffness;
 			}
 	}
-    if(cudaPath)
-    {
-        // For a short stream each worker already has at most one range.
-        // Writing a full extra wire row costs as much as direct encoding
-        // after the join. Keep the ordinary NP row work parallel in both cases.
-        const bool stageWire = parallel && mNpPackPoints.size()+gathered==captured &&
-            captured > NpPointsPerRange * PxMin(mStep.workers,32u);
-        avbdSizeCudaRowStaging(mCudaPrediction,stageWire ? captured : 0);
-    }
     if(parallel) mContactWarm.resize(captured);
     if(rangeStart < mNpPackPoints.size())
         mNpPackRanges.pushBack({rangeStart,mNpPackPoints.size()});
@@ -771,7 +739,7 @@ void AvbdDynamicsContext::buildContactRows(PxArray<AvbdContactWarm>* previous)
             static_cast<unsigned long long>(PxU64(warmIndex.next.size())*sizeof(PxU32)));
     }
 
-	(cudaPath ? *previous : mPreviousCudaWarm).swap(prev);
+	mPreviousContactWarm.swap(prev);
 }
 
 void AvbdDynamicsContext::compileNodalContactRows()

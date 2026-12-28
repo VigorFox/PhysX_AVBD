@@ -8,6 +8,7 @@
 #include "avbd/DyAvbdContactPotential.h"
 #include "avbd/DyAvbdOgcActivation.h"
 #include "avbd/DyAvbdRigidMetric.h"
+#include "avbd/DyAvbdRigidPrediction.h"
 #include "avbd/DyAvbdVbd.h"
 #include "CmSpatialVector.h"
 #include "DyArticulationJointCore.h"
@@ -23,6 +24,27 @@ namespace physx
 {
 namespace Dy
 {
+
+inline AvbdPredictionInput avbdPredictionInput(const AvbdSolverBody& b)
+{
+	const PxReal scale = b.disableGravity ? 0.f : (b.rigid ? b.rigid->mAccelScale : 1.f);
+	return { b.p, b.q, b.linVel, b.angVel, b.invInertia, b.invMass, scale };
+}
+
+inline void avbdApplyInertialMotion(AvbdSolverBody& b, const AvbdInertialMotion& r)
+{
+	b.pHat = r.target;
+	b.qHat = r.rotationTarget;
+	b.linVel = r.velocity;
+	b.angVel = r.angularVelocity;
+}
+
+inline void avbdApplyPrediction(AvbdSolverBody& b, const AvbdPredictionResult& r)
+{
+	avbdApplyInertialMotion(b, r.motion);
+	b.massInvH2 = r.metric.massInvH2;
+	b.inertiaWorldInvH2 = r.metric.inertiaWorldInvH2;
+}
 
 inline void avbdRestoreHostContactDual(AvbdScalarRowPayload& s, const AvbdContactWarm& old)
 {

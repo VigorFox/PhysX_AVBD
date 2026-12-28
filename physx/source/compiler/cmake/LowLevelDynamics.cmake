@@ -187,9 +187,6 @@ SET(LLDYNAMICS_SOURCE
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidPrediction.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidContactStep.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdVelocityContact.h
-	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdPredictionBatch.h
-	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
-	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaContactTopology.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdInternal.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdIterationOps.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdContactPrep.cpp
@@ -234,41 +231,6 @@ ADD_LIBRARY(LowLevelDynamics ${LOWLEVELDYNAMICS_LIBTYPE}
 	${LLDYNAMICS_SHARED}
 	${LLDYNAMICS_SOURCE}
 )
-
-IF(PX_GENERATE_GPU_PROJECTS)
-	SET(avbd_kernel_dir "${LLDYNAMICS_BASE_DIR}/src/avbd")
-	SET(avbd_ptx_dir "${CMAKE_CURRENT_BINARY_DIR}/avbd_cuda")
-	SET(avbd_ptx "${avbd_ptx_dir}/prediction.ptx")
-	SET(avbd_image "${avbd_ptx_dir}/DyAvbdPredictionPtx.h")
-	IF(CUDAToolkit_VERSION VERSION_LESS 13)
-		SET(avbd_virtual_arch compute_70)
-	ELSE()
-		SET(avbd_virtual_arch compute_75)
-	ENDIF()
-	ADD_CUSTOM_COMMAND(OUTPUT "${avbd_image}"
-		BYPRODUCTS "${avbd_ptx}"
-		COMMAND ${CMAKE_COMMAND} -E make_directory "${avbd_ptx_dir}"
-		COMMAND "${CMAKE_CUDA_COMPILER}" --ptx --std=c++14 --gpu-architecture=${avbd_virtual_arch}
-			-MD -MT "${avbd_image}" -MF "${avbd_ptx_dir}/prediction.d"
-			-ccbin "${CMAKE_CXX_COMPILER}" -DNDEBUG "-I${PHYSX_ROOT_DIR}/include"
-			"${avbd_kernel_dir}/DyAvbdRigidPrediction.cu" -o "${avbd_ptx}"
-		COMMAND ${CMAKE_COMMAND} "-DINPUT=${avbd_ptx}" "-DOUTPUT=${avbd_image}"
-			-P "${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedPtx.cmake"
-		DEPENDS "${avbd_kernel_dir}/DyAvbdRigidPrediction.cu" "${avbd_kernel_dir}/DyAvbdRigidPrediction.h"
-			"${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedPtx.cmake"
-		DEPFILE "${avbd_ptx_dir}/prediction.d"
-		VERBATIM)
-	TARGET_SOURCES(LowLevelDynamics PRIVATE "${avbd_image}")
-	TARGET_INCLUDE_DIRECTORIES(LowLevelDynamics PRIVATE "${avbd_ptx_dir}")
-	SET_PROPERTY(SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
-		APPEND PROPERTY COMPILE_DEFINITIONS PX_AVBD_CUDA_PREDICTION)
-	SET_PROPERTY(SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
-		APPEND PROPERTY INCLUDE_DIRECTORIES "${CUDAToolkit_INCLUDE_DIRS}")
-	IF(MSVC)
-		SET_PROPERTY(SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaPrediction.cpp
-			APPEND PROPERTY COMPILE_OPTIONS /utf-8)
-	ENDIF()
-ENDIF()
 
 GET_TARGET_PROPERTY(PHYSXFOUNDATION_INCLUDES PhysXFoundation INTERFACE_INCLUDE_DIRECTORIES)
 
@@ -331,10 +293,6 @@ IF(PX_EXPORT_LOWLEVEL_PDB)
 ENDIF()
 
 IF(PX_GENERATE_SOURCE_DISTRO)
-	LIST(APPEND SOURCE_DISTRO_FILE_LIST ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidPrediction.cu
-		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidContactKernels.cuh
-		${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRigidVelocityKernels.cuh
-		${CMAKE_CURRENT_LIST_DIR}/AvbdEmbedPtx.cmake)
 	LIST(APPEND SOURCE_DISTRO_FILE_LIST ${LLDYNAMICS_INCLUDES})
 	LIST(APPEND SOURCE_DISTRO_FILE_LIST ${LLDYNAMICS_SHARED})
 	LIST(APPEND SOURCE_DISTRO_FILE_LIST ${LLDYNAMICS_SOURCE})	
