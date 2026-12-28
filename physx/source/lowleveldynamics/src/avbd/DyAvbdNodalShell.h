@@ -5,6 +5,7 @@
 #include "foundation/PxMat33.h"
 #include "foundation/PxMath.h"
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 
 namespace physx { namespace Dy {
