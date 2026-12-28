@@ -33,6 +33,7 @@
 
 namespace physx
 {
+	class PxgBodySimManager;
 	struct PxgAllocatorDesc;
 	template <typename IterData> struct PxgSolverSharedDesc;
 
@@ -232,11 +233,47 @@ namespace physx
 
 		PxgSolverSharedDesc<IterativeSolveDataAvbd>* mSharedDesc;
 
+		enum GpuRoute : PxU8
+		{
+			eGPU_ROUTE_RIGID_ONLY = 0,
+			eGPU_ROUTE_NATIVE_JOINTS_ABC = 1,
+			eGPU_ROUTE_FEATHERSTONE_RC = 2
+		};
+
+		struct GpuStepPlan
+		{
+			GpuRoute route;
+			PxU32 nbDynamicBodies;
+			PxU32 numSolverBodies;
+			PxU32 totalManagers;
+			PxU32 jointCount;
+			PxU32 nbActiveArticulations;
+			PxU32 maxPositionIterations;
+			bool hasDenseJointInput;
+			bool hasUnsupportedConstraints;
+			bool hasSelfArtiJoints;
+			bool hasPreparedNodal;
+		};
+
 		void radixSort(const PxU32 nbPasses);
 		void ensureEdgeWarmCapacity(PxU32 totalEdges);
 		void preIntegrateArticulationsIfNeeded();
 		void releaseFsLoopGraph();
 		bool launchCoop1D(CUfunction fn, PxU32 blockDim, PxU32 wantedBlocks, PxU32& cachedResidentBlocks, void** args, const char* name, PxU32 sharedMemBytes = 0u);
+		PxU32 prepareArticulationBinding(const PxgBodySimManager& bodySimManager, PxU32 numSolverBodies, PxU32 nbArticulations);
+		void bindGeneralJointDeviceBuffers(PxU32 safeJoints, PxU32 safeBodies, PxU32 maxGenRefs);
+		void ensureNativeJointDeviceBuffers(const PxgConstraintPrePrepData& data, const PxgPartitionData& pData,
+			PxU32 nbArticulations, PxU32 totalArtiIntJoints, bool hasUnsupportedConstraints);
+		void uploadTruePartitionBatchOffsets(PxU32 numDynamicContactBatches);
+		GpuStepPlan buildStepPlan() const;
+		nativeJoint::Program makeFeatherstoneStepProgram() const;
+		void dispatchGraphAndColorStage();
+		bool dispatchNodalSurfaceAndVolumeStage(const GpuStepPlan& plan, const PxVec3& gravity, PxReal artiBias);
+		bool dispatchFeatherstoneCoupledStage(const GpuStepPlan& plan, PxReal artiBias);
+		bool dispatchNativeJointsStage(const GpuStepPlan& plan);
+		void dispatchRigidPrimalDualStage(const GpuStepPlan& plan);
+		void ensureVelocitySharedMemoryBudget(CUfunction velSolveFn);
+		void dispatchVelocitySolveStage(const GpuStepPlan& plan);
 		void constructSolverSharedDesc(PxgSolverSharedDesc<IterativeSolveDataAvbd>& desc, const PxgConstantData& cData,
 			const PxReal lengthScale, Cm::UnAlignedSpatialVector* deferredZ, PxU32* articulationDirty,
 			uint4* articulationSlabMask);
