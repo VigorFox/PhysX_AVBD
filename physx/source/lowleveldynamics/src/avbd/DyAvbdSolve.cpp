@@ -935,11 +935,7 @@ static PxReal avbdJointEndpointMobility(const AvbdSolverBody& b,
 {
 	if(!avbdBodyResponds(b))
 		return 0.0f;
-	const PxVec3 jAngLocal = b.qStart.rotateInv(jAng);
-	return b.invMass * jLin.magnitudeSquared() +
-		jAngLocal.x * jAngLocal.x * b.invInertia.x +
-		jAngLocal.y * jAngLocal.y * b.invInertia.y +
-		jAngLocal.z * jAngLocal.z * b.invInertia.z;
+	return avbdEndpointRowMobility(b.invMass, b.invInertia, b.qStart, jLin, jAng);
 }
 
 static PxReal avbdDrivePenalty(const AvbdRowConstRef& row,
@@ -4684,12 +4680,7 @@ void AvbdDynamicsContext::publishContactMaterial()
 			continue;
 		b.outputLinVel += linearDelta;
 		b.outputAngVel += angularDelta;
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_X) b.outputLinVel.x = 0.0f;
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_Y) b.outputLinVel.y = 0.0f;
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_Z) b.outputLinVel.z = 0.0f;
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_X) b.outputAngVel.x = 0.0f;
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_Y) b.outputAngVel.y = 0.0f;
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_Z) b.outputAngVel.z = 0.0f;
+		avbdApplyLockFlagsToVel(b.core->lockFlags, b.outputLinVel, b.outputAngVel);
 	}
 }
 
@@ -4724,12 +4715,7 @@ void AvbdDynamicsContext::prepareRigidVelocities(PxReal dt)
 			}
 			PxVec3 lin, ang;
 			avbdPoseDeltaVel(b, invH, lin, ang);
-			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_X) lin.x = 0.0f;
-			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_Y) lin.y = 0.0f;
-			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_Z) lin.z = 0.0f;
-			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_X) ang.x = 0.0f;
-			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_Y) ang.y = 0.0f;
-			if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_Z) ang.z = 0.0f;
+			avbdApplyLockFlagsToVel(b.core->lockFlags, lin, ang);
 			if(b.core->linearDamping > 0.0f) lin *= 1.0f / (1.0f + b.core->linearDamping * dt);
 			if(b.core->angularDamping > 0.0f) ang *= 1.0f / (1.0f + b.core->angularDamping * dt);
 			const PxReal linSq = lin.magnitudeSquared();
@@ -4821,12 +4807,7 @@ void AvbdDynamicsContext::prepareRigidVelocities(PxReal dt)
 		}
 		else
 			avbdPoseDeltaVel(b, invH, lin, ang);
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_X) lin.x = 0.0f;
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_Y) lin.y = 0.0f;
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_Z) lin.z = 0.0f;
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_X) ang.x = 0.0f;
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_Y) ang.y = 0.0f;
-		if(b.core->lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_Z) ang.z = 0.0f;
+		avbdApplyLockFlagsToVel(b.core->lockFlags, lin, ang);
 
 		b.outputLinVel = lin;
 		b.outputAngVel = ang;

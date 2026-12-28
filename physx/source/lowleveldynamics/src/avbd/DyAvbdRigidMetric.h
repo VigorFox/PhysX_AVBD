@@ -78,14 +78,14 @@ PX_FORCE_INLINE PxVec3 avbdAcceptedRotationDisplacement(const PxQuat& q0, const 
 // A finite positional spring damps material strain, not accumulated world
 // displacement projected onto the current tangent. Common finite motion
 // leaves C unchanged. The return value uses the existing (k + d/dt) metric.
-template<class T> PX_FORCE_INLINE T avbdFiniteSpringResidual(T stiffness,
+template<class T> PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdFiniteSpringResidual(T stiffness,
 	T dampingOverDt, T current, T initial, T targetStep)
 {
 	return (stiffness * current + dampingOverDt * (current - initial - targetStep)) /
 		(stiffness + dampingOverDt);
 }
 
-PX_FORCE_INLINE PxReal avbdFiniteSpringResidual(PxReal stiffness,
+PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal avbdFiniteSpringResidual(PxReal stiffness,
 	PxReal dampingOverDt, PxReal current, PxReal initial, PxReal targetStep)
 {
 	return avbdFiniteSpringResidual<PxReal>(stiffness, dampingOverDt, current, initial, targetStep);
@@ -101,7 +101,7 @@ template<class T> struct AvbdRotationPotentialT
 typedef AvbdRotationPotentialT<PxReal> AvbdRotationPotential;
 
 // Pull a row covector through r(q)=2 im(q*qReference^-1).
-PX_FORCE_INLINE PxVec3 avbdRotationChartGradient(const PxQuat& reference,
+PX_CUDA_CALLABLE PX_FORCE_INLINE PxVec3 avbdRotationChartGradient(const PxQuat& reference,
 	const PxQuat& candidate, const PxVec3& covector)
 {
 	// At the relinearization pose the chart differential is exactly I.
@@ -190,6 +190,90 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE bool avbdJointAngularCoordinate(const PxQuat& f
 	gradient = frameA.rotate(
 		(g * rel.w + imag.cross(g) - imag * gw) * 0.5f);
 	return PxIsFinite(C) && gradient.isFinite();
+}
+
+// Primitive for a bounded bilateral/unilateral AL row potential. Shared across
+// Full CPU, Embedded CPU, Full CUDA, and Embedded CUDA paths.
+template<class T>
+PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdBoundedRowEnergyT(
+	T C, T penalty, T lambda, T lower, T upper)
+{
+	if(!(penalty > T(0)))
+	{
+		const T clamped = (lambda < lower) ? lower : ((lambda > upper) ? upper : lambda);
+		return clamped * C;
+	}
+	const T invP = T(1) / penalty;
+	const T shifted = C + lambda * invP;
+	const T loShift = lower * invP;
+	const T hiShift = upper * invP;
+	if(shifted < loShift)
+		return lower * (shifted - T(0.5) * loShift);
+	if(shifted > hiShift)
+		return upper * (shifted - T(0.5) * hiShift);
+	return T(0.5) * penalty * shifted * shifted;
+}
+
+// Derivative and active Gauss-Newton stiffness of avbdBoundedRowEnergyT.
+template<class T>
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdBoundedRowForceAndStiffness(
+	T fRaw, T penalty, T lower, T upper, T& outForce, T& outStiffness)
+{
+	if(fRaw < lower)
+	{
+		outForce = lower;
+		outStiffness = T(0);
+	}
+	else if(fRaw > upper)
+	{
+		outForce = upper;
+		outStiffness = T(0);
+	}
+	else
+	{
+		outForce = fRaw;
+		outStiffness = penalty;
+	}
+}
+
+// One rigid endpoint's spatial effective inverse mass J M^-1 J^T at frozen
+// solve-start inertia orientation qStart, with optional inverse mass scales.
+PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal avbdEndpointRowMobility(
+	PxReal invMass, const PxVec3& invInertia, const PxQuat& qStart,
+	const PxVec3& jLin, const PxVec3& jAng,
+	PxReal linScale = 1.0f, PxReal angScale = 1.0f)
+{
+	const PxVec3 jAngLocal = qStart.rotateInv(jAng);
+	return (invMass * linScale) * jLin.magnitudeSquared() +
+		angScale * (jAngLocal.x * jAngLocal.x * invInertia.x +
+			jAngLocal.y * jAngLocal.y * invInertia.y +
+			jAngLocal.z * jAngLocal.z * invInertia.z);
+}
+
+// Project linear and angular velocities onto unlocked DOFs.
+// Bit layout matches PxRigidDynamicLockFlag (bits 0..2 linear XYZ, 3..5 angular XYZ).
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdApplyLockFlagsToVel(
+	PxU16 lockFlags, PxVec3& lin, PxVec3& ang)
+{
+	if(!lockFlags)
+		return;
+	if(lockFlags & (1u << 0)) lin.x = 0.0f;
+	if(lockFlags & (1u << 1)) lin.y = 0.0f;
+	if(lockFlags & (1u << 2)) lin.z = 0.0f;
+	if(lockFlags & (1u << 3)) ang.x = 0.0f;
+	if(lockFlags & (1u << 4)) ang.y = 0.0f;
+	if(lockFlags & (1u << 5)) ang.z = 0.0f;
+}
+
+// Clamped Augmented Lagrangian dual update with interior-only penalty growth.
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdUpdateHardRowDual(
+	PxReal C, PxReal dualStep, PxReal minLambda, PxReal maxLambda,
+	PxReal rowBeta, PxReal rhoMax, PxReal& lambda, PxReal& rho)
+{
+	const PxReal next = PxClamp(lambda + dualStep * C, minLambda, maxLambda);
+	lambda = next;
+	if(next > minLambda && next < maxLambda)
+		rho = PxMin(rhoMax, rho + rowBeta * PxAbs(C));
 }
 
 } // namespace Dy

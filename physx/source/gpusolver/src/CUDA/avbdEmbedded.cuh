@@ -98,19 +98,13 @@ __device__ __forceinline__ PxMat33 embedComputeWorldSqrtInertia(const PxVec3& in
 __device__ __forceinline__ PxVec3 embedRotationChartGradient(
 	const PxQuat& reference, const PxQuat& candidate, const PxVec3& covector)
 {
-	if (reference == candidate || reference == -candidate)
-		return covector;
-	PxQuat error = candidate * reference.getConjugate();
-	if (error.w < 0.0f)
-		error = -error;
-	return covector * error.w + error.getImaginaryPart().cross(covector);
+	return Dy::avbdRotationChartGradient(reference, candidate, covector);
 }
 
 __device__ __forceinline__ PxReal embedFiniteSpringResidual(
 	PxReal stiffness, PxReal dampingOverDt, PxReal current, PxReal initial, PxReal targetStep)
 {
-	return (stiffness * current + dampingOverDt * (current - initial - targetStep)) /
-		(stiffness + dampingOverDt);
+	return Dy::avbdFiniteSpringResidual<PxReal>(stiffness, dampingOverDt, current, initial, targetStep);
 }
 
 __device__ __forceinline__ PxReal embedEvalRowC(
@@ -1054,15 +1048,9 @@ __device__ __noinline__ bool embedUpdateJointDual(
 		(void)generalHardJointPenaltyCached(false, jr.rho[r],
 			jr.invMob[r], jr.pointMinMass, jr.pointMaxMass, invH2, &dualStep);
 		const PxReal C = embedEvalRowCCached(jr, ex, w, r, jc);
-		PxReal next = jr.lambda[r] + dualStep * C;
-		next = PxClamp(next, jr.minLambda[r], jr.maxLambda[r]);
-		jr.lambda[r] = next;
-		if (next > jr.minLambda[r] && next < jr.maxLambda[r])
-		{
-			const bool angRow = (jr.jLinA[r].magnitudeSquared() < 1.0e-12f && jr.jLinB[r].magnitudeSquared() < 1.0e-12f);
-			const PxReal rowBeta = angRow ? (beta * AVBD_EMBED_GPU_BETA_ANG_SCALE) : beta;
-			jr.rho[r] = PxMin(AVBD_EMBED_GPU_RHO_MAX, jr.rho[r] + rowBeta * PxAbs(C));
-		}
+		const bool angRow = (jr.jLinA[r].magnitudeSquared() < 1.0e-12f && jr.jLinB[r].magnitudeSquared() < 1.0e-12f);
+		const PxReal rowBeta = angRow ? (beta * AVBD_EMBED_GPU_BETA_ANG_SCALE) : beta;
+		Dy::avbdUpdateHardRowDual(C, dualStep, jr.minLambda[r], jr.maxLambda[r], rowBeta, AVBD_EMBED_GPU_RHO_MAX, jr.lambda[r], jr.rho[r]);
 		if (!PxIsFinite(jr.lambda[r]) || !PxIsFinite(jr.rho[r]))
 			return false;
 	}

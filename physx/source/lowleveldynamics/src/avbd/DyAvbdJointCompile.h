@@ -5,6 +5,7 @@
 #define DY_AVBD_JOINT_COMPILE_H
 
 #include "avbd/DyAvbdInternal.h"
+#include "avbd/DyAvbdJointMath.h"
 #include "DyConstraint.h"
 #include "DyConstraintPrep.h"
 #include "PxConstraintDesc.h"
@@ -246,23 +247,7 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 	// A pure point joint is emitted as exactly three bilateral translation rows.
 	// Compile the three-dimensional row space in a fixed world basis so its
 	// scalar multipliers do not rotate with solverPrep's local basis across sweeps.
-	bool pointLock = newNbRows == 3u;
-	for(PxU32 r = 0; r < newNbRows && pointLock; ++r)
-	{
-		const Px1DConstraint& pr = rows[r];
-		const PxU16 excluded = PxU16(Px1DConstraintFlag::eANGULAR_CONSTRAINT) |
-			PxU16(Px1DConstraintFlag::eSPRING);
-		pointLock = (pr.flags & excluded) == 0 &&
-			pr.minImpulse < 0.0f && pr.maxImpulse > 0.0f &&
-			PxAbs(pr.linear0.magnitudeSquared() - 1.0f) < 1.0e-3f &&
-			(pr.linear0 - pr.linear1).magnitudeSquared() < 1.0e-6f;
-	}
-	if(pointLock)
-	{
-		pointLock = PxAbs(rows[0].linear0.dot(rows[1].linear0)) < 1.0e-3f &&
-			PxAbs(rows[0].linear0.dot(rows[2].linear0)) < 1.0e-3f &&
-			PxAbs(rows[1].linear0.dot(rows[2].linear0)) < 1.0e-3f;
-	}
+	const bool pointLock = avbdIsPointLock1DRows(rows, newNbRows);
 	if(pointLock && !state.pointInitialized)
 	{
 		// The first compile occurs at the authored joint pose. Persist these
@@ -445,18 +430,14 @@ inline AvbdJointWritebackResult avbdComputeAndApplyJointWriteback(
 					if(row.header().bodyA < bodyCount)
 					{
 						const AvbdSolverBody& b = bodies[row.header().bodyA];
-						const PxVec3 ja = b.qStart.rotateInv(row.scalar().jAngA);
-						mobility += b.invMass * row.scalar().jLinA.magnitudeSquared() +
-							ja.x * ja.x * b.invInertia.x + ja.y * ja.y * b.invInertia.y +
-							ja.z * ja.z * b.invInertia.z;
+						mobility += avbdEndpointRowMobility(b.invMass, b.invInertia, b.qStart,
+							row.scalar().jLinA, row.scalar().jAngA);
 					}
 					if(row.header().bodyB < bodyCount)
 					{
 						const AvbdSolverBody& b = bodies[row.header().bodyB];
-						const PxVec3 jb = b.qStart.rotateInv(row.scalar().jAngB);
-						mobility += b.invMass * row.scalar().jLinB.magnitudeSquared() +
-							jb.x * jb.x * b.invInertia.x + jb.y * jb.y * b.invInertia.y +
-							jb.z * jb.z * b.invInertia.z;
+						mobility += avbdEndpointRowMobility(b.invMass, b.invInertia, b.qStart,
+							row.scalar().jLinB, row.scalar().jAngB);
 					}
 					if(mobility > 1.0e-12f && PxIsFinite(mobility))
 						penalty /= mobility;

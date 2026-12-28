@@ -3,6 +3,7 @@
 
 #include "avbd/DyAvbdEmbeddedBlock.h"
 #include "avbd/DyAvbdRigidMetric.h"
+#include "avbd/DyAvbdJointMath.h"
 #include "DyConstraint.h"
 #include "DyConstraintPrep.h"
 #include "DyTGS.h"
@@ -75,95 +76,23 @@ PX_FORCE_INLINE PxMat33 computeWorldSqrtInertiaFromInv(const PxVec3& invInertia,
 	return sqrtI;
 }
 
+static_assert(PxRigidDynamicLockFlag::eLOCK_LINEAR_X == (1u << 0) &&
+	PxRigidDynamicLockFlag::eLOCK_ANGULAR_Z == (1u << 5),
+	"avbdApplyLockFlagsToVel bit layout must match PxRigidDynamicLockFlag");
+
 PX_FORCE_INLINE double boundedRowEnergyDouble(double C, double penalty, double lambda, double lower, double upper)
 {
-	if (!(penalty > 0.0))
-	{
-		const double clamped = (lambda < lower) ? lower : ((lambda > upper) ? upper : lambda);
-		return clamped * C;
-	}
-	const double shifted = C + lambda / penalty;
-	const double loShift = lower / penalty;
-	const double hiShift = upper / penalty;
-	if (shifted < loShift)
-		return lower * (shifted - 0.5 * loShift);
-	if (shifted > hiShift)
-		return upper * (shifted - 0.5 * hiShift);
-	return 0.5 * penalty * shifted * shifted;
+	return avbdBoundedRowEnergyT<double>(C, penalty, lambda, lower, upper);
 }
 
 PX_FORCE_INLINE bool solveCholesky6Double(double H[6][6], const double rhsIn[6], PxU16 lockFlags, double xOut[6])
 {
-	double rhs[6];
-	for (PxU32 i = 0; i < 6; ++i)
-		rhs[i] = rhsIn[i];
-
-	if (lockFlags != 0u)
-	{
-		const PxU32 locked = lockFlags & 0x3fu;
-		for (PxU32 d = 0; d < 6; ++d)
-		{
-			if (locked & (1u << d))
-			{
-				for (PxU32 j = 0; j < 6; ++j)
-					H[d][j] = H[j][d] = 0.0;
-				H[d][d] = 1.0;
-				rhs[d] = 0.0;
-			}
-		}
-	}
-
-	double L[6][6] = {};
-	for (PxU32 i = 0; i < 6; ++i)
-	{
-		for (PxU32 j = i; j < 6; ++j)
-		{
-			double sum = H[i][j] + (i == j ? AVBD_EMBED_LDLT_REG : 0.0);
-			for (PxU32 k = 0; k < i; ++k)
-				sum -= L[i][k] * L[j][k];
-			if (i == j)
-			{
-				if (sum <= 1.0e-12)
-					sum = 1.0e-12;
-				L[i][i] = std::sqrt(sum);
-			}
-			else
-			{
-				L[j][i] = sum / L[i][i];
-			}
-		}
-	}
-
-	double y[6];
-	for (PxU32 i = 0; i < 6; ++i)
-	{
-		double sum = rhs[i];
-		for (PxU32 k = 0; k < i; ++k)
-			sum -= L[i][k] * y[k];
-		y[i] = sum / L[i][i];
-	}
-	for (PxI32 i = 5; i >= 0; --i)
-	{
-		double sum = y[PxU32(i)];
-		for (PxU32 k = PxU32(i) + 1; k < 6; ++k)
-			sum -= L[k][PxU32(i)] * xOut[k];
-		xOut[PxU32(i)] = sum / L[PxU32(i)][PxU32(i)];
-		if (!PxIsFinite(PxReal(xOut[PxU32(i)])))
-			return false;
-	}
-	return true;
+	return avbdSolveCholesky6Double(H, rhsIn, lockFlags, AVBD_EMBED_LDLT_REG, xOut);
 }
 
 PX_FORCE_INLINE void applyLockFlagsToVel(PxU16 lockFlags, PxVec3& lin, PxVec3& ang)
 {
-	if (!lockFlags)
-		return;
-	if (lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_X) lin.x = 0.0f;
-	if (lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_Y) lin.y = 0.0f;
-	if (lockFlags & PxRigidDynamicLockFlag::eLOCK_LINEAR_Z) lin.z = 0.0f;
-	if (lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_X) ang.x = 0.0f;
-	if (lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_Y) ang.y = 0.0f;
-	if (lockFlags & PxRigidDynamicLockFlag::eLOCK_ANGULAR_Z) ang.z = 0.0f;
+	avbdApplyLockFlagsToVel(lockFlags, lin, ang);
 }
 
 } // anonymous namespace
@@ -380,22 +309,7 @@ void AvbdEmbeddedIslandBlock::refreshJoint(PxU32 jointIdx, PxReal h, PxReal tota
 			rows1d[r].minImpulse < 0.0f && rows1d[r].maxImpulse > 0.0f;
 	}
 
-	bool candidatePointLock = (newNbRows == 3u);
-	for (PxU32 r = 0; r < newNbRows && candidatePointLock; ++r)
-	{
-		const Px1DConstraint& pr = rows1d[r];
-		const PxU16 excluded = PxU16(Px1DConstraintFlag::eANGULAR_CONSTRAINT) | PxU16(Px1DConstraintFlag::eSPRING);
-		candidatePointLock = (pr.flags & excluded) == 0 &&
-			pr.minImpulse < 0.0f && pr.maxImpulse > 0.0f &&
-			PxAbs(pr.linear0.magnitudeSquared() - 1.0f) < 1.0e-3f &&
-			(pr.linear0 - pr.linear1).magnitudeSquared() < 1.0e-6f;
-	}
-	if (candidatePointLock)
-	{
-		candidatePointLock = PxAbs(rows1d[0].linear0.dot(rows1d[1].linear0)) < 1.0e-3f &&
-			PxAbs(rows1d[0].linear0.dot(rows1d[2].linear0)) < 1.0e-3f &&
-			PxAbs(rows1d[1].linear0.dot(rows1d[2].linear0)) < 1.0e-3f;
-	}
+	const bool candidatePointLock = avbdIsPointLock1DRows(rows1d, newNbRows);
 	// Match avbdGeneralJoint.cuh:830: only use fixed 1e6 point-lock penalty when ALL joints in the
 	// embedded block are point locks (pure ball-socket / chainmail networks). Mixed mechanisms
 	// (e.g. scissor lifts with revolute + prismatic + spherical loops) use adaptive AVBD_RHO so
@@ -583,16 +497,14 @@ void AvbdEmbeddedIslandBlock::refreshJoint(PxU32 jointIdx, PxReal h, PxReal tota
 		if (jnt.bodyA < mBodies.size() && mBodies[jnt.bodyA].isDynamic)
 		{
 			const EmbedBody& b = mBodies[jnt.bodyA];
-			const PxVec3 ja = b.qStart.rotateInv(dst.jAngA);
-			mobility += (b.invMass * jnt.invMassScale[0]) * dst.jLinA.magnitudeSquared() +
-				jnt.invMassScale[1] * (ja.x * ja.x * b.invInertia.x + ja.y * ja.y * b.invInertia.y + ja.z * ja.z * b.invInertia.z);
+			mobility += avbdEndpointRowMobility(b.invMass, b.invInertia, b.qStart,
+				dst.jLinA, dst.jAngA, jnt.invMassScale[0], jnt.invMassScale[1]);
 		}
 		if (jnt.bodyB < mBodies.size() && mBodies[jnt.bodyB].isDynamic)
 		{
 			const EmbedBody& b = mBodies[jnt.bodyB];
-			const PxVec3 jb = b.qStart.rotateInv(dst.jAngB);
-			mobility += (b.invMass * jnt.invMassScale[2]) * dst.jLinB.magnitudeSquared() +
-				jnt.invMassScale[3] * (jb.x * jb.x * b.invInertia.x + jb.y * jb.y * b.invInertia.y + jb.z * jb.z * b.invInertia.z);
+			mobility += avbdEndpointRowMobility(b.invMass, b.invInertia, b.qStart,
+				dst.jLinB, dst.jAngB, jnt.invMassScale[2], jnt.invMassScale[3]);
 		}
 		dst.cachedInvMobility = (PxIsFinite(mobility) && mobility > 1.0e-12f) ? (1.0f / mobility) : 0.0f;
 	}
@@ -873,18 +785,8 @@ void AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2)
 				e0 += boundedRowEnergyDouble(C, pen, double(row.lambda), lo, hi);
 			}
 
-			double f = fRaw;
-			double kEff = pen;
-			if (fRaw < lo)
-			{
-				f = lo;
-				kEff = 0.0;
-			}
-			else if (fRaw > hi)
-			{
-				f = hi;
-				kEff = 0.0;
-			}
+			double f = 0.0, kEff = 0.0;
+			avbdBoundedRowForceAndStiffness<double>(fRaw, pen, lo, hi, f, kEff);
 			if (row.flags & eROW_DRIVE)
 				f -= double(row.driveBaseForce);
 
@@ -984,16 +886,9 @@ void AvbdEmbeddedIslandBlock::updateDuals(PxReal h, PxReal totalDt, PxReal lengt
 			PxReal dualStep = row.rho;
 			(void)computeHardRowPenalty(jnt, r, invH2, &dualStep);
 
-			PxReal nextLambda = row.lambda + dualStep * C;
-			nextLambda = PxClamp(nextLambda, row.minLambda, row.maxLambda);
-			row.lambda = nextLambda;
-
-			if (nextLambda > row.minLambda && nextLambda < row.maxLambda)
-			{
-				const bool angularRow = (row.jLinA.magnitudeSquared() < 1.0e-12f && row.jLinB.magnitudeSquared() < 1.0e-12f);
-				const PxReal rowBeta = angularRow ? (beta * AVBD_EMBED_BETA_ANG_SCALE) : beta;
-				row.rho = PxMin(AVBD_EMBED_RHO_MAX, row.rho + rowBeta * PxAbs(C));
-			}
+			const bool angularRow = (row.jLinA.magnitudeSquared() < 1.0e-12f && row.jLinB.magnitudeSquared() < 1.0e-12f);
+			const PxReal rowBeta = angularRow ? (beta * AVBD_EMBED_BETA_ANG_SCALE) : beta;
+			avbdUpdateHardRowDual(C, dualStep, row.minLambda, row.maxLambda, rowBeta, AVBD_EMBED_RHO_MAX, row.lambda, row.rho);
 		}
 	}
 }

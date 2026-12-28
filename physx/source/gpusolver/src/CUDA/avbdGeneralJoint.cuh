@@ -91,18 +91,7 @@ __device__ __forceinline__ bool avbdGeneralLdlt6Float(PxReal h[21], PxReal rhs[6
 __device__ __forceinline__ PxReal avbdBoundedRowEnergyFloat(PxReal C, PxReal penalty,
 	PxReal lambda, PxReal lower, PxReal upper)
 {
-	if (!(penalty > 0.0f))
-	{
-		const PxReal clamped = (lambda < lower) ? lower : ((lambda > upper) ? upper : lambda);
-		return clamped * C;
-	}
-	const PxReal invP = 1.0f / penalty;
-	const PxReal shifted = C + lambda * invP;
-	if (shifted < lower * invP)
-		return lower * (shifted - 0.5f * lower * invP);
-	if (shifted > upper * invP)
-		return upper * (shifted - 0.5f * upper * invP);
-	return 0.5f * penalty * shifted * shifted;
+	return Dy::avbdBoundedRowEnergyT<PxReal>(C, penalty, lambda, lower, upper);
 }
 
 __device__ __forceinline__ bool avbdGeneralLdlt6Double(double h[21], double rhs[6], PxU32 lockFlags, PxReal xOut[6])
@@ -188,17 +177,7 @@ __device__ __forceinline__ bool avbdGeneralLdlt6Double(double h[21], double rhs[
 __device__ __forceinline__ double avbdBoundedRowEnergyDouble(double C, double penalty,
 	double lambda, double lower, double upper)
 {
-	if (!(penalty > 0.0))
-	{
-		const double clamped = (lambda < lower) ? lower : ((lambda > upper) ? upper : lambda);
-		return clamped * C;
-	}
-	const double shifted = C + lambda / penalty;
-	if (shifted < lower / penalty)
-		return lower * (shifted - 0.5 * lower / penalty);
-	if (shifted > upper / penalty)
-		return upper * (shifted - 0.5 * upper / penalty);
-	return 0.5 * penalty * shifted * shifted;
+	return Dy::avbdBoundedRowEnergyT<double>(C, penalty, lambda, lower, upper);
 }
 
 __device__ __forceinline__ PxVec3 avbdGenAcceptedRotDisp(const PxQuat& q0, const PxQuat& q1)

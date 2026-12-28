@@ -6,6 +6,7 @@
 
 #include "foundation/PxMath.h"
 #include "foundation/PxVec3.h"
+#include "DyAvbdRigidMetric.h"
 
 namespace physx
 {
@@ -134,14 +135,7 @@ PX_FORCE_INLINE double avbdUnilateralContactEnergyChange(double gap,double chang
 PX_FORCE_INLINE PxReal avbdBoundedRowEnergy(PxReal C, PxReal penalty,
 	PxReal lambda, PxReal lower, PxReal upper)
 {
-	if(!(penalty > 0.0f))
-		return PxClamp(lambda, lower, upper) * C;
-	const PxReal shifted = C + lambda / penalty;
-	if(shifted < lower / penalty)
-		return lower * (shifted - 0.5f * lower / penalty);
-	if(shifted > upper / penalty)
-		return upper * (shifted - 0.5f * upper / penalty);
-	return 0.5f * penalty * shifted * shifted;
+	return avbdBoundedRowEnergyT<PxReal>(C, penalty, lambda, lower, upper);
 }
 
 // Integral of clamp(penalty*C + lambda, minForce, 0).  The additive
