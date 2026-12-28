@@ -724,7 +724,6 @@ private:
     void solveCoarseMembraneBlock(AvbdIslandSurfaceCache& surface,const AvbdMembraneCoarseLevel& level,PxU32 blockIdx);
     void solveCoarseMembraneRange(PxU32 begin,PxU32 end);
     bool dispatchCoarseMembrane();
-    void solveIncidenceFace(PxU32 row);
     void solveIncidencePrimal(PxU32 row);
     void solveIncidenceUnstagedFallback(const AvbdMembranePacket& packet, PxU32 blockStart, PxU32& localSolves);
     struct ContactPacket {PxU8 rows,entries;};
@@ -1211,8 +1210,8 @@ private:
         JointRefreshPhase jointRefreshPhase = eJOINT_REFRESH_IDLE;
         IterPhase iterPhase = eITER_PRIMAL;
         FinishPhase finishPhase = eFINISH_INIT;
-        PxU32 jointRefreshStart=0,jointRefreshCursor=0,jointRefreshRowBase=0,jointRowTotal=0;
-        PxU32 dualJointStart=0,dualJointCursor=0,dualContactCursor=0;
+        PxU32 jointRefreshCursor=0,jointRefreshRowBase=0,jointRowTotal=0;
+        PxU32 dualJointCursor=0,dualContactCursor=0;
         PxU32 finishJointCursor=0,finishBodyCursor=0;
         PxReal iterPrimalStep=0.0f;
         bool jointRefreshPending=false,jointRefreshBeginStep=false,jointRefreshFuseDual=false,fusedDualDirty=false;
@@ -1220,7 +1219,7 @@ private:
         bool hasPointNetwork = false, allPointNetwork = false, hasPointChebyshev = false, pointNetworkRetired = false;
         bool materialPending = false;
         const PxReal* deviceMaterialImpulses = NULL; // pinned output until this synchronous publication
-        bool useJointChebyshev = false, requiresDomainClosure = false, heterogeneousConverged = false;
+        bool useJointChebyshev = false, requiresDomainClosure = false;
 		bool contactJointConverged = false, lastCoupledDomainStationary = false, sweepPrepared = false;
 		bool featherstoneCoupling = false;
 		PxReal featherstoneBiasCoeff = 0.8f;

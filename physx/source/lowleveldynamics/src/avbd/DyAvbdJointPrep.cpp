@@ -574,7 +574,6 @@ bool AvbdDynamicsContext::beginParallelJointRefresh(bool beginStep, bool fuseDua
 	}
 	mJointTopologyChanged = 0;
 	mJointHasGrounded = 0;
-	mStep.jointRefreshStart = startJoint;
 	mStep.jointRefreshCursor = startJoint;
 	mStep.jointRefreshRowBase = rowBase;
 	mStep.jointRefreshBeginStep = beginStep;

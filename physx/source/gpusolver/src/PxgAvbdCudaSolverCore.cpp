@@ -80,16 +80,12 @@ PxgAvbdCudaSolverCore::PxgAvbdCudaSolverCore(PxgCudaKernelWranglerManager* gpuKe
 	mNbTruePartitions(0),
 	mTotalManagers(0),
 	mTotalContactBatches(0),
-	mTotalRigidContactBatches(0),
-	mTotalArtiContactBatches(0),
 	mMaxPositionIterations(4u),
 	mNumRigidBodies(0),
 	mTotalBodies(0),
 	mNbActiveArticulations(0),
 	mTotalArtiLinks(0),
 	mTotalArticulationCapacity(0),
-	mArtiHistorySlots(0),
-	mArtiHistoryMaxLinks(0),
 	mGraphResidentBlocks(PX_MAX_U32),
 	mPrimalResidentBlocks(PX_MAX_U32),
 	mVelResidentBlocks(PX_MAX_U32),
@@ -199,8 +195,6 @@ PxgAvbdCudaSolverCore::PxgAvbdCudaSolverCore(PxgCudaKernelWranglerManager* gpuKe
 	mArtiLinkBase(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mArtiActiveLinkOffsets(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mArtiLinkOwner(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
-	mArtiJointOwner(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
-	mArtiJointHistory(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mArtiProxies(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mArtiAnyScaleBoosted(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mHistorySlots(0u),
@@ -459,8 +453,9 @@ void PxgAvbdCudaSolverCore::constructSolverSharedDesc(PxgSolverSharedDesc<Iterat
 	iterativeData.nbActiveArticulations = mNbActiveArticulations;
 	iterativeData.totalArtiLinks = mTotalArtiLinks;
 	iterativeData.totalArticulationCapacity = mTotalArticulationCapacity;
-	iterativeData.totalRigidContactBatches = mTotalRigidContactBatches;
-	iterativeData.totalArtiContactBatches = mTotalArtiContactBatches;
+	// Reserved slots kept zeroed to preserve IterativeSolveDataAvbd byte offsets for slang-gpu ABI compatibility.
+	iterativeData.totalRigidContactBatches = 0u;
+	iterativeData.totalArtiContactBatches = 0u;
 
 	iterativeData.maxRows = mMaxAvbdRows;
 	iterativeData.maxEdgeWarm = mEdgeWarmCapacity;
@@ -753,18 +748,16 @@ void PxgAvbdCudaSolverCore::allocatePinnedDescriptors(PxgPinnedHostLinearMemoryA
 	mRsDesc = reinterpret_cast<PxgRadixSortDesc*>(hostAllocator.allocate(sizeof(PxgRadixSortDesc) * 2, 16));
 }
 
-PxU32 PxgAvbdCudaSolverCore::prepareArticulationBinding(const PxgBodySimManager& bodySimManager,
+void PxgAvbdCudaSolverCore::prepareArticulationBinding(const PxgBodySimManager& bodySimManager,
 	PxU32 numSolverBodies, PxU32 nbArticulations)
 {
-	// Build exact compacted active articulation link/joint maps for the unified AVBD body table.
+	// Build compacted active articulation link maps for the unified AVBD body table (Featherstone RC coupling).
 	mArtiPreIntegrated = false;
 	mNumRigidBodies = numSolverBodies;
 	mNbActiveArticulations = nbArticulations;
 	mTotalArticulationCapacity = bodySimManager.mTotalNumArticulations;
 	mHostArtiActiveLinkOffsets.forceSize_Unsafe(0);
 	mHostArtiLinkOwner.forceSize_Unsafe(0);
-	mHostArtiJointOwner.forceSize_Unsafe(0);
-	PxU32 maxActiveLinks = 0u;
 	if (nbArticulations > 0u)
 	{
 		const IG::IslandSim& sim = mGpuContext->getIslandManager().getAccurateIslandSim();
@@ -777,13 +770,10 @@ PxU32 PxgAvbdCudaSolverCore::prepareArticulationBinding(const PxgBodySimManager&
 			const PxNodeIndex nodeIdx = mGpuContext->mActiveNodeIndex[artiStart + a];
 			const Dy::FeatherstoneArticulation* artic = getArticulationFromIG(sim, nodeIdx);
 			const PxU32 nLinks = artic ? artic->getArticulationData().getLinkCount() : 0u;
-			maxActiveLinks = PxMax(maxActiveLinks, nLinks);
 			for (PxU32 l = 0u; l < nLinks; ++l)
 			{
 				const PxU32 packed = (a << 16) | (l & 0xFFFFu);
 				mHostArtiLinkOwner.pushBack(packed);
-				if (l > 0u && !mUseFeatherstoneCoupling)
-					mHostArtiJointOwner.pushBack(packed);
 			}
 			linkCursor += nLinks;
 		}
@@ -791,7 +781,6 @@ PxU32 PxgAvbdCudaSolverCore::prepareArticulationBinding(const PxgBodySimManager&
 	}
 	mTotalArtiLinks = mHostArtiLinkOwner.size();
 	mTotalBodies = numSolverBodies + mTotalArtiLinks;
-	const PxU32 totalArtiIntJoints = mHostArtiJointOwner.size();
 
 	if (mTotalArticulationCapacity > 0u)
 	{
@@ -815,28 +804,6 @@ PxU32 PxgAvbdCudaSolverCore::prepareArticulationBinding(const PxgBodySimManager&
 			mArtiAnyScaleBoosted.allocate(sizeof(PxU32), PX_FL);
 		}
 	}
-	if (totalArtiIntJoints > 0u)
-	{
-		mArtiJointOwner.allocate(totalArtiIntJoints * sizeof(PxU32), PX_FL);
-		mCudaContext->memcpyHtoDAsync(mArtiJointOwner.getDevicePtr(), mHostArtiJointOwner.begin(),
-			totalArtiIntJoints * sizeof(PxU32), mStream);
-		const PxU32 maxLinks = PxMax(maxActiveLinks, mGpuContext->getSimulationCore()->getMaxArticulationLinks());
-		const PxU32 neededHist = PxMax(1u, mTotalArticulationCapacity * PxMax(1u, maxLinks));
-		if (maxLinks > mArtiHistoryMaxLinks)
-		{
-			mArtiJointHistory.allocate(neededHist * sizeof(nativeJoint::ArtiHistory), PX_FL);
-			mCudaContext->memsetD32Async(mArtiJointHistory.getDevicePtr(), 0u,
-				PxU32((size_t(neededHist) * sizeof(nativeJoint::ArtiHistory)) / sizeof(PxU32)), mStream);
-			mArtiHistoryMaxLinks = maxLinks;
-			mArtiHistorySlots = neededHist;
-		}
-		else if (neededHist > mArtiHistorySlots)
-		{
-			mArtiJointHistory.allocateCopyOldDataZeroNewAsync(neededHist * sizeof(nativeJoint::ArtiHistory), mCudaContext, mStream, PX_FL);
-			mArtiHistorySlots = neededHist;
-		}
-	}
-	return totalArtiIntJoints;
 }
 
 void PxgAvbdCudaSolverCore::bindGeneralJointDeviceBuffers(PxU32 safeJoints, PxU32 safeBodies, PxU32 maxGenRefs)
@@ -876,21 +843,21 @@ void PxgAvbdCudaSolverCore::bindGeneralJointDeviceBuffers(PxU32 safeJoints, PxU3
 }
 
 void PxgAvbdCudaSolverCore::ensureNativeJointDeviceBuffers(const PxgConstraintPrePrepData& data,
-	const PxgPartitionData& pData, PxU32 nbArticulations, PxU32 totalArtiIntJoints, bool hasUnsupportedConstraints)
+	const PxgPartitionData& pData, PxU32 nbArticulations, bool hasUnsupportedConstraints)
 {
 	const PxU32 rigidJointCount = pData.numTotalConstraints + pData.numTotalStaticConstraints;
 	const PxU32 artiExtJointCount = pData.numTotalArtiConstraints + pData.numTotalArtiStaticConstraints + pData.numTotalArtiSelfConstraints;
 	mPairs.rigidJointCount = rigidJointCount;
 	mPairs.staticCount = pData.numTotalStaticConstraints;
 	mPairs.artiExtJointCount = artiExtJointCount;
-	mPairs.artiIntJointCount = totalArtiIntJoints;
-	mPairs.count = rigidJointCount + artiExtJointCount + totalArtiIntJoints;
+	mPairs.artiIntJointCount = 0u;
+	mPairs.count = rigidJointCount + artiExtJointCount;
 	mPairs.totalRigidJoints = data.nbTotalRigidJoints;
 	mPairs.totalArtiJoints = data.nbTotalArtiJoints;
-	mPairs.maxArtiLinks = PxMax(1u, mArtiHistoryMaxLinks);
-	mPairs.totalArtiHistorySlots = mArtiHistorySlots;
-	mPairs.artiHistory = mArtiHistorySlots ? reinterpret_cast<nativeJoint::ArtiHistory*>(mArtiJointHistory.getDevicePtr()) : NULL;
-	mPairs.artiJointOwner = totalArtiIntJoints ? reinterpret_cast<const PxU32*>(mArtiJointOwner.getDevicePtr()) : NULL;
+	mPairs.maxArtiLinks = 1u;
+	mPairs.totalArtiHistorySlots = 0u;
+	mPairs.artiHistory = NULL;
+	mPairs.artiJointOwner = NULL;
 	mPairs.unsupported = PxU32(hasUnsupportedConstraints);
 
 	const PxU32 totalD6History = data.nbGpuRigidJoints + data.nbGpuArtiJoints;
@@ -1051,8 +1018,8 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 	PxgBodySimManager& bodySimManager = mGpuContext->getSimulationController()->getBodySimManager();
 	const bool hasUnsupportedConstraints = bodySimManager.mActivePBDParticleSystems.size() > 0;
 
-	const PxU32 totalArtiIntJoints = prepareArticulationBinding(bodySimManager, numSolverBodies, nbArticulations);
-	ensureNativeJointDeviceBuffers(data, pData, nbArticulations, totalArtiIntJoints, hasUnsupportedConstraints);
+	prepareArticulationBinding(bodySimManager, numSolverBodies, nbArticulations);
+	ensureNativeJointDeviceBuffers(data, pData, nbArticulations, hasUnsupportedConstraints);
 
 	if (hasUnsupportedConstraints)
 	{
@@ -1088,8 +1055,6 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 	const PxU32 numArti1dConstraintBatches = data.numArti1dConstraintBatches + data.numArtiStatic1dConstraintBatches + data.numArtiSelf1dConstraintBatches;
 	const PxU32 totalNum1DConstraintBatches = numTotalRigid1DConstraintBatches + numArti1dConstraintBatches;
 	const PxU32 totalContactBatches = numTotalRigidContactBatches + numArtiContactBatches;
-	mTotalRigidContactBatches = numTotalRigidContactBatches;
-	mTotalArtiContactBatches = numArtiContactBatches;
 	mTotalContactBatches = totalContactBatches;
 	PxU32 maxPosIters = 4u;
 	for (PxU32 i = 0u; i < numIslands; ++i)
@@ -1115,9 +1080,6 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 
 	mSolverBodyReferences.allocate(totalActiveBodyCount * numSlabs * sizeof(PxgSolverReferences), PX_FL);
 	mBlockWorkUnits.allocate(sizeof(PxgBlockWorkUnit) * totalContactBatches, PX_FL);
-
-	mConstraintsPerPartition.allocate(sizeof(PxU32) * pData.numConstraintsPerPartition, PX_FL);
-	mArtiConstraintsPerPartition.allocate(sizeof(PxU32) * pData.numArtiConstraintsPerPartition, PX_FL);
 
 	mConstraintContactPrepBlockPool.allocate(sizeof(PxgBlockContactData) * totalContactBatches, PX_FL);
 	mConstraint1DPrepBlockPool.allocate(sizeof(PxgBlockConstraint1DData) * totalNum1DConstraintBatches, PX_FL);
@@ -1228,8 +1190,6 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 
 	if (!mPairs.dense)
 	{
-		mCudaContext->memcpyHtoDAsync(mConstraintsPerPartition.getDevicePtr(), pData.constraintsPerPartition, sizeof(PxU32) * pData.numConstraintsPerPartition, mStream);
-		mCudaContext->memcpyHtoDAsync(mArtiConstraintsPerPartition.getDevicePtr(), pData.artiConstraintsPerPartition, sizeof(PxU32) * pData.numArtiConstraintsPerPartition, mStream);
 		mCudaContext->memcpyHtoDAsync(mConstraint1DBatchIndices.getDevicePtr(), data.constraint1DBatchIndices, sizeof(PxU32) * numDynamic1DConstraintBatches, mStream);
 		mCudaContext->memcpyHtoDAsync(mContactBatchIndices.getDevicePtr(), data.constraintContactBatchIndices, sizeof(PxU32) * numDynamicContactBatches, mStream);
 		mCudaContext->memcpyHtoDAsync(mArtiContactBatchIndices.getDevicePtr(), data.artiConstraintContactBatchIndices, sizeof(PxU32) * numArtiContactBatches, mStream);
@@ -1450,18 +1410,8 @@ void PxgAvbdCudaSolverCore::preIntegrateArticulationsIfNeeded()
 		return;
 	}
 
-	PX_PROFILE_ZONE("AvbdGpu.PreIntegrateArticulations", 0);
-	const CUfunction preIntArtiFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_PRE_INTEGRATE_ARTICULATIONS);
-	const PxU32 work = PxMax(mNbActiveArticulations, mTotalArtiLinks);
-	const PxU32 nbBlocks = PxMax(1u, (work + AVBD_GPU_BLOCK_DIM - 1u) / AVBD_GPU_BLOCK_DIM);
-	PxCudaKernelParam params[] =
-	{
-		PX_CUDA_KERNEL_PARAM(mSolverCoreDescd),
-		PX_CUDA_KERNEL_PARAM(mSharedDescd)
-	};
-	CUresult result = mCudaContext->launchKernel(preIntArtiFn, nbBlocks, 1, 1, AVBD_GPU_BLOCK_DIM, 1, 1, 0, mStream, params, sizeof(params), 0, PX_FL);
-	if (result != CUDA_SUCCESS)
-		PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU avbdGpuPreIntegrateArticulationsLaunch fail!!\n");
+	PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+		"GPU AVBD requires Featherstone coupling for reduced-coordinate articulations.");
 }
 
 void PxgAvbdCudaSolverCore::constraintPrePrepParallel(PxU32 nbConstraintBatches, PxU32 nbD6Joints, PxU32 numBodies)
@@ -2113,21 +2063,6 @@ void PxgAvbdCudaSolverCore::integrateCoreParallel(const PxU32 offset, const PxU3
 		if (mCudaContext->streamSynchronize(mStream) != CUDA_SUCCESS)
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU sync fail after integrateCoreParallel!\n");
 #endif
-	}
-
-	if (!mUseFeatherstoneCoupling && mNbActiveArticulations > 0u && mTotalArtiLinks > 0u)
-	{
-		const CUfunction artiIntFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_INTEGRATE_ARTICULATIONS);
-		const PxU32 artiBlocks = PxMax(1u, (mNbActiveArticulations + 63u) / 64u);
-		PxCudaKernelParam artiParams[] =
-		{
-			PX_CUDA_KERNEL_PARAM(mSolverCoreDescd),
-			PX_CUDA_KERNEL_PARAM(mSharedDescd),
-			PX_CUDA_KERNEL_PARAM(mPairs)
-		};
-		CUresult result = mCudaContext->launchKernel(artiIntFn, artiBlocks, 1, 1, 64u, 1, 1, 0, mStream, artiParams, sizeof(artiParams), 0, PX_FL);
-		if (result != CUDA_SUCCESS)
-			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU avbdGpuIntegrateArticulationsLaunch fail!!\n");
 	}
 }
 

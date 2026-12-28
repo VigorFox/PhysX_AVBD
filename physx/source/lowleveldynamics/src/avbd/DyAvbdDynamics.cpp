@@ -6641,7 +6641,6 @@ bool AvbdDynamicsContext::finishPostWarmPreparation()
 		{
 			mStep.topologyCacheHit = true;
 			mStep.requiresDomainClosure = false;
-			mStep.heterogeneousConverged = true;
 			mStep.contactJointConverged = !mStep.contactJointClosure;
 			mStep.lastCoupledDomainStationary = false;
 			markPrepare(6);
@@ -6697,7 +6696,6 @@ bool AvbdDynamicsContext::finishPostWarmPreparation()
 	mStep.iterationLimit = mStep.requiresDomainClosure ?
 		PxMax(mStep.minimumIterations, AVBD_DEFORMABLE_ITERS_MAX) : mStep.minimumIterations;
 	mStep.convergedHeterogeneousSweeps = 0;
-	mStep.heterogeneousConverged=!mStep.requiresDomainClosure;
 	mStep.contactJointConverged=!mStep.contactJointClosure;
 	mStep.lastCoupledDomainStationary=false;
     if(mStep.localBudget)
@@ -7081,7 +7079,6 @@ AvbdDynamicsContext::StepStageStatus AvbdDynamicsContext::advancePostPrimalItera
             }
             else if (mContactRowCount)
                 applyDualRange(0, mContactRowCount, mStep.smallIslandsActive);
-            mStep.dualJointStart = dualStartJoint;
             mStep.dualJointCursor = dualStartJoint;
             mStep.dualPending = true;
         }
@@ -7178,7 +7175,6 @@ AvbdDynamicsContext::StepStageStatus AvbdDynamicsContext::advancePostPrimalItera
             mStep.convergedHeterogeneousSweeps = 0;
         if (mStep.convergedHeterogeneousSweeps >= 2)
         {
-            mStep.heterogeneousConverged = true;
             if (mStep.contactJointConverged)
             {
                 outBreakLoop = true;

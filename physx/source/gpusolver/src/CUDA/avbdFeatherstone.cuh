@@ -1617,45 +1617,6 @@ extern "C" __global__ void avbdGpuFeatherstoneSyncLaunch(
 	}
 }
 
-extern "C" __global__ void avbdGpuFeatherstoneRefloorLaunch(
-	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc)
-{
-	IterativeSolveDataAvbd& iter = sharedDesc->iterativeData;
-	if (iter.counters->invalid != 0u)
-		return;
-	if (!iter.artiAnyScaleBoosted || *iter.artiAnyScaleBoosted == 0u)
-		return;
-
-	const PxU32 numRows = iter.counters->numRows;
-	const PxReal dt = sharedDesc->dt;
-	const PxU32 tid = blockIdx.x * blockDim.x + threadIdx.x;
-	const PxU32 stride = gridDim.x * blockDim.x;
-	for (PxU32 r = tid; r < numRows; r += stride)
-	{
-		const AvbdGpuRowPrimal& rowP = iter.rowsPrimal[r];
-		if (rowP.flags & eAVBD_GPU_ROW_FS_SELF)
-			continue;
-		const PxU32 bA = rowP.bodyA;
-		const PxU32 bB = rowP.bodyB;
-		const bool aArtic = (bA != PX_MAX_U32 && bA >= iter.numRigidBodies &&
-			(bA - iter.numRigidBodies) < iter.totalArtiLinks &&
-			iter.artiProxies[bA - iter.numRigidBodies].hasEffMass != 0u);
-		const bool bArtic = (bB != PX_MAX_U32 && bB >= iter.numRigidBodies &&
-			(bB - iter.numRigidBodies) < iter.totalArtiLinks &&
-			iter.artiProxies[bB - iter.numRigidBodies].hasEffMass != 0u);
-		if (!aArtic && !bArtic)
-			continue;
-
-		AvbdGpuDual dual = iter.duals[r];
-		const PxReal wN = avbdRowMobilityCold(iter.bodiesCold, iter.livePoses, rowP, rowP.n, false);
-		if (wN > 0.0f && dt > 0.0f)
-			avbdApplyContactPenaltyFloor(dual.penalty.x, AVBD_CONTACT_CONDITIONING / (wN * dt * dt));
-		if (dual.force.x < 0.0f)
-			avbdConditionRowTangents(iter.bodiesCold, iter.livePoses, rowP, rowP.n.cross(rowP.t0), dt, dual);
-		iter.duals[r] = dual;
-	}
-}
-
 extern "C" __global__ void avbdGpuFeatherstoneCommitLaunch(
 	const PxgSolverCoreDesc* PX_RESTRICT solverCoreDesc,
 	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,

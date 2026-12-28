@@ -323,8 +323,6 @@ __device__ __forceinline__ void finalizeGeneralJointCache(
 				jFlags |= eGEN_JOINT_HAS_DRIVE;
 			if (rf & eGEN_ROW_POINT_LOCK)
 				jFlags |= eGEN_JOINT_POINT_LOCK;
-			if (rf & eGEN_ROW_ARTIC_INTERNAL)
-				jFlags |= eGEN_JOINT_ARTIC_INTERNAL;
 			jr.invMob[r] = computeJointRowInvMob(jr.jLinA[r], jr.jAngA[r], jr.jLinB[r], jr.jAngB[r], bcA, bcB, w);
 		}
 		else
@@ -528,116 +526,8 @@ __device__ __forceinline__ PxReal evalGeneralRowCCached(
 	return posC;
 }
 
-__device__ __forceinline__ PxReal avbdGenArticUnwrap(PxReal angle, PxReal ref)
-{
-	const PxReal twoPi = 6.28318530717958647692f;
-	return angle + twoPi * floorf((ref - angle) * (1.0f / twoPi) + 0.5f);
-}
-
-__device__ __forceinline__ PxReal avbdGenWrapPi(PxReal angle)
-{
-	const PxReal twoPi = 6.28318530717958647692f;
-	return angle - twoPi * floorf(angle * (1.0f / twoPi) + 0.5f);
-}
-
-__device__ __forceinline__ bool avbdGenArticFrameAxis(
-	const PxTransform& FA, const PxTransform& FB,
-	const PxVec3& parentPos, const PxVec3& childPos,
-	const Dy::ArticulationJointCore& joint, PxU32 axis,
-	PxVec3& jLinA, PxVec3& jAngA, PxVec3& jLinB, PxVec3& jAngB, PxReal& C)
-{
-	const bool linear = (axis >= PxArticulationAxis::eX);
-	const PxU32 component = linear ? (axis - PxArticulationAxis::eX) : axis;
-	if (linear)
-	{
-		const bool allLinearLocked =
-			joint.motion[PxArticulationAxis::eX] == PxArticulationMotion::eLOCKED &&
-			joint.motion[PxArticulationAxis::eY] == PxArticulationMotion::eLOCKED &&
-			joint.motion[PxArticulationAxis::eZ] == PxArticulationMotion::eLOCKED;
-		PxVec3 local(0.0f);
-		local[component] = 1.0f;
-		const PxVec3 worldAxis = allLinearLocked ? local : FA.q.rotate(local);
-		if (worldAxis.magnitudeSquared() < 1.0e-16f)
-			return false;
-		const PxVec3 d = FB.p - FA.p;
-		C = d.dot(worldAxis);
-		const PxVec3 rA = FA.p - parentPos;
-		const PxVec3 rB = FB.p - childPos;
-		jLinA = -worldAxis;
-		jAngA = rA.cross(-worldAxis);
-		if (!allLinearLocked)
-			jAngA += worldAxis.cross(d);
-		jLinB = worldAxis;
-		jAngB = rB.cross(worldAxis);
-		return PxIsFinite(C) && worldAxis.isFinite();
-	}
-	PxVec3 gradient;
-	if (!Dy::avbdJointAngularCoordinate(FA.q, FB.q, axis, C, gradient))
-		return false;
-	jLinA = PxVec3(0.0f);
-	jLinB = PxVec3(0.0f);
-	jAngA = -gradient;
-	jAngB = gradient;
-	return PxIsFinite(C) && gradient.isFinite();
-}
-
-__device__ __forceinline__ bool evalGeneralArticRowLive(const GeneralJointRows& jr, const Work& w, PxU32 r,
-	const PxgArticulationCoreDesc* artiCoreDesc,
-	const PxTransform& tA, const PxTransform& tB,
-	PxVec3& jLinA, PxVec3& jAngA, PxVec3& jLinB, PxVec3& jAngB, PxReal& C)
-{
-	const PxgArticulation& arti = artiCoreDesc->articulations[w.slot];
-	const Dy::ArticulationJointCore& joint = arti.joints[w.wb];
-	const PxTransform FA = tA * joint.parentPose;
-	const PxTransform FB = tB * joint.childPose;
-	const PxU32 axis = jr.articAxis[r];
-	PxReal rawC = 0.0f;
-	if (!avbdGenArticFrameAxis(FA, FB, tA.p, tB.p, joint, axis, jLinA, jAngA, jLinB, jAngB, rawC))
-		return false;
-
-	const PxU8 flags = jr.rowFlags[r];
-	const bool unwrapped = (joint.jointType == PxArticulationJointType::eREVOLUTE_UNWRAPPED) && (axis < PxArticulationAxis::eX);
-	if (flags & eGEN_ROW_DRIVE)
-	{
-		const PxReal startC = jr.C0[r];
-		if (unwrapped)
-			rawC = avbdGenArticUnwrap(rawC, startC);
-		const PxReal total = jr.driveK[r] + jr.driveDOverDt[r];
-		if (!(total > 0.0f))
-		{
-			C = rawC;
-			return true;
-		}
-		const PxReal posC = rawC - jr.articTarget[r];
-		const PxReal deltaC = unwrapped ? (rawC - startC) : ((axis < PxArticulationAxis::eX) ? avbdGenWrapPi(rawC - startC) : (rawC - startC));
-		const PxReal velC = deltaC - jr.driveVelTarget[r];
-		C = (jr.driveK[r] * posC + jr.driveDOverDt[r] * velC) / total;
-		return PxIsFinite(C);
-	}
-
-	if (unwrapped)
-	{
-		const PxReal startC = (flags & eGEN_ROW_ARTIC_FLIP) ? (jr.articTarget[r] - jr.C0[r]) : (jr.articTarget[r] + jr.C0[r]);
-		rawC = avbdGenArticUnwrap(rawC, startC);
-	}
-	if (flags & eGEN_ROW_ARTIC_FLIP)
-	{
-		jLinA = -jLinA;
-		jAngA = -jAngA;
-		jLinB = -jLinB;
-		jAngB = -jAngB;
-		C = jr.articTarget[r] - rawC;
-	}
-	else
-	{
-		C = rawC - jr.articTarget[r];
-	}
-	return PxIsFinite(C);
-}
-
 __device__ __forceinline__ PxReal evalGeneralRowC(const GeneralJointRows& jr, const Work& w, PxU32 r,
 	const AvbdGpuLivePose* PX_RESTRICT poses, const AvbdGpuBodyCold* PX_RESTRICT bodiesCold,
-	const PxgArticulationCoreDesc* artiCoreDesc = nullptr,
 	PxU32 overrideBody = PX_MAX_U32, const PxTransform* overridePose = nullptr)
 {
 	const PxU32 bA = w.solver[0];
@@ -651,17 +541,6 @@ __device__ __forceinline__ PxReal evalGeneralRowC(const GeneralJointRows& jr, co
 		const AvbdGpuLivePose lp = poses[b];
 		return PxTransform(lp.p, lp.q);
 	};
-
-	if (flags & eGEN_ROW_ARTIC_INTERNAL)
-	{
-		const PxTransform tA = getPose(bA);
-		const PxTransform tB = getPose(bB);
-		PxVec3 jLA, jAA, jLB, jAB;
-		PxReal C = jr.C[r];
-		if (artiCoreDesc && evalGeneralArticRowLive(jr, w, r, artiCoreDesc, tA, tB, jLA, jAA, jLB, jAB, C))
-			return C;
-		return jr.C[r];
-	}
 
 	if (flags & eGEN_ROW_POINT_LOCK)
 	{
@@ -790,25 +669,19 @@ __device__ __forceinline__ PxReal evalGeneralBodyScalarEnergy(const Program& p, 
 		const PxReal scale = isA ? w.invMassScale[0] : w.invMassScale[2];
 		if (!(scale > 0.0f) || jr.numRows == 0u)
 			continue;
-		const bool hasArticInt = (jr.jointFlags & eGEN_JOINT_ARTIC_INTERNAL) != 0u;
 		JointEvalCache jc;
-		if (!hasArticInt)
-			buildJointEvalCache(jr, w, poses, iter.bodiesCold, b, &cand, true, false, jc);
+		buildJointEvalCache(jr, w, poses, iter.bodiesCold, b, &cand, true, false, jc);
 		for (PxU32 r = 0u; r < jr.numRows; ++r)
 		{
 			const PxU8 rFlags = jr.rowFlags[r];
 			if (!(rFlags & eGEN_ROW_ACTIVE))
 				continue;
-			const PxReal C = hasArticInt
-				? evalGeneralRowC(jr, w, r, poses, iter.bodiesCold, iter.artiCoreDesc, b, &cand)
-				: evalGeneralRowCCached(jr, w, r, jc);
+			const PxReal C = evalGeneralRowCCached(jr, w, r, jc);
 			if (rFlags & eGEN_ROW_DRIVE)
 			{
 				const PxReal drivePen = generalDrivePenaltyCached(jr, r);
 				if (drivePen > 0.0f)
 					energy += scale * avbdBoundedRowEnergyFloat(C, drivePen, 0.0f, jr.minLambda[r], jr.maxLambda[r]);
-				if ((rFlags & eGEN_ROW_ARTIC_INTERNAL) && jr.lambda[r] != 0.0f)
-					energy += scale * jr.lambda[r] * C;
 			}
 			else
 			{
@@ -838,240 +711,6 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 
 	const PxU32 bA = w.solver[0];
 	const PxU32 bB = w.solver[1];
-
-	// Internal reduced-coordinate articulation joint (eFIX, ePRISMATIC, eREVOLUTE, eREVOLUTE_UNWRAPPED, eSPHERICAL).
-	if (w.flags & eWORK_ARTIC_INTERNAL)
-	{
-		const PxU32 artiRemapId = w.slot;
-		const PxU32 linkId = w.wb;
-		const PxgArticulation& arti = iter.artiCoreDesc->articulations[artiRemapId];
-		const Dy::ArticulationJointCore& joint = arti.joints[linkId];
-		const Dy::ArticulationJointCoreData& jd = arti.jointData[linkId];
-		const AvbdGpuLivePose lpA = iter.livePoses[bA];
-		const AvbdGpuLivePose lpB = iter.livePoses[bB];
-		const PxTransform poseA(lpA.p, lpA.q);
-		const PxTransform poseB(lpB.p, lpB.q);
-		if (!poseA.isValid() || !poseB.isValid() || !joint.parentPose.isValid() || !joint.childPose.isValid())
-			return false;
-
-		const PxTransform frameA = poseA * joint.parentPose;
-		const PxTransform frameB = poseB * joint.childPose;
-		jr.pLinA = poseA.p;
-		jr.qLinA = poseA.q;
-		jr.pLinB = poseB.p;
-		jr.qLinB = poseB.q;
-		jr.pointLocalA = PxVec3(0.0f);
-		jr.pointLocalB = PxVec3(0.0f);
-		jr.body0WorldOffset = frameA.p - poseA.p;
-
-		const PxU32 histIdx = artiRemapId * p.maxArtiLinks + linkId;
-		const bool hasHist = (p.artiHistory != nullptr) && (histIdx < p.totalArtiHistorySlots);
-		PxU32 motionMask = 0u;
-		for (PxU32 ax = 0u; ax < PxArticulationAxis::eCOUNT; ++ax)
-			motionMask |= (PxU32(joint.motion[ax]) & 0x7u) << (ax * 3u);
-		const bool canWarm = initFromHistory && hasHist && (p.artiHistory[histIdx].valid != 0u) &&
-			(p.artiHistory[histIdx].jointType == joint.jointType) &&
-			(p.artiHistory[histIdx].motionMask == motionMask);
-
-		PxTransform startPoseA, startPoseB, startFA, startFB;
-		if (initFromHistory)
-		{
-			startPoseA = iter.bodiesCold[bA].startPose;
-			startPoseB = iter.bodiesCold[bB].startPose;
-			startFA = startPoseA * joint.parentPose;
-			startFB = startPoseB * joint.childPose;
-		}
-
-		PxU32 r = 0u;
-		for (PxU32 axis = 0u; axis < PxArticulationAxis::eCOUNT; ++axis)
-		{
-			const PxU8 motion = joint.motion[axis];
-			if (motion != PxArticulationMotion::eLOCKED && motion != PxArticulationMotion::eLIMITED)
-				continue;
-
-			PxVec3 jLA, jAA, jLB, jAB;
-			PxReal C = 0.0f;
-			if (!avbdGenArticFrameAxis(frameA, frameB, poseA.p, poseB.p, joint, axis, jLA, jAA, jLB, jAB, C))
-				return false;
-
-			if (motion == PxArticulationMotion::eLOCKED)
-			{
-				if (r >= kMaxGenRowsPerJoint)
-					break;
-				jr.jLinA[r] = jLA;
-				jr.jAngA[r] = jAA;
-				jr.jLinB[r] = jLB;
-				jr.jAngB[r] = jAB;
-				jr.C[r] = C;
-				jr.articAxis[r] = PxU8(axis);
-				jr.articTarget[r] = 0.0f;
-				jr.minLambda[r] = -PX_MAX_F32;
-				jr.maxLambda[r] = PX_MAX_F32;
-				jr.driveK[r] = 0.0f;
-				jr.driveDOverDt[r] = 0.0f;
-				jr.driveVelTarget[r] = 0.0f;
-				jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_ARTIC_INTERNAL | eGEN_ROW_OUTPUT_FORCE;
-				if (initFromHistory)
-				{
-					PxVec3 sLA, sAA, sLB, sAB;
-					PxReal startC = C;
-					if (avbdGenArticFrameAxis(startFA, startFB, startPoseA.p, startPoseB.p, joint, axis, sLA, sAA, sLB, sAB, startC))
-						jr.C0[r] = startC;
-					else
-						jr.C0[r] = C;
-					jr.lambda[r] = canWarm ? warmLambda(p.artiHistory[histIdx].lambda[r]) : 0.0f;
-					jr.rho[r] = canWarm ? warmRho(p.artiHistory[histIdx].rho[axis]) : AVBD_JOINT_RHO;
-				}
-				++r;
-			}
-			else
-			{
-				if (r + 1u >= kMaxGenRowsPerJoint)
-					break;
-				const PxReal low = joint.limits[axis].low;
-				const PxReal high = joint.limits[axis].high;
-				const PxU8 dofIdx = joint.invDofIds[axis];
-				const bool unwrapped = (joint.jointType == PxArticulationJointType::eREVOLUTE_UNWRAPPED) && (axis < PxArticulationAxis::eX);
-				PxReal startC = C;
-				if (initFromHistory)
-				{
-					PxVec3 sLA, sAA, sLB, sAB;
-					if (!avbdGenArticFrameAxis(startFA, startFB, startPoseA.p, startPoseB.p, joint, axis, sLA, sAA, sLB, sAB, startC))
-						startC = C;
-					if (unwrapped && dofIdx < jd.nbDof)
-					{
-						const PxReal ref = (canWarm && dofIdx < 3u)
-							? p.artiHistory[histIdx].prevUnwrappedPos[dofIdx]
-							: arti.jointPositions[jd.jointOffset + dofIdx];
-						startC = avbdGenArticUnwrap(startC, ref);
-						C = avbdGenArticUnwrap(C, startC);
-					}
-				}
-				else if (unwrapped)
-				{
-					startC = low + jr.C0[r];
-					C = avbdGenArticUnwrap(C, startC);
-				}
-
-				// Lower limit row: C - low >= 0
-				jr.jLinA[r] = jLA;
-				jr.jAngA[r] = jAA;
-				jr.jLinB[r] = jLB;
-				jr.jAngB[r] = jAB;
-				jr.C[r] = C - low;
-				jr.articAxis[r] = PxU8(axis);
-				jr.articTarget[r] = low;
-				jr.minLambda[r] = -PX_MAX_F32;
-				jr.maxLambda[r] = 0.0f;
-				jr.driveK[r] = 0.0f;
-				jr.driveDOverDt[r] = 0.0f;
-				jr.driveVelTarget[r] = 0.0f;
-				jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_UNILATERAL | eGEN_ROW_ARTIC_INTERNAL | eGEN_ROW_OUTPUT_FORCE;
-				if (initFromHistory)
-				{
-					jr.C0[r] = startC - low;
-					jr.lambda[r] = canWarm ? PxMin(0.0f, warmLambda(p.artiHistory[histIdx].lambda[r])) : 0.0f;
-					jr.rho[r] = canWarm ? warmRho(p.artiHistory[histIdx].rho[axis]) : AVBD_JOINT_RHO;
-				}
-				++r;
-
-				// Upper limit row: high - C >= 0
-				jr.jLinA[r] = -jLA;
-				jr.jAngA[r] = -jAA;
-				jr.jLinB[r] = -jLB;
-				jr.jAngB[r] = -jAB;
-				jr.C[r] = high - C;
-				jr.articAxis[r] = PxU8(axis);
-				jr.articTarget[r] = high;
-				jr.minLambda[r] = -PX_MAX_F32;
-				jr.maxLambda[r] = 0.0f;
-				jr.driveK[r] = 0.0f;
-				jr.driveDOverDt[r] = 0.0f;
-				jr.driveVelTarget[r] = 0.0f;
-				jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_UNILATERAL | eGEN_ROW_ARTIC_INTERNAL | eGEN_ROW_ARTIC_FLIP | eGEN_ROW_OUTPUT_FORCE;
-				if (initFromHistory)
-				{
-					jr.C0[r] = high - startC;
-					jr.lambda[r] = canWarm ? PxMin(0.0f, warmLambda(p.artiHistory[histIdx].lambda[r])) : 0.0f;
-					jr.rho[r] = canWarm ? warmRho(p.artiHistory[histIdx].rho[axis]) : AVBD_JOINT_RHO;
-				}
-				++r;
-			}
-		}
-
-		for (PxU32 dofIdx = 0u; dofIdx < jd.nbDof && r < kMaxGenRowsPerJoint; ++dofIdx)
-		{
-			const PxU32 axis = joint.dofIds[dofIdx];
-			if (axis >= PxArticulationAxis::eCOUNT)
-				continue;
-			const PxArticulationDrive& drv = joint.drives[axis];
-			const PxU32 dofGlobal = jd.jointOffset + dofIdx;
-			const PxReal jForce = arti.jointForce ? arti.jointForce[dofGlobal] : 0.0f;
-			const bool hasDrive = (drv.driveType != PxArticulationDriveType::eNONE) &&
-				((drv.stiffness > 0.0f) || (drv.damping > 0.0f)) && (drv.maxForce > 0.0f);
-			const bool hasForce = (jForce != 0.0f) && PxIsFinite(jForce);
-			if (!hasDrive && !hasForce)
-				continue;
-
-			PxVec3 jLA, jAA, jLB, jAB;
-			PxReal C = 0.0f;
-			if (!avbdGenArticFrameAxis(frameA, frameB, poseA.p, poseB.p, joint, axis, jLA, jAA, jLB, jAB, C))
-				return false;
-
-			const bool unwrapped = (joint.jointType == PxArticulationJointType::eREVOLUTE_UNWRAPPED) && (axis < PxArticulationAxis::eX);
-			if (initFromHistory)
-			{
-				PxVec3 sLA, sAA, sLB, sAB;
-				PxReal startC = C;
-				if (!avbdGenArticFrameAxis(startFA, startFB, startPoseA.p, startPoseB.p, joint, axis, sLA, sAA, sLB, sAB, startC))
-					startC = C;
-				if (unwrapped)
-				{
-					const PxReal ref = (canWarm && dofIdx < 3u)
-						? p.artiHistory[histIdx].prevUnwrappedPos[dofIdx]
-						: arti.jointPositions[dofGlobal];
-					startC = avbdGenArticUnwrap(startC, ref);
-					C = avbdGenArticUnwrap(C, startC);
-				}
-				jr.C0[r] = startC;
-			}
-			else if (unwrapped)
-			{
-				C = avbdGenArticUnwrap(C, jr.C0[r]);
-			}
-
-			const PxReal targetP = arti.jointTargetPositions ? arti.jointTargetPositions[dofGlobal] : joint.targetP[axis];
-			const PxReal targetV = arti.jointTargetVelocities ? arti.jointTargetVelocities[dofGlobal] : joint.targetV[axis];
-			const PxReal k = hasDrive ? PxMax(drv.stiffness, 0.0f) : 0.0f;
-			const PxReal dOverDt = hasDrive ? (PxMax(drv.damping, 0.0f) * invDt) : 0.0f;
-			const PxReal maxF = hasDrive ? PxMax(drv.maxForce, 0.0f) : 0.0f;
-
-			jr.jLinA[r] = jLA;
-			jr.jAngA[r] = jAA;
-			jr.jLinB[r] = jLB;
-			jr.jAngB[r] = jAB;
-			jr.C[r] = C;
-			jr.articAxis[r] = PxU8(axis);
-			jr.articTarget[r] = targetP;
-			jr.driveK[r] = k;
-			jr.driveDOverDt[r] = dOverDt;
-			jr.driveVelTarget[r] = targetV * dt;
-			jr.minLambda[r] = -maxF;
-			jr.maxLambda[r] = maxF;
-			jr.lambda[r] = hasForce ? (-jForce) : 0.0f;
-			jr.rho[r] = k + dOverDt;
-			PxU8 rFlags = eGEN_ROW_ACTIVE | eGEN_ROW_DRIVE | eGEN_ROW_ARTIC_INTERNAL | eGEN_ROW_OUTPUT_FORCE;
-			if (hasDrive && drv.driveType == PxArticulationDriveType::eACCELERATION)
-				rFlags |= eGEN_ROW_ACCEL_DRIVE;
-			jr.rowFlags[r] = rFlags;
-			++r;
-		}
-
-		jr.numRows = r;
-		finalizeGeneralJointCache(jr, w, iter.bodiesCold);
-		return true;
-	}
-
 	const bool isArtiExt = (w.flags & eWORK_ARTIC_EXTERNAL) != 0u;
 
 	// CPU-prepped non-D6 rigid or external articulation joints (Fixed, Revolute, Spherical, Prismatic, Distance, Gear, custom):
@@ -1574,13 +1213,9 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 		if (linScale != angScale)
 			scalarObjective = false;
 		const PxReal crossScale = (linScale == angScale) ? linScale : sqrtf(linScale * angScale);
-		const bool hasArticInt = (jr.jointFlags & eGEN_JOINT_ARTIC_INTERNAL) != 0u;
-		if (hasArticInt)
-			anyNonlinearOrBound = true;
 
 		JointEvalCache jc;
-		if (!hasArticInt)
-			buildJointEvalCache(jr, w, poses, iter.bodiesCold, b, &pose, true, false, jc);
+		buildJointEvalCache(jr, w, poses, iter.bodiesCold, b, &pose, true, false, jc);
 
 		for (PxU32 r = 0u; r < jr.numRows; ++r)
 		{
@@ -1588,57 +1223,26 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 			if (!(rFlags & eGEN_ROW_ACTIVE))
 				continue;
 
-			PxVec3 jLin = isA ? jr.jLinA[r] : jr.jLinB[r];
-			PxVec3 jAng = isA ? jr.jAngA[r] : jr.jAngB[r];
-			PxReal C = 0.0f;
-			if (rFlags & eGEN_ROW_ARTIC_INTERNAL)
-			{
-				const AvbdGpuLivePose lp0 = poses[w.solver[0]];
-				const AvbdGpuLivePose lp1 = poses[w.solver[1]];
-				const PxTransform tA(lp0.p, lp0.q);
-				const PxTransform tB(lp1.p, lp1.q);
-				PxVec3 jLA, jAA, jLB, jAB;
-				if (iter.artiCoreDesc && evalGeneralArticRowLive(jr, w, r, iter.artiCoreDesc, tA, tB, jLA, jAA, jLB, jAB, C))
-				{
-					jLin = isA ? jLA : jLB;
-					jAng = isA ? jAA : jAB;
-				}
-				else
-				{
-					C = jr.C[r];
-				}
-			}
-			else
-			{
-				C = evalGeneralRowCCached(jr, w, r, jc);
-			}
+			const PxVec3 jLin = isA ? jr.jLinA[r] : jr.jLinB[r];
+			const PxVec3 jAng = isA ? jr.jAngA[r] : jr.jAngB[r];
+			const PxReal C = evalGeneralRowCCached(jr, w, r, jc);
 
 			PxReal f = 0.0f;
 			PxReal pen = 0.0f;
 			if (rFlags & eGEN_ROW_DRIVE)
 			{
 				const PxReal drivePen = generalDrivePenaltyCached(jr, r);
-				const PxReal extF = (rFlags & eGEN_ROW_ARTIC_INTERNAL) ? jr.lambda[r] : 0.0f;
-				if (!(drivePen > 0.0f) && extF == 0.0f)
+				if (!(drivePen > 0.0f))
 					continue;
-				if (drivePen > 0.0f)
-				{
-					const PxReal raw = drivePen * C;
-					const PxReal minL = jr.minLambda[r];
-					const PxReal maxL = jr.maxLambda[r];
-					if (raw < minL || raw > maxL)
-						anyNonlinearOrBound = true;
-					f = (raw < minL) ? minL : ((raw > maxL) ? maxL : raw);
-					pen = (raw >= minL && raw <= maxL) ? drivePen : 0.0f;
-					if (scalarObjective)
-						initialEnergy += linScale * avbdBoundedRowEnergyFloat(C, drivePen, 0.0f, minL, maxL);
-				}
-				if ((rFlags & eGEN_ROW_ARTIC_INTERNAL) && extF != 0.0f)
-				{
-					f += extF;
-					if (scalarObjective)
-						initialEnergy += linScale * extF * C;
-				}
+				const PxReal raw = drivePen * C;
+				const PxReal minL = jr.minLambda[r];
+				const PxReal maxL = jr.maxLambda[r];
+				if (raw < minL || raw > maxL)
+					anyNonlinearOrBound = true;
+				f = (raw < minL) ? minL : ((raw > maxL) ? maxL : raw);
+				pen = (raw >= minL && raw <= maxL) ? drivePen : 0.0f;
+				if (scalarObjective)
+					initialEnergy += linScale * avbdBoundedRowEnergyFloat(C, drivePen, 0.0f, minL, maxL);
 			}
 			else
 			{
@@ -1788,10 +1392,8 @@ __device__ __noinline__ bool updateGeneralJointDual(const Program& p, const Iter
 	const AvbdGpuBodyCold& bcA = iter.bodiesCold[w.solver[0]];
 	const AvbdGpuBodyCold& bcB = iter.bodiesCold[w.solver[1]];
 	const bool allPointLock = (p.state->genAllPointLock != 0u);
-	const bool hasArticInt = (jr.jointFlags & eGEN_JOINT_ARTIC_INTERNAL) != 0u;
 	JointEvalCache jc;
-	if (!hasArticInt)
-		buildJointEvalCache(jr, w, iter.livePoses, iter.bodiesCold, PX_MAX_U32, nullptr, false, false, jc);
+	buildJointEvalCache(jr, w, iter.livePoses, iter.bodiesCold, PX_MAX_U32, nullptr, false, false, jc);
 
 	const PxReal linMob = (iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u)
 		? ((bcA.isDynamic ? (bcA.invMass * w.invMassScale[0]) : 0.0f) +
@@ -1805,8 +1407,7 @@ __device__ __noinline__ bool updateGeneralJointDual(const Program& p, const Iter
 			continue;
 		if (rFlags & eGEN_ROW_DRIVE)
 		{
-			if (!(rFlags & eGEN_ROW_ARTIC_INTERNAL))
-				jr.lambda[r] = 0.0f;
+			jr.lambda[r] = 0.0f;
 			continue;
 		}
 		const bool useFixedPointPen = ((rFlags & eGEN_ROW_POINT_LOCK) != 0u) && !(w.flags & eWORK_CPU_PREPPED) && allPointLock;
@@ -1815,9 +1416,7 @@ __device__ __noinline__ bool updateGeneralJointDual(const Program& p, const Iter
 			jr.invMob[r], jr.pointMinMass, jr.pointMaxMass, invH2, &dualStep);
 		if (linMob > 1.0e-12f && (rFlags & eGEN_ROW_POINT_LOCK) && invH2 > 0.0f)
 			dualStep = dualStep / (1.0f + (dualStep / invH2) * linMob);
-		const PxReal C = hasArticInt
-			? evalGeneralRowC(jr, w, r, iter.livePoses, iter.bodiesCold, iter.artiCoreDesc)
-			: evalGeneralRowCCached(jr, w, r, jc);
+		const PxReal C = evalGeneralRowCCached(jr, w, r, jc);
 		const PxReal retention = useFixedPointPen ? AVBD_POINT_LOCK_DUAL_DECAY : 1.0f;
 		PxReal next = jr.lambda[r] * retention + dualStep * C;
 		next = PxMin(jr.maxLambda[r], PxMax(jr.minLambda[r], next));
@@ -1843,75 +1442,6 @@ __device__ __forceinline__ void commitGeneralJointWriteback(const Program& p, co
 	const GeneralJointRows& jr = p.genRows[jid];
 	const AvbdGpuBodyCold& bcA = iter.bodiesCold[w.solver[0]];
 	const AvbdGpuBodyCold& bcB = iter.bodiesCold[w.solver[1]];
-
-	if (w.flags & eWORK_ARTIC_INTERNAL)
-	{
-		const PxU32 artiRemapId = w.slot;
-		const PxU32 linkId = w.wb;
-		const PxgArticulation& arti = iter.artiCoreDesc->articulations[artiRemapId];
-		const Dy::ArticulationJointCore& joint = arti.joints[linkId];
-		const PxU32 histIdx = artiRemapId * p.maxArtiLinks + linkId;
-		const bool hasHist = (p.artiHistory != nullptr) && (histIdx < p.totalArtiHistorySlots);
-		if (hasHist)
-		{
-			ArtiHistory& ah = p.artiHistory[histIdx];
-			ah.valid = 1u;
-			ah.revision = p.revision;
-			ah.jointType = joint.jointType;
-			PxU32 motionMask = 0u;
-			for (PxU32 ax = 0u; ax < PxArticulationAxis::eCOUNT; ++ax)
-			{
-				motionMask |= (PxU32(joint.motion[ax]) & 0x7u) << (ax * 3u);
-				ah.rho[ax] = AVBD_JOINT_RHO;
-			}
-			ah.motionMask = motionMask;
-			for (PxU32 r = 0u; r < kMaxGenRowsPerJoint; ++r)
-			{
-				if (r < jr.numRows && !(jr.rowFlags[r] & eGEN_ROW_DRIVE))
-				{
-					ah.lambda[r] = jr.lambda[r];
-					const PxU32 ax = jr.articAxis[r];
-					if (ax < PxArticulationAxis::eCOUNT)
-						ah.rho[ax] = PxMax(ah.rho[ax], jr.rho[r]);
-				}
-				else
-				{
-					ah.lambda[r] = 0.0f;
-				}
-			}
-		}
-
-		// Compute parent-to-child incoming joint force in child joint frame (top = force, bottom = torque).
-		PxVec3 fWorld(0.0f), tauComWorld(0.0f);
-		for (PxU32 r = 0u; r < jr.numRows; ++r)
-		{
-			const PxU8 rFlags = jr.rowFlags[r];
-			if (!(rFlags & eGEN_ROW_ACTIVE))
-				continue;
-			PxReal force = jr.lambda[r];
-			if (rFlags & eGEN_ROW_DRIVE)
-			{
-				const PxReal drivePen = generalDrivePenalty(jr, w, r, bcA, bcB);
-				PxReal df = 0.0f;
-				if (drivePen > 0.0f)
-				{
-					const PxReal C = evalGeneralRowC(jr, w, r, iter.livePoses, iter.bodiesCold, iter.artiCoreDesc);
-					df = PxMin(jr.maxLambda[r], PxMax(jr.minLambda[r], drivePen * C));
-				}
-				force = df + jr.lambda[r];
-			}
-			fWorld += jr.jLinB[r] * (-force);
-			tauComWorld += jr.jAngB[r] * (-force);
-		}
-		const AvbdGpuLivePose lpB = iter.livePoses[w.solver[1]];
-		const PxVec3 dW = lpB.q.rotate(joint.childPose.p);
-		const PxVec3 tauJointWorld = tauComWorld - dW.cross(fWorld);
-		const PxQuat qChildJoint = lpB.q * joint.childPose.q;
-		arti.linkIncomingJointForces[linkId].top = qChildJoint.rotateInv(fWorld);
-		arti.linkIncomingJointForces[linkId].bottom = qChildJoint.rotateInv(tauJointWorld);
-		return;
-	}
-
 	const bool isCpuPrepped = (w.flags & eWORK_CPU_PREPPED) != 0u;
 	const bool isArtiExt = (w.flags & eWORK_ARTIC_EXTERNAL) != 0u;
 	const PxU32 histSlot = isArtiExt ? (p.pre->nbD6RigidJoints + w.slot) : w.slot;
@@ -1949,7 +1479,7 @@ __device__ __forceinline__ void commitGeneralJointWriteback(const Program& p, co
 				if (rFlags & eGEN_ROW_DRIVE)
 				{
 					const PxReal drivePen = generalDrivePenalty(jr, w, r, bcA, bcB);
-					const PxReal C = evalGeneralRowC(jr, w, r, iter.livePoses, iter.bodiesCold, iter.artiCoreDesc);
+					const PxReal C = evalGeneralRowC(jr, w, r, iter.livePoses, iter.bodiesCold);
 					force = PxMin(jr.maxLambda[r], PxMax(jr.minLambda[r], drivePen * C));
 				}
 				const PxReal impulse = -force * dt;

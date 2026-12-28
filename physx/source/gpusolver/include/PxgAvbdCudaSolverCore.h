@@ -51,16 +51,12 @@ namespace physx
 		PxU32 mNbTruePartitions;
 		PxU32 mTotalManagers;
 		PxU32 mTotalContactBatches;
-		PxU32 mTotalRigidContactBatches;
-		PxU32 mTotalArtiContactBatches;
 		PxU32 mMaxPositionIterations;
 		PxU32 mNumRigidBodies;
 		PxU32 mTotalBodies;
 		PxU32 mNbActiveArticulations;
 		PxU32 mTotalArtiLinks;
 		PxU32 mTotalArticulationCapacity;
-		PxU32 mArtiHistorySlots;
-		PxU32 mArtiHistoryMaxLinks;
 		PxU32 mGraphResidentBlocks;
 		PxU32 mPrimalResidentBlocks;
 		PxU32 mVelResidentBlocks;
@@ -83,7 +79,6 @@ namespace physx
 		PxArray<PxU32> mTruePartitionContactBatchOffsets;
 		PxArray<PxU32> mHostArtiActiveLinkOffsets;
 		PxArray<PxU32> mHostArtiLinkOwner;
-		PxArray<PxU32> mHostArtiJointOwner;
 
 		PxgTypedCudaBuffer<Dy::ThresholdStreamElement> mForceThresholdStream;
 		PxgTypedCudaBuffer<Dy::ThresholdStreamElement> mTmpForceThresholdStream;
@@ -189,8 +184,6 @@ namespace physx
 		PxgTypedCudaBuffer<PxU32> mArtiLinkBase;
 		PxgTypedCudaBuffer<PxU32> mArtiActiveLinkOffsets;
 		PxgTypedCudaBuffer<PxU32> mArtiLinkOwner;
-		PxgTypedCudaBuffer<PxU32> mArtiJointOwner;
-		PxgTypedCudaBuffer<nativeJoint::ArtiHistory> mArtiJointHistory;
 		PxgTypedCudaBuffer<AvbdGpuArtiProxy> mArtiProxies;
 		PxgTypedCudaBuffer<PxU32> mArtiAnyScaleBoosted;
 		nativeJoint::Program mPairs = {};
@@ -260,10 +253,10 @@ namespace physx
 		void preIntegrateArticulationsIfNeeded();
 		void releaseFsLoopGraph();
 		bool launchCoop1D(CUfunction fn, PxU32 blockDim, PxU32 wantedBlocks, PxU32& cachedResidentBlocks, void** args, const char* name, PxU32 sharedMemBytes = 0u);
-		PxU32 prepareArticulationBinding(const PxgBodySimManager& bodySimManager, PxU32 numSolverBodies, PxU32 nbArticulations);
+		void prepareArticulationBinding(const PxgBodySimManager& bodySimManager, PxU32 numSolverBodies, PxU32 nbArticulations);
 		void bindGeneralJointDeviceBuffers(PxU32 safeJoints, PxU32 safeBodies, PxU32 maxGenRefs);
 		void ensureNativeJointDeviceBuffers(const PxgConstraintPrePrepData& data, const PxgPartitionData& pData,
-			PxU32 nbArticulations, PxU32 totalArtiIntJoints, bool hasUnsupportedConstraints);
+			PxU32 nbArticulations, bool hasUnsupportedConstraints);
 		void uploadTruePartitionBatchOffsets(PxU32 numDynamicContactBatches);
 		GpuStepPlan buildStepPlan() const;
 		nativeJoint::Program makeFeatherstoneStepProgram() const;
