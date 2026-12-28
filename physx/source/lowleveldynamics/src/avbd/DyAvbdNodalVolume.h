@@ -203,14 +203,15 @@ template<class T> PX_CUDA_CALLABLE inline T avbdVolumeDot(const PxMat33T<T>& a,c
 template<class T> PX_CUDA_CALLABLE inline bool avbdVolumeStressStepMetrics(
     const AvbdNodalVolumeRestT<T>& e, const PxVec3T<T>* x,
     T mu, T lambda, const PxMat33T<T>& previous, PxMat33T<T>& change,
-    const AvbdSym3T<T>& At, bool splitNormal, const AvbdSym3T<T>& An, const PxVec3T<T>& normal)
+    const AvbdSym3T<T>& At, bool splitNormal, const AvbdSym3T<T>& An, const PxVec3T<T>& normal,
+    bool allowInvertedIterate = false)
 {
     typedef PxMat33T<T> M;
     typedef PxVec3T<T> V;
     M R=avbdVolumeGradient(e,x);
     const M C=avbdVolumeCofactor(R);
     const T J=R.column0.dot(C.column0), bulk=lambda+mu;
-    if(!(J>T(0) && PxIsFinite(J))) return false;
+    if(!PxIsFinite(J) || (!allowInvertedIterate && !(J>T(0)))) return false;
     AvbdSym3T<T> Bt;
     if(!At.invertShifted(mu, Bt)) return false;
     // Reuse R in place for residual P(F) - previous.

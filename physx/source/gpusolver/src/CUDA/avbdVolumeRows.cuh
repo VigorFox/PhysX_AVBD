@@ -255,7 +255,8 @@ __device__ __noinline__ void compileContacts(const AvbdVolumeTable& t,const PxgS
             // Only identical half-spaces on the same rigid body with identical friction
             // represent the same constraint. Preserve distinct corner planes and partners.
             const auto& first=t.contacts[t.support[row.vertex]];
-            if(row.body==first.body && row.normal==first.normal && row.gap==first.gap && row.friction==first.friction)continue;
+            if(row.body==first.body && row.normal.dot(first.normal)>0.9999f &&
+               PxAbs(row.gap-first.gap)<1.e-4f && PxAbs(row.friction-first.friction)<1.e-4f) continue;
         }
         const PxU32 prev=atomicExch(t.heads+sortedTet,i);
         row.next=prev;
@@ -291,7 +292,8 @@ __device__ __noinline__ void compileContacts(const AvbdVolumeTable& t,const PxgS
                     const auto& q=t.contacts[p];
                     const PxVec4 dw=r.weights-q.weights;
                     const PxReal wDiff=PxMax(PxMax(PxAbs(dw.x),PxAbs(dw.y)),PxMax(PxAbs(dw.z),PxAbs(dw.w)));
-                    if(r.body==q.body && wDiff<1.e-4f && r.normal==q.normal && PxAbs(r.gap-q.gap)<1.e-5f && r.friction==q.friction)
+                    if(r.body==q.body && wDiff<1.e-4f && r.normal.dot(q.normal)>0.9999f &&
+                       PxAbs(r.gap-q.gap)<1.e-4f && PxAbs(r.friction-q.friction)<1.e-4f)
                     {
                         // Keep the tighter gap when witnesses coincide.
                         if(r.gap<q.gap) t.contacts[p].gap=r.gap;
@@ -389,7 +391,7 @@ __device__ __noinline__ void begin(const AvbdVolumeTable& t, const PxgSoftBody& 
     {
         compileContacts(t,b,iter,count,tid,stride);
         avbdGridSync();
-        if(t.activeCounts[t.nbColors])
+        if(t.activeCounts[t.nbColors] || t.activeCounts[t.nbColors+1])
             solveContacts(t,b,tid,stride,2u);
     }
     else
@@ -537,7 +539,7 @@ __device__ __noinline__ void updateMaterialFree(const AvbdVolumeTable& t, const 
             PxMat33 change;
             Dy::AvbdSym3T<PxReal> At, An;
             for(PxU32 j=0;j<4;++j) At.addOuter(e.shape[j], weight[j]);
-            if(!Dy::avbdVolumeStressStepMetrics<PxReal>(e,x,t.mu,t.lambda,previous,change,At,false,An,PxVec3(0)))
+            if(!Dy::avbdVolumeStressStepMetrics<PxReal>(e,x,t.mu,t.lambda,previous,change,At,false,An,PxVec3(0),true))
             {
                 t.stress[k]=PxMat33(PxZero);
                 atomicOr(t.invalid,2u);
@@ -595,7 +597,7 @@ __device__ __noinline__ void updateMaterialContacts(const AvbdVolumeTable& t, co
                 eliminateEmbeddedMetrics(t,b,e,k,weight,constrained,stickMask,At,An,normal,splitNormal);
             const PxMat33 previous=sweep?t.stress[k]:PxMat33(PxZero);
             PxMat33 change;
-            if(!Dy::avbdVolumeStressStepMetrics<PxReal>(e,x,t.mu,t.lambda,previous,change,At,splitNormal,An,normal))
+            if(!Dy::avbdVolumeStressStepMetrics<PxReal>(e,x,t.mu,t.lambda,previous,change,At,splitNormal,An,normal,true))
             {
                 t.stress[k]=PxMat33(PxZero);
                 atomicOr(t.invalid,2u);
