@@ -212,6 +212,7 @@ namespace physx
 			nativeJoint::Program stepPairs;
 			PxU32 generalBlocks;
 			PxU32 artiBlocks;
+			PxU32 linkBlocks;
 			PxU32 nbActiveArticulations;
 			PxU32 outerIters;
 			PxU32 innerSweeps;
