@@ -215,7 +215,9 @@ namespace physx
 			PxU32 nbActiveArticulations;
 			PxU32 outerIters;
 			PxU32 innerSweeps;
+			PxU32 hasJoints;
 			PxU32 hasSelfJoints;
+			PxU32 pureStaticArti;
 			PxReal dt;
 			PxReal invDt;
 			PxReal artiBias;

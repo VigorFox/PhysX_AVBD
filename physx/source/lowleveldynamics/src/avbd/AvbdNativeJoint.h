@@ -84,7 +84,8 @@ enum WorkFlags : PxU32
 	eWORK_ARTIC_EXTERNAL = 1u << 11,
 	eWORK_ARTIC_INTERNAL = 1u << 12,
 	eWORK_HYBRID_SKIP = 1u << 13,
-	eWORK_FS_LOOP = 1u << 14 // Same-tree point lock owned by the reduced-coordinate solve.
+	eWORK_FS_LOOP = 1u << 14, // Same-tree point lock owned by the reduced-coordinate solve.
+	eWORK_FAST_LOCK = 1u << 15 // Pure locked linear + fixed/revolute angular D6 (no limits/drives), zero-scratch refresh.
 };
 
 enum GenRowFlags : PxU8

@@ -1674,6 +1674,315 @@ extern "C" __global__ void avbdGpuFeatherstoneCommitLaunch(
 		nativeJoint::commitGeneralJointWriteback(jobs, *solverCoreDesc, iter, jid, dt);
 }
 
+// Non-cooperative Featherstone step kernels enabling CUDA Graph capture at generalBlocks > 1
+// (256-1024+ parallel RC environments with zero cooperative launch barriers).
+extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepRefloorLaunch(
+	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,
+	nativeJoint::Program jobs)
+{
+	IterativeSolveDataAvbd& iter = sharedDesc->iterativeData;
+	if (!iter.artiAnyScaleBoosted || loadVolatile(iter.artiAnyScaleBoosted) == 0u ||
+		loadVolatile(&jobs.state->mode) != nativeJoint::eMODE_GENERAL_COLORED ||
+		loadVolatile(&iter.counters->invalid) != 0u)
+		return;
+
+	const PxU32 numRows = loadVolatile(&iter.counters->numRows);
+	const PxReal dt = sharedDesc->dt;
+	const PxU32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+	const PxU32 stride = gridDim.x * blockDim.x;
+	AvbdGpuLivePose* PX_RESTRICT poses = iter.livePoses;
+
+	for (PxU32 r = tid; r < numRows; r += stride)
+	{
+		const AvbdGpuRowPrimal& rowP = iter.rowsPrimal[r];
+		if (rowP.flags & eAVBD_GPU_ROW_FS_SELF)
+			continue;
+		const PxU32 bA = rowP.bodyA;
+		const PxU32 bB = rowP.bodyB;
+		const bool aArtic = (bA != PX_MAX_U32 && bA >= iter.numRigidBodies &&
+			(bA - iter.numRigidBodies) < iter.totalArtiLinks &&
+			iter.artiProxies[bA - iter.numRigidBodies].hasEffMass != 0u);
+		const bool bArtic = (bB != PX_MAX_U32 && bB >= iter.numRigidBodies &&
+			(bB - iter.numRigidBodies) < iter.totalArtiLinks &&
+			iter.artiProxies[bB - iter.numRigidBodies].hasEffMass != 0u);
+		if (!aArtic && !bArtic)
+			continue;
+
+		AvbdGpuDual dual = iter.duals[r];
+		const PxReal wN = avbdRowMobilityCold(iter.bodiesCold, poses, rowP, rowP.n, false);
+		if (wN > 0.0f && dt > 0.0f)
+			avbdApplyContactPenaltyFloor(dual.penalty.x, AVBD_CONTACT_CONDITIONING / (wN * dt * dt));
+		if (dual.force.x < 0.0f)
+			avbdConditionRowTangents(iter.bodiesCold, poses, rowP, rowP.n.cross(rowP.t0), dt, dual);
+		iter.duals[r] = dual;
+	}
+	if (tid == 0u)
+		*iter.artiAnyScaleBoosted = 0u;
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepPrimalColorLaunch(
+	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,
+	nativeJoint::Program jobs,
+	const PxU32 colorIdx)
+{
+	IterativeSolveDataAvbd& iter = sharedDesc->iterativeData;
+	if (loadVolatile(&jobs.state->mode) != nativeJoint::eMODE_GENERAL_COLORED ||
+		loadVolatile(&iter.counters->invalid) != 0u)
+		return;
+	if (colorIdx >= loadVolatile(&jobs.state->numGenColors))
+		return;
+
+	const PxReal invDt = sharedDesc->invDtF32;
+	const PxReal invH2 = invDt * invDt;
+	const PxU32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+	const PxU32 stride = gridDim.x * blockDim.x;
+	const PxU32 cBegin = jobs.genColorOffsets[colorIdx];
+	const PxU32 cEnd = jobs.genColorOffsets[colorIdx + 1u];
+	AvbdGpuLivePose* PX_RESTRICT poses = iter.livePoses;
+
+	for (PxU32 k = cBegin + tid; k < cEnd; k += stride)
+	{
+		if (!nativeJoint::solveGeneralPrimalBody(jobs, iter, jobs.genColorBodies[k], poses, invH2))
+			atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+	}
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepPrimalTailLaunch(
+	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,
+	nativeJoint::Program jobs,
+	const PxU32 startColor)
+{
+	IterativeSolveDataAvbd& iter = sharedDesc->iterativeData;
+	if (loadVolatile(&jobs.state->mode) != nativeJoint::eMODE_GENERAL_COLORED ||
+		loadVolatile(&iter.counters->invalid) != 0u)
+		return;
+
+	const PxU32 numColors = loadVolatile(&jobs.state->numGenColors);
+	const PxU32 overflowCount = loadVolatile(&jobs.state->genOverflowCount);
+	if (startColor >= numColors && overflowCount == 0u)
+		return;
+
+	const PxReal invDt = sharedDesc->invDtF32;
+	const PxReal invH2 = invDt * invDt;
+	AvbdGpuLivePose* PX_RESTRICT poses = iter.livePoses;
+
+	for (PxU32 c = startColor; c < numColors; ++c)
+	{
+		const PxU32 cBegin = jobs.genColorOffsets[c];
+		const PxU32 cEnd = jobs.genColorOffsets[c + 1u];
+		for (PxU32 k = cBegin + threadIdx.x; k < cEnd; k += blockDim.x)
+		{
+			if (!nativeJoint::solveGeneralPrimalBody(jobs, iter, jobs.genColorBodies[k], poses, invH2))
+				atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+		}
+		__syncthreads();
+	}
+	if (overflowCount > 0u && threadIdx.x == 0u)
+	{
+		for (PxU32 k = 0u; k < overflowCount; ++k)
+		{
+			if (!nativeJoint::solveGeneralPrimalBody(jobs, iter, jobs.genOverflowBodies[k], poses, invH2))
+				atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+		}
+	}
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepRefreshLaunch(
+	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,
+	nativeJoint::Program jobs)
+{
+	IterativeSolveDataAvbd& iter = sharedDesc->iterativeData;
+	if (loadVolatile(&jobs.state->mode) != nativeJoint::eMODE_GENERAL_COLORED ||
+		loadVolatile(&iter.counters->invalid) != 0u)
+		return;
+
+	const PxReal dt = sharedDesc->dt;
+	const PxReal invDt = sharedDesc->invDtF32;
+	const PxU32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+	const PxU32 stride = gridDim.x * blockDim.x;
+	for (PxU32 jid = tid; jid < jobs.count; jid += stride)
+	{
+		if (!(jobs.work[jid].flags & nativeJoint::eWORK_FS_LOOP) &&
+			!nativeJoint::refreshGeneralJoint(jobs, iter, jid, false, dt, invDt))
+			atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+	}
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepDualLaunch(
+	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,
+	nativeJoint::Program jobs,
+	const PxU32 isLastSweep)
+{
+	IterativeSolveDataAvbd& iter = sharedDesc->iterativeData;
+	if (loadVolatile(&jobs.state->mode) != nativeJoint::eMODE_GENERAL_COLORED ||
+		loadVolatile(&iter.counters->invalid) != 0u)
+		return;
+
+	const PxU32 numRows = loadVolatile(&iter.counters->numRows);
+	const PxReal dt = sharedDesc->dt;
+	const PxReal invDt = sharedDesc->invDtF32;
+	const PxReal invH2 = invDt * invDt;
+	const PxU32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+	const PxU32 stride = gridDim.x * blockDim.x;
+	AvbdGpuLivePose* PX_RESTRICT poses = iter.livePoses;
+
+	for (PxU32 r = tid; r < numRows; r += stride)
+	{
+		if (!(iter.rowsPrimal[r].flags & eAVBD_GPU_ROW_FS_SELF))
+			avbdUpdateDualRowNoInline(r, poses, iter, dt);
+		else if (isLastSweep)
+			avbdFs::solveSelfContact(iter, r, dt, invDt);
+	}
+	for (PxU32 jid = tid; jid < jobs.count; jid += stride)
+	{
+		if (!(jobs.work[jid].flags & nativeJoint::eWORK_FS_LOOP) &&
+			!nativeJoint::updateGeneralJointDual(jobs, iter, jid, invH2))
+			atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+	}
+}
+
+// Fused single-launch [optional Sync] + Refloor + Primal + Dual + Harvest for independent static-contact
+// Featherstone articulations (no external joints, no dynamic-dynamic contacts, no self-contacts).
+extern "C" __global__ __launch_bounds__(64, 8) void avbdGpuFeatherstoneStaticStepHarvestLaunch(
+	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,
+	nativeJoint::Program jobs,
+	const PxU32 doSyncFirst)
+{
+	IterativeSolveDataAvbd& iter = sharedDesc->iterativeData;
+	if (loadVolatile(&jobs.state->mode) != nativeJoint::eMODE_GENERAL_COLORED ||
+		loadVolatile(&iter.counters->invalid) != 0u)
+		return;
+
+	const PxU32 a = blockIdx.x * blockDim.x + threadIdx.x;
+	if (a == 0u && iter.artiAnyScaleBoosted)
+		*iter.artiAnyScaleBoosted = 0u;
+	if (a >= iter.nbActiveArticulations)
+		return;
+
+	const PxgArticulationCoreDesc* artiDesc = iter.artiCoreDesc;
+	const PxU32 blockIdxArti = a >> 5;
+	const PxU32 lane = a & 31u;
+	const PxU32 maxLinks = artiDesc->mMaxLinksPerArticulation;
+	PxgArticulationBlockData& artiBlock = artiDesc->mArticulationBlocks[blockIdxArti];
+	PxgArticulationBlockLinkData* artiLinks = artiDesc->mArticulationLinkBlocks + blockIdxArti * maxLinks;
+	const PxU32 numLinks = artiBlock.mNumLinks[lane];
+	const PxU32 linkBase = iter.artiActiveLinkOffsets[a];
+	const PxU32 bodyBase = iter.numRigidBodies + linkBase;
+	const PxReal dt = sharedDesc->dt;
+	const PxReal invDt = sharedDesc->invDtF32;
+	const PxReal invH2 = invDt * invDt;
+	const PxReal omega = (numLinks > 0u) ? iter.artiProxies[linkBase].treeOmega : 0.75f;
+	AvbdGpuLivePose* PX_RESTRICT poses = iter.livePoses;
+
+	bool anyApplied = false;
+	for (PxU32 l = 0u; l < numLinks; ++l)
+	{
+		const PxU32 linkSlot = linkBase + l;
+		const PxU32 b = bodyBase + l;
+		AvbdGpuArtiProxy& proxy = iter.artiProxies[linkSlot];
+		if (!proxy.hasEffMass)
+		{
+			proxy.applied = 0u;
+			continue;
+		}
+
+		if (doSyncFirst != 0u)
+		{
+			AvbdGpuBodyPrimal bp = iter.bodiesPrimal[b];
+			AvbdGpuBodyCold& bc = iter.bodiesCold[b];
+			avbdFs::refreshProxyMetric(proxy, bp, bc, invH2);
+
+			PxVec3 vLin, vAng;
+			avbdFs::readFsLinkVelocity(artiLinks[l], lane, vLin, vAng, iter.counters);
+			bc.velocity = vLin;
+			bc.angularVelocity = vAng;
+
+			proxy.fsPos = bc.startPose.p + vLin * dt;
+			proxy.fsRot = (avbdGpuExpWorldQuat(vAng * dt) * bc.startPose.q).getNormalized();
+			bp.target = proxy.fsPos;
+			bp.rotationTarget = proxy.fsRot;
+			iter.bodiesPrimal[b] = bp;
+
+			proxy.forceBias[0] = proxy.impLin.x * invDt;
+			proxy.forceBias[1] = proxy.impLin.y * invDt;
+			proxy.forceBias[2] = proxy.impLin.z * invDt;
+			proxy.forceBias[3] = proxy.impAng.x * invDt;
+			proxy.forceBias[4] = proxy.impAng.y * invDt;
+			proxy.forceBias[5] = proxy.impAng.z * invDt;
+
+			poses[b].p = proxy.fsPos;
+			poses[b].q = proxy.fsRot;
+		}
+
+		const PxU32 cBegin = iter.bodyOffsets[b];
+		const PxU32 cEnd = iter.bodyOffsets[b + 1u];
+		if (cBegin < cEnd)
+		{
+			for (PxU32 s = cBegin; s < cEnd; ++s)
+			{
+				const PxU32 r = iter.bodyRowIndices[s];
+				const AvbdGpuRowPrimal& rowP = iter.rowsPrimal[r];
+				AvbdGpuDual dual = iter.duals[r];
+				const PxReal wN = avbdRowMobilityCold(iter.bodiesCold, poses, rowP, rowP.n, false);
+				if (wN > 0.0f && dt > 0.0f)
+					avbdApplyContactPenaltyFloor(dual.penalty.x, AVBD_CONTACT_CONDITIONING / (wN * dt * dt));
+				if (dual.force.x < 0.0f)
+					avbdConditionRowTangents(iter.bodiesCold, poses, rowP, rowP.n.cross(rowP.t0), dt, dual);
+				iter.duals[r] = dual;
+			}
+			if (!nativeJoint::solveGeneralPrimalBody(jobs, iter, b, poses, invH2))
+			{
+				atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+				return;
+			}
+			for (PxU32 s = cBegin; s < cEnd; ++s)
+				avbdUpdateDualRowNoInline(iter.bodyRowIndices[s], poses, iter, dt);
+		}
+
+		const AvbdGpuLivePose lp = poses[b];
+		const PxVec3 dp = lp.p - proxy.fsPos;
+		const PxVec3 dth = avbdGpuQuatLogWorld(proxy.fsRot, lp.q);
+		const PxReal dx[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+		const PxReal coeff = omega * proxy.effScale * invDt;
+		PxReal dJ[6];
+		#pragma unroll
+		for (PxU32 r = 0u; r < 6u; ++r)
+		{
+			PxReal sum = 0.0f;
+			#pragma unroll
+			for (PxU32 c = 0u; c < 6u; ++c)
+				sum += proxy.movEffMass[r][c] * dx[c];
+			dJ[r] = sum * coeff;
+		}
+
+		const PxVec3 dJLin(dJ[0], dJ[1], dJ[2]);
+		const PxVec3 dJAng(dJ[3], dJ[4], dJ[5]);
+		const bool finite = dJLin.isFinite() && dJAng.isFinite();
+		const bool nonZero = finite && (dJLin.magnitudeSquared() + dJAng.magnitudeSquared() > 1.0e-18f);
+
+		proxy.prevFsPos = proxy.fsPos;
+		proxy.prevFsRot = proxy.fsRot;
+		proxy.reqDp = dp;
+		proxy.reqDth = dth;
+		proxy.dJLin = nonZero ? dJLin : PxVec3(0.0f);
+		proxy.dJAng = nonZero ? dJAng : PxVec3(0.0f);
+		proxy.applied = nonZero ? 1u : 0u;
+
+		if (nonZero)
+		{
+			proxy.impLin += dJLin;
+			proxy.impAng += dJAng;
+			const Cm::UnAlignedSpatialVector negImp(-dJLin, -dJAng);
+			addSpatialVector(artiLinks[l].mScratchImpulse, negImp, lane);
+			addSpatialVector(artiLinks[l].mSolverSpatialImpulse, negImp, lane);
+			anyApplied = true;
+		}
+	}
+
+	if (anyApplied)
+		artiBlock.mStateDirty[lane] = PxgArtiStateDirtyFlag::eHAS_IMPULSES;
+}
+
 } // namespace physx
 
 #endif // PXG_AVBD_FEATHERSTONE_CUH

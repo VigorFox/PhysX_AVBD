@@ -950,6 +950,185 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 		return true;
 	}
 
+	// Fast zero-scratch analytical path for pure locked Revolute (5 rows) and Fixed (6 rows) D6 joints
+	// without limits or drives: bypasses D6JointSolverPrep and 1.34KB genScratch1d global writes.
+	if (w.flags & eWORK_FAST_LOCK)
+	{
+		const bool isFixed = (j.locked == 63u);
+		const PxQuat qWA = (w.flags & eWORK_STATIC_A) ? j.c2b[0].q : (poseA.q * j.c2b[0].q);
+		const PxQuat qWB = (w.flags & eWORK_STATIC_B) ? j.c2b[1].q : (poseB.q * j.c2b[1].q);
+		PxU32 freeIdx = 2u;
+		PxVec3 freeA(0.0f), freeB(0.0f);
+		bool canFast = isFixed;
+		if (!isFixed)
+		{
+			freeIdx = (j.locked == 55u) ? 0u : ((j.locked == 47u) ? 1u : 2u);
+			freeA = (freeIdx == 0u) ? qWA.getBasisVector0() : ((freeIdx == 1u) ? qWA.getBasisVector1() : qWA.getBasisVector2());
+			freeB = (freeIdx == 0u) ? qWB.getBasisVector0() : ((freeIdx == 1u) ? qWB.getBasisVector1() : qWB.getBasisVector2());
+			canFast = (freeA.dot(freeB) > 0.25f);
+		}
+		if (canFast)
+		{
+			const PxU32 nbRows = isFixed ? 6u : 5u;
+			const History& hist = p.history[histSlot];
+			const PxU32 nodeA = (w.flags & eWORK_STATIC_A) ? PX_INVALID_NODE : iter.bodiesCold[bA].nodeIndex;
+			const PxU32 nodeB = (w.flags & eWORK_STATIC_B) ? PX_INVALID_NODE : iter.bodiesCold[bB].nodeIndex;
+			const bool warm = initFromHistory && (hist.mask == j.locked) && (hist.revision == p.revision) &&
+				(hist.wb == w.wb) && (hist.numRows == nbRows) &&
+				(hist.node[0] == nodeA) && (hist.node[1] == nodeB) &&
+				(hist.anchor[0].p == j.c2b[0].p) && (hist.anchor[0].q == j.c2b[0].q) &&
+				(hist.anchor[1].p == j.c2b[1].p) && (hist.anchor[1].q == j.c2b[1].q);
+			const PxReal lamWarm = (iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u)
+				? 0.5f : (AVBD_JOINT_ALPHA * AVBD_JOINT_GAMMA);
+
+			const PxVec3 armA = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : poseA.q.rotate(j.c2b[0].p);
+			const PxVec3 armB = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : poseB.q.rotate(j.c2b[1].p);
+			const PxVec3 pA = (w.flags & eWORK_STATIC_A) ? j.c2b[0].p : (poseA.p + armA);
+			const PxVec3 pB = (w.flags & eWORK_STATIC_B) ? j.c2b[1].p : (poseB.p + armB);
+			const PxVec3 diff = pA - pB;
+
+			if (!initFromHistory && jr.numRows == nbRows)
+			{
+				for (PxU32 r = 0u; r < 3u; ++r)
+				{
+					const PxVec3 axis(r == 0u ? 1.0f : 0.0f, r == 1u ? 1.0f : 0.0f, r == 2u ? 1.0f : 0.0f);
+					jr.jAngA[r] = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : armA.cross(axis);
+					jr.jAngB[r] = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : armB.cross(-axis);
+					jr.C[r] = diff[r];
+					if (!PxIsFinite(jr.C[r]))
+						return false;
+				}
+				if (isFixed)
+				{
+					const PxVec3 angErr = avbdGpuQuatLogWorld(qWB, qWA);
+					for (PxU32 k = 0u; k < 3u; ++k)
+					{
+						jr.C[3u + k] = angErr[k];
+						if (!PxIsFinite(angErr[k]))
+							return false;
+					}
+				}
+				else
+				{
+					const PxU32 lock0 = (freeIdx + 1u) % 3u;
+					const PxU32 lock1 = (freeIdx + 2u) % 3u;
+					const PxVec3 a0 = (lock0 == 0u) ? qWA.getBasisVector0() : ((lock0 == 1u) ? qWA.getBasisVector1() : qWA.getBasisVector2());
+					const PxVec3 a1 = (lock1 == 0u) ? qWA.getBasisVector0() : ((lock1 == 1u) ? qWA.getBasisVector1() : qWA.getBasisVector2());
+					const PxVec3 crossAB = freeA.cross(freeB);
+					const PxReal sinTh = crossAB.magnitude();
+					const PxVec3 errVec = (sinTh > 1.0e-6f) ? (crossAB * (asinf(PxMin(sinTh, 1.0f)) / sinTh)) : crossAB;
+					const PxVec3 axes[2] = { a0, a1 };
+					for (PxU32 k = 0u; k < 2u; ++k)
+					{
+						const PxU32 r = 3u + k;
+						const PxReal errK = -axes[k].dot(errVec);
+						jr.jAngA[r] = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : axes[k];
+						jr.jAngB[r] = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : -axes[k];
+						jr.C[r] = errK;
+						if (!PxIsFinite(errK))
+							return false;
+					}
+				}
+				return true;
+			}
+
+			jr.pointLocalA = j.c2b[0].p;
+			jr.pointLocalB = j.c2b[1].p;
+			jr.body0WorldOffset = (w.flags & eWORK_STATIC_A) ? jr.pointLocalA : armA;
+			jr.numRows = nbRows;
+
+			for (PxU32 r = 0u; r < 3u; ++r)
+			{
+				const PxVec3 axis(r == 0u ? 1.0f : 0.0f, r == 1u ? 1.0f : 0.0f, r == 2u ? 1.0f : 0.0f);
+				jr.jLinA[r] = axis;
+				jr.jLinB[r] = -axis;
+				jr.jAngA[r] = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : armA.cross(axis);
+				jr.jAngB[r] = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : armB.cross(-axis);
+				jr.C[r] = diff[r];
+				if (initFromHistory)
+				{
+					jr.C0[r] = diff[r];
+					jr.lambda[r] = warm ? (hist.lambda[r] * lamWarm) : 0.0f;
+					jr.rho[r] = warm ? warmRho(hist.rho[r]) : AVBD_JOINT_RHO;
+				}
+				jr.minLambda[r] = -PX_MAX_F32;
+				jr.maxLambda[r] = PX_MAX_F32;
+				jr.driveK[r] = 0.0f;
+				jr.driveDOverDt[r] = 0.0f;
+				jr.driveVelTarget[r] = 0.0f;
+				jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_POINT_LOCK | eGEN_ROW_OUTPUT_FORCE;
+				if (!PxIsFinite(jr.C[r]))
+					return false;
+			}
+
+			if (isFixed)
+			{
+				const PxVec3 angErr = avbdGpuQuatLogWorld(qWB, qWA);
+				for (PxU32 k = 0u; k < 3u; ++k)
+				{
+					const PxU32 r = 3u + k;
+					const PxVec3 axis(k == 0u ? 1.0f : 0.0f, k == 1u ? 1.0f : 0.0f, k == 2u ? 1.0f : 0.0f);
+					jr.jLinA[r] = PxVec3(0.0f);
+					jr.jLinB[r] = PxVec3(0.0f);
+					jr.jAngA[r] = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : axis;
+					jr.jAngB[r] = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : -axis;
+					jr.C[r] = angErr[k];
+					if (initFromHistory)
+					{
+						jr.C0[r] = angErr[k];
+						jr.lambda[r] = warm ? (hist.lambda[r] * lamWarm) : 0.0f;
+						jr.rho[r] = warm ? warmRho(hist.rho[r]) : AVBD_JOINT_RHO;
+					}
+					jr.minLambda[r] = -PX_MAX_F32;
+					jr.maxLambda[r] = PX_MAX_F32;
+					jr.driveK[r] = 0.0f;
+					jr.driveDOverDt[r] = 0.0f;
+					jr.driveVelTarget[r] = 0.0f;
+					jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_OUTPUT_FORCE;
+					if (!PxIsFinite(jr.C[r]))
+						return false;
+				}
+			}
+			else
+			{
+				const PxU32 lock0 = (freeIdx + 1u) % 3u;
+				const PxU32 lock1 = (freeIdx + 2u) % 3u;
+				const PxVec3 a0 = (lock0 == 0u) ? qWA.getBasisVector0() : ((lock0 == 1u) ? qWA.getBasisVector1() : qWA.getBasisVector2());
+				const PxVec3 a1 = (lock1 == 0u) ? qWA.getBasisVector0() : ((lock1 == 1u) ? qWA.getBasisVector1() : qWA.getBasisVector2());
+				const PxVec3 crossAB = freeA.cross(freeB);
+				const PxReal sinTh = crossAB.magnitude();
+				const PxVec3 errVec = (sinTh > 1.0e-6f) ? (crossAB * (asinf(PxMin(sinTh, 1.0f)) / sinTh)) : crossAB;
+				const PxVec3 axes[2] = { a0, a1 };
+				for (PxU32 k = 0u; k < 2u; ++k)
+				{
+					const PxU32 r = 3u + k;
+					const PxReal errK = -axes[k].dot(errVec);
+					jr.jLinA[r] = PxVec3(0.0f);
+					jr.jLinB[r] = PxVec3(0.0f);
+					jr.jAngA[r] = (w.flags & eWORK_STATIC_A) ? PxVec3(0.0f) : axes[k];
+					jr.jAngB[r] = (w.flags & eWORK_STATIC_B) ? PxVec3(0.0f) : -axes[k];
+					jr.C[r] = errK;
+					if (initFromHistory)
+					{
+						jr.C0[r] = errK;
+						jr.lambda[r] = warm ? (hist.lambda[r] * lamWarm) : 0.0f;
+						jr.rho[r] = warm ? warmRho(hist.rho[r]) : AVBD_JOINT_RHO;
+					}
+					jr.minLambda[r] = -PX_MAX_F32;
+					jr.maxLambda[r] = PX_MAX_F32;
+					jr.driveK[r] = 0.0f;
+					jr.driveDOverDt[r] = 0.0f;
+					jr.driveVelTarget[r] = 0.0f;
+					jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_OUTPUT_FORCE;
+					if (!PxIsFinite(jr.C[r]))
+						return false;
+				}
+			}
+			finalizeGeneralJointCache(jr, w, iter.bodiesCold);
+			return true;
+		}
+	}
+
 	// General D6 row compilation via PhysX's own device D6JointSolverPrep using L2-resident device scratch (zero stack spill).
 	Px1DConstraint* PX_RESTRICT rows1d = p.genScratch1d ? (p.genScratch1d + jid * kMaxGenRowsPerJoint) : NULL;
 	if (!rows1d)
@@ -1369,8 +1548,8 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 		dth *= sc;
 	}
 
-	const bool fastQuadraticAccept = !anyNonlinearOrBound && angMag <= 0.005f &&
-		dp.magnitudeSquared() <= (1.0e-6f * iter.lengthScale * iter.lengthScale);
+	const bool fastQuadraticAccept = !anyNonlinearOrBound && angMag <= 0.04f &&
+		dp.magnitudeSquared() <= (4.0e-4f * iter.lengthScale * iter.lengthScale);
 	if (scalarObjective && !fastQuadraticAccept)
 	{
 		PxReal fraction = 1.0f;
