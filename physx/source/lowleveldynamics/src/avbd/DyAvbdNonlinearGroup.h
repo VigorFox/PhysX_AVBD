@@ -28,6 +28,7 @@
 #define DY_AVBD_NONLINEAR_GROUP_H
 #include "DyAvbdNonlinearBlock.h"
 #include "DyAvbdRigidLoop.h"
+#include "foundation/PxMath.h"
 namespace physx { namespace Dy {
 // A bounded numerical grouping of physical Rigid6 blocks. No inner iteration,
 // poses, duals or material history are owned by this Table leaf.
@@ -108,7 +109,7 @@ template<PxU32 Capacity> struct AvbdNonlinearGroupT
             metric=true;++factorizations;if(!factor(M,L))return;
         }
         bool closed=true;double scale=0;
-        for(PxU32 i=0;i<count;++i){closed &= translationMass[i]>0 && !(locked[i]&7);scale=std::max(scale,translationMass[i]);}
+        for(PxU32 i=0;i<count;++i){closed &= translationMass[i]>0 && !(locked[i]&7);scale=PxMax(scale,translationMass[i]);}
         double values[6*Capacity][4]={},weights[Capacity]={};
         for(PxU32 i=0;i<count;++i)
         {

@@ -47,7 +47,9 @@ struct SurfaceBasisCook
         for(PxU32 i=1;i<n;++i){lo=lo.minimum(points[i]);hi=hi.maximum(points[i]);}
         PxU32 axes[]={0,1,2};
         const auto extent=hi-lo;
-        std::sort(axes,axes+3,[&](PxU32 a,PxU32 b){return extent[a]>extent[b];});
+        if(extent[axes[0]]<extent[axes[1]])PxSwap(axes[0],axes[1]);
+        if(extent[axes[1]]<extent[axes[2]])PxSwap(axes[1],axes[2]);
+        if(extent[axes[0]]<extent[axes[1]])PxSwap(axes[0],axes[1]);
         const auto a=axes[0],b=axes[1];
         if(!(extent[b]>0) || extent[axes[2]]>1.e-5f*extent[a])return false;
         const float spacing=PxSqrt(extent[a]*extent[b]/n)*span;

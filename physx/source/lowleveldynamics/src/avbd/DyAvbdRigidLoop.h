@@ -31,7 +31,9 @@
 #include "foundation/PxTransform.h"
 #include "foundation/PxAtomic.h"
 #include "foundation/PxArray.h"
-#include <algorithm>
+#include "foundation/PxMath.h"
+#include "foundation/PxMemory.h"
+#include "foundation/PxSort.h"
 
 // Eliminate six spatial coordinates at a time. The symbolic fill pattern is
 // baked from the same row endpoints, including inactive slots that may turn on.
@@ -153,9 +155,9 @@ public:
             for (unsigned j = 1; j + 1 < count; ++j)
             {
                 const auto width = population(ring[j]), right = size - left - width;
-                if (4 * std::min(left, right) >= size)
+                if (4 * PxMin(left, right) >= size)
                 {
-                    const auto cost = width * (Bodies + 1) + std::max(left, right);
+                    const auto cost = width * (Bodies + 1) + PxMax(left, right);
                     if (cost < best)
                     {
                         best = cost;
@@ -179,10 +181,23 @@ public:
                 adjacent[s.ids[0]] |= PxU32(1) << s.ids[1];
                 adjacent[s.ids[1]] |= PxU32(1) << s.ids[0];
             }
-        if (savedCount == n && std::equal(adjacent, adjacent + n, savedEdges))
-            return;
+        if (savedCount == n)
+        {
+            bool same = true;
+            for (unsigned i = 0; i < n; ++i)
+            {
+                if (adjacent[i] != savedEdges[i])
+                {
+                    same = false;
+                    break;
+                }
+            }
+            if (same)
+                return;
+        }
         savedCount = n;
-        std::copy(adjacent, adjacent + n, savedEdges);
+        if (n)
+            PxMemCopy(savedEdges, adjacent, sizeof(PxU32) * n);
         unsigned priority[Bodies] = {};
         separatorDepth(adjacent, alive, 0, priority);
         for (unsigned p = 0; p < n; ++p)
@@ -214,7 +229,7 @@ public:
         {
             for (unsigned s = 0; s < nb[i]; ++s)
                 after[i][s] = perm[after[i][s]];
-            std::sort(after[i], after[i] + nb[i]);
+            PxSort(after[i], nb[i]);
         }
         bakeTree();
         unsigned size = 0;
@@ -233,7 +248,7 @@ public:
         for (const auto &row : samples)
             if (row.n == 2)
             {
-                const auto a = perm[row.ids[0]], b = perm[row.ids[1]], i = std::min(a, b), j = std::max(a, b);
+                const auto a = perm[row.ids[0]], b = perm[row.ids[1]], i = PxMin(a, b), j = PxMax(a, b);
                 rawSlot[edgeOffset[i] + cell[i][j] - base[i] - 1] = 0;
             }
         unsigned raw = 0;
@@ -305,8 +320,8 @@ public:
             backWork[i] = 2 + nb[i];
             for (unsigned j = 0; j < childCount[i]; ++j)
                 backWork[i] += backWork[children[i][j]];
-            std::sort(children[i], children[i] + childCount[i],
-                      [&](unsigned a, unsigned b) { return backWork[a] > backWork[b]; });
+            PxSort(children[i], childCount[i],
+                   [&](unsigned a, unsigned b) { return backWork[a] > backWork[b]; });
         }
         forkMask = 0;
         for (unsigned slot = 0; slot < 2; ++slot)

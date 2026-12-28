@@ -28,7 +28,6 @@
 #define DY_AVBD_LOCAL_ACCELERATION_H
 #include "foundation/PxArray.h"
 #include <cmath>
-#include <algorithm>
 namespace physx { namespace Dy {
 // Bounded numerical secant history. The caller checks the original equations
 // before using a proposal. No physical block, force law or constraint is added.

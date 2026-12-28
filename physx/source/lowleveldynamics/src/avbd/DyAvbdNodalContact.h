@@ -31,7 +31,7 @@
 #include "avbd/DyAvbdFiniteFeaturePath.h"
 #include "avbd/DyAvbdTetSeparation.h"
 #include "foundation/PxUnionCast.h"
-#include <algorithm>
+#include "foundation/PxSort.h"
 #include <limits>
 namespace physx { namespace Dy {
 struct AvbdLocalTetScratch
@@ -253,7 +253,7 @@ struct AvbdFrictionOverflow
         if(slots.size()<2)return;
         if(slots.size()<=32)
         {
-            std::sort(slots.begin(),slots.end(),[&](PxU32 a,PxU32 b)
+            PxSort(slots.begin(),slots.size(),[&](PxU32 a,PxU32 b)
                 {return AvbdFrictionKey(previous[a])<AvbdFrictionKey(previous[b]);});
             return;
         }
@@ -273,10 +273,14 @@ struct AvbdFrictionOverflow
     {
         if(slots.empty())return PX_MAX_U32;
         const AvbdFrictionKey key(feature);
-        const PxU32* end=slots.end();
-        const PxU32* pos=std::lower_bound(slots.begin(),end,key,[&](PxU32 slot,const AvbdFrictionKey& k)
-            {return AvbdFrictionKey(previous[slot])<k;});
-        return pos!=end && !(key<AvbdFrictionKey(previous[*pos])) ? *pos : PX_MAX_U32;
+        PxU32 lo=0,hi=slots.size();
+        while(lo<hi)
+        {
+            const PxU32 mid=lo+((hi-lo)>>1);
+            if(AvbdFrictionKey(previous[slots[mid]])<key) lo=mid+1u;
+            else hi=mid;
+        }
+        return lo<slots.size() && !(key<AvbdFrictionKey(previous[slots[lo]])) ? slots[lo] : PX_MAX_U32;
     }
 };
 

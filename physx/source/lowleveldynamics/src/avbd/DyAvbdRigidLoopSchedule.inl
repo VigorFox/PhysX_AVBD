@@ -83,7 +83,7 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
         if (u == v)
             continue;
         if (mRigidGroups[v].count > mRigidGroups[u].count)
-            std::swap(u, v);
+            PxSwap(u, v);
         auto &a = mRigidGroups[u];
         auto &b = mRigidGroups[v];
         if (!a.leafCount || !b.leafCount || a.leafCount + b.leafCount > AvbdRigidLoop::Leaves ||
@@ -269,7 +269,7 @@ void AvbdDynamicsContext::bindRigidLoopRows(PxU32 root, const PxArray<PxU32> &me
         if (row.bodyB != row.bodyA && row.bodyB < mRigidGroupRoots.size() && mRigidGroupRoots[row.bodyB] == root)
             sample.ids[sample.n++] = memberIndex[row.bodyB];
         if (sample.n == 2 && sample.ids[1] < sample.ids[0])
-            std::swap(sample.ids[0], sample.ids[1]);
+            PxSwap(sample.ids[0], sample.ids[1]);
     }
     block.bake(group.count, samples);
     block.geometryRows.clear();
@@ -286,7 +286,7 @@ void AvbdDynamicsContext::bindRigidLoopRows(PxU32 root, const PxArray<PxU32> &me
         {
             auto j = block.perm[row.ids[1]];
             if (j < pivot)
-                std::swap(pivot, j);
+                PxSwap(pivot, j);
             unsigned edge = 0;
             while (edge < block.nb[pivot] && block.after[pivot][edge] != j)
                 ++edge;

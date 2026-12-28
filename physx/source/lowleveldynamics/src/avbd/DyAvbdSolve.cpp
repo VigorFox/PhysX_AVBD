@@ -34,7 +34,6 @@
 #include "avbd/DyAvbdCpuBatch.h"
 #include "avbd/DyAvbdCurvatureMetric.h"
 #include "avbd/DyAvbdNonlinearBlock.h"
-#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>

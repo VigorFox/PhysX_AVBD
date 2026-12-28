@@ -29,7 +29,7 @@
 #include "SurfaceTable.h"
 #include "geometry/PxTriangleMesh.h"
 #include "foundation/PxArray.h"
-#include <algorithm>
+#include "foundation/PxSort.h"
 namespace physx {
 struct SurfaceCook
 {
@@ -70,7 +70,7 @@ struct SurfaceCook
                 edges.pushBack({PxMin(a0,b0),PxMax(a0,b0),e.node[(c+2)%3],i});
             }
         }
-        std::sort(edges.begin(),edges.end(),[](const Edge& x,const Edge& y)
+        PxSort(edges.begin(),edges.size(),[](const Edge& x,const Edge& y)
             {return x.a==y.a?x.b<y.b:x.a<y.a;});
         for(PxU32 i=0;i<edges.size();)
         {

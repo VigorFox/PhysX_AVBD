@@ -26,6 +26,7 @@
 
 #include "avbd/DyAvbdInternal.h"
 #include "foundation/PxHash.h"
+#include "foundation/PxSort.h"
 #include "avbd/DyAvbdOgc.h"
 #include "avbd/DyAvbdContactWarmIndex.h"
 
@@ -729,7 +730,14 @@ void AvbdDynamicsContext::compileNodalContactRows()
     for(auto& c:mIslandSurfaceCache)if(c.liveStamp==mIslandSurfaceLiveStamp && c.surface && !c.sheetAdmitted)collect(PxsDeformableNpState::get(c.surface->getSim()),c.blockStart,c.hasContact);
     for(auto& c:mIslandSoftCache)if(c.coupled && c.liveStamp==mIslandSoftLiveStamp && c.volume)collect(PxsDeformableNpState::get(c.volume->getSim()),c.blockStart,c.hasContact);
     if(mLocalDomainFailed)return;
-    std::sort(managers.begin(),managers.end(),std::less<const PxsContactManager*>());
+    struct ContactManagerPtrLess
+    {
+        bool operator()(const PxsContactManager* a,const PxsContactManager* b) const
+        {
+            return reinterpret_cast<size_t>(a)<reinterpret_cast<size_t>(b);
+        }
+    };
+    PxSort(managers.begin(),managers.size(),ContactManagerPtrLess());
     struct Source { const PxsContactManagerOutput* output; const PxcNpWorkUnit* unit; };
     PxArray<Source> sources;
     const PxU32 previousCapacity=mNodalFriction.size() ? mNodalFrictionCapacity : 0;

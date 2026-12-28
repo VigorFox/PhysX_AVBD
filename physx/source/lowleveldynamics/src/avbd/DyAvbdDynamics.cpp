@@ -35,7 +35,6 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <algorithm>
 #include "foundation/PxAtomic.h"
 #include "avbd/DyAvbdVbd.h"
 #include "avbd/DyAvbdInternal.h"
@@ -644,7 +643,7 @@ void AvbdDynamicsContext::bakeMembranePackets(AvbdIslandSurfaceCache& surface)
         }
     }
     for(PxU32 i=0;i<count;++i)order[i]=i;
-    std::sort(order.begin(),order.end(),[&](PxU32 a,PxU32 b){return rank[a]!=rank[b]?rank[a]>rank[b]:a<b;});
+    PxSort(order.begin(),order.size(),[&](PxU32 a,PxU32 b){return rank[a]!=rank[b]?rank[a]>rank[b]:a<b;});
     graph.build(order,count,bake.offsets,bake.faces,count);
     bake.bakedBending=hasBending;
 
@@ -952,7 +951,7 @@ void AvbdDynamicsContext::bakeCoarseMembraneLevel(AvbdIslandSurfaceCache& surfac
         blk.allHingeEnd=level.allHinges.size();
         order[a]=a;
     }
-    std::sort(order.begin(),order.end(),[&](PxU32 a,PxU32 b){return rank[a]!=rank[b]?rank[a]>rank[b]:a<b;});
+    PxSort(order.begin(),order.size(),[&](PxU32 a,PxU32 b){return rank[a]!=rank[b]?rank[a]>rank[b]:a<b;});
     graph.build(order,aggCount,level.colorOffsets,level.colorBlocks,aggCount);
 }
 
@@ -2558,7 +2557,7 @@ void AvbdDynamicsContext::compileBlockColors()
         }
         PxU32 seed=0x9e3779b9u*(mStep.iteration+1);
         for(PxU32 i=slots.size();i>1;--i)
-        {seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;std::swap(seedRows[slots[i-1]],seedRows[slots[seed%i]]);}
+        {seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;PxSwap(seedRows[slots[i-1]],seedRows[slots[seed%i]]);}
     }
     if(mStep.localBudget && mStep.iteration>0)for(const auto& g:mRigidGroups)
     {
@@ -2702,7 +2701,7 @@ void AvbdDynamicsContext::compileBlockColors()
             for(PxU32 s=0;s<group.count;++s)
                 for(PxU32 j=mRowProgram.blockOffsets[group.blocks[s]];j<mRowProgram.blockOffsets[group.blocks[s]+1];++j)
                     rows.pushBack(mRowProgram.blockRows[j]);
-            if(rows.size()>1) std::sort(rows.begin(),rows.end());
+            if(rows.size()>1) PxSort(rows.begin(),rows.size());
             group.rowStart=mRigidGroupRows.size();
             group.sharedStart=mRigidGroupSharedRows.size();
             for(PxU32 r=0;r<rows.size();++r) if(!r || rows[r]!=rows[r-1])
@@ -3307,11 +3306,13 @@ void AvbdDynamicsContext::finishLocalProfileWave()
     }
     if(stage==0)
     {
-        const PxU32 slot=PxU32(std::max_element(durations,durations+mStep.localWaveTaskCount)-durations);
+        PxU32 slot=0;
+        for(PxU32 i=1;i<mStep.localWaveTaskCount;++i)
+            if(durations[i]>durations[slot]) slot=i;
         const auto& h=mProfileScratch->hotItems[slot];
         mStep.criticalItemTicks[h.kind]+=h.ticks;mStep.criticalItemRows[h.kind]+=h.rows;++mStep.criticalItemCount[h.kind];
     }
-    std::sort(durations,durations+mStep.localWaveTaskCount);
+    PxSort(durations,mStep.localWaveTaskCount);
     for(PxU32 i=mStep.localWaveTaskCount;i>0;--i)
     {
         PxU32 lane=0;for(PxU32 j=1;j<mStep.localWaveJobs;++j)if(loads[j]<loads[lane])lane=j;
@@ -3338,7 +3339,7 @@ void AvbdDynamicsContext::finishLocalProfileWave()
         {mStep.localTraceLoss=loss;mStep.localTraceSpan=span;mStep.localTraceLpt=lpt;
             mStep.localTraceStage=stage;mStep.localTraceJobs=mStep.localWaveTaskCount;mStep.localTraceLanes=mStep.localWaveJobs;}
         const PxU32 count=3*mStep.localWaveTaskCount;
-        std::sort(events,events+count,[](const Event& a,const Event& b){return a.time<b.time;});
+        PxSort(events,count,[](const Event& a,const Event& b){return a.time<b.time;});
         PxI32 ready=0,active=0;PxU64 previous=0;
         for(PxU32 i=0;i<count;++i)
         {
@@ -5965,6 +5966,17 @@ PxU32 AvbdDynamicsContext::collectBodies(PxU32 begin, PxU32 end)
     return rigidPositionBudget;
 }
 
+static PX_FORCE_INLINE PxU32 avbdUpperBoundU32(const PxU32* values,PxU32 lo,PxU32 hi,PxU32 target)
+{
+    while(lo<hi)
+    {
+        const PxU32 mid=lo+((hi-lo)>>1);
+        if(values[mid]<=target) lo=mid+1u;
+        else hi=mid;
+    }
+    return lo;
+}
+
 void AvbdDynamicsContext::enumerateRigidEdges(PxU32 begin,PxU32 end)
 {
 #if IG_CACHE_CONTACT_MANAGER_DATA
@@ -5972,7 +5984,7 @@ void AvbdDynamicsContext::enumerateRigidEdges(PxU32 begin,PxU32 end)
     const auto& sim=mIslandManager.getAccurateIslandSim();
     const auto* islands=sim.getActiveIslands();
     const PxU32* ends=mIslandEdgeEnds.begin();
-    PxU32 island=PxU32(std::upper_bound(ends,ends+mIslandEdgeEnds.size(),begin)-ends);
+    PxU32 island=avbdUpperBoundU32(ends,0u,mIslandEdgeEnds.size(),begin);
     while(begin<end)
     {
         const auto& edges=sim.getIsland(islands[island]).mEdges.mEdges[IG::Edge::eCONTACT_MANAGER];
@@ -5996,7 +6008,7 @@ void AvbdDynamicsContext::enumerateRigidEdges(PxU32 begin,PxU32 end)
         }
         begin+=count;
         if(begin<end && ends[++island]==begin)
-            island=PxU32(std::upper_bound(ends+island,ends+mIslandEdgeEnds.size(),begin)-ends);
+            island=avbdUpperBoundU32(ends,island,mIslandEdgeEnds.size(),begin);
     }
 #else
     PX_UNUSED(begin); PX_UNUSED(end);

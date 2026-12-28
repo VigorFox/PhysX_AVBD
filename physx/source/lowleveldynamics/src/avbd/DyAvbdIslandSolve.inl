@@ -393,7 +393,7 @@ void AvbdDynamicsContext::buildSmallIslands(
     }
 
     // LPT order: schedule heaviest islands first so workers drain evenly.
-    std::sort(mSmallIslands.begin(), mSmallIslands.end(), [](const AvbdSmallIsland& a, const AvbdSmallIsland& b)
+    PxSort(mSmallIslands.begin(), mSmallIslands.size(), [](const AvbdSmallIsland& a, const AvbdSmallIsland& b)
     {
         const PxU64 wa = PxU64(a.iterationLimit) * (a.bodyCount + a.jointCount + a.articCount * 4u + a.contactCount + 1u);
         const PxU64 wb = PxU64(b.iterationLimit) * (b.bodyCount + b.jointCount + b.articCount * 4u + b.contactCount + 1u);

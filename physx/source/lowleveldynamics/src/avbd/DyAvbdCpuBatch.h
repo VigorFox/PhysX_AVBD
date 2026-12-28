@@ -27,7 +27,7 @@
 #ifndef DY_AVBD_CPU_BATCH_H
 #define DY_AVBD_CPU_BATCH_H
 #include "foundation/PxSimpleTypes.h"
-#include <algorithm>
+#include "foundation/PxMath.h"
 
 namespace physx { namespace Dy {
 // CPU dispatch geometry only. A pack never crosses a dependency wave; the
@@ -39,14 +39,14 @@ struct AvbdCpuBatch
     AvbdCpuBatch(PxU32 remaining=0,PxU32 workers=0)
     {
         if(!remaining)return;
-        const PxU32 lanes=std::min(PxU32(TaskLimit),std::max(PxU32(1),workers));
+        const PxU32 lanes=PxMin(PxU32(TaskLimit),PxMax(PxU32(1),workers));
         const PxU32 total=remaining/TileWidth+(remaining%TileWidth!=0);
-        tasks=std::min(lanes,total);tiles=std::min(total,tasks*TilesPerTask);
+        tasks=PxMin(lanes,total);tiles=PxMin(total,tasks*TilesPerTask);
         width=(tiles/tasks+(tiles%tasks!=0))*TileWidth;
-        items=std::min(remaining,tiles*TileWidth);
+        items=PxMin(remaining,tiles*TileWidth);
     }
     PxU32 offset(PxU32 task) const
-    {return !tasks || task>=tasks?items:(tiles/tasks*task+std::min(task,tiles%tasks))*TileWidth;}
+    {return !tasks || task>=tasks?items:(tiles/tasks*task+PxMin(task,tiles%tasks))*TileWidth;}
 };
 } }
 #endif
