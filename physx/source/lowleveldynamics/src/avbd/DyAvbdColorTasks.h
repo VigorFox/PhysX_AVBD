@@ -34,6 +34,7 @@ namespace physx { namespace Dy {
 struct AvbdColorTasks : PxUserAllocated
 {
     PX_NOCOPY(AvbdColorTasks)
+public:
     AvbdColorTasks() {}
     enum { LeafRows=16 };
     struct Tile

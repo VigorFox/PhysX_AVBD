@@ -137,6 +137,7 @@ private:
 	struct Guard
 	{
 		PX_NOCOPY(Guard)
+	public:
 		PxMutex& m;
 		explicit Guard(PxMutex& v) : m(v) { m.lock(); }
 		~Guard() { m.unlock(); }

@@ -80,6 +80,7 @@ struct PrimalArray : PxArray<T>
 struct UnifiedScopePlan
 {
 	PX_NOCOPY(UnifiedScopePlan)
+public:
 	UnifiedScopePlan() {}
 
 	typedef PxU32 U32;

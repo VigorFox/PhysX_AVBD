@@ -6032,7 +6032,7 @@ AvbdDynamicsContext::AvbdStepProfileScratch& AvbdDynamicsContext::ensureStepProf
     if(!mProfileScratch)
         mProfileScratch = PX_NEW(AvbdStepProfileScratch)();
     else
-        *mProfileScratch = AvbdStepProfileScratch();
+        mProfileScratch->reset();
     return *mProfileScratch;
 }
 

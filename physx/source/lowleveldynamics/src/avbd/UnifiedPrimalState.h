@@ -63,6 +63,7 @@ UnifiedScopeSource<W, R> unifiedSource(const UnifiedPrimalShape& shape, W w, R r
 struct AvbdUnifiedPrimal : PxUserAllocated
 {
 	PX_NOCOPY(AvbdUnifiedPrimal)
+public:
 	AvbdUnifiedPrimal() {}
 
 	UnifiedScopePlan compiler;

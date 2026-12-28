@@ -39,6 +39,7 @@ namespace Dy
 struct AvbdSurfaceProgram : PxUserAllocated
 {
     PX_NOCOPY(AvbdSurfaceProgram)
+public:
     AvbdSurfaceProgram() {}
     struct Material
     {

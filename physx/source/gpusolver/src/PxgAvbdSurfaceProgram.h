@@ -59,6 +59,7 @@ namespace physx {
 struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
 {
     PX_NOCOPY(SurfaceProgram)
+public:
     PxgAvbdCudaSolverCore& solver;
     PxReal youngs=0, poissons=0, bend=0;
     CUfunction compileRows = NULL, solve = NULL, beginEpoch = NULL, writeRange=NULL;

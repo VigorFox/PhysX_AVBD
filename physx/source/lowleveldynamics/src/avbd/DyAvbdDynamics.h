@@ -418,6 +418,7 @@ struct AvbdStagedPacket
 struct AvbdMembraneCache : PxUserAllocated
 {
 	PX_NOCOPY(AvbdMembraneCache)
+public:
 	AvbdMembraneCache() {}
     PxArray<PxU32> offsets,faces;
     PxArray<PxU32> vertNbrOffsets,vertNbrs;
@@ -1159,7 +1160,17 @@ private:
     struct AvbdStepProfileScratch : public PxUserAllocated
     {
         PX_NOCOPY(AvbdStepProfileScratch)
+    public:
         AvbdStepProfileScratch() {}
+        void reset()
+        {
+            PxMemZero(localWaveTaskTicks, sizeof(localWaveTaskTicks));
+            PxMemZero(hotItems, sizeof(hotItems));
+            PxMemZero(localWaveTaskStarts, sizeof(localWaveTaskStarts));
+            PxMemZero(localWaveTaskReady, sizeof(localWaveTaskReady));
+            PxMemZero(localWaveTaskThreads, sizeof(localWaveTaskThreads));
+            PxMemZero(localTrace, sizeof(localTrace));
+        }
         PxU64 localWaveTaskTicks[128] = {};
         StepState::HotItem hotItems[128] = {};
         PxU64 localWaveTaskStarts[128] = {};

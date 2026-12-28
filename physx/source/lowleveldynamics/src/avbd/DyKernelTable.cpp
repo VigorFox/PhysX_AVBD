@@ -150,7 +150,7 @@ void launchLocalNonlinearGroup(void* args)
 {
     auto& a=*static_cast<AvbdLocalNonlinearGroupArgs*>(args);
     if(a.loop)
-        a.solved=!a.loop->failed.load(std::memory_order_relaxed) && (a.reverse?a.loop->backColumn(a.pivot):a.loop->factorColumn(a.pivot));
+        a.solved=!a.loop->isFailed() && (a.reverse?a.loop->backColumn(a.pivot):a.loop->factorColumn(a.pivot));
     else a.group->solve();
 }
 void launchNonlinearGroup(void* args)

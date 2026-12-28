@@ -1708,7 +1708,7 @@ bool PxgAvbdCudaSolverCore::dispatchFeatherstoneCoupledStage(const GpuStepPlan& 
 	graphKey.artiBias = artiBias;
 
 	bool launchedViaGraph = false;
-	if (!mFsLoopGraphValid || PxMemCmp(&mFsLoopGraphKey, &graphKey, sizeof(FsLoopGraphKey)) != 0)
+	if (!mFsLoopGraphValid || memcmp(&mFsLoopGraphKey, &graphKey, sizeof(FsLoopGraphKey)) != 0)
 	{
 		releaseFsLoopGraph();
 		if (generalBlocks == 1u &&

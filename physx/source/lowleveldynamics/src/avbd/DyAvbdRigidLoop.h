@@ -42,6 +42,7 @@ namespace Dy
 struct AvbdRigidLoop : PxUserAllocated
 {
     PX_NOCOPY(AvbdRigidLoop)
+public:
     AvbdRigidLoop() {}
     enum
     {
@@ -270,7 +271,7 @@ struct AvbdRigidLoop : PxUserAllocated
     unsigned char forkTicket[Bodies];
     volatile PxI32 failed = 0;
     unsigned locks[Bodies];
-    PX_FORCE_INLINE void setFailed(bool v) { PxAtomicExchange(&failed, v ? 1 : 0); }
+    PX_FORCE_INLINE void setFailed(bool flag) { PxAtomicExchange(&failed, flag ? 1 : 0); }
     PX_FORCE_INLINE bool isFailed() const { return failed != 0; }
     // Each raw row is produced by its first pivot. All other supports are
     // ancestors of that pivot in the filled elimination tree.

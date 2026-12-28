@@ -95,7 +95,7 @@ static bool check(unsigned n, unsigned workers, bool forest)
         const auto reverse = [&](auto &&self, unsigned i) -> void
         {
             if (!m->backColumn(i))
-                m->failed.store(true);
+                m->setFailed(true);
             ++backs;
             for (unsigned j = 0; j < m->childCount[i]; ++j)
                 self(self, m->children[i][j]);
@@ -111,7 +111,7 @@ static bool check(unsigned n, unsigned workers, bool forest)
                         while (m->arrive(i))
                         {
                             if (!m->factorColumn(i))
-                                m->failed.store(true);
+                                m->setFailed(true);
                             ++factors;
                             if (m->parent[i] == AvbdRigidLoop::Bodies)
                             {
@@ -124,7 +124,7 @@ static bool check(unsigned n, unsigned workers, bool forest)
                 });
         for (auto &t : threads)
             t.join();
-        if (m->failed.load() || factors.load() != n || backs.load() != n)
+        if (m->isFailed() || factors.load() != n || backs.load() != n)
             return false;
         double work = 0, slope = 0;
         for (unsigned u = 0; u < width; ++u)
