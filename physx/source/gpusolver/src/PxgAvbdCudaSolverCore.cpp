@@ -384,7 +384,7 @@ bool PxgAvbdCudaSolverCore::launchCoop1D(CUfunction fn, PxU32 blockDim, PxU32 wa
 		return true;
 	}
 
-	const PxU32 err = ::PxGpuLaunchCooperative1D(*mCudaContextManager, fn, mStream, blockDim, wantedBlocks, cachedResidentBlocks, args);
+	const PxU32 err = physx::PxgLaunchCooperative1D(*mCudaContextManager, fn, mStream, blockDim, wantedBlocks, cachedResidentBlocks, args);
 	if (err != 0u || cachedResidentBlocks == 0u)
 	{
 		PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD GPU cooperative launch %s failed (err=%u resident=%u)!\n", name, err, cachedResidentBlocks);

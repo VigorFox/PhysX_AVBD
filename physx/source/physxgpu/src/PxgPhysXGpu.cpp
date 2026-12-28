@@ -68,7 +68,7 @@ PxgPhysXGpu* PxgPhysXGpu::sInstance = NULL;
 //----------------------------------------------------------------------------//
 void PxGpuReleasePhysicsGpu();
 
-PX_C_EXPORT PX_PHYSX_GPU_API PxU32 PX_CALL_CONV PxGpuLaunchCooperative1D(PxCudaContextManager& manager, CUfunction kernel, CUstream stream,
+PxU32 physx::PxgLaunchCooperative1D(PxCudaContextManager& manager, CUfunction kernel, CUstream stream,
 	PxU32 lanes, PxU32 wantedBlocks, PxU32& residentBlocks, void** args)
 {
 	if(residentBlocks == PX_MAX_U32)
@@ -84,6 +84,12 @@ PX_C_EXPORT PX_PHYSX_GPU_API PxU32 PX_CALL_CONV PxGpuLaunchCooperative1D(PxCudaC
 	if(!residentBlocks)
 		return 0;
 	return PxU32(cuLaunchCooperativeKernel(kernel, PxMin(wantedBlocks, residentBlocks), 1, 1, lanes, 1, 1, 0, stream, args));
+}
+
+PX_C_EXPORT PX_PHYSX_GPU_API PxU32 PX_CALL_CONV PxGpuLaunchCooperative1D(PxCudaContextManager& manager, CUfunction kernel, CUstream stream,
+	PxU32 lanes, PxU32 wantedBlocks, PxU32& residentBlocks, void** args)
+{
+	return physx::PxgLaunchCooperative1D(manager, kernel, stream, lanes, wantedBlocks, residentBlocks, args);
 }
 
 void PxgPhysXGpu::release()

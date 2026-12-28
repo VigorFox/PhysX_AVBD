@@ -12,6 +12,13 @@ PX_C_EXPORT PX_PHYSX_GPU_API physx::PxU32 PX_CALL_CONV PxGpuLaunchCooperative1D(
 	physx::PxCudaContextManager& manager, CUfunction kernel, CUstream stream, physx::PxU32 lanes,
 	physx::PxU32 wantedBlocks, physx::PxU32& residentBlocks, void** args);
 
+namespace physx
+{
+	PxU32 PxgLaunchCooperative1D(
+		PxCudaContextManager& manager, CUfunction kernel, CUstream stream, PxU32 lanes,
+		PxU32 wantedBlocks, PxU32& residentBlocks, void** args);
+}
+
 #ifndef PX_PHYSX_GPU_STATIC
 namespace physx
 {
