@@ -17,6 +17,7 @@
 #include <atomic>
 #include "avbd/DyAvbdVbd.h"
 #include "avbd/DyAvbdInternal.h"
+#include "avbd/DyAvbdJointCompile.h"
 #include "avbd/DyAvbdContactGeometry.h"
 #include "avbd/DyAvbdCoupledDomain.h"
 

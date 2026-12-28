@@ -663,13 +663,7 @@ void AvbdDynamicsContext::solveSmallIsland(PxU32 islandIdx)
             const AvbdJointSrc& src = mJoints[j];
             const PxU32 rowStart = mJointRowOffsets[j];
             applyDualRange(rowStart, rowStart + src.nbRows);
-            AvbdJointState& state = mJointStates[src.payloadIndex];
-            for (PxU32 r = 0; r < src.nbRows; ++r)
-            {
-                const AvbdRowConstRef row = mRows[rowStart + r];
-                state.lambda[r] = row.scalar().lambda;
-                state.rho[r] = row.scalar().rho;
-            }
+            avbdSyncJointDualState(mRows, rowStart, src.nbRows, mJointStates[src.payloadIndex]);
         }
         for (PxU32 idx = aStart; idx < aEnd; ++idx)
         {
@@ -818,12 +812,7 @@ void AvbdDynamicsContext::finishFallbackSmallIslands()
                 const AvbdJointSrc& src = mJoints[j];
                 const PxU32 rowStart = mJointRowOffsets[j];
                 applyDualRange(rowStart, rowStart + src.nbRows);
-                AvbdJointState& state = mJointStates[src.payloadIndex];
-                for (PxU32 r = 0; r < src.nbRows; ++r)
-                {
-                    state.lambda[r] = mRows[rowStart + r].scalar().lambda;
-                    state.rho[r] = mRows[rowStart + r].scalar().rho;
-                }
+                avbdSyncJointDualState(mRows, rowStart, src.nbRows, mJointStates[src.payloadIndex]);
             }
             for (PxU32 idx = aStart; idx < aEnd; ++idx)
             {

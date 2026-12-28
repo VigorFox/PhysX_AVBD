@@ -192,6 +192,7 @@ SET(LLDYNAMICS_SOURCE
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdCudaContactTopology.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdInternal.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdContactPrep.cpp
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdJointCompile.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdJointPrep.cpp
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdSolve.cpp
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdOgc.h
