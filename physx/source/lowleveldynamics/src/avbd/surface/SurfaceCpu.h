@@ -12,6 +12,8 @@ namespace Dy
 // shared step owns the iteration counter, particle predictor and BDF commit.
 struct AvbdSurfaceProgram : PxUserAllocated
 {
+    PX_NOCOPY(AvbdSurfaceProgram)
+    AvbdSurfaceProgram() {}
     struct Material
     {
         PxReal youngs, poissons, thickness, bendingStiffness;

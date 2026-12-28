@@ -93,6 +93,8 @@ struct AvbdLocalBlockState
     bool scalar=true,initialFeasible=true,done=false;
 };
 struct AvbdLocalWork : PxUserAllocated {
+    PX_NOCOPY(AvbdLocalWork)
+    AvbdLocalWork() {}
     enum { RowLimit=256, PrimalLeafRows=64, CpuJoinsPerTask=8, SearchLimit=16 };
     enum Phase { Assemble, ReduceAssembly, Direction, Trial, ReduceTrial, Accept };
     struct Node { PxU32 state,begin,end,left,right; };

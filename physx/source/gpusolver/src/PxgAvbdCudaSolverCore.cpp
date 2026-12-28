@@ -249,9 +249,16 @@ PxgAvbdCudaSolverCore::PxgAvbdCudaSolverCore(PxgCudaKernelWranglerManager* gpuKe
 
 PxgAvbdCudaSolverCore::~PxgAvbdCudaSolverCore()
 {
-	if (mIsEmbedded)
+	if (mEmbeddedSharedDescHost || mFsLoopGraphExec || mSurface)
 	{
 		mCudaContextManager->acquireContext();
+		releaseFsLoopGraph();
+		if (mSurface)
+		{
+			mSurface->release();
+			PX_DELETE(mSurface);
+			mSurface = NULL;
+		}
 		if (mEmbeddedSharedDescHost)
 		{
 			PX_PINNED_MEMORY_FREE(*mCudaContextManager, mEmbeddedSharedDescHost);
@@ -307,13 +314,38 @@ void PxgAvbdCudaSolverCore::releaseFsLoopGraph()
 void PxgAvbdCudaSolverCore::releaseStreams()
 {
 	releaseFsLoopGraph();
-	mSurface->release();
-	PX_DELETE(mSurface);
-	mCudaContext->streamDestroy(mStream);
-	mCudaContext->streamDestroy(mStream2);
-	mCudaContext->eventDestroy(mEventDmaBack);
-	mCudaContext->eventDestroy(mIntegrateEvent);
-	PX_PINNED_MEMORY_FREE(*mCudaContextManager, mEventMapped);
+	if (mSurface)
+	{
+		mSurface->release();
+		PX_DELETE(mSurface);
+		mSurface = NULL;
+	}
+	if (mStream)
+	{
+		mCudaContext->streamDestroy(mStream);
+		mStream = NULL;
+	}
+	if (mStream2)
+	{
+		mCudaContext->streamDestroy(mStream2);
+		mStream2 = NULL;
+	}
+	if (mEventDmaBack)
+	{
+		mCudaContext->eventDestroy(mEventDmaBack);
+		mEventDmaBack = NULL;
+	}
+	if (mIntegrateEvent)
+	{
+		mCudaContext->eventDestroy(mIntegrateEvent);
+		mIntegrateEvent = NULL;
+	}
+	if (mEventMapped)
+	{
+		PX_PINNED_MEMORY_FREE(*mCudaContextManager, mEventMapped);
+		mEventMapped = NULL;
+	}
+	mPairs.status = NULL;
 }
 
 void PxgAvbdCudaSolverCore::syncSimulationController()
@@ -1676,7 +1708,7 @@ bool PxgAvbdCudaSolverCore::dispatchFeatherstoneCoupledStage(const GpuStepPlan& 
 	graphKey.artiBias = artiBias;
 
 	bool launchedViaGraph = false;
-	if (!mFsLoopGraphValid || ::memcmp(&mFsLoopGraphKey, &graphKey, sizeof(FsLoopGraphKey)) != 0)
+	if (!mFsLoopGraphValid || PxMemCmp(&mFsLoopGraphKey, &graphKey, sizeof(FsLoopGraphKey)) != 0)
 	{
 		releaseFsLoopGraph();
 		if (generalBlocks == 1u &&

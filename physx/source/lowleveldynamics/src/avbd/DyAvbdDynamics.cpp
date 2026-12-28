@@ -81,6 +81,7 @@ enum { LocalQueueDepth=4,LocalTaskLimit=AvbdCpuBatch::TaskLimit*LocalQueueDepth,
 // existing loop instead, so synchronous dispatch cannot grow the call stack.
 class AvbdAdvanceTask : public PxLightCpuTask, public PxUserAllocated
 {
+	PX_NOCOPY(AvbdAdvanceTask)
 	AvbdDynamicsContext &mContext;
 
   public:
@@ -106,6 +107,7 @@ class AvbdAdvanceTask : public PxLightCpuTask, public PxUserAllocated
 };
 class AvbdReadyTask : public Cm::Task, public PxUserAllocated
 {
+	PX_NOCOPY(AvbdReadyTask)
     AvbdDynamicsContext& context;
     PxU32 root=0,first=0,end=0;
 public:
@@ -121,6 +123,7 @@ public:
 };
 class AvbdBlockSolveTask : public Cm::Task, public PxUserAllocated
 {
+	PX_NOCOPY(AvbdBlockSolveTask)
 	AvbdDynamicsContext &mContext;
 
   public:
@@ -143,6 +146,7 @@ class AvbdBlockSolveTask : public Cm::Task, public PxUserAllocated
 // fan-in counts every tile before the first submission, including synchronous dispatch.
 class AvbdColorLane : public Cm::Task, public PxUserAllocated
 {
+	PX_NOCOPY(AvbdColorLane)
     AvbdDynamicsContext& mContext;
     const PxU32 mSlot;
 public:
@@ -156,6 +160,7 @@ public:
 };
 class AvbdUnifiedPrimalLane : public Cm::Task, public PxUserAllocated
 {
+	PX_NOCOPY(AvbdUnifiedPrimalLane)
     AvbdDynamicsContext& context;const PxU32 slot;std::atomic<PxU32> tickets{0};
 public:
     AvbdUnifiedPrimalLane(AvbdDynamicsContext& ctx,PxU64 id,PxU32 index):Cm::Task(id),context(ctx),slot(index)
@@ -192,6 +197,11 @@ AvbdDynamicsContext::AvbdDynamicsContext(PxcNpMemBlockPool* memBlockPool,
 	: DynamicsContextBase(memBlockPool, taskPool, simStats, allocator,
 		  materialManager, islandManager, contextID, maxBiasCoefficient,
 		  lengthScale, sceneFlags)
+	, mNpDomainUnsupported(0)
+	, mNpDomainPolicyExcluded(0)
+	, mNpDomainUnseparated(0)
+	, mNpDomainMode(0)
+	, mNpDomainAxisRecovered(0)
 	, mIslandSoftLiveStamp(0)
 	, mIslandSurfaceLiveStamp(0)
 	, mContactRowCount(0)
@@ -200,8 +210,10 @@ AvbdDynamicsContext::AvbdDynamicsContext(PxcNpMemBlockPool* memBlockPool,
 	, mLengthScale(lengthScale)
 	, mGravity(0.0f)
 	, mKernels(KernelTable::makeAvbdCpu())
+	, mLocalDomainFailed(0)
 {
 	PX_UNUSED(cudaManager);
+	PxMemZero(mTreeProfile, sizeof(mTreeProfile));
 	mOgc.contactRadius = 0.04f * lengthScale;
 	mOgc.contactStiffness = 1.0e5f;
 	mOgc.safetyRelax = 0.45f;
@@ -225,8 +237,6 @@ AvbdDynamicsContext::~AvbdDynamicsContext()
 
 void AvbdDynamicsContext::destroy()
 {
-	clearIslandSoftCache();
-	clearIslandSurfaceCache();
 	this->~AvbdDynamicsContext();
 	PX_FREE_THIS;
 }
@@ -7484,6 +7494,7 @@ complete:
 			mNpContactRowCount,0u,0u,0u,
 			mNpDomains.size(),mNpDomainUnsupported,mNpDomainPolicyExcluded,mNpDomainUnseparated,mNpDomainMode,npEndViolations,npEndViolation,mNpDomainAxisRecovered);
 	}
+    releaseNpLifetime();
     releaseLostTouchLifetime();
     PxBaseTask *continuation = mStep.continuation;
 	mStep.continuation = NULL;

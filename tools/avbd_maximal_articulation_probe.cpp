@@ -1036,6 +1036,71 @@ bool testMaximalGripperSoftVolume(PxPhysics& physics, PxMaterial& mat, PxCpuDisp
 	return pass;
 }
 
+// 9. Lifecycle safety: releasing PxScene before PxMaximalArticulation::release(),
+//    re-adding to a second scene, and verifying userData.
+bool testSceneReleaseBeforeArticulationRelease(PxPhysics& physics, PxMaterial& mat, PxCpuDispatcher* disp,
+	PxCudaContextManager* cuda, Errors& errors, const Backend& b)
+{
+	const PxU32 err0 = errors.count.load();
+	PxMaximalArticulation* arti = PxCreateMaximalArticulation(physics);
+	if (!arti)
+		return false;
+
+	int sentinel = 42;
+	arti->userData = &sentinel;
+	arti->setArticulationFlag(PxMaximalArticulationFlag::eFIX_BASE, true);
+
+	PxMaximalArticulationLink* root = arti->createLink(NULL, PxTransform(PxVec3(0.0f, 3.0f, 0.0f)));
+	PxMaximalArticulationLink* child = arti->createLink(root, PxTransform(PxVec3(1.0f, 3.0f, 0.0f)));
+	if (!root || !child)
+	{
+		arti->release();
+		return false;
+	}
+	PxRigidActorExt::createExclusiveShape(root->getRigidDynamic(), PxBoxGeometry(0.15f, 0.15f, 0.15f), mat);
+	PxRigidActorExt::createExclusiveShape(child->getRigidDynamic(), PxBoxGeometry(0.15f, 0.15f, 0.15f), mat);
+	PxRigidBodyExt::updateMassAndInertia(root->getRigidDynamic(), 10.0f);
+	PxRigidBodyExt::updateMassAndInertia(child->getRigidDynamic(), 10.0f);
+
+	PxMaximalArticulationJoint* j = child->getInboundJoint();
+	j->setJointType(PxMaximalArticulationJointType::eREVOLUTE);
+	j->setMotion(PxMaximalArticulationAxis::eSWING2, PxMaximalArticulationMotion::eFREE);
+	j->setParentPose(PxTransform(PxVec3(0.5f, 0.0f, 0.0f)));
+	j->setChildPose(PxTransform(PxVec3(-0.5f, 0.0f, 0.0f)));
+
+	PxSceneDesc desc1 = makeSceneDesc(physics, disp, cuda, b);
+	PxScene* scene1 = physics.createScene(desc1);
+	bool ok = (scene1 != NULL) && arti->addToScene(*scene1) && (arti->getScene() == scene1);
+	for (int f = 0; ok && f < 5; ++f)
+	{
+		arti->preStep();
+		ok &= stepScene(*scene1, 1.0f / 60.0f);
+	}
+	// Release scene1 BEFORE releasing articulation (must detach cleanly without UAF)
+	if (scene1)
+		scene1->release();
+	ok &= (arti->getScene() == NULL) && (arti->userData == &sentinel);
+
+	// Re-add the same articulation to a fresh scene2, step, then release scene2 first again
+	PxSceneDesc desc2 = makeSceneDesc(physics, disp, cuda, b);
+	PxScene* scene2 = physics.createScene(desc2);
+	ok &= (scene2 != NULL) && arti->addToScene(*scene2) && (arti->getScene() == scene2);
+	for (int f = 0; ok && f < 5; ++f)
+	{
+		arti->preStep();
+		ok &= stepScene(*scene2, 1.0f / 60.0f);
+	}
+	if (scene2)
+		scene2->release();
+	ok &= (arti->getScene() == NULL);
+
+	arti->release();
+	ok &= (errors.count.load() == err0);
+	std::printf("[MAX_ARTI] backend=%-8s case=scene_release_first  pass=%u errs=%u\n",
+		b.name, unsigned(ok), errors.count.load() - err0);
+	return ok;
+}
+
 } // anonymous namespace
 
 int main(int argc, char** argv)
@@ -1094,6 +1159,9 @@ int main(int argc, char** argv)
 		// Direct GPU API on all 3 GPU backends (GPU_PGS, GPU_TGS, GPU_AVBD)
 		for (int i = 3; i < 6; ++i)
 			run(testDirectGpuApiMaximal(*physics, *mat, disp, cuda, errors, kAllBackends[i], 30));
+		// Lifecycle safety: scene->release() before articulation->release() on CPU_AVBD & GPU_AVBD
+		run(testSceneReleaseBeforeArticulationRelease(*physics, *mat, disp, cuda, errors, kAllBackends[2]));
+		run(testSceneReleaseBeforeArticulationRelease(*physics, *mat, disp, cuda, errors, kAllBackends[5]));
 		// Automatic GPU soft-body two-way coupling on GPU_AVBD
 		run(testMaximalGripperSoftVolume(*physics, *mat, disp, cuda, errors, 90));
 	}

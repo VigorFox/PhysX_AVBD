@@ -394,6 +394,8 @@ struct AvbdStagedPacket
 };
 struct AvbdMembraneCache : PxUserAllocated
 {
+	PX_NOCOPY(AvbdMembraneCache)
+	AvbdMembraneCache() {}
     PxArray<PxU32> offsets,faces;
     PxArray<PxU32> vertNbrOffsets,vertNbrs;
     PxArray<AvbdMembranePacket> packets;
@@ -1133,6 +1135,8 @@ private:
     PxArray<AvbdColorLane*> mColorLanes;
     struct AvbdStepProfileScratch : public PxUserAllocated
     {
+        PX_NOCOPY(AvbdStepProfileScratch)
+        AvbdStepProfileScratch() {}
         PxU64 localWaveTaskTicks[128] = {};
         StepState::HotItem hotItems[128] = {};
         PxU64 localWaveTaskStarts[128] = {};

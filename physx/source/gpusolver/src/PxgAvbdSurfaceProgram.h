@@ -32,6 +32,7 @@ namespace physx {
 // the streams, the step and the only cooperative primal/dual launch.
 struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
 {
+    PX_NOCOPY(SurfaceProgram)
     PxgAvbdCudaSolverCore& solver;
     PxReal youngs=0, poissons=0, bend=0;
     CUfunction compileRows = NULL, solve = NULL, beginEpoch = NULL, writeRange=NULL;
@@ -46,7 +47,7 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
     const PxTriangleMesh* bakedMesh = NULL;
     const PxgFEMCloth* clothBuffer = NULL;
     PxU32* mappedFailure=NULL;
-    bool failed=false, prepared=false;
+    bool failed=false, prepared=false, released=false;
 
     bool check(CUresult err,const char* op)
     {
@@ -290,6 +291,7 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
         : solver(owner), queryDistances(alloc.deviceAlloc,PxsHeapStats::eSOLVER),
           rows(alloc.deviceAlloc,PxsHeapStats::eSOLVER), totals(alloc.deviceAlloc,PxsHeapStats::eSOLVER),
           rigidAccum(alloc.deviceAlloc,PxsHeapStats::eSOLVER), dynamicCount(alloc.deviceAlloc,PxsHeapStats::eSOLVER) {}
+    ~SurfaceProgram() { release(); }
 
     CUdeviceptr queryRange(CUdeviceptr base,size_t bytes,CUstream stream)
     {
@@ -417,7 +419,10 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
 
     void release()
     {
-        if (totals.getDevicePtr())
+        if(released)
+            return;
+        released = true;
+        if (totals.getDevicePtr() && solver.mStream)
         {
             PxU32 stats[8] = {};
             const CUresult sync=solver.mCudaContext->streamSynchronize(solver.mStream);
@@ -433,7 +438,7 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
             if(std::getenv("PHYSX_AVBD_VOLUME_STATS"))
                 std::printf("[NATIVE_VOLUME] launches=%u vertices=%u rows=%u colors=%u\n",epochs,volume.count,volume.rows,volume.nbColors);
         }
-        if(volume.stats && !failed)
+        if(volume.stats && !failed && solver.mStream)
         {
             PxU32 counters[5]={};
             if(check(solver.mCudaContext->streamSynchronize(solver.mStream),"volume diagnostic completion") &&
@@ -441,8 +446,18 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
                 std::printf("[VOLUME_NP] frames=%u rows=%u groups=%u maxRows=%u nodal=%u\n",
                     counters[0],counters[1],counters[2],counters[3],counters[4]);
         }
-        if(mappedFailure)solver.mCudaContext->memFreeHost(mappedFailure);
-        for(auto p:allocations)solver.mCudaContext->memFree(p);
+        if(mappedFailure)
+        {
+            solver.mCudaContext->memFreeHost(mappedFailure);
+            mappedFailure = NULL;
+        }
+        for(PxU32 i = 0u; i < allocations.size(); ++i)
+            solver.mCudaContext->memFree(allocations[i]);
+        allocations.clear();
+        volume.stats = NULL;
+        volume.count = 0u;
+        bakedMesh = NULL;
+        prepared = false;
     }
 };
 }

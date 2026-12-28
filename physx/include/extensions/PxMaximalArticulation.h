@@ -369,7 +369,10 @@ Works across CPU/GPU PGS, CPU/GPU TGS, and CPU/GPU AVBD without solver-specific 
 class PxMaximalArticulation
 {
 public:
+	PxMaximalArticulation() : userData(NULL) {}
 	virtual	~PxMaximalArticulation() {}
+
+	void*							userData;	//!< user can assign this to whatever, usually to create a 1:1 relationship with a user object.
 
 	/**
 	\brief Removes the articulation from any scene and releases all links, joints, and aggregates.

@@ -17,6 +17,8 @@ template<class W,class R> UnifiedScopeSource<W,R> unifiedSource(const UnifiedPri
 namespace physx { namespace Dy {
 struct AvbdUnifiedPrimal : PxUserAllocated
 {
+    PX_NOCOPY(AvbdUnifiedPrimal)
+    AvbdUnifiedPrimal() {}
     avbdDispatchLab::UnifiedScopePlan compiler;
     avbdDispatchLab::UnifiedScopePlan::Graph forward,reverse;
     avbdDispatchLab::UnifiedPrimalShape shape;
