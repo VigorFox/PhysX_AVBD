@@ -516,6 +516,17 @@ private:
     template<class Work>void solveLocalWorkJobImpl(PxU32 job,Work& work);
 	friend class AvbdAdvanceTask;
 	void compileBlockColors();
+	enum StepStageStatus : PxU8
+	{
+		eSTAGE_CONTINUE = 0,
+		eSTAGE_YIELD = 1,
+		eSTAGE_FINISH = 2
+	};
+	StepStageStatus advanceStepPreparation();
+	StepStageStatus prepareIterationSweep();
+	StepStageStatus advancePostPrimalIteration(bool& outBreakLoop);
+	void releaseNpLifetime();
+	void releaseLostTouchLifetime();
 	void advancePrimal();
 	void finishStep();
 	void buildPointContactProgram(const PxArray<PxU8>& jointPrograms, const PxArray<PxU32>* prebuiltComp = NULL);
@@ -1115,9 +1126,36 @@ private:
         bool stepProfile=false;
         PxU64 stepPrimalTicks=0,stepRefreshTicks=0,stepDualTicks=0,stepPointIfTicks=0,stepFinishTicks=0;
         PxU64 stepPointIfStart=0,stepPrimalStart=0,stepRefreshStart=0,stepDualStart=0,stepFinishStart=0;
-        PxU32 jointRefreshPhase=0,jointRefreshStart=0,jointRefreshCursor=0,jointRefreshRowBase=0,jointRowTotal=0;
-        PxU32 dualJointStart=0,dualJointCursor=0,dualContactCursor=0,iterPhase=0;
-        PxU32 finishPhase=0,finishJointCursor=0,finishBodyCursor=0;
+        enum JointRefreshPhase : PxU8
+        {
+            eJOINT_REFRESH_IDLE = 0,
+            eJOINT_REFRESH_BEGIN_STEP = 1,
+            eJOINT_REFRESH_POST_WARM = 2,
+            eJOINT_REFRESH_ITER = 3
+        };
+        enum IterPhase : PxU8
+        {
+            eITER_PRIMAL = 0,
+            eITER_REFRESH_AND_DUAL = 1,
+            eITER_PARALLEL_DUAL_JOIN = 2,
+            eITER_FUSED_CONTACT_DUAL = 10,
+            eITER_FUSED_REFRESH_DUAL = 11,
+            eITER_POST_DUAL = 12
+        };
+        enum FinishPhase : PxU8
+        {
+            eFINISH_INIT = 0,
+            eFINISH_JOINTS_JOIN = 1,
+            eFINISH_VELOCITIES = 2,
+            eFINISH_BODIES_JOIN = 3,
+            eFINISH_DONE = 4
+        };
+        JointRefreshPhase jointRefreshPhase = eJOINT_REFRESH_IDLE;
+        IterPhase iterPhase = eITER_PRIMAL;
+        FinishPhase finishPhase = eFINISH_INIT;
+        PxU32 jointRefreshStart=0,jointRefreshCursor=0,jointRefreshRowBase=0,jointRowTotal=0;
+        PxU32 dualJointStart=0,dualJointCursor=0,dualContactCursor=0;
+        PxU32 finishJointCursor=0,finishBodyCursor=0;
         PxReal iterPrimalStep=0.0f;
         bool jointRefreshPending=false,jointRefreshBeginStep=false,jointRefreshFuseDual=false,fusedDualDirty=false;
         bool dualPending=false,dualContactPending=false,iterJointTopologyChanged=false;
