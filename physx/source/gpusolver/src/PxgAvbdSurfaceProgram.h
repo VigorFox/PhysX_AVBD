@@ -36,6 +36,7 @@
 #include "PxgAvbdVolumeCook.h"
 #include "PxgSolverCoreDesc.h"
 #include "PxgCudaUtils.h"
+#include "PxgHeapMemAllocator.h"
 #include "PxgNarrowphaseCore.h"
 #include "cudamanager/PxCudaContext.h"
 #include "PxgFEMCloth.h"
@@ -61,6 +62,7 @@ struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
     PX_NOCOPY(SurfaceProgram)
 public:
     PxgAvbdCudaSolverCore& solver;
+    PxgHeapMemoryAllocator& deviceAlloc;
     PxReal youngs=0, poissons=0, bend=0;
     CUfunction compileRows = NULL, solve = NULL, beginEpoch = NULL, writeRange=NULL;
     PxgTypedCudaBuffer<float> queryDistances;
@@ -69,7 +71,7 @@ public:
     PxgTypedCudaBuffer<PxU32> totals;
     PxgTypedCudaBuffer<AvbdSoftRigidAccum> rigidAccum;
     PxgTypedCudaBuffer<PxU32> dynamicCount;
-    PxArray<CUdeviceptr> allocations;
+    PxArray<void*> allocations;
     PxU32 epochs = 0, grid = 0;
     const PxTriangleMesh* bakedMesh = NULL;
     const PxgFEMCloth* clothBuffer = NULL;
@@ -86,10 +88,21 @@ public:
     }
     template<class T> T* allocate(size_t count,const T* src=NULL)
     {
-        CUdeviceptr ptr=0;
-        if(!check(solver.mCudaContext->memAlloc(&ptr,sizeof(T)*count),"cache allocation"))return NULL;
-        allocations.pushBack(ptr);
-        if(src && !check(solver.mCudaContext->memcpyHtoD(ptr,src,count*sizeof(T)),"asset upload"))return NULL;
+        const size_t bytes = sizeof(T) * count;
+        if(bytes == 0u)
+            return NULL;
+        void* mem = deviceAlloc.allocate(bytes, PxsHeapStats::eSOLVER, PX_FL);
+        if(!mem)
+        {
+            failed = true;
+            PxGetFoundation().error(PxErrorCode::eOUT_OF_MEMORY, PX_FL,
+                "Native AVBD nodal cache allocation failed (%llu bytes)", static_cast<unsigned long long>(bytes));
+            return NULL;
+        }
+        allocations.pushBack(mem);
+        const CUdeviceptr ptr = reinterpret_cast<CUdeviceptr>(mem);
+        if(src && !check(solver.mCudaContext->memcpyHtoD(ptr, src, bytes), "asset upload"))
+            return NULL;
         return reinterpret_cast<T*>(ptr);
     }
     // A fixed cooked volume uses the same storage lifetime, solver stream,
@@ -99,11 +112,24 @@ public:
 
     bool reserveStatus(volatile PxU32*& dst)
     {
-        if(!check(solver.mCudaContext->memHostAlloc(reinterpret_cast<void**>(&mappedFailure),sizeof(PxU32),CU_MEMHOSTALLOC_DEVICEMAP),"status allocation"))return false;
-        *mappedFailure=0;
-        CUdeviceptr deviceStatus=0;
-        if(!check(solver.mCudaContext->memHostGetDevicePointer(&deviceStatus,mappedFailure,0),"status mapping"))return false;
-        dst=reinterpret_cast<volatile PxU32*>(deviceStatus);
+        if(mappedFailure)
+        {
+            PX_PINNED_MEMORY_FREE(*solver.mCudaContextManager, mappedFailure);
+            mappedFailure = NULL;
+        }
+        mappedFailure = PX_PINNED_MEMORY_ALLOC_FLAGS(PxU32, *solver.mCudaContextManager, 1,
+            CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP);
+        if(!mappedFailure)
+        {
+            failed = true;
+            PxGetFoundation().error(PxErrorCode::eOUT_OF_MEMORY, PX_FL, "Native AVBD nodal status allocation failed");
+            return false;
+        }
+        *mappedFailure = 0;
+        CUdeviceptr deviceStatus = 0;
+        if(!check(solver.mCudaContext->memHostGetDevicePointer(&deviceStatus, mappedFailure, 0), "status mapping"))
+            return false;
+        dst = reinterpret_cast<volatile PxU32*>(deviceStatus);
         return true;
     }
 
@@ -315,7 +341,7 @@ public:
         return !failed && grid>0;
     }
     SurfaceProgram(PxgAvbdCudaSolverCore& owner, PxgAllocatorDesc& alloc)
-        : solver(owner), queryDistances(alloc.deviceAlloc,PxsHeapStats::eSOLVER),
+        : solver(owner), deviceAlloc(alloc.deviceAlloc), queryDistances(alloc.deviceAlloc,PxsHeapStats::eSOLVER),
           rows(alloc.deviceAlloc,PxsHeapStats::eSOLVER), totals(alloc.deviceAlloc,PxsHeapStats::eSOLVER),
           rigidAccum(alloc.deviceAlloc,PxsHeapStats::eSOLVER), dynamicCount(alloc.deviceAlloc,PxsHeapStats::eSOLVER) {}
     ~SurfaceProgram() { release(); }
@@ -475,11 +501,11 @@ public:
         }
         if(mappedFailure)
         {
-            solver.mCudaContext->memFreeHost(mappedFailure);
+            PX_PINNED_MEMORY_FREE(*solver.mCudaContextManager, mappedFailure);
             mappedFailure = NULL;
         }
         for(PxU32 i = 0u; i < allocations.size(); ++i)
-            solver.mCudaContext->memFree(allocations[i]);
+            deviceAlloc.deallocate(allocations[i]);
         allocations.clear();
         volume.stats = NULL;
         volume.count = 0u;
