@@ -10,7 +10,6 @@
 #include "avbd/DyAvbdCpuBatch.h"
 #include "avbd/DyAvbdCurvatureMetric.h"
 #include "avbd/DyAvbdNonlinearBlock.h"
-#include "avbd/DyAvbdFrameAssembly.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -37,83 +36,8 @@ using namespace Dy;
 static bool localTranslationInvariant(const AvbdRowConstRef& row)
 {
     const auto& h=row.header();
-    return h.kernelId==eAVBD_ROW_KERNEL_ELASTIC_FRAME || h.kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON ||
-        h.kernelId==eAVBD_ROW_KERNEL_NP_CONTACT ||
+    return h.kernelId==eAVBD_ROW_KERNEL_NP_CONTACT ||
         (h.kernelId==eAVBD_ROW_KERNEL_CONSTRAINT && (h.flags&eAVBD_ROW_CONTACT) && !h.supportCount);
-}
-
-template<class Bodies>
-static AvbdElasticFrameEvaluation evaluateReferenceFrame(const AvbdRowConstRef& row,
-    const AvbdElasticFrameMaterials& materials,const Bodies& bodies,
-    const KernelTable& kernels,bool curvature=true)
-{
-    const PxTransform poses[2]={PxTransform(bodies[row.header().bodyA].p,bodies[row.header().bodyA].q),
-        PxTransform(bodies[row.header().bodyB].p,bodies[row.header().bodyB].q)};
-    AvbdElasticFrameEvaluation result;
-    const auto material=materials[row.header().geometryIndex-1];
-    AvbdElasticFrameArgs args={&material,poses,
-        curvature?AvbdElasticFrameRequest::Reference:AvbdElasticFrameRequest::ReferenceGradient,&result};
-    kernels.launch(AVBD_ELASTIC_FRAME_MATERIAL,&args);return result;
-}
-
-template<class Output,class Bodies>
-static Output evaluateFrameRequest(const AvbdRowConstRef& row,const AvbdElasticFrameMaterials& materials,
-    const Bodies& bodies,const KernelTable& kernels,AvbdElasticFrameRequest request,PxU32 endpoint=2)
-{
-    const PxTransform poses[2]={PxTransform(bodies[row.header().bodyA].p,bodies[row.header().bodyA].q),
-        PxTransform(bodies[row.header().bodyB].p,bodies[row.header().bodyB].q)};
-    const auto material=materials[row.header().geometryIndex-1];
-    Output result;AvbdElasticFrameArgs args={&material,poses,request,&result,endpoint};
-    kernels.launch(AVBD_ELASTIC_FRAME_MATERIAL,&args);return result;
-}
-
-template<class Bodies>
-static void tetrahedronPoints(const AvbdRowConstRef& row, const PxArray<AvbdRowSupport>& supports,
-    const Bodies& bodies, PxVec3d* points)
-{
-    for(PxU32 s=0;s<4;++s)
-    {
-        const AvbdRowSupport& support=supports[row.header().supportStart+s];
-        const PxVec3 p=support.block<bodies.size() ?
-            (support.localPoint.isZero() ? bodies[support.block].p :
-                avbdWorldPoint(bodies[support.block],support.localPoint)) : support.localPoint;
-        points[s]=PxVec3d(p.x,p.y,p.z);
-    }
-}
-
-template<class OldBodies,class NewBodies>
-static bool tetrahedronPath(const AvbdRowConstRef& row,const AvbdTetrahedronMaterial& material,
-    const PxArray<AvbdRowSupport>& supports,const OldBodies& oldPoses,const NewBodies& newPoses)
-{
-    PxVec3d p[4],q[4]; double errors[4]={};
-    tetrahedronPoints(row,supports,oldPoses,p); tetrahedronPoints(row,supports,newPoses,q);
-    for(PxU32 s=0;s<4;++s)
-    {
-        const AvbdRowSupport& support=supports[row.header().supportStart+s];
-        // COM anchors follow the translation chord exactly. Their rotations
-        // cannot contribute to this path bound, so do not compute four logs.
-        if(support.block>=oldPoses.size() || support.localPoint.isZero() ||
-            oldPoses[support.block].q==newPoses[support.block].q) continue;
-        const double angle=avbdAcceptedRotationDisplacement(oldPoses[support.block].q,newPoses[support.block].q).magnitude();
-        errors[s]=double(support.localPoint.magnitude())*angle*angle/8.0;
-    }
-    return avbdTetrahedronPathAdmissible(material,p,q,errors);
-}
-
-AvbdTetrahedronEvaluation AvbdDynamicsContext::evaluateTetrahedron(const AvbdRowConstRef& row,
-    PxU32 candidateIndex,const PxTransform* candidate) const
-{
-    PxVec3d points[4];
-    if(candidate)
-    {
-        const AvbdRigidPoseView poses={mBodies,&candidateIndex,candidate,1};
-        tetrahedronPoints(row,mRowSupports,poses,points);
-    }
-    else tetrahedronPoints(row,mRowSupports,mBodies,points);
-    AvbdTetrahedronEvaluation result;
-    AvbdTetrahedronArgs args={&mTetrahedronMaterials[row.header().geometryIndex-1],points,&result};
-    mKernels.launch(AVBD_TETRAHEDRON_MATERIAL,&args);
-    return result;
 }
 
 // Start every responding Rigid6 at the common BDF1 inertial target.
@@ -303,8 +227,7 @@ bool AvbdDynamicsContext::admitWarmstartCandidate()
 		mRowProgram.components(components,[&](PxU32 b){return b<mBodies.size()?avbdBodyResponds(mBodies[b]):
             mBlocks[b].particle && mBlocks[b].particle->invMass>0;},
 			[&](PxU32 r){return !(mRows[r].header().flags&eAVBD_ROW_INACTIVE) ||
-				mRows[r].header().kernelId==eAVBD_ROW_KERNEL_NP_CONTACT ||
-				mRows[r].header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON;});
+				mRows[r].header().kernelId==eAVBD_ROW_KERNEL_NP_CONTACT;});
 		rejected.resize(components.size(),0);
 	};
     if(!onlyNodal)prepareComponents();
@@ -602,11 +525,6 @@ bool AvbdDynamicsContext::admitWarmstartCandidate()
             }
             else ++mStep.warmDomainReuses;
         }
-        if(row.header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON)
-        {
-            if(!tetrahedronPath(row,mTetrahedronMaterials[row.header().geometryIndex-1],mRowSupports,mBodies,bodies) && !rejectRow(i)) return false;
-            continue;
-        }
 		if((row.header().flags&(eAVBD_ROW_CONTACT|eAVBD_ROW_INACTIVE))!=eAVBD_ROW_CONTACT) continue;
 		if(row.header().supportCount)
 		{
@@ -638,11 +556,9 @@ bool AvbdDynamicsContext::admitWarmstartCandidate()
         for(PxU32 r=0;r<mRows.size();++r)
         {
             const auto& row=mRows[r];const auto& h=row.header();
-            if((h.flags&eAVBD_ROW_INACTIVE) && h.kernelId!=eAVBD_ROW_KERNEL_NP_CONTACT && h.kernelId!=eAVBD_ROW_KERNEL_TETRAHEDRON)continue;
+            if((h.flags&eAVBD_ROW_INACTIVE) && h.kernelId!=eAVBD_ROW_KERNEL_NP_CONTACT)continue;
             const bool supported=localTranslationInvariant(row);
             bool external=!supported;
-            if(h.kernelId==eAVBD_ROW_KERNEL_ELASTIC_FRAME || h.kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON)
-                mRowProgram.forEachBlock(r,[&](PxU32 b){material[components[b]]=1;});
             const auto check=[&](PxU32 b){external |= b>=mBodies.size() || !avbdBodyResponds(mBodies[b]);};
             if(h.supportCount)for(PxU32 k=0;k<h.supportCount;++k)check(mRowSupports[h.supportStart+k].block);
             else {check(h.bodyA);check(h.bodyB);}
@@ -656,7 +572,7 @@ bool AvbdDynamicsContext::admitWarmstartCandidate()
             [&](PxU32 r)
             {
                 const auto& h=mRows[r].header();
-                if(h.kernelId!=eAVBD_ROW_KERNEL_NP_CONTACT && h.kernelId!=eAVBD_ROW_KERNEL_ELASTIC_FRAME && h.kernelId!=eAVBD_ROW_KERNEL_TETRAHEDRON)return false;
+                if(h.kernelId!=eAVBD_ROW_KERNEL_NP_CONTACT)return false;
                 if((h.flags&eAVBD_ROW_INACTIVE) && h.kernelId!=eAVBD_ROW_KERNEL_NP_CONTACT)return false;
                 PxU32 count=0,references=0;
                 mRowProgram.forEachBlock(r,[&](PxU32 b){if(b<mBodies.size() && avbdBodyResponds(mBodies[b]))
@@ -1045,32 +961,6 @@ static void initializeRigidMaterial(const AvbdSolverBody& b,PxReal H[6][6],PxRea
 
 }
 
-bool AvbdDynamicsContext::accumulateRigidMaterialRow(PxU32 ri,
-    const PxU32* blocks,PxU32 count,AvbdRigidAssembly* assemblies)
-{
-    const AvbdRowConstRef& row=mRows[ri];
-    if(row.header().kernelId==eAVBD_ROW_KERNEL_ELASTIC_FRAME)
-    {
-        const auto e=evaluateReferenceFrame(row,mElasticFrameMaterials,mBodies,mKernels);
-        if(!e.valid){PxAtomicExchange(&mLocalDomainFailed,1);return true;}
-        const PxU32 endpoints[2]={row.header().bodyA,row.header().bodyB};
-        avbdAssembleElasticFrame(ri,e,endpoints,blocks,count,assemblies);return true;
-    }
-    if(row.header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON)
-    {
-        const auto e=evaluateTetrahedron(row);
-        if(!e.valid){PxAtomicExchange(&mLocalDomainFailed,1);return true;}
-        PxU32 supports[4];PxVec3 arms[4];
-        for(PxU32 s=0;s<4;++s)
-        {
-            const auto& support=mRowSupports[row.header().supportStart+s];supports[s]=support.block;
-            arms[s]=support.block<mBodies.size()?mBodies[support.block].q.rotate(support.localPoint):PxVec3(0);
-        }
-        avbdAssembleTetrahedron(ri,e,supports,arms,blocks,count,assemblies);return true;
-    }
-    return false;
-}
-
 bool AvbdDynamicsContext::linearizeRigidRow(const AvbdRowConstRef& row,PxU32 i,
     PxReal& C,PxVec3& jLin,PxVec3& jAng,const AvbdRigidPoseView* candidate) const
 {
@@ -1321,8 +1211,7 @@ bool AvbdDynamicsContext::localRowDomainAdmissible(const AvbdRowConstRef& row,co
     }
     if(row.header().kernelId==eAVBD_ROW_KERNEL_NP_CONTACT)
         return localNpCandidateAdmissible(row,poses);
-    return row.header().kernelId!=eAVBD_ROW_KERNEL_TETRAHEDRON ||
-        tetrahedronPath(row,mTetrahedronMaterials[row.header().geometryIndex-1],mRowSupports,mBodies,poses);
+    return true;
 }
 
 void AvbdDynamicsContext::sampleLocalBlock(const AvbdLocalBlockState& state,PxU32 begin,PxU32 end,
@@ -1331,12 +1220,10 @@ void AvbdDynamicsContext::sampleLocalBlock(const AvbdLocalBlockState& state,PxU3
     PX_ASSERT(end>=begin && end-begin<=AvbdLocalWork::RowLimit);
     if(end<begin || end-begin>AvbdLocalWork::RowLimit){PxAtomicExchange(&mLocalDomainFailed,1);return;}
     if(!trial)partial=AvbdLocalPartial();else {partial.energy=0;partial.valid=true;}
-    const PxU32 i=state.body;const auto& b=mBodies[i];
+    const PxU32 i=state.body;
     const PxTransform& pose=trial?state.candidate:state.original;
     const AvbdRigidPoseView poses={mBodies,&i,&pose,1};
     partial.valid=pose.isSane();auto& block=partial.model;
-    const AvbdFrameAssemblyTarget target={block.gradient,block.K,block.M,&partial.energy,1,36};
-    AvbdFrameAssemblyPacket frames(mElasticFrameMaterials,mKernels,&i,target);
     const PxReal invH2=1.f/(mDt*mDt);
     for(PxU32 slot=begin;slot<end;++slot)
     {
@@ -1348,39 +1235,13 @@ void AvbdDynamicsContext::sampleLocalBlock(const AvbdLocalBlockState& state,PxU3
         partial.scalar &= !((row.header().flags&eAVBD_ROW_CONTACT) && row.scalar().positionTangent && row.scalar().mu>0);
         // Once any leaf finds non-associated friction, the reduced scalar
         // energies are unused. No false Coulomb energy oracle is introduced.
-        if(row.header().kernelId==eAVBD_ROW_KERNEL_ELASTIC_FRAME)
-        {
-            if(!frames.append(row.header().geometryIndex-1,row.header().bodyA,row.header().bodyB,poses))
-            {PxAtomicExchange(&mLocalDomainFailed,1);return;}
-            continue;
-        }
-        if(!frames.flush()){PxAtomicExchange(&mLocalDomainFailed,1);return;}
-        if(row.header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON)
-        {
-            const auto e=evaluateTetrahedron(row);if(!e.valid){PxAtomicExchange(&mLocalDomainFailed,1);return;}
-            partial.energy+=e.energy;
-            PxVec3d linear(0),angular(0);
-            for(PxU32 k=0;k<4;++k)
-            {
-                const auto& support=mRowSupports[row.header().supportStart+k];if(support.block!=i)continue;
-                linear+=e.jacobians[k];angular+=avbdOgcDouble(b.q.rotate(support.localPoint)).cross(e.jacobians[k]);
-            }
-            const double J[6]={linear.x,linear.y,linear.z,angular.x,angular.y,angular.z};
-            for(PxU32 d=0;d<6;++d)
-            {block.gradient[d]+=e.gradient*J[d];for(PxU32 k=0;k<6;++k)
-                {const double h=e.curvature*J[d]*J[k];block.K[6*d+k]+=h;block.M[6*d+k]+=h;}}
-        }
-        else
-        {
-            if(partial.scalar)partial.energy+=rigidRowEnergy(r,i,poses,invH2);
-            AvbdRigidAssembly rowBlock={};rowBlock.consistent=true;accumulateRigidConstraintRow(i,r,invH2,rowBlock);
-            if(!rowBlock.consistent){PxAtomicExchange(&mLocalDomainFailed,1);return;}
-            for(PxU32 d=0;d<6;++d)
-            {block.gradient[d]+=rowBlock.gradient[d];for(PxU32 k=0;k<6;++k)
-                {block.K[6*d+k]+=rowBlock.hessian[d][k];block.M[6*d+k]+=rowBlock.hessian[d][k];}}
-        }
+        if(partial.scalar)partial.energy+=rigidRowEnergy(r,i,poses,invH2);
+        AvbdRigidAssembly rowBlock={};rowBlock.consistent=true;accumulateRigidConstraintRow(i,r,invH2,rowBlock);
+        if(!rowBlock.consistent){PxAtomicExchange(&mLocalDomainFailed,1);return;}
+        for(PxU32 d=0;d<6;++d)
+        {block.gradient[d]+=rowBlock.gradient[d];for(PxU32 k=0;k<6;++k)
+            {block.K[6*d+k]+=rowBlock.hessian[d][k];block.M[6*d+k]+=rowBlock.hessian[d][k];}}
     }
-    if(!frames.flush())PxAtomicExchange(&mLocalDomainFailed,1);
 }
 
 void AvbdDynamicsContext::directLocalBlock(AvbdLocalBlockState& state,const AvbdLocalPartial& partial)
@@ -1748,8 +1609,6 @@ void AvbdDynamicsContext::solvePrimalBody(PxU32 i, PxReal invH2,
 		AvbdRowRef row = mRows[ri];
 		if((row.header().flags & eAVBD_ROW_INACTIVE) || pointRowRetired(row.header().bodyA, row.header().bodyB))
 			continue;
-        if(accumulateRigidMaterialRow(ri,&i,1,&output))
-        { if(mLocalDomainFailed)return;continue; }
         accumulateRigidConstraintRow(i,ri,invH2,output);
 	}
 
@@ -1842,7 +1701,7 @@ void AvbdDynamicsContext::compileRowProgram()
 {
     if(mSurfacePrefix.empty() && mRowSupports.empty() && !mStep.hasParticleBlocks && mBlocks.size() == mBodies.size())
     {
-        const bool allDual = mTetrahedronMaterials.empty() && mElasticFrameMaterials.empty();
+        const bool allDual = true;
         const bool fastValid = mRowProgram.compileBinary(mRows.size(), mBlocks.size(),
             [&](PxU32 index, PxU32& a, PxU32& b)
         {
@@ -1853,8 +1712,7 @@ void AvbdDynamicsContext::compileRowProgram()
             if(!allDual)
             {
                 const auto kernel = h.kernelId;
-                if(kernel != eAVBD_ROW_KERNEL_TETRAHEDRON && kernel != eAVBD_ROW_KERNEL_ELASTIC_FRAME &&
-                   !avbdIsNodalMaterial(kernel))
+                if(!avbdIsNodalMaterial(kernel))
                     mRowProgram.dualRows.append(index);
             }
             a = h.bodyA; b = h.bodyB;
@@ -1883,8 +1741,7 @@ void AvbdDynamicsContext::compileRowProgram()
         // history is a final-iteration operation in the same dual phase.
         const auto kernel=row.header().kernelId;
         if(kernel==eAVBD_ROW_KERNEL_NODAL_SHELL)mRowProgram.historyRows.append(index);
-        else if(kernel!=eAVBD_ROW_KERNEL_TETRAHEDRON && kernel!=eAVBD_ROW_KERNEL_ELASTIC_FRAME &&
-                !avbdIsNodalMaterial(kernel))mRowProgram.dualRows.append(index);
+        else if(!avbdIsNodalMaterial(kernel))mRowProgram.dualRows.append(index);
         emit(row.header().bodyA); emit(row.header().bodyB);
         for(PxU32 s = row.header().supportStart; s < row.header().supportStart + row.header().supportCount; ++s)
             emit(mRowSupports[s].block);
@@ -2055,7 +1912,7 @@ bool AvbdDynamicsContext::rigidContactCandidateAdmissible(PxU32 i,
  const PxTransform& candidate)
 {
  if(!candidate.p.isFinite() || !candidate.q.isFinite()) return false;
- if(mNpDomainMode != 2 && mTetrahedronMaterials.empty() && mRowSupports.empty()) return true;
+ if(mNpDomainMode != 2 && mRowSupports.empty()) return true;
  if(i + 1 >= mRowProgram.blockOffsets.size()) return true;
  const AvbdRigidPoseView poses = {mBodies,&i,&candidate,1};
  for(PxU32 slot=mRowProgram.blockOffsets[i];slot<mRowProgram.blockOffsets[i+1];++slot)
@@ -2063,11 +1920,7 @@ bool AvbdDynamicsContext::rigidContactCandidateAdmissible(PxU32 i,
   const AvbdRowConstRef& row=mRows[mRowProgram.blockRows[slot]];
   if(mNpDomainMode==2 && !(mStep.localBudget?localNpCandidateAdmissible(row,poses):
       avbdNpCandidateAdmissible(row,mNpDomains,mBodies,poses,mKernels))) return false;
-  if(row.header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON)
-  {
-   if(!tetrahedronPath(row,mTetrahedronMaterials[row.header().geometryIndex-1],mRowSupports,mBodies,poses)) return false;
-   continue;
-  }
+
   if(!row.header().supportCount || !(row.header().flags&eAVBD_ROW_CONTACT) ||
    (row.header().flags&eAVBD_ROW_INACTIVE)) continue;
   if(!avbdHeterogeneousCandidateAdmissible(row,mRowSupports,mBlocks,mBodies,
@@ -2082,20 +1935,6 @@ double AvbdDynamicsContext::rigidRowEnergy(PxU32 index,PxU32 block,
 {
     const AvbdRowConstRef& row=mRows[index];
     if((row.header().flags&eAVBD_ROW_INACTIVE)) return 0;
-    if(row.header().kernelId==eAVBD_ROW_KERNEL_ELASTIC_FRAME)
-    {
-        const auto e=evaluateFrameRequest<AvbdElasticFrameEnergy>(row,mElasticFrameMaterials,poses,
-            mKernels,AvbdElasticFrameRequest::Energy);
-        return e.valid?e.energy:double(PX_MAX_F32);
-    }
-    if(row.header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON)
-    {
-        PxVec3d points[4];tetrahedronPoints(row,mRowSupports,poses,points);
-        AvbdTetrahedronEvaluation e;
-        AvbdTetrahedronArgs args={&mTetrahedronMaterials[row.header().geometryIndex-1],points,&e};
-        mKernels.launch(AVBD_TETRAHEDRON_MATERIAL,&args);
-        return e.valid ? e.energy : double(PX_MAX_F32);
-    }
     if(row.header().supportCount && (row.header().flags&eAVBD_ROW_CONTACT))
         return avbdHeterogeneousContactPotential(row,
             avbdHeterogeneousRowC(row,mRowSupports,mBlocks,poses,contactGeometry())).energy;
@@ -2150,15 +1989,6 @@ template<PxU32 Capacity> void AvbdDynamicsContext::solveLocalRigidGroupKernel(Px
     AvbdNonlinearGroupT<Capacity> block;block.count=group.count;
     PxTransform original[Capacity],candidate[Capacity];bool scalar=true;
     double initialEnergy=0;
-    const AvbdFrameAssemblyTarget target={&block.gradient[0][0],&block.K[0][0][0],&block.M[0][0][0],&initialEnergy,group.count,36*Capacity};
-    AvbdFrameAssemblyPacket frames(mElasticFrameMaterials,mKernels,group.blocks,target);
-    auto flushFrames=[&]()
-    {
-        const PxU64 start=mStep.profile?PxTime::getCurrentCounterValue():0;
-        const bool valid=frames.flush();
-        if(mStep.profile)group.assemblyPartTicks[1]+=PxTime::getCurrentCounterValue()-start;
-        return valid;
-    };
     for(PxU32 s=0;s<group.count;++s)
     {
         const auto& b=mBodies[group.blocks[s]];original[s]=PxTransform(b.p,b.q);
@@ -2204,62 +2034,26 @@ template<PxU32 Capacity> void AvbdDynamicsContext::solveLocalRigidGroupKernel(Px
         const auto& entry=mRigidGroupRows[group.rowStart+slot];const PxU32 r=entry.row;const auto& row=mRows[r];
         if(row.header().flags&eAVBD_ROW_INACTIVE)continue;
         scalar &= !((row.header().flags&eAVBD_ROW_CONTACT) && row.scalar().positionTangent && row.scalar().mu>0);
-        if(row.header().kernelId==eAVBD_ROW_KERNEL_ELASTIC_FRAME)
-        {
-            const PxU64 start=mStep.profile?PxTime::getCurrentCounterValue():0;
-            if(!frames.append(row.header().geometryIndex-1,row.header().bodyA,row.header().bodyB,mBodies))
-            {PxAtomicExchange(&mLocalDomainFailed,1);return;}
-            if(mStep.profile){group.assemblyPartTicks[1]+=PxTime::getCurrentCounterValue()-start;++group.assemblyPartRows[1];}
-            ++group.materialEvaluations;group.materialEndpointUses+=entry.supportCount;
-            continue;
-        }
-        if(!flushFrames()){PxAtomicExchange(&mLocalDomainFailed,1);return;}
         const PxU64 rowStart=mStep.profile?PxTime::getCurrentCounterValue():0;
-        if(row.header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON)
+        if(scalar)initialEnergy+=rigidRowEnergy(r,entry.representative,mBodies,invH2);
+        AvbdGroupFactorT<2> factors[3]={};const PxU32 offsets[2]={0,3};
+        PxU32 members[2],memberCount=0;
+        for(PxU32 s=0;s<group.count;++s)if(row.header().bodyA==group.blocks[s] || row.header().bodyB==group.blocks[s])
         {
-            const auto e=evaluateTetrahedron(row);if(!e.valid){PxAtomicExchange(&mLocalDomainFailed,1);return;}
-            initialEnergy+=e.energy;
-            double J[4][6]={};PxU32 members[4],memberCount=0;
-            for(PxU32 k=0;k<4;++k)
-            {
-                const auto& support=mRowSupports[row.header().supportStart+k];
-                for(PxU32 s=0;s<group.count;++s)if(support.block==group.blocks[s])
-                {
-                    PxU32 local=0;while(local<memberCount && members[local]!=s)++local;
-                    if(local==memberCount)members[memberCount++]=s;
-                    const auto arm=avbdOgcDouble(mBodies[group.blocks[s]].q.rotate(support.localPoint));const auto angular=arm.cross(e.jacobians[k]);
-                    for(PxU32 d=0;d<3;++d){J[local][d]+=e.jacobians[k][d];J[local][d+3]+=angular[d];}
-                    break;
-                }
-            }
-            for(PxU32 a=0;a<memberCount;++a)for(PxU32 d=0;d<6;++d)
-                block.gradient[members[a]][d]+=e.gradient*J[a][d];
-            block.addRankOne(members,memberCount,J,e.curvature);
-            ++group.materialEvaluations;group.materialEndpointUses+=entry.supportCount;
+            members[memberCount++]=s;
+            AvbdRigidAssemblyT<PxReal,2> a={};a.coupledRows=&r;a.count=1;a.member=memberCount-1;a.factors=factors;a.consistent=true;
+            a.factorOffsets=offsets;a.lockedMask=block.locked[s];
+            accumulateRigidConstraintRow(group.blocks[s],r,invH2,a);
+            if(!a.consistent){PxAtomicExchange(&mLocalDomainFailed,1);return;}
+            for(PxU32 d=0;d<6;++d)
+            {block.gradient[s][d]+=a.gradient[d];for(PxU32 k=0;k<6;++k)
+                {block.K[s][s][6*d+k]+=a.hessian[d][k];block.M[s][s][6*d+k]+=a.hessian[d][k];}}
         }
-        else
-        {
-            if(scalar)initialEnergy+=rigidRowEnergy(r,entry.representative,mBodies,invH2);
-            AvbdGroupFactorT<2> factors[3]={};const PxU32 offsets[2]={0,3};
-            PxU32 members[2],memberCount=0;
-            for(PxU32 s=0;s<group.count;++s)if(row.header().bodyA==group.blocks[s] || row.header().bodyB==group.blocks[s])
-            {
-                members[memberCount++]=s;
-                AvbdRigidAssemblyT<PxReal,2> a={};a.coupledRows=&r;a.count=1;a.member=memberCount-1;a.factors=factors;a.consistent=true;
-                a.factorOffsets=offsets;a.lockedMask=block.locked[s];
-                accumulateRigidConstraintRow(group.blocks[s],r,invH2,a);
-                if(!a.consistent){PxAtomicExchange(&mLocalDomainFailed,1);return;}
-                for(PxU32 d=0;d<6;++d)
-                {block.gradient[s][d]+=a.gradient[d];for(PxU32 k=0;k<6;++k)
-                    {block.K[s][s][6*d+k]+=a.hessian[d][k];block.M[s][s][6*d+k]+=a.hessian[d][k];}}
-            }
-            if(entry.supportCount>1)for(const auto& f:factors)if(f.curvature!=0)
-                block.addRankOne(members,memberCount,f.jacobian,double(f.curvature),true);
-        }
+        if(entry.supportCount>1)for(const auto& f:factors)if(f.curvature!=0)
+            block.addRankOne(members,memberCount,f.jacobian,double(f.curvature),true);
         if(mStep.profile)
-        {const PxU32 part=row.header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON?2:3;group.assemblyPartTicks[part]+=PxTime::getCurrentCounterValue()-rowStart;++group.assemblyPartRows[part];}
+        {group.assemblyPartTicks[3]+=PxTime::getCurrentCounterValue()-rowStart;++group.assemblyPartRows[3];}
     }
-    if(!flushFrames()){PxAtomicExchange(&mLocalDomainFailed,1);return;}
     if(mStep.profile){const PxU64 now=PxTime::getCurrentCounterValue();group.assemblyTicks+=now-profileStart;profileStart=now;}
     avbdLaunchLocalGroup(mKernels,block);group.products+=block.factorizations;group.rightHandSides+=block.substitutions;
     if(mStep.profile){const PxU64 now=PxTime::getCurrentCounterValue();group.factorTicks+=now-profileStart;profileStart=now;}
@@ -2313,9 +2107,7 @@ template<PxU32 Capacity> void AvbdDynamicsContext::solveLocalRigidGroupKernel(Px
         for(PxU32 s=0;valid && s<group.rowCount;++s)
         {
             const auto& row=mRows[mRigidGroupRows[group.rowStart+s].row];
-            if(!(row.header().flags&eAVBD_ROW_INACTIVE) && row.header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON)
-                valid=tetrahedronPath(row,mTetrahedronMaterials[row.header().geometryIndex-1],mRowSupports,mBodies,poses);
-            if(valid && row.header().kernelId==eAVBD_ROW_KERNEL_NP_CONTACT)
+            if(row.header().kernelId==eAVBD_ROW_KERNEL_NP_CONTACT)
                 valid=localNpCandidateAdmissible(row,poses);
         }
         if(mStep.profile)group.geometryTicks+=PxTime::getCurrentCounterValue()-phaseStart;
@@ -2375,12 +2167,7 @@ bool AvbdDynamicsContext::solvePrimalRigidGroup(PxU32 root,PxReal invH2)
     {
         const auto& entry=mRigidGroupRows[group.rowStart+r];const AvbdRowConstRef& row=mRows[entry.row];
         if((row.header().flags&eAVBD_ROW_INACTIVE))continue;
-        if(accumulateRigidMaterialRow(entry.row,group.blocks,group.count,assemblies))
-        {
-            ++group.materialEvaluations;group.materialEndpointUses+=entry.supportCount;
-            if(mLocalDomainFailed)return true;
-        }
-        else mRowProgram.forEachBlock(entry.row,[&](PxU32 block)
+        mRowProgram.forEachBlock(entry.row,[&](PxU32 block)
         {
             for(PxU32 s=0;s<group.count;++s)if(group.blocks[s]==block)
                 accumulateRigidConstraintRow(block,entry.row,invH2,assemblies[s]);
@@ -2429,11 +2216,7 @@ bool AvbdDynamicsContext::solvePrimalRigidGroup(PxU32 root,PxReal invH2)
             const AvbdRowConstRef& row=mRows[mRigidGroupRows[group.rowStart+r].row];
             if(row.header().flags&eAVBD_ROW_INACTIVE) continue;
             if(mNpDomainMode==2 && !avbdNpCandidateAdmissible(row,mNpDomains,mBodies,poses,mKernels)) return false;
-            if(row.header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON)
-            {
-                if(!tetrahedronPath(row,mTetrahedronMaterials[row.header().geometryIndex-1],mRowSupports,mBodies,poses)) return false;
-            }
-            else if(row.header().supportCount && (row.header().flags&eAVBD_ROW_CONTACT) &&
+            if(row.header().supportCount && (row.header().flags&eAVBD_ROW_CONTACT) &&
                 !avbdHeterogeneousCandidateAdmissible(row,mRowSupports,mBlocks,mBodies,mBlocks,poses,contactGeometry())) return false;
         }
         return true;
@@ -2583,8 +2366,6 @@ void AvbdDynamicsContext::applyDualJointRange(PxU32 begin,PxU32 end)
 		const PxU32 nbRows = src.nbRows;
 		if(!nbRows) continue;
 		applyDualRange(rowStart, rowStart + nbRows);
-		if(src.constraint->multiBody || src.constraint->elasticFramePrep)
-			continue;
 		AvbdJointState& state = mJointStates[src.payloadIndex];
 		for(PxU32 r = 0; r < nbRows; ++r)
 		{
@@ -2756,8 +2537,7 @@ void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end,bool skipSmallIsl
             }
             continue;
         }
-        if(row.header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON || row.header().kernelId==eAVBD_ROW_KERNEL_ELASTIC_FRAME ||
-            avbdIsNodalMaterial(row.header().kernelId)) continue;
+        if(avbdIsNodalMaterial(row.header().kernelId)) continue;
 		PxReal C;
 		if(row.header().supportCount)
 		{

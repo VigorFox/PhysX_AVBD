@@ -33,8 +33,6 @@ enum AvbdRowKernel
 	eAVBD_ROW_KERNEL_TRIANGLE_DOMAIN,
 	eAVBD_ROW_KERNEL_CONTACT_FRAME,
 	eAVBD_ROW_KERNEL_FINITE_SPRING,
-	eAVBD_ROW_KERNEL_TETRAHEDRON,
-    eAVBD_ROW_KERNEL_ELASTIC_FRAME,
     eAVBD_ROW_KERNEL_NP_CONTACT,
     eAVBD_ROW_KERNEL_NODAL_SHELL,
     eAVBD_ROW_KERNEL_NODAL_VOLUME,
@@ -233,13 +231,13 @@ public:
     void pushBack(const AvbdRowBuilder& source)
     {
         AvbdRow h=source;h.scalarIndex=0;
-        if(h.kernelId!=eAVBD_ROW_KERNEL_ELASTIC_FRAME && h.kernelId!=eAVBD_ROW_KERNEL_TETRAHEDRON && !avbdIsNodalMaterial(h.kernelId))
+        if(!avbdIsNodalMaterial(h.kernelId))
         {mScalars.pushBack(source.scalar());h.scalarIndex=mScalars.size();}
         mHeaders.pushBack(h);
     }
     void pushBack(const AvbdRow& source)
     {
-        PX_ASSERT(source.kernelId==eAVBD_ROW_KERNEL_ELASTIC_FRAME || source.kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON || avbdIsNodalMaterial(source.kernelId));
+        PX_ASSERT(avbdIsNodalMaterial(source.kernelId));
         AvbdRow h=source;h.scalarIndex=0;mHeaders.pushBack(h);
     }
     AvbdRowRef operator[](PxU32 i)

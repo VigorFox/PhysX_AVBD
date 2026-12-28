@@ -11,8 +11,6 @@
 #include "avbd/DyAvbdKernelsScalar.h"
 #include "avbd/DyAvbdVbd.h"
 #include "avbd/DyAvbdBlockGroup.h"
-#include "avbd/DyAvbdElasticFrame.h"
-#include "avbd/DyAvbdFrameAssembly.h"
 #include "avbd/DyAvbdNodalShell.h"
 #include "avbd/DyAvbdNodalVolume.h"
 #include "avbd/DyAvbdHingeBatch.h"
@@ -150,28 +148,6 @@ void launchRigidGroup(void* args)
     AvbdGroupSolveArgs* a=static_cast<AvbdGroupSolveArgs*>(args);
     *a->solved=avbdSolveBlockGroup(*a);
 }
-void launchTetrahedronMaterial(void* args)
-{
-    AvbdTetrahedronArgs* a=static_cast<AvbdTetrahedronArgs*>(args);
-    *a->evaluation=avbdEvaluateTetrahedron(*a->material,a->points);
-}
-void launchElasticFrameMaterial(void* args)
-{
-    AvbdElasticFrameArgs* a=static_cast<AvbdElasticFrameArgs*>(args);
-    switch(a->request)
-    {
-    case AvbdElasticFrameRequest::Energy:
-        *static_cast<AvbdElasticFrameEnergy*>(a->output)=avbdEvaluateElasticFrameEnergy(*a->material,a->poses);break;
-    case AvbdElasticFrameRequest::Contribution:
-        *static_cast<AvbdElasticFrameContribution*>(a->output)=avbdEvaluateElasticFrameContribution(*a->material,a->poses,a->derivativeBody);break;
-    case AvbdElasticFrameRequest::Reference:
-    case AvbdElasticFrameRequest::ReferenceGradient:
-        *static_cast<AvbdElasticFrameEvaluation*>(a->output)=avbdEvaluateElasticFrame(*a->material,a->poses,true,
-            a->request==AvbdElasticFrameRequest::Reference);break;
-    }
-}
-void launchFrameAssembly(void* args)
-{avbdAssembleFramePacket(*static_cast<AvbdFrameAssemblyArgs*>(args));}
 
 void launchPointResponse(void* args)
 {
@@ -229,9 +205,6 @@ KernelTable KernelTable::makeAvbdCpuScalar()
     t.bound[AVBD_LOCAL_REDUCTION]=&launchLocalReduction;
 	t.bound[AVBD_NP_DOMAIN]=&launchNpDomain;
 	t.bound[AVBD_RIGID_GROUP]=&launchRigidGroup;
-	t.bound[AVBD_TETRAHEDRON_MATERIAL] = &launchTetrahedronMaterial;
-    t.bound[AVBD_ELASTIC_FRAME_MATERIAL] = &launchElasticFrameMaterial;
-    t.bound[AVBD_ELASTIC_FRAME_BATCH] = &launchFrameAssembly;
 	t.bound[AVBD_LDLT6] = &launchLdlt6;
     t.bound[AVBD_POINT_RESPONSE] = &launchPointResponse;
 	t.bound[AVBD_LDLT3] = &launchLdlt3;

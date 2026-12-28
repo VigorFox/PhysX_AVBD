@@ -1,5 +1,5 @@
 #include "SnippetDeformableSurfaceAVBDHeadless.h"
-#include "../snippetjointsoftbody/SnippetJointSoftBodyPvd.h"
+#include "../snippetcommon/SnippetAvbdPvd.h"
 #include "SnippetDeformableSurfaceAVBDCommon.h"
 #include "../snippetcommon/SnippetHeadless.h"
 #include "GuIntersectionTriangleBox.h"
@@ -159,7 +159,7 @@ bool isRotatingSheetCase(const char* name)
 struct Fixture
 {
 	SurfaceAvbdSnippet::SurfaceBuffers buffers;
-	JointSoftBodySnippet::PvdVisualization pvd;
+	Snippets::AvbdPvdVisualization pvd;
 	Snippets::TrackingErrorCallback errors;
 	PxDefaultAllocator allocator;
 	PxFoundation* foundation;

@@ -2558,7 +2558,7 @@ void AvbdDynamicsContext::compileBlockColors()
     bool grouped=false;
     const bool hybridFeatherstoneRigid = mStep.featherstoneCoupling && mStep.hasParticleBlocks && mNpDomainMode == 0;
     const bool canRigidComponents = ((!mStep.usesCommonStepContract() && !mStep.localBudget && !mStep.hasParticleBlocks) || hybridFeatherstoneRigid) &&
-        mTetrahedronMaterials.empty() && mElasticFrameMaterials.empty() && !mBodies.empty();
+        !mBodies.empty();
     const bool rigidJoints = canRigidComponents && (!mJoints.empty() || !mArticJoints.empty());
     PxArray<PxU32> rigidComp, rigidCompSize;
     bool anySmallRigidComp = false;
@@ -2580,7 +2580,7 @@ void AvbdDynamicsContext::compileBlockColors()
                     { anySmallRigidComp = true; break; }
         }
     }
-    if((rigidJoints && anySmallRigidComp) || !mTetrahedronMaterials.empty() || !mElasticFrameMaterials.empty())
+    if(rigidJoints && anySmallRigidComp)
     {
         if(seedRows.size()!=mRows.size()){seedRows.resizeUninitialized(mRows.size());for(PxU32 r=0;r<mRows.size();++r)seedRows[r]=r;}
         mRigidGroups.resize(mBodies.size());mRigidGroupRoots.resize(mBodies.size());
@@ -2588,14 +2588,6 @@ void AvbdDynamicsContext::compileBlockColors()
         { mRigidGroupRoots[i]=i;AvbdRigidGroup g={};g.blocks[0]=i;g.count=1;mRigidGroups[i]=g; }
         PxArray<PxU8> assigned(mBodies.size(),0);
         PxArray<PxU32> scores((mStep.localBudget || rigidJoints)?mBodies.size():0,0);
-        PxArray<double> frameStrength(mStep.localBudget?mBodies.size():0,0);
-        if(mStep.localBudget)for(const auto& row:mRows)
-            if(row.header().kernelId==eAVBD_ROW_KERNEL_ELASTIC_FRAME && !(row.header().flags&eAVBD_ROW_INACTIVE))
-            {
-                const auto& material=mElasticFrameMaterials[row.header().geometryIndex-1];double strength=0;
-                for(PxU32 d=0;d<3;++d)strength=PxMax(strength,material.parameters.stiffness[d]+material.parameters.dampingOverDt[d]);
-                for(PxU32 b:{row.header().bodyA,row.header().bodyB})if(b<frameStrength.size())frameStrength[b]=PxMax(frameStrength[b],strength);
-            }
         // Classify original row supports once, before the bounded partition
         // pass. Buckets are count/scan/fill metadata, not physical row copies.
         // Each input row has its own classification output on a device.
@@ -2606,7 +2598,7 @@ void AvbdDynamicsContext::compileBlockColors()
             const PxU32 kernel=row.header().kernelId;
             const PxU32 phase=kernel==eAVBD_ROW_KERNEL_NP_CONTACT?0:1;
             if(phase==0?!mStep.localBudget:
-                ((kernel!=eAVBD_ROW_KERNEL_TETRAHEDRON && kernel!=eAVBD_ROW_KERNEL_ELASTIC_FRAME && !(rigidJoints && isLoopEquality(row))) ||
+                (!(rigidJoints && isLoopEquality(row)) ||
                     (row.header().flags&eAVBD_ROW_INACTIVE)))continue;
             PxU32 count=0;bool touchesArtic=false;mRowProgram.forEachBlock(r,[&](PxU32 b){if(b<mBodies.size() && mBodies[b].hasArticEffMass)touchesArtic=true;count+=b<mBodies.size() && writable[b];});
             if(touchesArtic) continue;
@@ -2626,11 +2618,6 @@ void AvbdDynamicsContext::compileBlockColors()
         for(PxU32 preference=0;preference<(previousGroups.empty()?1u:2u);++preference)
         for(PxU32 arity=4;arity>=2;--arity) for(PxU32 r:seeds[phase][arity-2])
         {
-            const AvbdRowConstRef& row=mRows[r];
-            const bool closedLink=row.header().bodyA<mLocalTranslationClosed.size() && row.header().bodyB<mLocalTranslationClosed.size() &&
-                mLocalTranslationClosed[row.header().bodyA] && mLocalTranslationClosed[row.header().bodyB];
-            if(phase==0 && !closedLink && row.header().bodyA<frameStrength.size() && row.header().bodyB<frameStrength.size() &&
-                double(row.scalar().rho)<PxMin(frameStrength[row.header().bodyA],frameStrength[row.header().bodyB]))continue;
             AvbdRigidGroup group={};bool available=true;
             mRowProgram.forEachBlock(r,[&](PxU32 b)
             {
@@ -2657,7 +2644,7 @@ void AvbdDynamicsContext::compileBlockColors()
                     for(PxU32 slot=mRowProgram.blockOffsets[group.blocks[s]];slot<mRowProgram.blockOffsets[group.blocks[s]+1];++slot)
                     {
                         const auto& link=mRows[mRowProgram.blockRows[slot]];
-                        if((link.header().kernelId!=eAVBD_ROW_KERNEL_ELASTIC_FRAME && !(rigidJoints && isLoopEquality(link))) || (link.header().flags&eAVBD_ROW_INACTIVE))continue;
+                        if(!(rigidJoints && isLoopEquality(link)) || (link.header().flags&eAVBD_ROW_INACTIVE))continue;
                         const PxU32 other=link.header().bodyA==group.blocks[s]?link.header().bodyB:link.header().bodyA;
                         if(other>=mBodies.size() || !writable[other] || assigned[other])continue;
                         bool inside=false;for(PxU32 k=0;k<group.count;++k)inside |= group.blocks[k]==other;
@@ -2699,8 +2686,7 @@ void AvbdDynamicsContext::compileBlockColors()
                 {
                     mRigidGroupSharedRows.pushBack(entry.row);
                     const AvbdRowConstRef& row=mRows[entry.row];
-                    const PxU32 rank=row.header().kernelId==eAVBD_ROW_KERNEL_ELASTIC_FRAME?9:
-                        ((row.header().flags&eAVBD_ROW_CONTACT) && row.scalar().positionTangent && row.scalar().mu>0?3:1);
+                    const PxU32 rank=((row.header().flags&eAVBD_ROW_CONTACT) && row.scalar().positionTangent && row.scalar().mu>0)?3:1;
                     mRigidGroupFactorOffsets.pushBack(mRigidGroupFactorOffsets.back()+rank);
                 }
             }
@@ -2994,11 +2980,10 @@ bool AvbdDynamicsContext::localCapability()
         for(const auto& row:mRows)if(!reason && !(row.header().flags&eAVBD_ROW_INACTIVE))
         {
             if(row.header().kernelId!=eAVBD_ROW_KERNEL_CONSTRAINT && row.header().kernelId!=eAVBD_ROW_KERNEL_FINITE_SPRING &&
-               row.header().kernelId!=eAVBD_ROW_KERNEL_ELASTIC_FRAME && row.header().kernelId!=eAVBD_ROW_KERNEL_TETRAHEDRON &&
                row.header().kernelId!=eAVBD_ROW_KERNEL_NP_CONTACT && row.header().kernelId!=eAVBD_ROW_KERNEL_NODAL_CONTACT &&
                row.header().kernelId!=eAVBD_ROW_KERNEL_ATTACHMENT && !avbdIsNodalMaterial(row.header().kernelId))
                 reason="row_kernel_uncompiled";
-            if(row.header().supportCount && row.header().kernelId!=eAVBD_ROW_KERNEL_TETRAHEDRON &&
+            if(row.header().supportCount &&
                 row.header().kernelId!=eAVBD_ROW_KERNEL_NODAL_CONTACT && row.header().kernelId!=eAVBD_ROW_KERNEL_ATTACHMENT &&
                 !avbdIsNodalMaterial(row.header().kernelId))reason="row_support_uncompiled";
         }
@@ -6280,8 +6265,6 @@ void AvbdDynamicsContext::prepareCollectedBodies(PxU32 rigidPositionBudget, PxU6
     if(mStep.profile)mStep.contactPackTicks+=PxTime::getCurrentCounterValue()-contactStart;
     markPrepare(2);
 	mNpContactRowCount = mRows.size();
-    mTetrahedronMaterials.clear();
-    mElasticFrameMaterials.beginStep(mDt);
 
 
     // compileSheetProgram() already ran before buildContactRows() so coexisting
@@ -7455,12 +7438,6 @@ complete:
 		std::fprintf(stderr,"[AVBD_ROW_PROGRAM] rows=%u uniqueSupports=%u blockRefs=%u bytes=%llu\n",
 			mRows.size(),mRowProgram.rowBlocks.size(),mRowProgram.blockRows.size(),
 			static_cast<unsigned long long>(mRowProgram.bytes()));
-        std::fprintf(stderr,"[AVBD_FRAME_STORAGE] instances=%u geometries=%u parameters=%u instanceStride=%llu numericBytes=%llu numericCapacityBytes=%llu internCapacityEstimate=%llu\n",
-            mElasticFrameMaterials.size(),mElasticFrameMaterials.geometryCount(),mElasticFrameMaterials.parameterCount(),
-            static_cast<unsigned long long>(sizeof(AvbdElasticFrameInstance)),
-            static_cast<unsigned long long>(mElasticFrameMaterials.bytes()),
-            static_cast<unsigned long long>(mElasticFrameMaterials.capacityBytes()),
-            static_cast<unsigned long long>(mElasticFrameMaterials.internCapacityEstimate()));
         PxU64 groupAttempts=0,groupUnsupported=0,groupSolved=0,groupAccepted=0,groupProducts=0;
         PxU64 frictionAttempts=0,frictionAccepted=0,sharedContactAttempts=0,sharedContactAccepted=0;
         PxU64 materialEvaluations=0,materialEndpointUses=0;

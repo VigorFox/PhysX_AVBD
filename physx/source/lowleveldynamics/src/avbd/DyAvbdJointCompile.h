@@ -132,11 +132,6 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 		return result;
 
 	const Constraint& c = *in.constraint;
-	if(c.elasticFramePrep || c.multiBody)
-	{
-		result.status = AvbdJointCompileStatus::Unsupported;
-		return result;
-	}
 	if(!c.solverPrep)
 		return result;
 

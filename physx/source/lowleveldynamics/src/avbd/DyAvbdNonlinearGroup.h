@@ -114,22 +114,5 @@ typedef AvbdNonlinearGroupT<4> AvbdNonlinearGroup;
 typedef AvbdNonlinearGroupT<16> AvbdLocalNonlinearGroup;
 struct AvbdLocalNonlinearGroupArgs { AvbdLocalNonlinearGroup* group;AvbdRigidLoop* loop=NULL;bool solved=false;unsigned pivot=0;bool reverse=false; };
 struct AvbdNonlinearGroupArgs { AvbdNonlinearGroup* group; };
-
-inline void avbdAccumulateFrameGroup(const AvbdElasticFrameContribution& e,
-    const PxU32 ends[2],const PxU32* ids,AvbdNonlinearGroup& group)
-{
-    for(PxU32 a=0;a<2;++a)for(PxU32 i=0;i<group.count;++i)if(ends[a]==ids[i])
-        for(PxU32 r=0;r<6;++r)
-        {
-            group.gradient[i][r]+=e.gradient[6*a+r];
-            for(PxU32 b=0;b<2;++b)for(PxU32 j=0;j<group.count;++j)if(ends[b]==ids[j])
-                for(PxU32 c=0;c<6;++c)
-                {
-                    const double sign=(a && r<3?-1:1)*(b && c<3?-1:1);
-                    const PxU32 k=9*(r<3?r:r+3*a)+(c<3?c:c+3*b);
-                    group.K[i][j][6*r+c]+=sign*e.hessian[k];group.M[i][j][6*r+c]+=sign*e.gaussNewton[k];
-                }
-        }
-}
 } }
 #endif

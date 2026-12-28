@@ -488,9 +488,7 @@ void AvbdDynamicsContext::buildContactRows()
         mContactWarm.clear();
     PxU32 captured = 0;
     PxU32 rangeStart = 0;
-	PxU32 jointRows=0;
-    for(const auto& src:mJoints)
-        jointRows+=(src.constraint->elasticFramePrep || src.constraint->multiBody)?1:AVBD_MAX_JOINT_ROWS;
+	const PxU32 jointRows = mJoints.size() * AVBD_MAX_JOINT_ROWS;
 	mRows.reserve(nb * 4 + jointRows
 		+ mArticJoints.size() * AVBD_MAX_ARTIC_ROWS + 64);
 	mContactWarm.reserve(nb * 4 + 16);

@@ -276,7 +276,7 @@ void AvbdDynamicsContext::bindRigidLoopRows(PxU32 root, const PxArray<PxU32> &me
         block.incidence[pivot].pushBack(slot);
         const auto ri = mRigidGroupRows[group.rowStart + slot].row;
         const auto kernel = mRows[ri].header().kernelId;
-        if (kernel == eAVBD_ROW_KERNEL_NP_CONTACT || kernel == eAVBD_ROW_KERNEL_TETRAHEDRON)
+        if (kernel == eAVBD_ROW_KERNEL_NP_CONTACT)
             block.geometryRows.pushBack(ri);
     }
 }

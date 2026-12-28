@@ -174,7 +174,6 @@ SET(LLDYNAMICS_SOURCE
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRowTiles.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdRowTree.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdLocalWork.h
-	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdTetrahedron.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdBlockGroup.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdMaterialAssembly.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdDynamics.cpp

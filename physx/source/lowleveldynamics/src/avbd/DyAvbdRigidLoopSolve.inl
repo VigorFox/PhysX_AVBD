@@ -224,11 +224,7 @@ void AvbdDynamicsContext::solveLoopGroup(PxU32 root, PxReal invH2)
         for (PxU32 s = 0; valid && s < block.geometryRows.size(); ++s)
         {
             const auto &row = mRows[block.geometryRows[s]];
-            if (!(row.header().flags & eAVBD_ROW_INACTIVE) &&
-                row.header().kernelId == eAVBD_ROW_KERNEL_TETRAHEDRON)
-                valid = tetrahedronPath(row, mTetrahedronMaterials[row.header().geometryIndex - 1], mRowSupports,
-                                        mBodies, poses);
-            if (valid && row.header().kernelId == eAVBD_ROW_KERNEL_NP_CONTACT)
+            if (row.header().kernelId == eAVBD_ROW_KERNEL_NP_CONTACT)
                 valid = localNpCandidateAdmissible(row, poses);
         }
         if (mStep.profile)

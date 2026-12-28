@@ -39,14 +39,9 @@ avbd_example(Joint Joint)
 avbd_example(JointDrive JointDrive)
 avbd_example(ArticulationRC Articulation)
 avbd_example(Chainmail Chainmail)
-set(sheet "${sdk}/snippets/snippetdeformablesurfaceavbd")
-avbd_example(DeformableSurfaceAVBD DeformableSurfaceAVBD
-    "${sheet}/SnippetJointSurface.cpp" "${sheet}/SnippetJointSurfaceHeadless.cpp")
+avbd_example(DeformableSurfaceAVBD DeformableSurfaceAVBD)
 target_include_directories(SnippetDeformableSurfaceAVBD PRIVATE "${sdk}/source/geomutils/include")
-set(solid "${sdk}/snippets/snippetjointsoftbody")
-avbd_example(DeformableVolumeAVBD DeformableVolumeAVBD
-    "${solid}/SnippetJointSoftBodyApp.cpp" "${solid}/SnippetJointSoftBodyShowcase.cpp"
-    "${solid}/SnippetJointSoftBodyHeadless.cpp" "${solid}/SnippetJointSoftBodyMultiHeadless.cpp")
+avbd_example(DeformableVolumeAVBD DeformableVolumeAVBD)
 target_include_directories(SnippetDeformableVolumeAVBD PRIVATE
     "${sdk}/source/geomutils/include" "${sdk}/source/physxextensions/src")
 

@@ -16,7 +16,6 @@
 #include "avbd/DyAvbdOgc.h"
 #include "avbd/DyAvbdRowProgram.h"
 #include "avbd/DyAvbdColoring.h"
-#include "avbd/DyAvbdElasticFrame.h"
 #include "avbd/DyAvbdBodyIndex.h"
 #include "avbd/DyAvbdMaterialAssembly.h"
 #include "avbd/DyAvbdContactGeometry.h"
@@ -209,7 +208,7 @@ static const PxU32 AVBD_MAX_ARTIC_ROWS = 12;
 struct AvbdJointSrc
 {
 	Constraint* constraint;
-    // Index in the typed preparation payload selected by constraint->multiBody.
+    // Index in mJointStates.
     PxU32 payloadIndex;
 	PxU32 bodyA;
 	PxU32 bodyB;
@@ -468,7 +467,6 @@ public:
 	{
 		return PxSolverType::eAVBD;
 	}
-    virtual bool supportsTetrahedralConstraints() const PX_OVERRIDE { return true; }
 	static bool isFeatherstoneCouplingEnabled()
 	{
 		const char* env = std::getenv("PHYSX_AVBD_EXPERIMENTAL_FEATHERSTONE");
@@ -708,12 +706,9 @@ private:
 	void buildArticJointSources();
 	bool refreshJointRows(bool beginStep = false);
 	void refreshArticJointRows();
-    AvbdTetrahedronEvaluation evaluateTetrahedron(const AvbdRowConstRef& row,
-        PxU32 candidateIndex=PX_MAX_U32, const PxTransform* candidate=NULL) const;
 	void warmstartBlocks();
 	void traceLocalMomentum(const char* stage,bool output=false) const;
 	bool admitWarmstartCandidate();
-    bool accumulateRigidMaterialRow(PxU32 ri,const PxU32* blocks,PxU32 count,AvbdRigidAssembly* assemblies);
     template<class Assembly> void accumulateRigidConstraintRow(PxU32 i,PxU32 ri,PxReal invH2,Assembly& assembly);
     bool linearizeRigidRow(const AvbdRowConstRef& row,PxU32 i,PxReal& C,PxVec3& jLin,PxVec3& jAng,const AvbdRigidPoseView* candidate=NULL) const;
 	void solvePrimalBody(PxU32 i, PxReal invH2,
@@ -778,8 +773,6 @@ private:
 	PxArray<AvbdBlock> mBlocks;
 	AvbdRows mRows;
 	PxArray<AvbdRowSupport> mRowSupports;
-    PxArray<AvbdTetrahedronMaterial> mTetrahedronMaterials;
-    AvbdElasticFrameMaterials mElasticFrameMaterials;
     PxArray<AvbdRigidGroup> mRigidGroups;
     PxArray<AvbdRigidLoop*> mLoopScratch;
     void solveLoopGroup(PxU32 root,PxReal invH2);

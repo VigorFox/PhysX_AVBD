@@ -383,38 +383,6 @@ to query the custom implementation for specific information to pass on to the ap
 or inform the constraint when the application makes calls into the SDK which will update
 the custom constraint's internal implementation
 */
-/** Authored four-point material data, prepared once per simulation step.
-    localPoints are COM-local for dynamic/kinematic actors and world-space
-    for static/world supports, as with the ordinary solverPrep convention.
-    restDeterminant is the signed triple product (six times oriented volume).
-    energyScale is in joules. The potential is
-    energyScale*(J-1)^2*(J-1-log(J)), J=det/restDeterminant > 0.
-    It has zero small-strain tangent and diverges at collapse, complementing
-    an authored elastic model without adding linear bulk, shear or damping. */
-struct PxConstraintTetrahedronData
-{
-    PxVec3 localPoints[4];
-    PxReal restDeterminant;
-    PxReal energyScale;
-};
-typedef bool (*PxConstraintTetrahedronPrep)(PxConstraintTetrahedronData& data,
-    const void* constantBlock);
-
-/** Optional finite elastic material description, prepared once per step.
-    Frames are COM-local. Six authored stiffness/damping coefficients use
-    endpoint-frame translation and sign-even quaternion-product rotation.
-    The ordinary solverPrep remains the fallback for PGS/TGS. CPU AVBD
-    evaluates the same finite coordinates at actual candidate poses.
-    Currently requires two dynamic actors, unlimited force, no acceleration
-    mode, break force, aggregate force reporting, GPU or serialization. */
-struct PxConstraintElasticFrameData
-{
-    PxTransform frames[2];
-    PxReal stiffness[6],damping[6];
-};
-typedef bool (*PxConstraintElasticFramePrep)(PxConstraintElasticFrameData& data,
-    const void* constantBlock);
-
 class PxConstraintConnector
 {
 public:

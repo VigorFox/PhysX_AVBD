@@ -1,9 +1,8 @@
 #include "PxPhysicsAPI.h"
-#include "../snippetjointsoftbody/SnippetJointSoftBodyPvd.h"
+#include "../snippetcommon/SnippetAvbdPvd.h"
 #include "SnippetDeformableSurfaceAVBD.h"
 #include "SnippetDeformableSurfaceAVBDCommon.h"
 #include "SnippetDeformableSurfaceAVBDHeadless.h"
-#include "SnippetJointSurface.h"
 #include "../snippetcommon/SnippetDeformableAvbdLaunch.h"
 #include "../snippetcommon/SnippetHeadless.h"
 #include "../snippetutils/SnippetUtils.h"
@@ -21,7 +20,7 @@ Snippets::TrackingErrorCallback gErrorCallback;
 PxFoundation* gFoundation = NULL;
 PxPhysics* gPhysics = NULL;
 PxDefaultCpuDispatcher* gDispatcher = NULL;
-JointSoftBodySnippet::PvdVisualization gPvd;
+Snippets::AvbdPvdVisualization gPvd;
 PxMaterial* gRigidMaterial = NULL;
 PxDeformableSurfaceMaterial* gSurfaceMaterial = NULL;
 PxRigidDynamic* gSphere = NULL;
@@ -147,8 +146,6 @@ int snippetMain(int argc, const char*const* argv)
 	if(!launch.parse(argc, argv)) return 2;
 	argc = int(launch.args.size());
 	argv = launch.args.data();
-	if(launch.model == Snippets::DeformableAvbdLaunch::Rigid6)
-		return JointSurfaceSnippet::runApplication(argc, argv);
 	if(!launch.configureParticle3()) return 2;
 #if defined(SNIPPET_AVBD_NATIVE_CUDA)
 	const char* backend = "cuda";

@@ -59,7 +59,6 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
 		if(!bodyIndexBuilt) { bodyIndices.build(mBodies); bodyIndexBuilt = true; }
 		return bodyIndices.find(core);
 	};
-	PxHashSet<const Constraint*> visited;
 	struct ClearInvalidated { PxHashSet<const Constraint*>& set; ~ClearInvalidated() { set.clear(); } } clearInvalidated{mInvalidatedConstraints};
 	for(PxU32 i = 0; i < nbIslands; ++i)
 	{
@@ -68,32 +67,12 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
 		{
 			GET_CURRENT_ISLAND_EDGE
 			Constraint* constraint = mIslandManager.getConstraint(edgeId);
-			if(!constraint || (!constraint->solverPrep && !constraint->multiBody))
+			if(!constraint || !constraint->solverPrep)
 				continue;
 			if(constraint->flags & PxConstraintFlag::eDISABLE_CONSTRAINT)
 				continue;
 			if(constraint->flags & PxConstraintFlag::eBROKEN)
 				continue;
-			if(constraint->multiBody && !visited.insert(constraint)) continue;
-            if(constraint->multiBody) {
-                if(!bodyIndexBuilt) { bodyIndices.build(mBodies); bodyIndexBuilt = true; }
-                for(PxU32 support=0;support<4;++support)
-                {
-                    PxsBodyCore* core=constraint->multiBody->bodies[support];
-                    if(!core || bodyIndices.find(core)!=PX_MAX_U32) continue;
-                    if(!core->isKinematic())
-                    {
-                        PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION,PX_FL,
-                            "Material support is missing from the active Host island; step not published.");
-                        PxAtomicExchange(&mLocalDomainFailed,1);
-                        continue;
-                    }
-                    AvbdSolverBody boundary;
-                    initSolverBody(boundary,*core,NULL,PxVec3(0.0f),mDt);
-                    bodyIndices.insert(core,mBodies.size());
-                    mBodies.pushBack(boundary);
-                }
-            }
 			AvbdJointSrc& src = *mJoints.insert();
 			PxMemZero(&src, sizeof(src));
 			src.constraint = constraint;
@@ -118,7 +97,7 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
 			}
 			const PxU32 candidateBodyA = findBodyIdx(constraint->bodyCore0, prevIdx != PX_MAX_U32 ? prev[prevIdx].bodyA : PX_MAX_U32);
 			const PxU32 candidateBodyB = findBodyIdx(constraint->bodyCore1, prevIdx != PX_MAX_U32 ? prev[prevIdx].bodyB : PX_MAX_U32);
-			if(mStep.featherstoneCoupling && !constraint->multiBody && !constraint->elasticFramePrep &&
+			if(mStep.featherstoneCoupling &&
 				candidateBodyA < mBodies.size() && candidateBodyB < mBodies.size() &&
 				mBodies[candidateBodyA].artic && mBodies[candidateBodyA].artic == mBodies[candidateBodyB].artic)
 			{
@@ -134,7 +113,6 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
 			src.bodyA = candidateBodyA;
 			src.bodyB = candidateBodyB;
 			src.nbRows = 0;
-            if(!constraint->multiBody && !constraint->elasticFramePrep)
             {
                 AvbdJointState& state = *mJointStates.insert();
                 PxMemZero(&state,sizeof(state));
@@ -379,7 +357,6 @@ void AvbdDynamicsContext::refreshArticJointRows()
 
 bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
 {
-	AvbdBodyIndex bodyIndices; bool bodyIndexBuilt = false;
 	if(mStep.fusedDualDirty) writeJointDualState();
 	mStep.jointRowTotal = 0;
 	bool topologyChanged = false;
@@ -407,92 +384,7 @@ bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
 		AvbdJointSrc& src = mJoints[j];
 		mJointRowOffsets[j] = mRows.size();
 		const PxU32 oldNbRows = src.nbRows;
-        Constraint& c=*src.constraint;
-        if(c.elasticFramePrep)
-        {
-            if(beginStep)
-            {
-                PxConstraintElasticFrameData data;
-                bool valid=src.bodyA<mBodies.size() && src.bodyB<mBodies.size() &&
-                    !mBodies[src.bodyA].isKinematic && !mBodies[src.bodyB].isKinematic &&
-                    c.linBreakForce==PX_MAX_F32 && c.angBreakForce==PX_MAX_F32 &&
-                    c.minResponseThreshold==0 && c.elasticFramePrep(data,c.constantBlock);
-                if(valid)
-                {
-                    const PxTransform poses[2]={PxTransform(mBodies[src.bodyA].p,mBodies[src.bodyA].q),
-                        PxTransform(mBodies[src.bodyB].p,mBodies[src.bodyB].q)};
-                    src.payloadIndex=mElasticFrameMaterials.append(data,poses);
-                    valid=src.payloadIndex!=PX_MAX_U32;
-                }
-                if(!valid)
-                {
-                    PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER,PX_FL,
-                        "Invalid or unsupported elastic-frame material; step not published.");
-                    PxAtomicExchange(&mLocalDomainFailed,1);return true;
-                }
-            }
-            if(src.payloadIndex>=mElasticFrameMaterials.size())
-            { PxAtomicExchange(&mLocalDomainFailed,1);return true; }
-            const bool active=mElasticFrameMaterials[src.payloadIndex].parameters.active();
-            if(!active) { src.nbRows=0;topologyChanged|=oldNbRows!=0;continue; }
-            AvbdRow row={};
-            row.header().bodyA=src.bodyA;row.header().bodyB=src.bodyB;row.header().flags=eAVBD_ROW_DRIVE;
-            row.header().kernelId=eAVBD_ROW_KERNEL_ELASTIC_FRAME;row.header().geometryIndex=src.payloadIndex+1;
-            src.nbRows=1;topologyChanged|=src.nbRows!=oldNbRows;mRows.pushBack(row);continue;
-        }
-		// Ordinary 1D and four-support programs retain their preparation path.
-        if(c.multiBody)
-        {
-            if(beginStep)
-            {
-                PxConstraintTetrahedronData data;
-                bool valid=c.multiBody->prepare(data,c.constantBlock) &&
-                    PxIsFinite(data.restDeterminant) && data.restDeterminant!=0.0f &&
-                    PxIsFinite(data.energyScale) && data.energyScale>0.0f;
-                for(PxU32 s=0;s<4;++s) valid=valid && data.localPoints[s].isFinite();
-                if(!valid)
-                {
-                    PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER,PX_FL,"Invalid tetrahedral material data; step not published.");
-                    PxAtomicExchange(&mLocalDomainFailed,1);
-                    return true;
-                }
-                AvbdTetrahedronMaterial material;
-                material.inverseRestDeterminant=1.0/double(data.restDeterminant);
-                material.energyScale=data.energyScale;
-                material.supportStart=mRowSupports.size();
-                for(PxU32 s=0;s<4;++s)
-                {
-                    AvbdRowSupport support;
-                    if(!bodyIndexBuilt) { bodyIndices.build(mBodies); bodyIndexBuilt = true; }
-                    support.block=bodyIndices.find(c.multiBody->bodies[s]);
-                    if(c.multiBody->bodies[s] && support.block==PX_MAX_U32)
-                    {
-                        PxAtomicExchange(&mLocalDomainFailed,1);
-                        return true;
-                    }
-                    support.localPoint=data.localPoints[s]; support.weight=1.0f;
-                    mRowSupports.pushBack(support);
-                }
-                src.payloadIndex=mTetrahedronMaterials.size();
-                mTetrahedronMaterials.pushBack(material);
-            }
-            if(src.payloadIndex>=mTetrahedronMaterials.size())
-            {
-                PxAtomicExchange(&mLocalDomainFailed,1);
-                return true;
-            }
-            AvbdRow row={};
-            row.header().bodyA=row.header().bodyB=PX_MAX_U32;
-            row.header().kernelId=eAVBD_ROW_KERNEL_TETRAHEDRON;
-            row.header().geometryIndex=src.payloadIndex+1;
-            row.header().supportStart=mTetrahedronMaterials[src.payloadIndex].supportStart;
-            row.header().supportCount=4;
-            row.header().flags=eAVBD_ROW_DRIVE;
-            src.nbRows=1;
-            topologyChanged|=src.nbRows!=oldNbRows;
-            mRows.pushBack(row);
-            continue;
-        }
+		Constraint& c = *src.constraint;
 		AvbdJointState& state = mJointStates[src.payloadIndex];
 		const bool allowRetired = !beginStep && state.pointLock && state.pointInitialized &&
 			oldNbRows == 3u && pointRowRetired(src.bodyA, src.bodyB);
@@ -542,8 +434,7 @@ bool AvbdDynamicsContext::beginParallelJointRefresh(bool beginStep, bool fuseDua
 		for(PxU32 j = startJoint; j < mJoints.size(); ++j)
 		{
 			const AvbdJointSrc& src = mJoints[j];
-			const Constraint& c = *src.constraint;
-			if(c.elasticFramePrep || c.multiBody || src.nbRows == 0 || src.nbRows > AVBD_MAX_JOINT_ROWS)
+			if(src.nbRows == 0 || src.nbRows > AVBD_MAX_JOINT_ROWS)
 				return false;
 			mJointRowOffsets[j] = rowBase + totalRows;
 			totalRows += src.nbRows;
@@ -645,8 +536,6 @@ bool AvbdDynamicsContext::refreshArticJointRowsInPlace()
 			(src.bodyB < nbBodies && mBodies[src.bodyB].hasArticEffMass);
 		if(!touchesArtic)
 			continue;
-		if(src.constraint->elasticFramePrep || src.constraint->multiBody)
-			return false;
 		refreshJointRange(j, j + 1, false, false);
 		if(mJointTopologyChanged != 0)
 			return false;
@@ -709,10 +598,9 @@ void AvbdDynamicsContext::finishJointRange(PxU32 begin, PxU32 end, bool syncDual
 	{
 		const AvbdJointSrc& src = mJoints[j];
 		const PxU32 rowStart = mJointRowOffsets[j];
-		const bool hasState = !src.constraint->multiBody && !src.constraint->elasticFramePrep;
-		if(syncDual && hasState)
+		if(syncDual)
 			avbdSyncJointDualState(mRows, rowStart, src.nbRows, mJointStates[src.payloadIndex]);
-		const AvbdJointState* statePtr = hasState ? &mJointStates[src.payloadIndex] : NULL;
+		const AvbdJointState* statePtr = &mJointStates[src.payloadIndex];
 		const AvbdJointWritebackResult wb = avbdComputeAndApplyJointWriteback(
 			mRows, mBodies, src, statePtr, rowStart, mDt, pool);
 		if(wb.broken)
@@ -796,7 +684,7 @@ void AvbdDynamicsContext::seedAnchoredJointReactions()
             const auto& joint = mJoints[link.joint];
             const auto& body = mBodies[link.body];
             if(joint.nbRows != 6 || external[link.body] || !avbdBodyResponds(body) ||
-               body.artic || body.core->lockFlags || joint.constraint->multiBody || joint.constraint->elasticFramePrep ||
+               body.artic || body.core->lockFlags ||
                !mJointStates[joint.payloadIndex].passiveLock)
             { complete = false; break; }
             for(PxU32 edge=contactHead[link.body]; edge!=PX_MAX_U32; edge=nextContact[edge])
@@ -960,7 +848,6 @@ void AvbdDynamicsContext::writeJointDualState()
 	for(PxU32 j = mStep.pointNetworkRetired ? mStep.retiredJointCount : 0; j < mJoints.size(); ++j)
 	{
 		AvbdJointSrc& src = mJoints[j];
-		if(src.constraint->multiBody || src.constraint->elasticFramePrep) { cursor += src.nbRows; continue; }
 		if(src.nbRows > 0 && cursor >= mRows.size())
 			return;
 		avbdSyncJointDualState(mRows, cursor, src.nbRows, mJointStates[src.payloadIndex]);
@@ -997,8 +884,7 @@ void AvbdDynamicsContext::writeJointConstraintWriteback()
 		const AvbdJointSrc& src = mJoints[j];
 		if(src.nbRows > 0 && cursor + src.nbRows > mRows.size())
 			return;
-		const bool hasState = !src.constraint->multiBody && !src.constraint->elasticFramePrep;
-		const AvbdJointState* statePtr = hasState ? &mJointStates[src.payloadIndex] : NULL;
+		const AvbdJointState* statePtr = &mJointStates[src.payloadIndex];
 		const AvbdJointWritebackResult wb = avbdComputeAndApplyJointWriteback(
 			mRows, mBodies, src, statePtr, cursor, mDt, pool);
 		cursor += src.nbRows;

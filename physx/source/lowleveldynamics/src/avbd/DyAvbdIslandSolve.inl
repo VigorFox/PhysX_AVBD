@@ -29,7 +29,6 @@ void AvbdDynamicsContext::buildSmallIslands(
     mIslandTopologyFallback = 0;
 
     if (mStep.iteration != 0 || mStep.usesCommonStepContract() || mStep.localBudget || mStep.hasParticleBlocks ||
-        !mTetrahedronMaterials.empty() || !mElasticFrameMaterials.empty() ||
         mBodies.empty() || comp.size() < mBodies.size() || compSize.size() < mBodies.size())
         return;
 
@@ -59,8 +58,7 @@ void AvbdDynamicsContext::buildSmallIslands(
     for (PxU32 j = 0; j < mJoints.size(); ++j)
     {
         const AvbdJointSrc& src = mJoints[j];
-        const Constraint& c = *src.constraint;
-        const bool ok = !c.elasticFramePrep && !c.multiBody && src.nbRows > 0 && src.nbRows <= AVBD_MAX_JOINT_ROWS;
+        const bool ok = src.nbRows > 0 && src.nbRows <= AVBD_MAX_JOINT_ROWS;
         if (!ok)
         {
             if (responds(src.bodyA)) compDisqualified[comp[src.bodyA]] = 1;
@@ -810,11 +808,8 @@ static PX_FORCE_INLINE PxU64 avbdComputeJointTopologySig(
 {
     const PxU64 a = src.bodyA == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.bodyA);
     const PxU64 b = src.bodyB == PX_MAX_U32 ? ((1ull << 22) - 1ull) : PxU64(src.bodyB);
-    const bool multi = src.constraint->multiBody != NULL;
-    const bool ef = src.constraint->elasticFramePrep != NULL;
-    const bool pl = !multi && !ef && src.payloadIndex < jointStates.size() && jointStates[src.payloadIndex].pointLock != 0;
-    return a | (b << 22) | (PxU64(src.nbRows & 0x3fu) << 44) |
-        (PxU64(pl) << 50) | (PxU64(multi) << 51) | (PxU64(ef) << 52);
+    const bool pl = src.payloadIndex < jointStates.size() && jointStates[src.payloadIndex].pointLock != 0;
+    return a | (b << 22) | (PxU64(src.nbRows & 0x3fu) << 44) | (PxU64(pl) << 50);
 }
 
 static PX_FORCE_INLINE PxU64 avbdComputeArticTopologySig(const AvbdArticJointSrc& src)
@@ -829,7 +824,7 @@ bool AvbdDynamicsContext::isTopologyCacheEligible() const
 {
     return !mStep.config.disableTopologyCache && mStep.iteration == 0 &&
         !mStep.usesCommonStepContract() && !mStep.localBudget &&
-        !mStep.hasParticleBlocks && mTetrahedronMaterials.empty() && mElasticFrameMaterials.empty() &&
+        !mStep.hasParticleBlocks &&
         mRowSupports.empty() && mSurfacePrefix.empty() && mBlocks.size() == mBodies.size() &&
         mBodies.size() < (1u << 22);
 }

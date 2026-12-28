@@ -13,7 +13,6 @@
 #include "foundation/PxSimpleTypes.h"
 #include "foundation/PxVec3.h"
 #include "avbd/DyAvbdContactGeometry.h"
-#include "avbd/DyAvbdTetrahedron.h"
 #include "avbd/DyAvbdNpDomain.h"
 
 namespace physx
@@ -40,15 +39,12 @@ enum KernelId
 	AVBD_TRIANGLE_DOMAIN,
 	AVBD_CONTACT_FRAME,
 	AVBD_TRIANGLE_DOMAIN_SCREEN,
-	AVBD_TETRAHEDRON_MATERIAL,
     AVBD_RIGID_GROUP,
-    AVBD_ELASTIC_FRAME_MATERIAL,
     AVBD_NP_DOMAIN,
 	AVBD_NONLINEAR_BLOCK,
 	AVBD_NONLINEAR_GROUP,
 	AVBD_LOCAL_NONLINEAR_GROUP,
 	AVBD_LOCAL_REDUCTION,
-	AVBD_ELASTIC_FRAME_BATCH,
 	AVBD_NODAL_SHELL,
 	AVBD_NODAL_VOLUME,
 	AVBD_NODAL_SOLVE3,
@@ -134,13 +130,6 @@ struct AvbdTriangleDomainScreenArgs
  PxU32 countA=3,count=6;
  const double* absoluteWeights=NULL;
  bool inputIntervals=false;
-};
-
-struct AvbdTetrahedronArgs
-{
-    const AvbdTetrahedronMaterial* material;
-    const PxVec3d* points;
-    AvbdTetrahedronEvaluation* evaluation;
 };
 
 struct AvbdRankOneArgs

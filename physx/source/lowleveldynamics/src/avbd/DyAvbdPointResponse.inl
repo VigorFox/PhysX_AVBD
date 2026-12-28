@@ -64,8 +64,7 @@ void AvbdDynamicsContext::buildPointContactProgram(const PxArray<PxU8>& jointPro
     for (PxU32 j = 0; j < mJoints.size(); ++j)
     {
         const auto& src = mJoints[j];
-        if (src.constraint->multiBody || src.constraint->elasticFramePrep ||
-            !mJointStates[src.payloadIndex].pointLock)
+        if (!mJointStates[src.payloadIndex].pointLock)
         {
             if (responds(src.bodyA))
             {
@@ -208,8 +207,7 @@ void AvbdDynamicsContext::retirePointNetwork()
     for (PxU32 j = 0; j < mJoints.size(); ++j)
     {
         const auto& src = mJoints[j];
-        if (!src.constraint->multiBody && !src.constraint->elasticFramePrep &&
-            mJointStates[src.payloadIndex].pointLock && pointRowRetired(src.bodyA, src.bodyB))
+        if (mJointStates[src.payloadIndex].pointLock && pointRowRetired(src.bodyA, src.bodyB))
             retiredJoints.pushBack(src);
         else
             activeJoints.pushBack(src);

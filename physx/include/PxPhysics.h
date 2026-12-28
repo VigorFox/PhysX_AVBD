@@ -1008,16 +1008,6 @@ public:
 	*/
 	virtual void unregisterDeletionListenerObjects(PxDeletionListener& observer, const PxBase* const* observables, PxU32 observableCount) = 0;
 
-    /** Creates a four-support tetrahedral material constraint. All actors must
-        be distinct; one NULL world support is allowed. Supports must be static
-        or dynamic rigid actors in the same CPU scene (detached actors allowed).
-        Requires tetrahedronPrep, no solverPrep, and a supporting backend.
-        PGS/TGS, GPU and articulation supports are explicitly rejected.
-        The connector supplies COM-local anchors for dynamic/kinematic actors
-        and world anchors for static/world supports, including origin/COM shifts.
-        See PxConstraint for unsupported multi-body operations. */
-    virtual PxConstraint* createConstraint(PxRigidActor* const* actors, PxU32 count, PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize) = 0;
-
 	//\}
 };
 

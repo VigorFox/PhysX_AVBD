@@ -42,23 +42,16 @@ namespace Sc
 	{
 	public:
 // PX_SERIALIZATION
-											ConstraintCore(const PxEMPTY) : mFlags(PxEmpty), mConnector(NULL), mTetrahedronPrep(NULL), mElasticFramePrep(NULL), mSim(NULL) { mExtraBodies[0]=mExtraBodies[1]=NULL; }
+											ConstraintCore(const PxEMPTY) : mFlags(PxEmpty), mConnector(NULL), mSim(NULL) {}
 	PX_FORCE_INLINE	void					setConstraintFunctions(PxConstraintConnector& n, const PxConstraintShaderTable& shaders)
 											{ 
 												mConnector = &n;	
 												mSolverPrep = shaders.solverPrep;
 												mVisualize = shaders.visualize;
-                                                mTetrahedronPrep = shaders.tetrahedronPrep;
-                                                mElasticFramePrep = shaders.elasticFramePrep;
 											}
 //~PX_SERIALIZATION
 											ConstraintCore(PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize);
 											~ConstraintCore()	{}
-
-    PxConstraintTetrahedronPrep getTetrahedronPrep() const { return mTetrahedronPrep; }
-    PxConstraintElasticFramePrep getElasticFramePrep() const { return mElasticFramePrep; }
-    RigidCore* getExtraBody(PxU32 i) const { return mExtraBodies[i]; }
-    void setExtraBodies(RigidCore* a, RigidCore* b) { mExtraBodies[0]=a; mExtraBodies[1]=b; }
 					void					setBodies(RigidCore* r0v, RigidCore* r1v);
 
 					PxConstraint*			getPxConstraint();
@@ -114,9 +107,6 @@ namespace Sc
 					PxReal					mAngularBreakForce;
 					PxReal					mMinResponseThreshold;
 
-    PxConstraintTetrahedronPrep mTetrahedronPrep;
-    PxConstraintElasticFramePrep mElasticFramePrep;
-    RigidCore* mExtraBodies[2];
 					ConstraintSim*			mSim;
 	};
 

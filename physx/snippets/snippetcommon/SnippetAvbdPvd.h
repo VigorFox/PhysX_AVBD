@@ -3,15 +3,15 @@
 #pragma once
 #include "PxPhysicsAPI.h"
 #include "foundation/PxSort.h"
-#include "../snippetcommon/SnippetPVD.h"
+#include "SnippetPVD.h"
 #include <cstdio>
 #include <cstdlib>
 
-namespace JointSoftBodySnippet
+namespace Snippets
 {
 // Presentation only. Physics actors/shapes use the standard SDK PVD stream;
 // the same read-only display skin used by the window uses unique wire edges.
-class PvdVisualization
+class AvbdPvdVisualization
 {
 	physx::PxPvd* mPvd;
 	physx::PxPvdTransport* mTransport;
@@ -25,7 +25,7 @@ class PvdVisualization
 	static physx::PxVec3 xyz(const physx::PxVec3& p) { return p; }
 	static physx::PxVec3 xyz(const physx::PxVec4& p) { return p.getXYZ(); }
 public:
-	PvdVisualization() : mPvd(NULL),mTransport(NULL) {}
+	AvbdPvdVisualization() : mPvd(NULL),mTransport(NULL) {}
 	physx::PxPvd* get() const { return mPvd; }
 	bool connected() const { return mPvd && mPvd->isConnected(); }
 	bool init(physx::PxFoundation& foundation,bool live)

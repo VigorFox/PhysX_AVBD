@@ -189,8 +189,6 @@ public:
 
 	// Constraints and Articulations
 	virtual		PxConstraint*						createConstraint(PxRigidActor* actor0, PxRigidActor* actor1, PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize)	PX_OVERRIDE;
-    // Four distinct supports for a tetrahedron shader; no GPU/serialization.
-    virtual PxConstraint* createConstraint(PxRigidActor* const* actors, PxU32 count, PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize) PX_OVERRIDE;
 	virtual		PxU32								getNbConstraints() const	PX_OVERRIDE;
 	virtual		PxArticulationReducedCoordinate*	createArticulationReducedCoordinate()	PX_OVERRIDE;
 	virtual		PxU32								getNbArticulations() const	PX_OVERRIDE;

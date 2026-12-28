@@ -198,7 +198,6 @@ public:
 
 	virtual PxSolverType::Enum			getSolverType()	const	= 0;
 
-    virtual bool supportsTetrahedralConstraints() const { return false; }
 	virtual bool supportsReducedCoordinateArticulations() const { return true; }
 	// Host lifetime/rebinding invalidates any retained backend preparation.
 	virtual void invalidateConstraint(const Constraint*) {}

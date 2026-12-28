@@ -35,13 +35,6 @@ STRING(TOLOWER ${SNIPPET_NAME} SNIPPET_NAME_LOWER)
 FILE(GLOB SnippetSources ${PHYSX_ROOT_DIR}/snippets/snippet${SNIPPET_NAME_LOWER}/*.cpp)
 FILE(GLOB SnippetHeaders ${PHYSX_ROOT_DIR}/snippets/snippet${SNIPPET_NAME_LOWER}/*.h)
 
-# Both entry points use the same native scene, rendering and headless contracts.
-IF(SNIPPET_NAME STREQUAL "DeformableVolumeAVBD")
-	FOREACH(SharedPart App Render Showcase Headless MultiHeadless)
-		LIST(APPEND SnippetSources ${PHYSX_ROOT_DIR}/snippets/snippetjointsoftbody/SnippetJointSoftBody${SharedPart}.cpp)
-	ENDFOREACH()
-ENDIF()
-
 ADD_EXECUTABLE(Snippet${SNIPPET_NAME} ${SNIPPET_BUNDLE}
 	${SNIPPET_PLATFORM_SOURCES}
 

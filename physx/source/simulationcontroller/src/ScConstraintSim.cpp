@@ -56,7 +56,6 @@ Sc::ConstraintSim::ConstraintSim(ConstraintCore& core, RigidCore* r0, RigidCore*
 	mScene		(scene),
 	mCore		(core),
 	mInteraction(NULL),
-	mSupportInteractions(NULL),
 	mFlags		(0)
 {
 	mBodies[0] = (r0 && (r0->getActorCoreType() != PxActorType::eRIGID_STATIC)) ? static_cast<BodySim*>(r0->getSim()) : 0;
@@ -83,14 +82,6 @@ Sc::ConstraintSim::ConstraintSim(ConstraintCore& core, RigidCore* r0, RigidCore*
 	core.setSim(this);
 
 	mInteraction = createInteraction(this, r0, r1, scene);
-    if(core.getTetrahedronPrep())
-    {
-        RigidCore* supports[4]={r0,r1,core.getExtraBody(0),core.getExtraBody(1)};
-        mSupportInteractions=PX_ALLOCATE(ConstraintInteraction*,5,"Constraint support connectivity");
-        PxU32 edge=0;
-        for(PxU32 a=0;a<4;++a) for(PxU32 b=a+1;b<4;++b)
-            if(a!=0 || b!=1) mSupportInteractions[edge++]=createInteraction(this,supports[a],supports[b],scene);
-    }
 
 	PX_ASSERT(!mInteraction->isRegistered());  // constraint interactions must not register in the scene, there is a list of Sc::ConstraintSim instead
 }
@@ -100,11 +91,6 @@ Sc::ConstraintSim::~ConstraintSim()
 	PX_ASSERT(mInteraction);  // This is fine now, a body which gets removed from the scene removes all constraints automatically
 	PX_ASSERT(!mInteraction->isRegistered());  // constraint interactions must not register in the scene, there is a list of Sc::ConstraintSim instead
 
-    if(mSupportInteractions)
-    {
-        for(PxU32 e=0;e<5;++e) releaseInteraction(mSupportInteractions[e],this,mScene);
-        PX_FREE(mSupportInteractions);
-    }
 	releaseInteraction(mInteraction, this, mScene);
 
 	mScene.getConstraintIDTracker().releaseID(mLowLevelConstraint.index);
@@ -146,26 +132,8 @@ bool Sc::ConstraintSim::createLLConstraint()
 	llc.constantBlockSize		= PxU16(constantBlockSize);
 
 	llc.solverPrep				= core.getSolverPrep();
-    llc.elasticFramePrep = core.getElasticFramePrep();
 	llc.constantBlock			= constantBlock;
 	llc.minResponseThreshold	= core.getMinResponseThreshold();
-    llc.multiBody=NULL;
-    if(core.getTetrahedronPrep())
-    {
-        llc.multiBody=PX_ALLOCATE(Dy::ConstraintMultiBody,1,"Constraint material supports");
-        llc.multiBody->prepare=core.getTetrahedronPrep();
-        for(PxU32 i=0;i<4;++i)
-        {
-            BodySim* body;
-            if(i<2) body=mBodies[i];
-            else
-            {
-                RigidCore* r=core.getExtraBody(i-2);
-                body=(r && r->getActorCoreType()!=PxActorType::eRIGID_STATIC) ? static_cast<BodySim*>(r->getSim()) : NULL;
-            }
-            llc.multiBody->bodies[i]=body ? &body->getLowLevelBody().getCore() : NULL;
-        }
-    }
 
 	//llc.index = mLowLevelConstraint.index;
 	setLLBodies(llc, mBodies[0], mBodies[1]);
@@ -176,7 +144,6 @@ bool Sc::ConstraintSim::createLLConstraint()
 void Sc::ConstraintSim::destroyLLConstraint()
 {
     mScene.invalidateConstraint(&mLowLevelConstraint);
-    PX_FREE(mLowLevelConstraint.multiBody);
 	if(mLowLevelConstraint.constantBlock)
 		mScene.deallocateConstraintBlock(mLowLevelConstraint.constantBlock, mLowLevelConstraint.constantBlockSize);
 }

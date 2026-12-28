@@ -44,11 +44,8 @@ Sc::ConstraintCore::ConstraintCore(PxConstraintConnector& connector, const PxCon
 	mLinearBreakForce		(PX_MAX_F32),
 	mAngularBreakForce		(PX_MAX_F32),
 	mMinResponseThreshold	(0.0f),
-	mTetrahedronPrep(shaders.tetrahedronPrep),
-    mElasticFramePrep(shaders.elasticFramePrep),
 	mSim					(NULL)
 {
-    mExtraBodies[0] = mExtraBodies[1] = NULL;
 }
 
 void Sc::ConstraintCore::setFlags(PxConstraintFlags flags)

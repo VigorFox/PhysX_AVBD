@@ -818,7 +818,6 @@ public:
 					const bool useEmbeddedAvbd = constraint && constraint->solverPrep &&
 						!(constraint->flags & disabledMask) &&
 						(constraint->flags & PxU16(PxConstraintFlag::eFORCE_AVBD_SOLVER)) &&
-						!constraint->multiBody && !constraint->elasticFramePrep &&
 						desc.linkIndexA == PxSolverConstraintDesc::RIGID_BODY &&
 						desc.linkIndexB == PxSolverConstraintDesc::RIGID_BODY;
 					if (useEmbeddedAvbd)
