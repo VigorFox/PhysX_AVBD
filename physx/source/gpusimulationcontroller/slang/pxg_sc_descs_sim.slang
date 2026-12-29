@@ -101,6 +101,9 @@ struct PxgSimulationCoreDesc
 
     uint mTotalFrozenShapes;
     uint mTotalUnfrozenShapes;
+
+    float mSpeculativeBoundsLeadTime;
+    float mSpeculativeBoundsPad;
 };
 
 struct PxgUpdateActorDataDesc

@@ -1777,7 +1777,7 @@ public:
 	gpudevice::WebGpuBuffer pipeStaging[2];
 	gpudevice::WebGpuBuffer pinnedShadowBuf;
 	gpudevice::WebGpuBuffer pinnedMetaBuf;
-	gpudevice::WebGpuBuffer pinnedDiffBuf;
+	gpudevice::WebGpuBuffer pinnedDiffBuf[2];
 	gpudevice::WebGpuBuffer diffUniformBuf;
 	gpudevice::WebGpuBuffer copyScratchBuf;
 	gpudevice::WebGpuBuffer uploadRingBuf;
@@ -1807,7 +1807,7 @@ public:
 	bool diffBindDirty = true;
 	bool diffPipeAttempted = false;
 	bool diffPipeReady = false;
-	gpudevice::WebGpuPipelineSet diffPipes;
+	gpudevice::WebGpuPipelineSet diffPipes[2];
 	bool rmwPipeAttempted = false;
 	bool rmwPipeReady = false;
 	gpudevice::WebGpuPipelineSet rmwPipes;
@@ -1818,7 +1818,7 @@ public:
 	std::vector<void*> watchAddrs;
 	std::vector<uint8_t> syncReadScratch;
 	std::vector<uint8_t> diffReadScratch;
-	size_t diffReadPrefixBytes = 65536u;
+	size_t diffReadPrefixBytes = 256u * 1024u;
 	struct PipelinedReadbackSlot
 	{
 		bool inFlight = false;
@@ -1934,7 +1934,10 @@ public:
 			delete kv.second;
 		}
 		if(diffPipeReady)
-			device.destroyPipelineSet(diffPipes);
+		{
+			device.destroyPipelineSet(diffPipes[0]);
+			device.destroyPipelineSet(diffPipes[1]);
+		}
 		if(rmwPipeReady)
 			device.destroyPipelineSet(rmwPipes);
 		if(fillPipeReady)
@@ -1947,8 +1950,11 @@ public:
 			device.destroyBuffer(diffUniformBuf);
 		if(pinnedMetaBuf.handle)
 			device.destroyBuffer(pinnedMetaBuf);
-		if(pinnedDiffBuf.handle)
-			device.destroyBuffer(pinnedDiffBuf);
+		for(uint32_t i = 0; i < 2u; ++i)
+		{
+			if(pinnedDiffBuf[i].handle)
+				device.destroyBuffer(pinnedDiffBuf[i]);
+		}
 		if(pinnedShadowBuf.handle)
 			device.destroyBuffer(pinnedShadowBuf);
 		if(copyScratchBuf.handle)
@@ -2124,12 +2130,15 @@ public:
 				"WebGpuCudaContext: pinned meta buffer allocation failed", PX_FL);
 			return false;
 		}
-		if(!device.createBuffer(pinnedDiffBuf, kDiffBufBytes,
-			gpudevice::WebGpuComputeDevice::eStorage | gpudevice::WebGpuComputeDevice::eCopySrc))
+		for(uint32_t i = 0; i < 2u; ++i)
 		{
-			errorCallback.reportError(PxErrorCode::eOUT_OF_MEMORY,
-				"WebGpuCudaContext: pinned diff buffer allocation failed", PX_FL);
-			return false;
+			if(!device.createBuffer(pinnedDiffBuf[i], kDiffBufBytes,
+				gpudevice::WebGpuComputeDevice::eStorage | gpudevice::WebGpuComputeDevice::eCopySrc))
+			{
+				errorCallback.reportError(PxErrorCode::eOUT_OF_MEMORY,
+					"WebGpuCudaContext: pinned diff buffer allocation failed", PX_FL);
+				return false;
+			}
 		}
 		if(!device.createBuffer(diffUniformBuf, 256u, uniformUsage))
 		{
@@ -2172,6 +2181,8 @@ public:
 			deferMidFrameSync = (std::atoi(envDefer) != 0);
 		if(const char* envPipe = std::getenv("PXG_WEBGPU_PIPELINED_READBACK"))
 			pipelinedReadback = (std::atoi(envPipe) != 0);
+		if(!deferMidFrameSync)
+			pipelinedReadback = false;
 		valid = true;
 		std::fprintf(stderr, "[PXG_WEBGPU] device=\"%s\" backend=%s arena=%zuMB storageBufs=%u sharedMem=%u atomicCas=%u deferSync=%u pipelined=%u\n",
 			device.deviceName(), device.backendName(), arenaBytes / (1024u * 1024u),
@@ -3125,10 +3136,13 @@ public:
 			descs[1].bindings = slots;
 			descs[1].bindingCount = 5u;
 
-			diffPipeReady = device.createPipelineSet(descs, 2u, 256u, diffPipes);
+			diffPipeReady = device.createPipelineSet(descs, 2u, 256u, diffPipes[0])
+				&& device.createPipelineSet(descs, 2u, 256u, diffPipes[1]);
 			diffBindDirty = true;
 			if(!diffPipeReady)
 			{
+				device.destroyPipelineSet(diffPipes[0]);
+				device.destroyPipelineSet(diffPipes[1]);
 				std::fprintf(stderr, "[PXG_WEBGPU_WARN] failed to create GPU pinned-diff pipeline; falling back to staging readback\n");
 				std::fflush(stderr);
 			}
@@ -3139,16 +3153,20 @@ public:
 		{
 			if(!flushBatchAsync())
 				return false;
-			gpudevice::WebGpuBufferBinding diffSlots[4];
-			diffSlots[0] = {&arena, 0u, arena.size};
-			diffSlots[1] = {&pinnedShadowBuf, 0u, pinnedShadowBuf.size};
-			diffSlots[2] = {&pinnedMetaBuf, 0u, pinnedMetaBuf.size};
-			diffSlots[3] = {&pinnedDiffBuf, 0u, pinnedDiffBuf.size};
-			if(!device.updateBindGroups(diffPipes, diffUniformBuf, diffSlots, 4u, nullptr, 0u, 0u))
+			for(uint32_t slotIdx = 0; slotIdx < 2u; ++slotIdx)
 			{
-				device.destroyPipelineSet(diffPipes);
-				diffPipeReady = false;
-				return false;
+				gpudevice::WebGpuBufferBinding diffSlots[4];
+				diffSlots[0] = {&arena, 0u, arena.size};
+				diffSlots[1] = {&pinnedShadowBuf, 0u, pinnedShadowBuf.size};
+				diffSlots[2] = {&pinnedMetaBuf, 0u, pinnedMetaBuf.size};
+				diffSlots[3] = {&pinnedDiffBuf[slotIdx], 0u, pinnedDiffBuf[slotIdx].size};
+				if(!device.updateBindGroups(diffPipes[slotIdx], diffUniformBuf, diffSlots, 4u, nullptr, 0u, 0u))
+				{
+					device.destroyPipelineSet(diffPipes[0]);
+					device.destroyPipelineSet(diffPipes[1]);
+					diffPipeReady = false;
+					return false;
+				}
 			}
 			diffBindDirty = false;
 		}
@@ -3301,58 +3319,88 @@ public:
 			const uint32_t* diffW = reinterpret_cast<const uint32_t*>(diffReadScratch.data() + sl.pendingReadBytes);
 			const uint32_t diffCount = diffW[0];
 			const size_t needTotal = (1ull + static_cast<size_t>(diffCount) * 2ull) * 4ull;
-			if(diffCount > sl.maxRecords || needTotal > sl.initialDiffBytes)
+			if(diffCount > sl.maxRecords)
 			{
 				diffReadPrefixBytes = alignUp(PxMin<size_t>(PxMax<size_t>(needTotal * 2u, diffReadPrefixBytes * 2u), kDiffBufBytes), 65536u);
 				outNeedsFullResync = true;
 			}
 			else
 			{
-				const bool checkCpuOverwrite = !cpuWritten.empty();
-				size_t curIdx = 0u;
-				for(uint32_t i = 0; i < diffCount; ++i)
+				if(needTotal > sl.initialDiffBytes)
 				{
-					const uint32_t gid = diffW[1u + i * 2u];
-					const uint32_t val = diffW[2u + i * 2u];
-					if(curIdx >= sl.metaRegions.size() ||
-						gid < sl.metaRegions[curIdx].prefixStart ||
-						gid >= sl.metaRegions[curIdx].prefixStart + sl.metaRegions[curIdx].wordCount)
+					// pinnedDiffBuf[slotIdx] is double-buffered per pipelined slot, so the
+					// remaining diff words for this completed slot are still intact on GPU.
+					const size_t remBytes = alignUp(needTotal - sl.initialDiffBytes, 8u);
+					const size_t needScratch = sl.pendingReadBytes + sl.initialDiffBytes + remBytes;
+					if(diffReadScratch.size() < needScratch)
+						diffReadScratch.resize(needScratch);
+					if(!flushBatchAsync() || !ensureStaging(remBytes) || !device.beginCommands())
 					{
-						auto it = std::upper_bound(sl.metaRegions.begin(), sl.metaRegions.end(), gid,
-							[](uint32_t g, const PinnedRegionMetaGpu& m) { return g < m.prefixStart; });
-						if(it == sl.metaRegions.begin())
-							continue;
-						--it;
-						curIdx = static_cast<size_t>(it - sl.metaRegions.begin());
+						outNeedsFullResync = true;
 					}
-					const PinnedRegionMetaGpu& m = sl.metaRegions[curIdx];
-					if(gid < m.prefixStart || gid >= m.prefixStart + m.wordCount)
-						continue;
-					PinnedRegion& r = *sl.metaRegionPtrs[curIdx];
-					const size_t localW = static_cast<size_t>(gid - m.prefixStart);
-					if(checkCpuOverwrite)
+					else
 					{
-						bool overwrittenByCpu = false;
-						for(const CpuWrittenWordKey& ck : cpuWritten)
+						device.cmdCopyBuffer(pinnedDiffBuf[slotIdx], sl.initialDiffBytes, staging, 0u, remBytes);
+						if(!submitForReadback() ||
+							!device.readBuffer(staging, 0u, diffReadScratch.data() + sl.pendingReadBytes + sl.initialDiffBytes, remBytes))
 						{
-							if(ck.reg == &r && ck.wordIdx == static_cast<uint32_t>(localW))
-							{
-								overwrittenByCpu = true;
-								break;
-							}
+							outNeedsFullResync = true;
 						}
-						if(overwrittenByCpu)
-							continue;
-					}
-					const size_t byteOff = localW << 2;
-					if(byteOff + 4u <= r.alignedBytes)
-					{
-						uint32_t* shadowW = reinterpret_cast<uint32_t*>(r.shadowPtr);
-						shadowW[localW] = val;
-						if(byteOff < r.bytes)
+						else
 						{
-							const size_t n = PxMin<size_t>(4u, r.bytes - byteOff);
-							std::memcpy(r.hostPtr + byteOff, &val, n);
+							diffReadPrefixBytes = alignUp(PxMin<size_t>(PxMax<size_t>(needTotal * 2u, diffReadPrefixBytes * 2u), kDiffBufBytes), 65536u);
+							diffW = reinterpret_cast<const uint32_t*>(diffReadScratch.data() + sl.pendingReadBytes);
+						}
+					}
+				}
+				if(!outNeedsFullResync)
+				{
+					const bool checkCpuOverwrite = !cpuWritten.empty();
+					size_t curIdx = 0u;
+					for(uint32_t i = 0; i < diffCount; ++i)
+					{
+						const uint32_t gid = diffW[1u + i * 2u];
+						const uint32_t val = diffW[2u + i * 2u];
+						if(curIdx >= sl.metaRegions.size() ||
+							gid < sl.metaRegions[curIdx].prefixStart ||
+							gid >= sl.metaRegions[curIdx].prefixStart + sl.metaRegions[curIdx].wordCount)
+						{
+							auto it = std::upper_bound(sl.metaRegions.begin(), sl.metaRegions.end(), gid,
+								[](uint32_t g, const PinnedRegionMetaGpu& m) { return g < m.prefixStart; });
+							if(it == sl.metaRegions.begin())
+								continue;
+							--it;
+							curIdx = static_cast<size_t>(it - sl.metaRegions.begin());
+						}
+						const PinnedRegionMetaGpu& m = sl.metaRegions[curIdx];
+						if(gid < m.prefixStart || gid >= m.prefixStart + m.wordCount)
+							continue;
+						PinnedRegion& r = *sl.metaRegionPtrs[curIdx];
+						const size_t localW = static_cast<size_t>(gid - m.prefixStart);
+						if(checkCpuOverwrite)
+						{
+							bool overwrittenByCpu = false;
+							for(const CpuWrittenWordKey& ck : cpuWritten)
+							{
+								if(ck.reg == &r && ck.wordIdx == static_cast<uint32_t>(localW))
+								{
+									overwrittenByCpu = true;
+									break;
+								}
+							}
+							if(overwrittenByCpu)
+								continue;
+						}
+						const size_t byteOff = localW << 2;
+						if(byteOff + 4u <= r.alignedBytes)
+						{
+							uint32_t* shadowW = reinterpret_cast<uint32_t*>(r.shadowPtr);
+							shadowW[localW] = val;
+							if(byteOff < r.bytes)
+							{
+								const size_t n = PxMin<size_t>(4u, r.bytes - byteOff);
+								std::memcpy(r.hostPtr + byteOff, &val, n);
+							}
 						}
 					}
 				}
@@ -3464,8 +3512,8 @@ public:
 				return false;
 			if(!ensureBatchRecording() || !device.beginComputePass())
 				return false;
-			device.cmdDispatch(diffPipes, 0u, 1u, 1u, 1u, 0u);
-			device.cmdDispatch(diffPipes, 1u, gridX, 1u, 1u, 0u);
+			device.cmdDispatch(diffPipes[cur], 0u, 1u, 1u, 1u, 0u);
+			device.cmdDispatch(diffPipes[cur], 1u, gridX, 1u, 1u, 0u);
 			device.endComputePass();
 		}
 		else if(!ensureBatchRecording())
@@ -3480,7 +3528,7 @@ public:
 		if(pendingReadBytes > 0u)
 			device.cmdCopyBuffer(pendingDtoHBuf, 0u, pipeStaging[cur], 0u, pendingReadBytes);
 		if(initialDiffBytes > 0u)
-			device.cmdCopyBuffer(pinnedDiffBuf, 0u, pipeStaging[cur], pendingReadBytes, initialDiffBytes);
+			device.cmdCopyBuffer(pinnedDiffBuf[cur], 0u, pipeStaging[cur], pendingReadBytes, initialDiffBytes);
 
 		if(!uploadPendingBatchUniforms())
 		{
@@ -3664,12 +3712,12 @@ public:
 					return false;
 				if(!ensureBatchRecording() || !device.beginComputePass())
 					return false;
-				device.cmdDispatch(diffPipes, 0u, 1u, 1u, 1u, 0u);
-				device.cmdDispatch(diffPipes, 1u, gridX, 1u, 1u, 0u);
+				device.cmdDispatch(diffPipes[0], 0u, 1u, 1u, 1u, 0u);
+				device.cmdDispatch(diffPipes[0], 1u, gridX, 1u, 1u, 0u);
 				device.endComputePass();
 				if(pendingReadBytes > 0u)
 					device.cmdCopyBuffer(pendingDtoHBuf, 0u, staging, 0u, pendingReadBytes);
-				device.cmdCopyBuffer(pinnedDiffBuf, 0u, staging, pendingReadBytes, initialDiffBytes);
+				device.cmdCopyBuffer(pinnedDiffBuf[0], 0u, staging, pendingReadBytes, initialDiffBytes);
 				if(!uploadPendingBatchUniforms())
 				{
 					resetBatchState();
@@ -3705,13 +3753,13 @@ public:
 						const size_t remBytes = alignUp(needTotal - initialDiffBytes, 8u);
 						if(!device.beginCommands())
 							return false;
-						device.cmdCopyBuffer(pinnedDiffBuf, initialDiffBytes, staging, 0, remBytes);
+						device.cmdCopyBuffer(pinnedDiffBuf[0], initialDiffBytes, staging, 0, remBytes);
 						if(!submitForReadback())
 							return false;
 						if(!device.readBuffer(staging, 0, diffReadScratch.data() + pendingReadBytes + initialDiffBytes, remBytes))
 							return false;
-						// Reuse enough space for subsequent batches of this density.
-						diffReadPrefixBytes = alignUp(needTotal, 4096u);
+						// Reuse enough space with 2x headroom for subsequent batches of this density.
+						diffReadPrefixBytes = alignUp(PxMin<size_t>(PxMax<size_t>(needTotal * 2u, diffReadPrefixBytes), kDiffBufBytes), 65536u);
 					}
 					size_t curIdx = 0u;
 					for(uint32_t i = 0; i < diffCount; ++i)

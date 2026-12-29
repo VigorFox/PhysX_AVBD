@@ -342,6 +342,9 @@ namespace physx
 
 		PxU32					mTotalFrozenShapes;   // AD: these two members are the only reason we copy the whole descriptor back to cpu.
 		PxU32					mTotalUnfrozenShapes;
+
+		PxReal					mSpeculativeBoundsLeadTime; // Velocity-swept AABB lead time (>0 only when deferred mid-frame sync is active)
+		PxReal					mSpeculativeBoundsPad;
 	};
 
 	struct PxgUpdateActorDataDesc

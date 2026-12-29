@@ -695,8 +695,17 @@ namespace physx
 		const PxU32 numBlocks = nbActiveFEMCloths;
 		const PxU32 numThreadsPerWarp = 32;
 		const PxU32 numWarpsPerBlock = SB_REFIT_WAPRS_PER_BLOCK;
-		const PxReal maxNbCollisionPairUpdatesPerTimestep =
+		PxReal maxNbCollisionPairUpdatesPerTimestep =
 			static_cast<PxReal>(core->getMaxNbCollisionPairUpdatesPerTimestep());
+		// Under deferred mid-frame broadphase sync (and especially 1-frame pipelined
+		// readback), BP pair discovery lags by 1-2 frames. Scale the outer cloth
+		// broadphase AABB expansion (without changing NP contactOffset or BV32 bounds)
+		// so cloth-vs-plane/rigid pairs are discovered before impact.
+		if (mCudaContext && mCudaContext->usesDeferredMidFrameSync())
+		{
+			const PxReal deferredLead = mCudaContext->usesPipelinedReadback() ? 5.0f : 3.0f;
+			maxNbCollisionPairUpdatesPerTimestep = PxMax(maxNbCollisionPairUpdatesPerTimestep, deferredLead);
+		}
 
 		if (nbActiveFEMCloths && hasOgcSelfCollisionEnabled() && mOgcCacheValid && mOgcNbLeaves > 0u &&
 			mOgcCachedTotalCloths == mSimController->getBodySimManager().mTotalNumFEMCloths &&

@@ -262,6 +262,9 @@ namespace physx
 		virtual Sc::ShapeInteraction**			getGPUShapeInteractions()			PX_OVERRIDE PX_FINAL;
 		virtual PxsTorsionalFrictionData*		getGPUTorsionalData()				PX_OVERRIDE PX_FINAL;
 
+		virtual bool							usesDeferredMidFrameSync() const	PX_OVERRIDE PX_FINAL;
+		virtual const PxU32*					getSpeculativeConnectEdges(PxU32& outCount) const PX_OVERRIDE PX_FINAL;
+
 	protected:
 
 		void						prepareTempContactManagers(PxBaseTask* continuation);

@@ -62,6 +62,7 @@ struct PxgSimulationCoreDescWgsl
     uint mBitMapWordCounts;
     uint mTotalFrozenShapes;
     uint mTotalUnfrozenShapes;
+    float mSpeculativeBoundsLeadTime;
 };
 
 PxgSimulationCoreDescWgsl pxgArenaLdSimulationCoreDescWgsl(uint w)
@@ -88,7 +89,38 @@ PxgSimulationCoreDescWgsl pxgArenaLdSimulationCoreDescWgsl(uint w)
     d.mBitMapWordCounts = pxgArenaU(w + 140u);
     d.mTotalFrozenShapes = pxgArenaU(w + 144u);
     d.mTotalUnfrozenShapes = pxgArenaU(w + 148u);
+    d.mSpeculativeBoundsLeadTime = asfloat(pxgArenaU(w + 152u));
     return d;
+}
+
+PxBounds3Mirror pxgSweepBoundsByVelocity(PxBounds3Mirror b, PxgVec3 comPos,
+    PxgVec3 linVel, PxgVec3 angVel, float leadDt)
+{
+    const PxgVec3 center = (b.minimum + b.maximum) * 0.5f;
+    const PxgVec3 halfExt = (b.maximum - b.minimum) * 0.5f;
+    const PxgVec3 vCenter = linVel + pxgCross(angVel, center - comPos);
+    PxgVec3 disp = vCenter * leadDt;
+    disp.x = clamp(disp.x, -1.5f, 1.5f);
+    disp.y = clamp(disp.y, -1.5f, 1.5f);
+    disp.z = clamp(disp.z, -1.5f, 1.5f);
+
+    const PxgVec3 aw = pxgVec3(abs(angVel.x), abs(angVel.y), abs(angVel.z)) * leadDt;
+    const float maxExt = max(halfExt.x, max(halfExt.y, halfExt.z));
+    const float rotCap = min(maxExt, 1.0f);
+    const float speedSq = pxgDot(vCenter, vCenter);
+    const float angSq = pxgDot(angVel, angVel);
+    // Small isotropic lead margin only for actively moving/rotating bodies so accelerating
+    // bodies from rest register BP pairs before contact while resting stacks have 0 bloat.
+    const float movePad = (speedSq > 0.0025f || angSq > 0.01f) ? 0.04f : 0.0f;
+    const PxgVec3 rotPad = pxgVec3(
+        min(aw.y * halfExt.z + aw.z * halfExt.y, rotCap) + movePad,
+        min(aw.z * halfExt.x + aw.x * halfExt.z, rotCap) + movePad,
+        min(aw.x * halfExt.y + aw.y * halfExt.x, rotCap) + movePad);
+
+    PxBounds3Mirror out;
+    out.minimum = b.minimum + pxgMinimum(disp, pxgVec3Zero()) - rotPad;
+    out.maximum = b.maximum + pxgMaximum(disp, pxgVec3Zero()) + rotPad;
+    return out;
 }
 
 uint pxgSearchSortedWgsl(uint data, uint numElements, uint value)
@@ -217,6 +249,19 @@ void updateTransformCacheAndBoundArrayLaunch(uint scDesc,
 
                         pxgUpdateCacheAndBoundWgsl(absPos, shapeSim, elementIndex, d.mTransformCache,
                             d.mBounds, d.mShapes, isBPOrSq);
+
+                        if (isBP && d.mSpeculativeBoundsLeadTime > 0.0f)
+                        {
+                            const float4 linInvM = pxgArenaLdFloat4(bodyAddr + 0u);
+                            const float4 angPen = pxgArenaLdFloat4(bodyAddr + 16u);
+                            const uint bAddr = d.mBounds + elementIndex * 24u;
+                            const PxBounds3Mirror swept = pxgSweepBoundsByVelocity(
+                                pxgArenaLdBounds3MirrorWgsl(bAddr), body2World.p,
+                                pxgVec3(linInvM.x, linInvM.y, linInvM.z),
+                                pxgVec3(angPen.x, angPen.y, angPen.z),
+                                d.mSpeculativeBoundsLeadTime);
+                            pxgArenaStBounds3MirrorWgsl(bAddr, swept);
+                        }
                     }
 
                     if ((internalFlags & PXG_SC_RB_ACTIVATE_THIS_FRAME) != 0u)
@@ -245,6 +290,22 @@ void updateTransformCacheAndBoundArrayLaunch(uint scDesc,
 
                 pxgUpdateCacheAndBoundWgsl(absPos, shapeSim, elementIndex, d.mTransformCache,
                     d.mBounds, d.mShapes, isBPOrSq);
+
+                if (isBP && d.mSpeculativeBoundsLeadTime > 0.0f)
+                {
+                    const uint motionVelsPtr = pxgArenaU(artiAddr + 56u);
+                    if (motionVelsPtr != 0u)
+                    {
+                        const uint mvAddr = motionVelsPtr + linkId * 24u;
+                        const PxgVec3 angVel = pxgArenaLdVec3(mvAddr + 0u);
+                        const PxgVec3 linVel = pxgArenaLdVec3(mvAddr + 12u);
+                        const uint bAddr = d.mBounds + elementIndex * 24u;
+                        const PxBounds3Mirror swept = pxgSweepBoundsByVelocity(
+                            pxgArenaLdBounds3MirrorWgsl(bAddr), body2World.p,
+                            linVel, angVel, d.mSpeculativeBoundsLeadTime);
+                        pxgArenaStBounds3MirrorWgsl(bAddr, swept);
+                    }
+                }
 
                 if ((internalFlags & PXG_SC_RB_ACTIVATE_THIS_FRAME) != 0u)
                     pxgArenaSetU(d.mActivate + bodySimIndex * 4u, 1u);
@@ -516,12 +577,43 @@ void mergeTransformCacheAndBoundArrayChanges(uint3 dispatchThreadId : SV_Dispatc
 // ---------------------------------------------------------------------------
 // updateTransformCacheAndBoundArrayLaunch
 
+PxBounds3Mirror pxgSweepBoundsByVelocitySpv(PxBounds3Mirror b, PxgVec3 comPos,
+    PxgVec3 linVel, PxgVec3 angVel, float leadDt)
+{
+    const PxgVec3 center = (b.minimum + b.maximum) * 0.5f;
+    const PxgVec3 halfExt = (b.maximum - b.minimum) * 0.5f;
+    const PxgVec3 vCenter = linVel + pxgCross(angVel, center - comPos);
+    PxgVec3 disp = vCenter * leadDt;
+    disp.x = clamp(disp.x, -1.5f, 1.5f);
+    disp.y = clamp(disp.y, -1.5f, 1.5f);
+    disp.z = clamp(disp.z, -1.5f, 1.5f);
+
+    const PxgVec3 aw = pxgVec3(abs(angVel.x), abs(angVel.y), abs(angVel.z)) * leadDt;
+    const float maxExt = max(halfExt.x, max(halfExt.y, halfExt.z));
+    const float rotCap = min(maxExt, 1.0f);
+    const float speedSq = pxgDot(vCenter, vCenter);
+    const float angSq = pxgDot(angVel, angVel);
+    // Small isotropic lead margin only for actively moving/rotating bodies so accelerating
+    // bodies from rest register BP pairs before contact while resting stacks have 0 bloat.
+    const float movePad = (speedSq > 0.0025f || angSq > 0.01f) ? 0.04f : 0.0f;
+    const PxgVec3 rotPad = pxgVec3(
+        min(aw.y * halfExt.z + aw.z * halfExt.y, rotCap) + movePad,
+        min(aw.z * halfExt.x + aw.x * halfExt.z, rotCap) + movePad,
+        min(aw.x * halfExt.y + aw.y * halfExt.x, rotCap) + movePad);
+
+    PxBounds3Mirror out;
+    out.minimum = b.minimum + pxgMinimum(disp, pxgVec3Zero()) - rotPad;
+    out.maximum = b.maximum + pxgMaximum(disp, pxgVec3Zero()) + rotPad;
+    return out;
+}
+
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void updateTransformCacheAndBoundArrayLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint blockDimX, uint gridDimX,
     PxgSimulationCoreDesc* scDesc)
 {
+    const float speculativeLeadDt = scDesc->mSpeculativeBoundsLeadTime;
     PxgSolverBodySleepData* gSleepData = scDesc->mSleepData;
 
     uint* gBodyDataIndices = scDesc->mBodyDataIndices;
@@ -597,6 +689,17 @@ void updateTransformCacheAndBoundArrayLaunch(uint3 dispatchThreadId : SV_Dispatc
 
                         pxgUpdateCacheAndBound(absPos, shapeSim, elementIndex, gTransformCache, gBounds, gShapes,
                             isBPOrSq);
+
+                        if (isBP && speculativeLeadDt > 0.0f)
+                        {
+                            const float4 linInvM = bodySim.linearVelocityXYZ_inverseMassW;
+                            const float4 angPen = bodySim.angularVelocityXYZ_maxPenBiasW;
+                            gBounds[elementIndex] = pxgSweepBoundsByVelocitySpv(
+                                gBounds[elementIndex], body2World.p,
+                                pxgVec3(linInvM.x, linInvM.y, linInvM.z),
+                                pxgVec3(angPen.x, angPen.y, angPen.z),
+                                speculativeLeadDt);
+                        }
                     }
 
                     if ((internalFlags & PXG_SC_RB_ACTIVATE_THIS_FRAME) != 0u)
@@ -626,6 +729,14 @@ void updateTransformCacheAndBoundArrayLaunch(uint3 dispatchThreadId : SV_Dispatc
 
                 pxgUpdateCacheAndBound(absPos, shapeSim, elementIndex, gTransformCache, gBounds, gShapes,
                     isBPOrSq);
+
+                if (isBP && speculativeLeadDt > 0.0f && uint64_t(articulation.motionVelocities) != 0ull)
+                {
+                    const PxgSpatialVector mv = articulation.motionVelocities[linkId];
+                    gBounds[elementIndex] = pxgSweepBoundsByVelocitySpv(
+                        gBounds[elementIndex], body2World.p,
+                        mv.bottom, mv.top, speculativeLeadDt);
+                }
 
                 if ((internalFlags & PXG_SC_RB_ACTIVATE_THIS_FRAME) != 0u)
                     active[bodySimIndex] = 1u;

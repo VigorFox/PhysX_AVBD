@@ -114,6 +114,7 @@ namespace physx
 
 						void				processFoundPairs();
 						void				processLostPairs();
+						void				snapshotPendingDeferredAggregates();
 
 		PX_FORCE_INLINE	CUdeviceptr			getAggregatedBounds()				{ return mAggregatedBoundsBuf.getDevicePtr(); }
 		PX_FORCE_INLINE	CUdeviceptr			getAddedHandles()					{ return mAddedHandleBuf.getDevicePtr(); }

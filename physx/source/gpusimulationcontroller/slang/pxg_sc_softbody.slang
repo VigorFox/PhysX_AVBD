@@ -178,22 +178,20 @@ void sb_gm_preIntegrateLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
         }
     }
 
-    if ((uint(softbody.mBodyFlags) & PXG_SC_SB_BODY_ENABLE_SPECULATIVE_CCD) != 0u)
+    pxgScSbMaxMagnitudeVelSq[warpIndex] = pxgWarpReductionMax(maxMagVelSq);
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // max vert vel in a block (always computed so deferred/pipelined broadphase
+    // refit can pad outer AABBs even when speculative CCD is disabled)
+    if (warpIndex == 0u)
     {
-        pxgScSbMaxMagnitudeVelSq[warpIndex] = pxgWarpReductionMax(maxMagVelSq);
+        float maxMagInBlock = pxgWarpReductionMax(pxgScSbMaxMagnitudeVelSq[threadIdxInWarp]);
 
-        GroupMemoryBarrierWithGroupSync();
-
-        // max vert vel in a block
-        if (warpIndex == 0u)
+        if (threadIdxInWarp == 0u)
         {
-            float maxMagInBlock = pxgWarpReductionMax(pxgScSbMaxMagnitudeVelSq[threadIdxInWarp]);
-
-            if (threadIdxInWarp == 0u)
-            {
-                maxMagInBlock = sqrt(maxMagInBlock) * dt;
-                pxgAtomicMaxFloat(&speculativeCCDContactOffset[id], maxMagInBlock);
-            }
+            maxMagInBlock = sqrt(maxMagInBlock) * dt;
+            pxgAtomicMaxFloat(&speculativeCCDContactOffset[id], maxMagInBlock);
         }
     }
 }
@@ -2732,7 +2730,8 @@ void sb_sleeping(uint3 dispatchThreadId : SV_DispatchThreadID,
 void sb_refitBoundLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint blockDimX, uint gridDimX,
     PxgSoftBody* gSoftbodies, uint* activeSoftbodies, uint nbActiveSoftBodies, float* bpContactDistance,
-    float* npContactDistance, float* speculativeCCDContactOffset, PxgBounds3* boundArray, uint* elemIndex)
+    float* npContactDistance, float* speculativeCCDContactOffset, PxgBounds3* boundArray, uint* elemIndex,
+    float deferredBpLead)
 {
     const uint idx = groupThreadId.x;
     const uint warpIndex = groupThreadId.y;
@@ -2888,8 +2887,11 @@ void sb_refitBoundLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
         }
 
         PxgBounds3 root;
-        root.minimum = sPackedNodeBounds[0].minimum;
-        root.maximum = sPackedNodeBounds[0].maximum;
+        const float bpPad = (deferredBpLead > 0.0f)
+            ? deferredBpLead * (speculativeCCDContactOffset[softbodyId] + gSoftbody.mOriginalContactOffset)
+            : 0.0f;
+        root.minimum = sPackedNodeBounds[0].minimum - pxgVec3(bpPad, bpPad, bpPad);
+        root.maximum = sPackedNodeBounds[0].maximum + pxgVec3(bpPad, bpPad, bpPad);
         // compute min(0-2) max(3-5)
         if (idx < 6u)
             pxgSbSetBoundsComponent(&boundArray[index], idx, pxgSbBoundsComponent(root, idx));
@@ -4576,8 +4578,7 @@ void sb_gm_preIntegrateLaunch(uint3 groupThreadId : SV_GroupThreadID, uint3 grou
 
     GroupMemoryBarrierWithGroupSync();
 
-    if ((softbody.mBodyFlags & PXG_SC_SB_BODY_ENABLE_SPECULATIVE_CCD) != 0u && warpIndex == 0u &&
-        threadIdxInWarp == 0u)
+    if (warpIndex == 0u && threadIdxInWarp == 0u)
     {
         float maxMagInBlock = 0.0f;
         for (uint w = 0u; w < 32u; ++w)
@@ -6307,7 +6308,8 @@ void sb_refitBoundLaunch(
     uint npContactDistance,
     uint speculativeCCDContactOffset,
     uint boundArray,
-    uint elemIndex)
+    uint elemIndex,
+    float deferredBpLead)
 {
     const uint idx = groupThreadId.x;
     const uint warpIdx = groupThreadId.y;
@@ -6517,8 +6519,11 @@ void sb_refitBoundLaunch(
 
         if (warpIdx == 0u && idx < 6u)
         {
-            const PxgVec3 rootMin = pxgArenaLdVec3(sPackedNodeBounds + 0u);
-            const PxgVec3 rootMax = pxgArenaLdVec3(sPackedNodeBounds + 12u);
+            const float bpPad = (deferredBpLead > 0.0f)
+                ? deferredBpLead * (pxgArenaF(speculativeCCDContactOffset + softbodyId * 4u) + gSoftbody.mOriginalContactOffset)
+                : 0.0f;
+            const PxgVec3 rootMin = pxgArenaLdVec3(sPackedNodeBounds + 0u) - pxgVec3(bpPad, bpPad, bpPad);
+            const PxgVec3 rootMax = pxgArenaLdVec3(sPackedNodeBounds + 12u) + pxgVec3(bpPad, bpPad, bpPad);
             // compute min(0-2) max(3-5)
             if (idx == 0u)
                 pxgArenaSetF(boundArray + index * 24u + 0u, rootMin.x);

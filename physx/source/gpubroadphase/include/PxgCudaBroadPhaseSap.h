@@ -113,6 +113,7 @@ class PxgCudaBroadPhaseSap : public Bp::BroadPhase
 	PX_FORCE_INLINE	void						setAllowDeferFetch(bool allow)						{ mAllowDeferFetch = allow;					}
 	PX_FORCE_INLINE	bool						isLastFetchDeferred() const							{ return mLastFetchDeferred;				}
 					void						snapshotPendingDeferredPairs();
+					void						mergeCarriedPairsWithCurrent();
 
 #if PX_ENABLE_SIM_STATS
 	PX_FORCE_INLINE PxU32						getFoundLostPairsStats()		{ return mFoundLostPairsStats; }

@@ -292,6 +292,14 @@ namespace physx
 
 		const CUfunction refitBoundKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::SB_REFITBOUND);
 
+		// Deferred/pipelined GPU broadphase lags CPU pair creation by 1-2 frames.
+		// Pad only the outer broadphase AABB by multi-frame vertex travel + contactOffset
+		// so softbody-softbody and softbody-rigid pairs activate before impact without
+		// altering BV32 bounds or narrowphase contact distance.
+		const PxReal deferredBpLead = (mCudaContext && mCudaContext->usesDeferredMidFrameSync())
+			? (mCudaContext->usesPipelinedReadback() ? 5.0f : 3.0f)
+			: 0.0f;
+
 		{
 
 			PxCudaKernelParam kernelParams[] =
@@ -303,7 +311,8 @@ namespace physx
 				PX_CUDA_KERNEL_PARAM(npContactDistd),
 				PX_CUDA_KERNEL_PARAM(speculativeCCDContactOffsetd),
 				PX_CUDA_KERNEL_PARAM(boundsd),
-				PX_CUDA_KERNEL_PARAM(sbElementIndexsd)
+				PX_CUDA_KERNEL_PARAM(sbElementIndexsd),
+				PX_CUDA_KERNEL_PARAM(deferredBpLead)
 			};
 
 			CUresult result = mCudaContext->launchKernel(refitBoundKernelFunction, numBlocks, 1, 1, numThreadsPerWarp, numWarpsPerBlock, 1, 0, bpStream, kernelParams, sizeof(kernelParams), 0, PX_FL);

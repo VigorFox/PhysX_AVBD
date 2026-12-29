@@ -284,11 +284,15 @@ public:	// PT: TODO: revisit after the dust settles
 	PxgCombinedPartitionSlab	mCSlab;
 
 	const PxU64					mContextID;
+	bool						mDeferredNpSpeculativePatch;
 
 public:
 
 	PxgIncrementalPartition(Cm::VirtualAllocatorCallback& hostAlloc, PxU32 maxNumPartitions, PxU64 contextID);
 	~PxgIncrementalPartition();
+
+	PX_FORCE_INLINE void setDeferredNpSpeculativePatch(bool enabled) { mDeferredNpSpeculativePatch = enabled; }
+	bool isSpeculativeGpuCm(const PxcNpWorkUnit& unit) const;
 
 	void processLostFoundPatches(	Cm::FlushPool& flushPool, PxBaseTask* continuation,
 									IG::IslandSim& islandSim, PxgBodySimManager& bodySimManager, PxgJointManager& jointManager,

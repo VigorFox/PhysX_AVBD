@@ -206,9 +206,19 @@ PxgIncrementalPartition::PxgIncrementalPartition(Cm::VirtualAllocatorCallback& h
 	mArticStartSlabPerPartition(hostAlloc, PxsHeapStats::eSOLVER),
 	mNbJointsPerPartition(hostAlloc, PxsHeapStats::eSOLVER), 
 	mNbArtiJointsPerPartition(hostAlloc, PxsHeapStats::eSOLVER),
-	mCSlab(maxNumPartitions), mContextID(contextID)
+	mCSlab(maxNumPartitions), mContextID(contextID),
+	mDeferredNpSpeculativePatch(false)
 {
 	mPartitionSlabs.pushBack(PX_NEW(PartitionSlab));
+}
+
+bool PxgIncrementalPartition::isSpeculativeGpuCm(const PxcNpWorkUnit& unit) const
+{
+	return mDeferredNpSpeculativePatch &&
+		!(unit.mFlags & (PxcNpWorkUnitFlag::eDISABLE_RESPONSE | PxcNpWorkUnitFlag::eSOFT_BODY)) &&
+		unit.mNpIndex != 0xFFFFFFFFu &&
+		!(unit.mNpIndex & PxsContactManagerBase::NEW_CONTACT_MANAGER_MASK) &&
+		PxsContactManagerBase::computeBucketIndexFromId(unit.mNpIndex) != 0u;
 }
 
 PxgIncrementalPartition::~PxgIncrementalPartition()
@@ -1181,11 +1191,13 @@ namespace
 				PxU32 existingCnt = 0;
 				for (PartitionEdge* pe = partitionEdge; pe; pe = pe->mNextPatch)
 					existingCnt++;
-				const PxU32 toRemove = (existingCnt > output.nbPatches) ? (existingCnt - output.nbPatches) : 0u;
+				const PxU32 targetPatches = mContext.mIP.isSpeculativeGpuCm(unit)
+					? PxMax<PxU32>(output.nbPatches, 1u) : PxU32(output.nbPatches);
+				const PxU32 toRemove = (existingCnt > targetPatches) ? (existingCnt - targetPatches) : 0u;
 				if (!toRemove)
 					continue;
 
-				if(!output.nbPatches && existingCnt)
+				if(!targetPatches && existingCnt)
 				{
 					decreaseNodeInteractionCountsMT(nodeInteractionCountArray, partitionEdge->mNode0, partitionEdge->mNode1);
 
@@ -1424,7 +1436,9 @@ namespace
 				PxU32 existingCnt = 0;
 				for (PartitionEdge* pe = partitionEdge; pe; pe = pe->mNextPatch)
 					existingCnt++;
-				const PxU32 toRemove = (existingCnt > output.nbPatches) ? (existingCnt - output.nbPatches) : 0u;
+				const PxU32 targetPatches = mContext.mIP.isSpeculativeGpuCm(unit)
+					? PxMax<PxU32>(output.nbPatches, 1u) : PxU32(output.nbPatches);
+				const PxU32 toRemove = (existingCnt > targetPatches) ? (existingCnt - targetPatches) : 0u;
 				for(PxU32 b = 0; b < toRemove; ++b)
 				{
 					if(!partitionEdge)
@@ -1708,8 +1722,10 @@ void PxgIncrementalPartition::processLostPatches_Reference(
 					PxU32 existingCnt = 0;
 					for (PartitionEdge* pe = partitionEdge; pe; pe = pe->mNextPatch)
 						existingCnt++;
-					const PxU32 toRemove = (existingCnt > output.nbPatches) ? (existingCnt - output.nbPatches) : 0u;
-					if (output.nbPatches == 0 && existingCnt != 0)
+					const PxU32 targetPatches = isSpeculativeGpuCm(unit)
+						? PxMax<PxU32>(output.nbPatches, 1u) : PxU32(output.nbPatches);
+					const PxU32 toRemove = (existingCnt > targetPatches) ? (existingCnt - targetPatches) : 0u;
+					if (targetPatches == 0 && existingCnt != 0)
 					{
 						decreaseNodeInteractionCounts(mNodeInteractionCountArray, partitionEdge->mNode0, partitionEdge->mNode1);
 
@@ -2288,9 +2304,14 @@ void PxgIncrementalPartition::updateIncrementalIslands_Part2_0(IG::IslandSim& is
 					if(islandSimGpuData.getFirstPartitionEdge(edgeId) == NULL)
 					{
 						PxcNpWorkUnit& unit = cm->getWorkUnit();
-						const PxsContactManagerOutput& output = iterator.getContactManagerOutput(unit.mNpIndex);
+						// Under deferred NP sync, CPU mContactManagerOutputs has not finished
+						// Frame N's DtoH copy (and bucket offsets may have shifted), so never
+						// trust output.nbPatches here: allocate exactly 1 speculative patch-0
+						// PartitionEdge; processFoundPatches adds patches 1..nbPatches-1 if needed.
+						const PxU32 nbPatches = isSpeculativeGpuCm(unit)
+							? 1u : PxU32(iterator.getContactManagerOutput(unit.mNpIndex).nbPatches);
 
-						for (PxU32 b = 0; b < output.nbPatches; ++b)
+						for (PxU32 b = 0; b < nbPatches; ++b)
 						{
 							Part2WorkItem& item = *mPart2WorkItems.insert();
 							item.mEdgeID		= edgeId;
@@ -2555,21 +2576,22 @@ void PxgIncrementalPartition::updateIncrementalIslands_Part2(
 						PxcNpWorkUnit& unit = cm->getWorkUnit();
 
 						PX_ASSERT((!unit.mRigidCore0->isKinematic()) || (!unit.mRigidCore1->isKinematic()));
-						const PxsContactManagerOutput& output = iterator.getContactManagerOutput(unit.mNpIndex);
+						const PxU32 nbPatches = isSpeculativeGpuCm(unit)
+							? 1u : PxU32(iterator.getContactManagerOutput(unit.mNpIndex).nbPatches);
 
 						const PxNodeIndex node1 = islandSimCpuData.getNodeIndex1(edgeId);
 						const PxNodeIndex node2 = islandSimCpuData.getNodeIndex2(edgeId);
 
 						increaseNodeInteractionCounts(mNodeInteractionCountArray, node1, node2);
 
-						for (PxU32 b = 0; b < output.nbPatches; ++b)
+						for (PxU32 b = 0; b < nbPatches; ++b)
 						{
 							PartitionEdge* edge = addEdge_Stage1(islandSim, edgeId, b, unit.mNpIndex, node1, node2);
 							const bool specialHandled = addContactManager(edge, unit, bodySimManager);
 							addEdge_Stage2(islandSimGpuData, edgeId, edge, specialHandled, true, true);
 						}
 
-						PX_ASSERT(output.nbPatches == 0 || islandSimGpuData.getFirstPartitionEdge(edgeId) != NULL);
+						PX_ASSERT(nbPatches == 0 || islandSimGpuData.getFirstPartitionEdge(edgeId) != NULL);
 
 						unit.mFrictionPatchCount = 0; //KS - ensure that the friction patch count is 0
 					}

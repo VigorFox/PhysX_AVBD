@@ -48,6 +48,8 @@
 #include "DyDeformableVolume.h"
 #include "PxgSimulationCore.h"
 #include "PxgPBDParticleSystemCore.h"
+#include "PxgCudaBroadPhaseSap.h"
+#include "PxgAABBManager.h"
 #include "DyIslandManager.h"
 #include "CmFlushPool.h"
 
@@ -861,9 +863,31 @@ namespace physx
 	void PxgGpuContext::processPatches(	Cm::FlushPool& flushPool, PxBaseTask* continuation,
 										PxsContactManager** lostFoundPatchManagers, PxU32 nbLostFoundPatchManagers, PxsContactManagerOutputCounts* outCounts)
 	{
+		const bool deferredNp = getNarrowphaseCore() && getNarrowphaseCore()->mCudaContext &&
+			getNarrowphaseCore()->mCudaContext->usesDeferredMidFrameSync();
+		mIncrementalPartition.setDeferredNpSpeculativePatch(deferredNp);
 		mIncrementalPartition.processLostFoundPatches(	flushPool, continuation, mIslandManager.getAccurateIslandSim(),
 														getSimulationController()->getBodySimManager(), getSimulationController()->getJointManager(),
 														lostFoundPatchManagers, nbLostFoundPatchManagers, outCounts);
+	}
+
+	void PxgGpuContext::flushPipelinedReadbackAndSnapshotDeferred()
+	{
+		PxgGpuNarrowphaseCore* npCore = getNarrowphaseCore();
+		if (!npCore || !npCore->mCudaContext || !npCore->mCudaContext->usesDeferredMidFrameSync())
+			return;
+		PxgAABBManager* aabbMgr = mGpuBp ? mGpuBp->getAABBManager() : NULL;
+		if (mGpuBp)
+			mGpuBp->snapshotPendingDeferredPairs();
+		if (aabbMgr)
+			aabbMgr->snapshotPendingDeferredAggregates();
+		npCore->snapshotDeferredNpIfNeeded(true);
+		npCore->mCudaContext->flushPipelinedReadback();
+		if (mGpuBp)
+			mGpuBp->snapshotPendingDeferredPairs();
+		if (aabbMgr)
+			aabbMgr->snapshotPendingDeferredAggregates();
+		npCore->snapshotDeferredNpIfNeeded(true);
 	}
 
 	void PxgGpuContext::doPostSolveTask(physx::PxBaseTask* continuation)
@@ -913,11 +937,11 @@ namespace physx
 			PxgGpuNarrowphaseCore* npCore = getNarrowphaseCore();
 			if (npCore && npCore->mCudaContext && npCore->mCudaContext->usesDeferredMidFrameSync())
 			{
-				// Complete any in-flight Frame N-1 pipelined readback and snapshot its deferred NP
-				// results before syncDmaBack()'s synchronous streamSynchronize overwrites host with Frame N.
+				// Complete any in-flight Frame N-1 pipelined readback and snapshot its deferred
+				// BP, aggregate, and NP results before syncDmaBack()'s synchronous streamSynchronize
+				// overwrites host with Frame N.
 				mGpuSolverCore->acquireContext();
-				npCore->mCudaContext->flushPipelinedReadback();
-				npCore->snapshotDeferredNpIfNeeded(true);
+				flushPipelinedReadbackAndSnapshotDeferred();
 				mGpuSolverCore->releaseContext();
 			}
 		}
@@ -2381,6 +2405,11 @@ void PxgGpuContext::update(	Cm::FlushPool& flushPool, PxBaseTask* continuation, 
 	// partitioning data when it returns. This is not the case anymore with multi-threaded implementations.
 
 	// doConstraintPrePrepCommon() consumes the output of the incremental island building as part of mPrepTask
+	{
+		const bool deferredNp = getNarrowphaseCore() && getNarrowphaseCore()->mCudaContext &&
+			getNarrowphaseCore()->mCudaContext->usesDeferredMidFrameSync();
+		mIncrementalPartition.setDeferredNpSpeculativePatch(deferredNp);
+	}
 	mIncrementalPartition.updateIncrementalIslands(
 		mIslandManager.getAccurateIslandSim(),
 		mIslandManager.getAuxCpuData(),

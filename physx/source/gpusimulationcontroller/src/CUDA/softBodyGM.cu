@@ -209,23 +209,20 @@ void sb_gm_preIntegrateLaunch(
 		}
 	}
 
-	if (softbody.mBodyFlags & PxDeformableBodyFlag::eENABLE_SPECULATIVE_CCD)
+	maxMagnitudeVelSq[warpIndex] = warpReduction<MaxOpFloat, PxReal>(FULL_MASK, maxMagVelSq);
+
+	__syncthreads();
+
+	//max vert vel in a block
+	if (warpIndex == 0)
 	{
-		maxMagnitudeVelSq[warpIndex] = warpReduction<MaxOpFloat, PxReal>(FULL_MASK, maxMagVelSq);
+		PxReal maxMagInBlock = warpReduction<MaxOpFloat, PxReal>(FULL_MASK, maxMagnitudeVelSq[threadIdxInWarp]);
 
-		__syncthreads();
-
-		//max vert vel in a block
-		if (warpIndex == 0)
+		if (threadIdxInWarp == 0)
 		{
-			PxReal maxMagInBlock = warpReduction<MaxOpFloat, PxReal>(FULL_MASK, maxMagnitudeVelSq[threadIdxInWarp]);
-
-			if (threadIdxInWarp == 0)
-			{
-				maxMagInBlock = PxSqrt(maxMagInBlock) * dt;
-				AtomicMax(&speculativeCCDContactOffset[id], maxMagInBlock);
-				//printf("softBodyId %i maxMagInBlock %f\n", id, maxMagInBlock);
-			}
+			maxMagInBlock = PxSqrt(maxMagInBlock) * dt;
+			AtomicMax(&speculativeCCDContactOffset[id], maxMagInBlock);
+			//printf("softBodyId %i maxMagInBlock %f\n", id, maxMagInBlock);
 		}
 	}
 }

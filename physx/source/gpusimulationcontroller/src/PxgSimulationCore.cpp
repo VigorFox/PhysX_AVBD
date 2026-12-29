@@ -632,6 +632,18 @@ void PxgSimulationCore::constructDescriptor(CUdeviceptr boundsd, CUdeviceptr cha
 
 	desc.mTotalFrozenShapes = 0;
 	desc.mTotalUnfrozenShapes = 0;
+
+	PxReal leadTime = 0.0f;
+	if (mCudaContext && mCudaContext->usesDeferredMidFrameSync())
+	{
+		const PxReal dt = mGpuContext->getDt();
+		// Account for 1-frame (deferSync) or 2-frame (deferSync+pipelined) BP readback lag
+		// plus acceleration ramp-up from rest (e.g. driven RC links accelerating toward obstacles).
+		const PxReal leadFrames = mCudaContext->usesPipelinedReadback() ? 6.5f : 5.0f;
+		leadTime = dt * leadFrames;
+	}
+	desc.mSpeculativeBoundsLeadTime = leadTime;
+	desc.mSpeculativeBoundsPad = 0.0f;
 }
 
 //new articulation and rigid bodies are both in newBodySimPool. We store the new rigid bodies first, then store new articulations

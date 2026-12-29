@@ -1922,10 +1922,15 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 	}
 	else
 	{
-	if (mDeferredNpPending)
+	if (mCudaContext && mCudaContext->usesDeferredMidFrameSync())
 	{
-		mCudaContext->flushPipelinedReadback();
-		snapshotDeferredNpIfNeeded(true);
+		if (mGpuContext)
+			mGpuContext->flushPipelinedReadbackAndSnapshotDeferred();
+		else if (mDeferredNpPending)
+		{
+			mCudaContext->flushPipelinedReadback();
+			snapshotDeferredNpIfNeeded(true);
+		}
 	}
 	if (numTests != 0)
 	{
@@ -8352,7 +8357,8 @@ void PxgGpuNarrowphaseCore::registerContactManagerInternal(PxsContactManager* cm
 
 	workUnit.mNpIndex = newContactManagers.computeId(newSz - 1) | PxsContactManagerBase::NEW_CONTACT_MANAGER_MASK;
 
-	if(workUnit.mStatusFlags & PxcNpWorkUnitStatusFlag::eHAS_TOUCH)
+	if((workUnit.mStatusFlags & PxcNpWorkUnitStatusFlag::eHAS_TOUCH) ||
+		(mCudaContext && mCudaContext->usesDeferredMidFrameSync() && workUnit.mEdgeIndex != IG_INVALID_EDGE))
 		workUnit.mStatusFlags |= PxcNpWorkUnitStatusFlag::eREFRESHED_WITH_TOUCH;
 }
 
@@ -8394,7 +8400,8 @@ void PxgGpuNarrowphaseCore::unregisterContactManagerInternal(PxsContactManager* 
 			PxcNpWorkUnit& unit_ = itCms[index]->getWorkUnit();
 			unit_.mNpIndex = newContactManagers.computeId(index) | PxsContactManagerBase::NEW_CONTACT_MANAGER_MASK;
 
-			if(unit_.mStatusFlags & PxcNpWorkUnitStatusFlag::eHAS_TOUCH)
+			if((unit_.mStatusFlags & PxcNpWorkUnitStatusFlag::eHAS_TOUCH) ||
+				(mCudaContext && mCudaContext->usesDeferredMidFrameSync() && unit_.mEdgeIndex != IG_INVALID_EDGE))
 				processPartitionEdges(mIslandSim->mGpuData, unit_);
 		}
 	}
@@ -8448,7 +8455,13 @@ void PxgGpuNarrowphaseCore::refreshContactManagerInternal(PxsContactManager* cm,
 		PxU32 newSz = newContactManagers.mGpuOutputContactManagers.size();
 
 		if (index < newSz)
-			itCms[index]->getWorkUnit().mNpIndex = newContactManagers.computeId(index) | PxsContactManagerBase::NEW_CONTACT_MANAGER_MASK;
+		{
+			PxcNpWorkUnit& unit_ = itCms[index]->getWorkUnit();
+			unit_.mNpIndex = newContactManagers.computeId(index) | PxsContactManagerBase::NEW_CONTACT_MANAGER_MASK;
+			if((unit_.mStatusFlags & PxcNpWorkUnitStatusFlag::eHAS_TOUCH) ||
+				(mCudaContext && mCudaContext->usesDeferredMidFrameSync() && unit_.mEdgeIndex != IG_INVALID_EDGE))
+				processPartitionEdges(mIslandSim->mGpuData, unit_);
+		}
 	
 		cm->getWorkUnit().mNpIndex = 0xFFffFFff;
 	}
@@ -8844,7 +8857,8 @@ void PxgGpuNarrowphaseCore::removeLostPairsInternal(PinnableArray<PxU32>& remove
 			PxU32 npIndex = contactManagers.computeId(removedIndex);
 			workUnit.mNpIndex = npIndex;
 
-			if(workUnit.mStatusFlags & PxcNpWorkUnitStatusFlag::eHAS_TOUCH)
+			if((workUnit.mStatusFlags & PxcNpWorkUnitStatusFlag::eHAS_TOUCH) ||
+				(mCudaContext && mCudaContext->usesDeferredMidFrameSync() && workUnit.mEdgeIndex != IG_INVALID_EDGE))
 				processPartitionEdges(mIslandSim->mGpuData, workUnit);
 		}
 	}
@@ -9042,6 +9056,7 @@ void PxgGpuNarrowphaseCore::adjustNpIndices(PxgNewContactManagers& newContactMan
 	PinnableArray<const Sc::ShapeInteraction*>& itNewSIs, PinnableArray<PxReal>& itNewR,
 	PinnableArray<PxsTorsionalFrictionData>& itNewTor)
 {
+	const bool speculativeConnect = mCudaContext && mCudaContext->usesDeferredMidFrameSync() && mGpuContext;
 	for(PxU32 i = 0; i < newContactManagers.mCpuContactManagerMapping.size(); ++i)
 	{
 		PxU32 index = itCms.size();
@@ -9049,11 +9064,25 @@ void PxgGpuNarrowphaseCore::adjustNpIndices(PxgNewContactManagers& newContactMan
 		PxcNpWorkUnit& unit = cm->getWorkUnit();
 		unit.mNpIndex = newContactManagers.computeId(index);
 
-		if(unit.mStatusFlags & PxcNpWorkUnitStatusFlag::eREFRESHED_WITH_TOUCH)
+		if((unit.mStatusFlags & PxcNpWorkUnitStatusFlag::eREFRESHED_WITH_TOUCH) ||
+			(speculativeConnect && unit.mEdgeIndex != IG_INVALID_EDGE))
 		{
 			unit.mStatusFlags &= (~PxcNpWorkUnitStatusFlag::eREFRESHED_WITH_TOUCH);
 
 			processPartitionEdges(mIslandSim->mGpuData, unit);
+		}
+
+		// Under deferred mid-frame sync, GPU NP has already computed contacts for this new CM
+		// on the current frame while CPU touch/patch readback is deferred by 1-2 frames.
+		// Record the edge index so Sc::Scene::setEdgesConnected connects it in accurateIslandSim
+		// (without faking touch callbacks), allowing updateIncrementalIslands to allocate a
+		// patch-0 PartitionEdge and solve first contact with 0-frame NP latency.
+		if(speculativeConnect &&
+			unit.mEdgeIndex != IG_INVALID_EDGE &&
+			!(unit.mFlags & (PxcNpWorkUnitFlag::eDISABLE_RESPONSE | PxcNpWorkUnitFlag::eSOFT_BODY)) &&
+			(!unit.mRigidCore0 || !unit.mRigidCore0->isKinematic() || !unit.mRigidCore1 || !unit.mRigidCore1->isKinematic()))
+		{
+			mSpeculativeConnectEdges.pushBack(unit.mEdgeIndex);
 		}
 
 		itMainInputs.pushBack(itNewInputs[i]);
@@ -9069,6 +9098,8 @@ void PxgGpuNarrowphaseCore::adjustNpIndices(PxgNewContactManagers& newContactMan
 void PxgGpuNarrowphaseCore::appendContactManagers(PxsContactManagerOutput* /*cmOutputs*/, PxU32 /*nbFallbackPairs*/)
 {
 	PX_PROFILE_ZONE("GpuNarrowPhase.appendContactManagers", 0);
+
+	mSpeculativeConnectEdges.forceSize_Unsafe(0);
 
 	PxScopedCudaLock lock(*mCudaContextManager);
 

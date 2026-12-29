@@ -369,6 +369,7 @@ namespace physx
 		PxArray<PxsContactManager*>						mPrevDeferredPatchCms;
 		PxHashSet<const PxsContactManager*>				mRemovedCmsThisFrame;
 		PxHashSet<const PxsContactManager*>				mRemovedCmsPrevFrame;
+		PxArray<PxU32>									mSpeculativeConnectEdges;
 		PxU64											mLastConsumedNpReadbackGen;
 		PxU32											mNpStepCount;
 		bool											mBucketRanThisFrame[GPU_BUCKET_ID::eCount][2];

@@ -103,7 +103,8 @@ void sb_refitBoundLaunch(
 	PxReal* npContactDistance,
 	PxReal* speculativeCCDContactOffset,
 	PxBounds3* boundArray,
-	const PxU32* elemIndex)
+	const PxU32* elemIndex,
+	const PxReal deferredBpLead)
 {
 	//const PxU32 maxPackedNode = 128;
 	__shared__ PxU32 scratchMem[WARP_SIZE * 7];
@@ -314,11 +315,14 @@ void sb_refitBoundLaunch(
 		float* resBound = reinterpret_cast<float*>(&boundArray[index].minimum.x);
 
 		PxBounds3& root = sPackedNodeBounds[0];
+		const PxReal bpPad = (deferredBpLead > 0.0f)
+			? deferredBpLead * (speculativeCCDContactOffset[softbodyId] + gSoftbody.mOriginalContactOffset)
+			: 0.0f;
 		//compute min(0-2) max(3-5)
 		if (idx < 6)
 		{
 			float* r = reinterpret_cast<float*>(&root.minimum.x);
-			resBound[idx] = r[idx];
+			resBound[idx] = r[idx] + ((idx < 3) ? -bpPad : bpPad);
 		}
 
 		/*if (idx == 0)

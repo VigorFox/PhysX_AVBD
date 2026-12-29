@@ -176,6 +176,9 @@ public:
 	virtual PxReal*						getGPURestDistances() = 0;
 	virtual Sc::ShapeInteraction**		getGPUShapeInteractions() = 0;
 	virtual PxsTorsionalFrictionData*	getGPUTorsionalData() = 0;
+
+	virtual bool						usesDeferredMidFrameSync() const { return false; }
+	virtual const PxU32*				getSpeculativeConnectEdges(PxU32& outCount) const { outCount = 0; return NULL; }
 };
 
 class PxvNphaseImplementationFallback: public PxvNphaseImplementationContext

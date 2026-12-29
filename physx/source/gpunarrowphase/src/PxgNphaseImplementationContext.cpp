@@ -720,12 +720,17 @@ void PxgNphaseImplementationContext::mergeContactManagers(PxBaseTask* /*continua
 {
 	mContext.getCudaContextManager()->acquireContext();
 
+	const PxU32 prevSize = mContactManagerOutputs.size();
 	if (mContactManagerOutputs.capacity() < mTotalNbPairs)
 	{
 		PX_PROFILE_ZONE("GpuNarrowPhase.allocateManagerOutputs", 0);
 		mContactManagerOutputs.reserve(PxMax(mTotalNbPairs, mContactManagerOutputs.capacity() * 2));
 	}
 	mContactManagerOutputs.forceSize_Unsafe(mTotalNbPairs);
+	if (mTotalNbPairs > prevSize)
+	{
+		PxMemZero(mContactManagerOutputs.begin() + prevSize, sizeof(PxsContactManagerOutput) * (mTotalNbPairs - prevSize));
+	}
 
 	mFallbackForUnsupportedCMs->appendContactManagersFallback(mContactManagerOutputs.begin());
 
@@ -813,6 +818,23 @@ Sc::ShapeInteraction** PxgNphaseImplementationContext::getGPUShapeInteractions()
 PxsTorsionalFrictionData* PxgNphaseImplementationContext::getGPUTorsionalData()
 {
 	return mGpuNarrowphaseCore->getGPUTorsionalData();
+}
+
+bool PxgNphaseImplementationContext::usesDeferredMidFrameSync() const
+{
+	return mGpuNarrowphaseCore && mGpuNarrowphaseCore->mCudaContext &&
+		mGpuNarrowphaseCore->mCudaContext->usesDeferredMidFrameSync();
+}
+
+const PxU32* PxgNphaseImplementationContext::getSpeculativeConnectEdges(PxU32& outCount) const
+{
+	if (!mGpuNarrowphaseCore)
+	{
+		outCount = 0;
+		return NULL;
+	}
+	outCount = mGpuNarrowphaseCore->mSpeculativeConnectEdges.size();
+	return outCount ? mGpuNarrowphaseCore->mSpeculativeConnectEdges.begin() : NULL;
 }
 
 static void prepGpuContactManagerOutput(PxsContactManagerOutput& output, const PxcNpWorkUnit& workUnit, PxU32 patchCount, PxI32 touching)

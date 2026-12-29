@@ -1785,6 +1785,17 @@ void Sc::Scene::setEdgesConnected(PxBaseTask*)
 				mSimpleIslandManager->setEdgeConnected(si->getEdgeIndex(),
                     getInteractionEdgeType(PxMax(si->getActor0().getActorType(),si->getActor1().getActorType())));
 		}
+
+		if (PxvNphaseImplementationContext* nphase = mLLContext->getNphaseImplementationContext())
+		{
+			PxU32 nbSpecEdges = 0;
+			const PxU32* specEdges = nphase->getSpeculativeConnectEdges(nbSpecEdges);
+			for (PxU32 i = 0; i < nbSpecEdges; ++i)
+			{
+				if (specEdges[i] != IG_INVALID_EDGE)
+					mSimpleIslandManager->setEdgeConnected(specEdges[i], IG::Edge::eCONTACT_MANAGER);
+			}
+		}
 	}
 
 #if USE_SPLIT_SECOND_PASS_ISLAND_GEN
@@ -2266,6 +2277,8 @@ void Sc::Scene::processNarrowPhaseLostTouchEventsIslands(PxBaseTask*)
 
 	const PxU32 count = mTouchLostEvents.size();
 	PX_ASSERT(count);	// PT: otherwise we should have skipped the task entirely
+	const bool deferredSpeculative = mLLContext->getNphaseImplementationContext() &&
+		mLLContext->getNphaseImplementationContext()->usesDeferredMidFrameSync();
 	for(PxU32 i=0; i <count; ++i)
 	{
 		ShapeInteraction* si = getSI(mTouchLostEvents[i]);
@@ -2277,6 +2290,24 @@ void Sc::Scene::processNarrowPhaseLostTouchEventsIslands(PxBaseTask*)
 			outputError<PxErrorCode::eINTERNAL_ERROR>(__LINE__, "Sc::Scene::setEdgeDisconnected: removing an invalid edge. Skipping.");
 			PX_ALWAYS_ASSERT();
 			continue;
+		}
+
+		// Under deferred mid-frame sync, keep active GPU rigid/articulation BP overlaps connected
+		// with their speculative patch-0 PartitionEdge so delayed lost-touch readbacks from brief
+		// bounces cannot disconnect an active pair mid-contact. BP lost-pair removal or island sleep
+		// cleans up the edge normally, while user lost-touch notifications still run unaffected.
+		if (deferredSpeculative && !si->readFlag(ShapeInteraction::CONTACTS_RESPONSE_DISABLED))
+		{
+			const PxsContactManager* cm = si->getContactManager();
+			if (cm)
+			{
+				const PxcNpWorkUnit& unit = cm->getWorkUnit();
+				if (!(unit.mFlags & (PxcNpWorkUnitFlag::eDISABLE_RESPONSE | PxcNpWorkUnitFlag::eSOFT_BODY)) &&
+					unit.mNpIndex != 0xFFFFFFFFu &&
+					!(unit.mNpIndex & PxsContactManagerBase::NEW_CONTACT_MANAGER_MASK) &&
+					PxsContactManagerBase::computeBucketIndexFromId(unit.mNpIndex) != 0u)
+					continue;
+			}
 		}
 
 		mSimpleIslandManager->setEdgeDisconnected(si->getEdgeIndex());

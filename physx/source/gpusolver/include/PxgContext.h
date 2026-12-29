@@ -607,6 +607,7 @@ namespace physx
 		bool									mAllowPipelinedSolverSync;
 
 		PX_FORCE_INLINE bool					allowPipelinedSolverSync() const { return mAllowPipelinedSolverSync; }
+		void									flushPipelinedReadbackAndSnapshotDeferred();
 
 		PxgCpuPreIntegrationTask				mPreIntegrationTask;
 		PxgCpuPrepTask							mPrepTask;

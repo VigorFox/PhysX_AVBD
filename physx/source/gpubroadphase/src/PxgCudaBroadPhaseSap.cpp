@@ -30,6 +30,7 @@
 #include "foundation/PxTime.h"
 #include "foundation/PxMemory.h"
 #include "foundation/PxSort.h"
+#include "foundation/PxHashSet.h"
 
 #include "common/PxProfileZone.h"
 #include "PxvSimStats.h"
@@ -430,6 +431,84 @@ bool PxgCudaBroadPhaseSap::canDeferFetch(bool forceSync) const
 		&& mUpdateData_RemovedHandleSize == 0u;
 }
 
+static PX_FORCE_INLINE PxU64 makeCanonicalBpPairKey(const PxgBroadPhasePair& p)
+{
+	const PxU32 a = PxMin(p.mVolA, p.mVolB);
+	const PxU32 b = PxMax(p.mVolA, p.mVolB);
+	return (PxU64(a) << 32) | PxU64(b);
+}
+
+// Chronologically append one newer frame's (newFound, newLost) onto older carried (carryFound, carryLost),
+// cancelling opposite transitions across frames so a stale older LOST cannot erase a newer FOUND (and vice versa).
+static void mergeChronologicalBpPairs(
+	PxArray<PxgBroadPhasePair>& carryFound,
+	PxArray<PxgBroadPhasePair>& carryLost,
+	const PxgBroadPhasePair* newFound, PxU32 newFoundCount,
+	const PxgBroadPhasePair* newLost, PxU32 newLostCount)
+{
+	if (carryFound.empty() && carryLost.empty())
+	{
+		if (newFoundCount > 0u)
+		{
+			carryFound.reserve(newFoundCount);
+			carryFound.forceSize_Unsafe(newFoundCount);
+			PxMemCopy(carryFound.begin(), newFound, newFoundCount * sizeof(PxgBroadPhasePair));
+		}
+		if (newLostCount > 0u)
+		{
+			carryLost.reserve(newLostCount);
+			carryLost.forceSize_Unsafe(newLostCount);
+			PxMemCopy(carryLost.begin(), newLost, newLostCount * sizeof(PxgBroadPhasePair));
+		}
+		return;
+	}
+
+	PxHashSet<PxU64> oldFoundSet;
+	PxHashSet<PxU64> oldLostSet;
+	for (PxU32 i = 0; i < carryFound.size(); ++i)
+		oldFoundSet.insert(makeCanonicalBpPairKey(carryFound[i]));
+	for (PxU32 i = 0; i < carryLost.size(); ++i)
+		oldLostSet.insert(makeCanonicalBpPairKey(carryLost[i]));
+
+	PxHashSet<PxU64> newFoundSet;
+	PxHashSet<PxU64> newLostSet;
+	for (PxU32 i = 0; i < newFoundCount; ++i)
+		newFoundSet.insert(makeCanonicalBpPairKey(newFound[i]));
+	for (PxU32 i = 0; i < newLostCount; ++i)
+		newLostSet.insert(makeCanonicalBpPairKey(newLost[i]));
+
+	if (newLostCount > 0u && !carryFound.empty())
+	{
+		PxU32 dst = 0u;
+		for (PxU32 i = 0; i < carryFound.size(); ++i)
+		{
+			if (!newLostSet.contains(makeCanonicalBpPairKey(carryFound[i])))
+				carryFound[dst++] = carryFound[i];
+		}
+		carryFound.forceSize_Unsafe(dst);
+	}
+	if (newFoundCount > 0u && !carryLost.empty())
+	{
+		PxU32 dst = 0u;
+		for (PxU32 i = 0; i < carryLost.size(); ++i)
+		{
+			if (!newFoundSet.contains(makeCanonicalBpPairKey(carryLost[i])))
+				carryLost[dst++] = carryLost[i];
+		}
+		carryLost.forceSize_Unsafe(dst);
+	}
+	for (PxU32 i = 0; i < newFoundCount; ++i)
+	{
+		if (!oldLostSet.contains(makeCanonicalBpPairKey(newFound[i])))
+			carryFound.pushBack(newFound[i]);
+	}
+	for (PxU32 i = 0; i < newLostCount; ++i)
+	{
+		if (!oldFoundSet.contains(makeCanonicalBpPairKey(newLost[i])))
+			carryLost.pushBack(newLost[i]);
+	}
+}
+
 void PxgCudaBroadPhaseSap::snapshotPendingDeferredPairs()
 {
 	if (!mDeferredBpPending || !mDeferredBpDesc.isValid() || mCudaContext->isInAbortMode())
@@ -445,21 +524,27 @@ void PxgCudaBroadPhaseSap::snapshotPendingDeferredPairs()
 		? (prevFoundTotal - prevBp.sharedFoundAggPairIndex) : 0u;
 	const PxU32 prevLostCount = (prevLostTotal >= prevBp.sharedLostAggPairIndex)
 		? (prevLostTotal - prevBp.sharedLostAggPairIndex) : 0u;
-	if (prevFoundCount > 0u)
+	if (prevFoundCount > 0u || prevLostCount > 0u)
 	{
-		const PxU32 oldSz = mCarryFoundPairs.size();
-		mCarryFoundPairs.reserve(oldSz + prevFoundCount);
-		mCarryFoundPairs.forceSize_Unsafe(oldSz + prevFoundCount);
-		PxMemCopy(mCarryFoundPairs.begin() + oldSz, mFoundActorPairsMapped.begin(),
-			prevFoundCount * sizeof(PxgBroadPhasePair));
+		mergeChronologicalBpPairs(mCarryFoundPairs, mCarryLostPairs,
+			mFoundActorPairsMapped.begin(), prevFoundCount,
+			mLostActorPairsMapped.begin(), prevLostCount);
 	}
-	if (prevLostCount > 0u)
+}
+
+void PxgCudaBroadPhaseSap::mergeCarriedPairsWithCurrent()
+{
+	if (mCarryFoundPairs.empty() && mCarryLostPairs.empty())
+		return;
+	const PxU32 curFound = mFoundActorPairsMapped.size();
+	const PxU32 curLost = mLostActorPairsMapped.size();
+	if (curFound > 0u || curLost > 0u)
 	{
-		const PxU32 oldSz = mCarryLostPairs.size();
-		mCarryLostPairs.reserve(oldSz + prevLostCount);
-		mCarryLostPairs.forceSize_Unsafe(oldSz + prevLostCount);
-		PxMemCopy(mCarryLostPairs.begin() + oldSz, mLostActorPairsMapped.begin(),
-			prevLostCount * sizeof(PxgBroadPhasePair));
+		mergeChronologicalBpPairs(mCarryFoundPairs, mCarryLostPairs,
+			mFoundActorPairsMapped.begin(), curFound,
+			mLostActorPairsMapped.begin(), curLost);
+		mFoundActorPairsMapped.forceSize_Unsafe(0);
+		mLostActorPairsMapped.forceSize_Unsafe(0);
 	}
 }
 
@@ -1415,6 +1500,7 @@ void PxgCudaBroadPhaseSap::fetchBroadPhaseResults()
 	PxScopedCudaLock _lock_(*mCudaContextManager);
 
 	gpuDMABack(mBpDesc.get());
+	mergeCarriedPairsWithCurrent();
 	mAllowDeferFetch = false;
 	mBpStepCount++;
 

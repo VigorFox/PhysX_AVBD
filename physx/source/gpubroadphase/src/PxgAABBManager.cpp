@@ -41,6 +41,7 @@
 #include "PxgSapBox1D.h"
 #include "foundation/PxAllocator.h"
 #include "foundation/PxBounds3.h"
+#include "foundation/PxHashSet.h"
 #include "vector_types.h"
 #include "PxgBroadPhaseKernelIndices.h"
 #include "PxSceneDesc.h"
@@ -861,6 +862,100 @@ void PxgAABBManager::preBpUpdate_GPU()
 	}
 }
 
+static PX_FORCE_INLINE PxU64 makeCanonicalAggPairKey(const PxgBroadPhasePair& p)
+{
+	const PxU32 a = PxMin(p.mVolA, p.mVolB);
+	const PxU32 b = PxMax(p.mVolA, p.mVolB);
+	return (PxU64(a) << 32) | PxU64(b);
+}
+
+static void mergeChronologicalAggPairs(
+	PxArray<PxgBroadPhasePair>& carryFound,
+	PxArray<PxgBroadPhasePair>& carryLost,
+	const PxgBroadPhasePair* newFound, PxU32 newFoundCount,
+	const PxgBroadPhasePair* newLost, PxU32 newLostCount)
+{
+	if (carryFound.empty() && carryLost.empty())
+	{
+		if (newFoundCount > 0u)
+		{
+			carryFound.reserve(newFoundCount);
+			carryFound.forceSize_Unsafe(newFoundCount);
+			PxMemCopy(carryFound.begin(), newFound, newFoundCount * sizeof(PxgBroadPhasePair));
+		}
+		if (newLostCount > 0u)
+		{
+			carryLost.reserve(newLostCount);
+			carryLost.forceSize_Unsafe(newLostCount);
+			PxMemCopy(carryLost.begin(), newLost, newLostCount * sizeof(PxgBroadPhasePair));
+		}
+		return;
+	}
+
+	PxHashSet<PxU64> oldFoundSet;
+	PxHashSet<PxU64> oldLostSet;
+	for (PxU32 i = 0; i < carryFound.size(); ++i)
+		oldFoundSet.insert(makeCanonicalAggPairKey(carryFound[i]));
+	for (PxU32 i = 0; i < carryLost.size(); ++i)
+		oldLostSet.insert(makeCanonicalAggPairKey(carryLost[i]));
+
+	PxHashSet<PxU64> newFoundSet;
+	PxHashSet<PxU64> newLostSet;
+	for (PxU32 i = 0; i < newFoundCount; ++i)
+		newFoundSet.insert(makeCanonicalAggPairKey(newFound[i]));
+	for (PxU32 i = 0; i < newLostCount; ++i)
+		newLostSet.insert(makeCanonicalAggPairKey(newLost[i]));
+
+	if (newLostCount > 0u && !carryFound.empty())
+	{
+		PxU32 dst = 0u;
+		for (PxU32 i = 0; i < carryFound.size(); ++i)
+		{
+			if (!newLostSet.contains(makeCanonicalAggPairKey(carryFound[i])))
+				carryFound[dst++] = carryFound[i];
+		}
+		carryFound.forceSize_Unsafe(dst);
+	}
+	if (newFoundCount > 0u && !carryLost.empty())
+	{
+		PxU32 dst = 0u;
+		for (PxU32 i = 0; i < carryLost.size(); ++i)
+		{
+			if (!newFoundSet.contains(makeCanonicalAggPairKey(carryLost[i])))
+				carryLost[dst++] = carryLost[i];
+		}
+		carryLost.forceSize_Unsafe(dst);
+	}
+	for (PxU32 i = 0; i < newFoundCount; ++i)
+	{
+		if (!oldLostSet.contains(makeCanonicalAggPairKey(newFound[i])))
+			carryFound.pushBack(newFound[i]);
+	}
+	for (PxU32 i = 0; i < newLostCount; ++i)
+	{
+		if (!oldFoundSet.contains(makeCanonicalAggPairKey(newLost[i])))
+			carryLost.pushBack(newLost[i]);
+	}
+}
+
+void PxgAABBManager::snapshotPendingDeferredAggregates()
+{
+	if (!mDeferredAggPending || !mDeferredAggregateDesc.isValid() || mNumAggregatesSlots == 0 || mCudaContext->isInAbortMode())
+		return;
+	const PxU64 curGen = mCudaContext->getCompletedReadbackGeneration();
+	if (curGen == mLastConsumedAggReadbackGen)
+		return;
+	mLastConsumedAggReadbackGen = curGen;
+	const PxU32 prevFound = PxMin(mDeferredAggregateDesc.get().sharedFoundPairIndex, mMaxFoundLostPairs);
+	const PxU32 prevLost = PxMin(mDeferredAggregateDesc.get().sharedLostPairIndex, mMaxFoundLostPairs);
+	if (prevFound > 0u || prevLost > 0u)
+	{
+		mergeChronologicalAggPairs(mCarryAggFoundPairs, mCarryAggLostPairs,
+			mFoundPairsMapped.begin(), prevFound,
+			mLostPairsMapped.begin(), prevLost);
+	}
+}
+
 void PxgAABBManager::postBroadPhase(PxBaseTask* continuation, Cm::FlushPool& /*flushPool*/)
 {
 	// PT: TODO: consider merging mCreatedOverlaps & mDestroyedOverlaps
@@ -883,38 +978,13 @@ void PxgAABBManager::postBroadPhase(PxBaseTask* continuation, Cm::FlushPool& /*f
 		const bool willDefer = gpuBP.canDeferFetch(forceBpSync);
 		if (!willDefer)
 		{
-			auto captureAgg = [&]()
-			{
-				if (!mDeferredAggPending || !mDeferredAggregateDesc.isValid() || mNumAggregatesSlots == 0 || mCudaContext->isInAbortMode())
-					return;
-				const PxU64 curGen = mCudaContext->getCompletedReadbackGeneration();
-				if (curGen == mLastConsumedAggReadbackGen)
-					return;
-				mLastConsumedAggReadbackGen = curGen;
-				const PxU32 prevFound = PxMin(mDeferredAggregateDesc.get().sharedFoundPairIndex, mMaxFoundLostPairs);
-				const PxU32 prevLost = PxMin(mDeferredAggregateDesc.get().sharedLostPairIndex, mMaxFoundLostPairs);
-				if (prevFound > 0u)
-				{
-					const PxU32 oldSz = mCarryAggFoundPairs.size();
-					mCarryAggFoundPairs.reserve(oldSz + prevFound);
-					mCarryAggFoundPairs.forceSize_Unsafe(oldSz + prevFound);
-					PxMemCopy(mCarryAggFoundPairs.begin() + oldSz, mFoundPairsMapped.begin(), prevFound * sizeof(PxgBroadPhasePair));
-				}
-				if (prevLost > 0u)
-				{
-					const PxU32 oldSz = mCarryAggLostPairs.size();
-					mCarryAggLostPairs.reserve(oldSz + prevLost);
-					mCarryAggLostPairs.forceSize_Unsafe(oldSz + prevLost);
-					PxMemCopy(mCarryAggLostPairs.begin() + oldSz, mLostPairsMapped.begin(), prevLost * sizeof(PxgBroadPhasePair));
-				}
-			};
 			// Snapshot any unconsumed deferred BP & AGG pairs BEFORE flushing pipelined readback,
 			// then drain any in-flight pipelined slot and capture it too before synchronous fetch.
 			gpuBP.snapshotPendingDeferredPairs();
-			captureAgg();
+			snapshotPendingDeferredAggregates();
 			mCudaContext->flushPipelinedReadback();
 			gpuBP.snapshotPendingDeferredPairs();
-			captureAgg();
+			snapshotPendingDeferredAggregates();
 		}
 		gpuBP.setAllowDeferFetch(!forceBpSync);
 		mBroadPhase.fetchBroadPhaseResults();
@@ -1466,6 +1536,17 @@ void PxgAABBManager::resizeFoundAndLostPairs()
 	{
 		mFoundPairsMapped.forceSize_Unsafe(sharedFoundPairIndex);
 		mLostPairsMapped.forceSize_Unsafe(sharedLostPairIndex);
+		if (!mCarryAggFoundPairs.empty() || !mCarryAggLostPairs.empty())
+		{
+			if (sharedFoundPairIndex > 0u || sharedLostPairIndex > 0u)
+			{
+				mergeChronologicalAggPairs(mCarryAggFoundPairs, mCarryAggLostPairs,
+					mFoundPairsMapped.begin(), sharedFoundPairIndex,
+					mLostPairsMapped.begin(), sharedLostPairIndex);
+				mFoundPairsMapped.forceSize_Unsafe(0);
+				mLostPairsMapped.forceSize_Unsafe(0);
+			}
+		}
 	}
 	else
 	{
