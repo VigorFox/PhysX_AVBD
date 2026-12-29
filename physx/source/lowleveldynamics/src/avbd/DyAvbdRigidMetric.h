@@ -308,6 +308,67 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdUpdateHardRowDual(
 		rho = PxMin(rhoMax, rho + rowBeta * PxAbs(C));
 }
 
+PX_CUDA_CALLABLE PX_FORCE_INLINE float avbdGeomSqrt(float x) { return PxSqrt(x); }
+PX_CUDA_CALLABLE PX_FORCE_INLINE double avbdGeomSqrt(double x) { return sqrt(x); }
+
+// Closed-form absolute-eigenvalue trust-region rotational geometric stiffness |H_geom|
+// for a joint's net linear potential gradient F_grad = sum_r (f_r * jLin_r) acting at
+// world lever arm r_w. Exact second variation of F_grad . (p + R(q) * r_local) is
+//   H_geom = d * I - 0.5 * (v * r^T + r * v^T),  v = -F_grad,  d = v . r,
+// with exact eigenvalues { d, 0.5*(d + m), 0.5*(d - m) }, m = |v| * |r|.
+// Taking absolute eigenvalues produces a strictly PSD curvature regularizer with
+// denominator 2 * (1 + |cos|) >= 2 (singularity-free everywhere on S^2) that prevents
+// Gauss-Newton rotational overshoot under high tension, compression, or impact loads.
+template<class T>
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdAddGeometricStiffness3x3(
+	T fx, T fy, T fz, T rx, T ry, T rz,
+	T& h00, T& h01, T& h02, T& h11, T& h12, T& h22)
+{
+	const T r2 = rx * rx + ry * ry + rz * rz;
+	const T v2 = fx * fx + fy * fy + fz * fz;
+	if(!(r2 > T(1.0e-12) && v2 > T(1.0e-12)))
+		return;
+	const T vx = -fx, vy = -fy, vz = -fz;
+	const T rLen = avbdGeomSqrt(r2);
+	const T vLen = avbdGeomSqrt(v2);
+	const T invR = T(1) / rLen;
+	const T invV = T(1) / vLen;
+	const T m = rLen * vLen;
+	const T d = vx * rx + vy * ry + vz * rz;
+	const T rhx = rx * invR, rhy = ry * invR, rhz = rz * invR;
+	const T vhx = vx * invV, vhy = vy * invV, vhz = vz * invV;
+	const T g00 = d - vx * rx;
+	const T g11 = d - vy * ry;
+	const T g22 = d - vz * rz;
+	const T g01 = T(-0.5) * (vx * ry + rx * vy);
+	const T g02 = T(-0.5) * (vx * rz + rx * vz);
+	const T g12 = T(-0.5) * (vy * rz + ry * vz);
+	if(d >= T(0))
+	{
+		const T ux = vhx + rhx, uy = vhy + rhy, uz = vhz + rhz;
+		const T u2 = ux * ux + uy * uy + uz * uz;
+		const T s = (u2 > T(1.0e-12)) ? ((m - d) / u2) : T(0);
+		h00 += g00 + s * ux * ux;
+		h01 += g01 + s * ux * uy;
+		h02 += g02 + s * ux * uz;
+		h11 += g11 + s * uy * uy;
+		h12 += g12 + s * uy * uz;
+		h22 += g22 + s * uz * uz;
+	}
+	else
+	{
+		const T ux = vhx - rhx, uy = vhy - rhy, uz = vhz - rhz;
+		const T u2 = ux * ux + uy * uy + uz * uz;
+		const T s = (u2 > T(1.0e-12)) ? ((m + d) / u2) : T(0);
+		h00 += -g00 + s * ux * ux;
+		h01 += -g01 + s * ux * uy;
+		h02 += -g02 + s * ux * uz;
+		h11 += -g11 + s * uy * uy;
+		h12 += -g12 + s * uy * uz;
+		h22 += -g22 + s * uz * uz;
+	}
+}
+
 } // namespace Dy
 } // namespace physx
 #endif

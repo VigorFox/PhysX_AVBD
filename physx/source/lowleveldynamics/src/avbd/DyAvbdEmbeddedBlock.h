@@ -330,6 +330,8 @@ private:
 		PxTransform staticPoseB;
 		PxReal invMassScale[4]; // lin0, ang0, lin1, ang1
 		PxVec3 body0WorldOffset;
+		PxVec3 armWorldA;
+		PxVec3 armWorldB;
 		PxVec3 pointLocalA;
 		PxVec3 pointLocalB;
 		PxU8 pointLock;

@@ -55,10 +55,9 @@ namespace
 {
 static const PxReal AVBD_EMBED_RHO_INIT = 1.0e3f;
 static const PxReal AVBD_EMBED_RHO_MAX = 1.0e10f;
-static const PxReal AVBD_EMBED_ALPHA = 0.99f;
 static const PxReal AVBD_EMBED_GAMMA = 0.99f;
-static const PxReal AVBD_EMBED_BETA = 1000.0f;
-static const PxReal AVBD_EMBED_BETA_ANG_SCALE = 0.01f;
+static const PxReal AVBD_EMBED_BETA = 10000.0f;
+static const PxReal AVBD_EMBED_BETA_ANG_SCALE = 0.1f;
 static const PxReal AVBD_EMBED_MAX_ROT_STEP = 0.5f;
 static const double AVBD_EMBED_LDLT_REG = 1.0e-9;
 
@@ -577,7 +576,9 @@ void AvbdEmbeddedIslandBlock::loadHistory(AvbdEmbeddedHistoryCache* historyCache
 		jnt.pointLock = hist.pointLock;
 		jnt.pointInitialized = hist.pointInitialized;
 		EmbedRow* rows = mRows.begin() + jnt.rowStart;
-		const PxReal lamWarm = jnt.isPgsMode ? 0.5f : (AVBD_EMBED_ALPHA * AVBD_EMBED_GAMMA);
+		// Do not warm-start TGS hard-row lambda across frames without C0 stabilization
+		// (avoids integral-windup energy pumping under high mass ratios); keep rho warm.
+		const PxReal lamWarm = jnt.isPgsMode ? 0.5f : 0.0f;
 		for (PxU32 r = 0; r < nb; ++r)
 		{
 			rows[r].lambda = hist.lambda[r] * lamWarm;
@@ -625,6 +626,8 @@ void AvbdEmbeddedIslandBlock::refreshJoint(PxU32 jointIdx, PxReal h, PxReal tota
 			rWB = mBodies[jnt.bodyB].q.rotate(jnt.pointLocalB);
 			anchorBWorld = mBodies[jnt.bodyB].p + rWB;
 		}
+		jnt.armWorldA = rWA;
+		jnt.armWorldB = rWB;
 		const PxVec3 diff = anchorAWorld - anchorBWorld;
 		for (PxU32 r = 0; r < 3u; ++r)
 		{
@@ -706,6 +709,8 @@ void AvbdEmbeddedIslandBlock::refreshJoint(PxU32 jointIdx, PxReal h, PxReal tota
 	jnt.invMassScale[2] = massScale.linear1;
 	jnt.invMassScale[3] = massScale.angular1;
 	jnt.body0WorldOffset = bodyAWorldOffset;
+	jnt.armWorldA = (jnt.bodyA < nbBodies) ? (PxVec3(cAtW) - frameA.p) : PxVec3(0.0f);
+	jnt.armWorldB = (jnt.bodyB < nbBodies) ? (PxVec3(cBtW) - frameB.p) : PxVec3(0.0f);
 	jnt.nbRows = newNbRows;
 
 	bool finiteSprings = newNbRows > 0u;
@@ -1347,6 +1352,7 @@ PxReal AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2, PxReal l
 		const EmbedJoint& jnt = mJoints[mBodyJointIndices[slot]];
 		if (jnt.bodyA == jnt.bodyB)
 			continue;
+		const double gPrev0 = g[0], gPrev1 = g[1], gPrev2 = g[2];
 		const bool isA = (jnt.bodyA == bi);
 		const bool hasA = jnt.bodyA < nbBodies;
 		const bool hasB = jnt.bodyB < nbBodies;
@@ -1371,6 +1377,11 @@ PxReal AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2, PxReal l
 					rows, PxU32(sizeof(EmbedRow)), nbRows,
 					isA, hasA, hasB, linId, qw, qv,
 					dpLinA, dAngLinA, dpLinB, dAngLinB, invH2, H, g);
+				const PxVec3& armW = isA ? jnt.armWorldA : jnt.armWorldB;
+				avbdAddGeometricStiffness3x3<double>(
+					g[0] - gPrev0, g[1] - gPrev1, g[2] - gPrev2,
+					double(armW.x), double(armW.y), double(armW.z),
+					H[3][3], H[3][4], H[3][5], H[4][4], H[4][5], H[5][5]);
 				continue;
 			}
 #endif
@@ -1393,6 +1404,11 @@ PxReal AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2, PxReal l
 				addOuterUpper6Double(H, j0, j1, j2, j3, j4, j5,
 					pen * j0, pen * j1, pen * j2, pen * j3, pen * j4, pen * j5);
 			}
+			const PxVec3& armW = isA ? jnt.armWorldA : jnt.armWorldB;
+			avbdAddGeometricStiffness3x3<double>(
+				g[0] - gPrev0, g[1] - gPrev1, g[2] - gPrev2,
+				double(armW.x), double(armW.y), double(armW.z),
+				H[3][3], H[3][4], H[3][5], H[4][4], H[4][5], H[5][5]);
 			continue;
 		}
 
@@ -1529,6 +1545,18 @@ PxReal AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2, PxReal l
 						kEff * jw0, kEff * jw1, kEff * jw2, kEff * jw3, kEff * jw4, kEff * jw5);
 				}
 			}
+		}
+
+		if (angScale > 0.0 && linScale > 0.0)
+		{
+			const double fScale = unitScale ? 1.0 : (angScale / linScale);
+			const PxVec3& armW = jnt.pointLock ? pointArmWorld : (isA ? jnt.armWorldA : jnt.armWorldB);
+			avbdAddGeometricStiffness3x3<double>(
+				(g[0] - gPrev0) * fScale,
+				(g[1] - gPrev1) * fScale,
+				(g[2] - gPrev2) * fScale,
+				double(armW.x), double(armW.y), double(armW.z),
+				H[3][3], H[3][4], H[3][5], H[4][4], H[4][5], H[5][5]);
 		}
 	}
 
@@ -1807,11 +1835,12 @@ void AvbdEmbeddedIslandBlock::prepareFrameTGS(
 			jnt.pointLock = hist.pointLock;
 			jnt.pointInitialized = hist.pointInitialized;
 			EmbedRow* rows = mRows.begin() + start;
-			const PxReal lamWarm = AVBD_EMBED_ALPHA * AVBD_EMBED_GAMMA;
+			// Do not warm-start TGS hard-row lambda across frames without C0 stabilization
+			// (avoids integral-windup energy pumping under high mass ratios); keep rho warm.
 			for (PxU32 r = 0; r < nb; ++r)
 			{
 				PxMemZero(&rows[r], sizeof(EmbedRow));
-				rows[r].lambda = hist.lambda[r] * lamWarm;
+				rows[r].lambda = 0.0f;
 				rows[r].rho = PxClamp(hist.rho[r] * AVBD_EMBED_GAMMA, AVBD_EMBED_RHO_INIT, AVBD_EMBED_RHO_MAX);
 			}
 		}
@@ -2382,8 +2411,8 @@ void AvbdEmbeddedIslandBlock::solveSubstepTGSParallel(
 			for (PxU32 j = lo; j < hi; ++j)
 			{
 				const EmbedJoint& jnt = mJoints[j];
-				const bool dA = (jnt.bodyA < nbBodies) ? (dirty[jnt.bodyA] != 0u) : false;
-				const bool dB = (jnt.bodyB < nbBodies) ? (dirty[jnt.bodyB] != 0u) : false;
+				const bool dA = (jnt.bodyA < nbBodies && mBodies[jnt.bodyA].isDynamic) ? (dirty[jnt.bodyA] != 0u) : false;
+				const bool dB = (jnt.bodyB < nbBodies && mBodies[jnt.bodyB].isDynamic) ? (dirty[jnt.bodyB] != 0u) : false;
 				bool needJ = dA || dB;
 				if (!needJ && !jnt.pointLock)
 				{

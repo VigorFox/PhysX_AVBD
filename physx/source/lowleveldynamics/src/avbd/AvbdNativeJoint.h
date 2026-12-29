@@ -303,6 +303,10 @@ struct EmbeddedJointExtra
 	PxU32 substep0Captured;
 	PxU32 finiteSpring;
 	PxU32 pad[3];
+	PxVec3 armWorldA;
+	PxU32 armPad0;
+	PxVec3 armWorldB;
+	PxU32 armPad1;
 };
 
 struct DeviceState
