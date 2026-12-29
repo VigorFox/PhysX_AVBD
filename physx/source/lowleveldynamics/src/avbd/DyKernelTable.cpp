@@ -38,6 +38,7 @@
 #include "avbd/DyAvbdNodalVolume.h"
 #include "avbd/DyAvbdHingeBatch.h"
 #include "avbd/DyAvbdMembraneBatch.h"
+#include "avbd/DyAvbdVolumeBatch.h"
 #include "foundation/PxMemory.h"
 #include "foundation/PxMath.h"
 #include <cstring>
@@ -49,6 +50,9 @@
 #include <intrin.h>
 #endif
 namespace physx { namespace Dy { void avbdContactMaterialAvx256(void*); void avbdRankOneAvx256(void*); void avbdHingeBatch8Avx256(void*); void avbdMembraneBatch8Avx256(void*); } }
+#if defined(PX_AVBD_AVX2_FMA)
+namespace physx { namespace Dy { void avbdContactMaterialAvx2Fma(void*); void avbdRankOneAvx2Fma(void*); void avbdHingeBatch8Avx2Fma(void*); void avbdMembraneBatch8Avx2Fma(void*); void avbdVolumeBatch8Avx2Fma(void*); } }
+#endif
 #elif PX_A64 && PX_NEON
 #include <arm_neon.h>
 #include <cstdio>
@@ -77,6 +81,26 @@ bool avbdUseAvx256()
     return __builtin_cpu_supports("avx");
 #endif
 }
+#if defined(PX_AVBD_AVX2_FMA)
+bool avbdUseAvx2Fma()
+{
+    const char* cap=std::getenv("PHYSX_AVBD_CPU_ISA");
+    if(cap && (std::strcmp(cap,"sse2")==0 || std::strcmp(cap,"avx")==0 || std::strcmp(cap,"avx256")==0))
+        return false;
+#if defined(_MSC_VER)
+    int cpu0[4];
+    __cpuidex(cpu0,0,0);
+    if(cpu0[0] < 7) return false;
+    int cpu1[4], cpu7[4];
+    __cpuidex(cpu1,1,0);
+    __cpuidex(cpu7,7,0);
+    const int avxFmaState=(1<<27)|(1<<28)|(1<<12);
+    return (cpu1[2]&avxFmaState)==avxFmaState && (_xgetbv(0)&6)==6 && (cpu7[1]&(1<<5))!=0;
+#else
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#endif
+}
+#endif
 #endif
 void launchScalarRankOne(void* data)
 {
@@ -131,6 +155,8 @@ void launchNodalHingeBatch8(void* args)
 {AvbdHingeBatch8Kernel<AvbdNodalReal>::sample(*static_cast<AvbdHingeBatch8Args*>(args));}
 void launchMembraneBatch8(void* args)
 {AvbdMembraneBatch8Kernel<AvbdNodalReal>::sample(*static_cast<AvbdMembraneBatch8Args*>(args));}
+void launchVolumeBatch8(void* args)
+{AvbdVolumeBatch8Kernel<AvbdNodalReal>::sample(*static_cast<AvbdVolumeBatch8Args*>(args));}
 void launchNodalSolve3(void* args)
 {
     auto& a=*static_cast<AvbdNodalSolveArgs*>(args);
@@ -215,6 +241,7 @@ KernelTable KernelTable::makeAvbdCpuScalar()
     t.bound[AVBD_MEMBRANE_BATCH]=&launchMembraneBatch;
     t.bound[AVBD_NODAL_HINGE_BATCH8]=&launchNodalHingeBatch8;
     t.bound[AVBD_MEMBRANE_BATCH8]=&launchMembraneBatch8;
+    t.bound[AVBD_NODAL_VOLUME_BATCH8]=&launchVolumeBatch8;
     t.bound[AVBD_CONTACT_MATERIAL_BATCH]=&avbdContactMaterialBatchImpl<contactMaterial::ScalarSpatial>;
     t.bound[AVBD_RIGID_RANK_ONE]=&launchScalarRankOne;
     t.bound[AVBD_MEMBRANE_PRIMAL]=&launchMembranePrimal;
@@ -243,9 +270,29 @@ KernelTable KernelTable::makeAvbdCpu()
     t.bound[AVBD_CONTACT_MATERIAL_BATCH]=&avbdContactMaterialBatch;
     t.bound[AVBD_RIGID_RANK_ONE]=&launchRigidRankOne;
 #if defined(PX_AVBD_AVX256)
-    const bool wide=avbdUseAvx256();
+#if defined(PX_AVBD_AVX2_FMA)
+    const bool avx2Fma=avbdUseAvx2Fma();
+#else
+    const bool avx2Fma=false;
+#endif
+    const bool wide=avx2Fma || avbdUseAvx256();
     if(std::getenv("PHYSX_AVBD_MATERIAL_STATS"))
-        std::fprintf(stderr,"[AVBD_CPU_KERNELS] rigidRankOne=%s contactMaterial=%s\n",wide?"avx256":"sse2",wide?"avx256":"sse2");
+    {
+        const char* isa = avx2Fma ? "avx2_fma" : (wide ? "avx256" : "sse2");
+        std::fprintf(stderr,"[AVBD_CPU_KERNELS] rigidRankOne=%s contactMaterial=%s\n",isa,isa);
+    }
+#if defined(PX_AVBD_AVX2_FMA)
+    if(avx2Fma)
+    {
+        t.device=DEVICE_AVX2_FMA;
+        t.bound[AVBD_CONTACT_MATERIAL_BATCH]=&avbdContactMaterialAvx2Fma;
+        t.bound[AVBD_RIGID_RANK_ONE]=&avbdRankOneAvx2Fma;
+        t.bound[AVBD_NODAL_HINGE_BATCH8]=&avbdHingeBatch8Avx2Fma;
+        t.bound[AVBD_MEMBRANE_BATCH8]=&avbdMembraneBatch8Avx2Fma;
+        t.bound[AVBD_NODAL_VOLUME_BATCH8]=&avbdVolumeBatch8Avx2Fma;
+    }
+    else
+#endif
     if(wide)
     {
         t.device=DEVICE_AVX256;

@@ -4956,6 +4956,61 @@ PxU32 AvbdDynamicsContext::gatherNodalHinges8(PxU32 block,PxU32 begin,PxU32 end,
     return args.count;
 }
 
+PxU32 AvbdDynamicsContext::gatherNodalVolumes8(PxU32 block,PxU32 begin,PxU32 end,AvbdVolumeBatch8Args& args)
+{
+    args.count=0;
+    args.hasViscosity=false;
+    const auto& cache=mIslandSoftCache[mBlocks[block].objectIndex];
+    const PxU32 local=block-cache.blockStart;
+    for(PxU32 j=begin;j<end && args.count<AvbdVolumeBatch8Args::Width;++j)
+    {
+        const auto& row=mRows[mRowProgram.blockRows[j]].header();
+        if(row.kernelId!=eAVBD_ROW_KERNEL_NODAL_VOLUME)break;
+        const auto& material=mNodalVolumeMaterials[row.geometryIndex-1];
+        const PxU32 lane=args.count++;
+        args.rest[lane]=material.rest;
+        args.mu[lane]=PxReal(material.mu);
+        args.lambda[lane]=PxReal(material.lambda);
+        if(material.metricIndex!=PX_MAX_U32)
+        {
+            args.startMetric[lane]=&mNodalVolumeStartMetrics[material.metricIndex];
+            args.viscosity[lane]=PxReal(material.viscosity);
+            args.hasViscosity=true;
+        }
+        else
+        {
+            args.startMetric[lane]=NULL;
+            args.viscosity[lane]=0.0f;
+        }
+        args.corner[lane]=PX_MAX_U32;
+        const PxU32* nodes=material.rest->nodes;
+        for(PxU32 s=0;s<4;++s)
+        {
+            const PxU32 node=nodes[s];
+            if(node==local)args.corner[lane]=s;
+            const PxVec3& p=cache.particles[node].p;
+            args.px[s][lane]=p.x;args.py[s][lane]=p.y;args.pz[s][lane]=p.z;
+        }
+    }
+    if(args.count && args.count<AvbdVolumeBatch8Args::Width)
+    {
+        for(PxU32 lane=args.count;lane<AvbdVolumeBatch8Args::Width;++lane)
+        {
+            args.rest[lane]=args.rest[0];
+            args.startMetric[lane]=NULL;
+            args.mu[lane]=args.mu[0];
+            args.lambda[lane]=args.lambda[0];
+            args.viscosity[lane]=0.0f;
+            args.corner[lane]=args.corner[0];
+            for(PxU32 s=0;s<4;++s)
+            {
+                args.px[s][lane]=args.px[s][0];args.py[s][lane]=args.py[s][0];args.pz[s][lane]=args.pz[s][0];
+            }
+        }
+    }
+    return args.count;
+}
+
 PxU32 AvbdDynamicsContext::firstInvalidNodalRow(PxU32 block,PxU32 begin,PxU32 end,
     const PxVec3& candidate,AvbdNodalReal& energy,const AvbdNodalAssembly* splitLeaves,PxU32 splitCount,const AvbdNodalOpenChunks* chunks)
 {
@@ -5101,6 +5156,19 @@ void AvbdDynamicsContext::assembleNodalRows(PxU32 block,PxU32 begin,PxU32 end,Av
             AvbdMembraneBatch8Args args;
             gatherNodalMembranes8(block,j,end,args);
             mKernels.launch(AVBD_MEMBRANE_BATCH8,&args);
+            const auto& sample=args.output;
+            if(!sample.valid){PxAtomicExchange(&mLocalDomainFailed,1);return;}
+            out.gradient+=sample.gradient;out.metric+=sample.metric;
+            out.polynomialGradient+=sample.gradient;out.polynomialMetric+=sample.polynomialMetric;
+            out.cubic+=sample.cubic;out.quartic+=sample.quartic;
+            j+=args.count-1;
+            continue;
+        }
+        if(mRows[ri].header().kernelId==eAVBD_ROW_KERNEL_NODAL_VOLUME)
+        {
+            AvbdVolumeBatch8Args args;
+            gatherNodalVolumes8(block,j,end,args);
+            mKernels.launch(AVBD_NODAL_VOLUME_BATCH8,&args);
             const auto& sample=args.output;
             if(!sample.valid){PxAtomicExchange(&mLocalDomainFailed,1);return;}
             out.gradient+=sample.gradient;out.metric+=sample.metric;

@@ -35,6 +35,7 @@
 #include "avbd/DyAvbdNodalVolume.h"
 #include "avbd/DyAvbdHingeBatch.h"
 #include "avbd/DyAvbdMembraneBatch.h"
+#include "avbd/DyAvbdVolumeBatch.h"
 #include "avbd/DyAvbdNodalContact.h"
 #include "avbd/DyAvbdOgc.h"
 #include "avbd/DyAvbdRowProgram.h"
@@ -726,6 +727,7 @@ private:
     bool isNodalHinge(PxU32 row) const;
     PxU32 gatherNodalMembranes(PxU32 block,PxU32 begin,PxU32 end,AvbdMembraneBatchArgs& args);
     PxU32 gatherNodalMembranes8(PxU32 block,PxU32 begin,PxU32 end,AvbdMembraneBatch8Args& args);
+    PxU32 gatherNodalVolumes8(PxU32 block,PxU32 begin,PxU32 end,AvbdVolumeBatch8Args& args);
     PxU32 firstInvalidNodalRow(PxU32 block,PxU32 begin,PxU32 end,const PxVec3& candidate,AvbdNodalReal& energy,const AvbdNodalAssembly* splitLeaves=NULL,PxU32 splitCount=0,const AvbdNodalOpenChunks* chunks=NULL);
 	void compileVelocityComponents(PxArray<PxU32>& parents) const;
 	void buildJointSources(PxU32 nbIslands, const IG::IslandId* islandIds);

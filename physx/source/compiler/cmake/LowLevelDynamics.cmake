@@ -37,17 +37,20 @@ include(${PHYSX_ROOT_DIR}/${PROJECT_CMAKE_FILES_DIR}/${TARGET_BUILD_PLATFORM}/Lo
 
 SET(LLDYNAMICS_BASE_DIR ${PHYSX_ROOT_DIR}/source/lowleveldynamics)
 
-# Only this translation unit may issue 256-bit instructions. The kernel table
+# Only these translation units may issue 256-bit instructions. The kernel table
 # and the rest of the SDK must remain executable on baseline x86-64 systems.
 IF((MSVC AND (CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64" OR CMAKE_GENERATOR_PLATFORM STREQUAL "x64")) OR
    (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm"))
     SET(AVBD_CONTACT_AVX_SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdContactAvx256.cpp)
-    SET_PROPERTY(SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyKernelTable.cpp APPEND PROPERTY COMPILE_DEFINITIONS PX_AVBD_AVX256)
-    # Both kernels use AVX floating-point arithmetic. Keep unrelated FMA/BMI instructions optional.
+    SET(AVBD_AVX2_FMA_SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdAvx2Fma.cpp)
+    SET_PROPERTY(SOURCE ${LLDYNAMICS_BASE_DIR}/src/avbd/DyKernelTable.cpp APPEND PROPERTY COMPILE_DEFINITIONS PX_AVBD_AVX256 PX_AVBD_AVX2_FMA)
+    # Keep AVX1 fallback strictly free of FMA/AVX2; compile AVX2+FMA in its own TU.
     IF(MSVC)
         SET_PROPERTY(SOURCE ${AVBD_CONTACT_AVX_SOURCE} APPEND PROPERTY COMPILE_OPTIONS /arch:AVX)
+        SET_PROPERTY(SOURCE ${AVBD_AVX2_FMA_SOURCE} APPEND PROPERTY COMPILE_OPTIONS /arch:AVX2)
     ELSE()
         SET_PROPERTY(SOURCE ${AVBD_CONTACT_AVX_SOURCE} APPEND PROPERTY COMPILE_OPTIONS -mavx -mno-fma)
+        SET_PROPERTY(SOURCE ${AVBD_AVX2_FMA_SOURCE} APPEND PROPERTY COMPILE_OPTIONS -mavx2 -mfma)
     ENDIF()
 ENDIF()
 
@@ -194,7 +197,9 @@ SET(LLDYNAMICS_SOURCE
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdKernelsScalar.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyKernelTable.h
 	${LLDYNAMICS_BASE_DIR}/src/avbd/DyKernelTable.cpp
+	${LLDYNAMICS_BASE_DIR}/src/avbd/DyAvbdVolumeBatch.h
     ${AVBD_CONTACT_AVX_SOURCE}
+    ${AVBD_AVX2_FMA_SOURCE}
 )
 SOURCE_GROUP("src" FILES ${LLDYNAMICS_SOURCE})
 
