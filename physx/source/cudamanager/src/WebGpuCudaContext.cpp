@@ -589,10 +589,115 @@ static void uniformizeNonSubgroupBarriers(std::string& wgsl, const std::string& 
 		"var<private> _pxgUniLinTid : u32;\n"
 		"var<workgroup> _pxgUniFlag : u32;\n"
 		"fn _pxgUniBool(c : bool) -> bool {\n"
+		"    workgroupBarrier();\n"
 		"    if (_pxgUniLinTid == u32(0)) { _pxgUniFlag = select(u32(0), u32(1), c); }\n"
-		"    return workgroupUniformLoad(&_pxgUniFlag) != u32(0);\n"
+		"    let _r : bool = workgroupUniformLoad(&_pxgUniFlag) != u32(0);\n"
+		"    workgroupBarrier();\n"
+		"    return _r;\n"
 		"}\n";
 	wgsl.insert(0u, kUniHelper);
+}
+
+// CUDA __syncthreads() synchronizes both shared (workgroup) and global (device)
+// memory. D3D12/NVIDIA GroupMemoryBarrierWithGroupSync also makes UAV writes
+// visible across warps, but Metal's threadgroup_barrier(mem_threadgroup) for
+// bare WGSL workgroupBarrier() does NOT flush device memory (gPxgArena_0).
+// On non-subgroup WebGPU devices (e.g. Apple Metal Safari), upgrade bare
+// workgroupBarrier() outside pure-shared helpers to storageBarrier(); workgroupBarrier();
+// whenever the shader writes to gPxgArena_0.
+static void upgradeWorkgroupBarriersForDeviceCoherence(std::string& wgsl)
+{
+	if(wgsl.find("workgroupBarrier()") == std::string::npos)
+		return;
+	if(wgsl.find("atomicStore(&(gPxgArena_0") == std::string::npos &&
+	   wgsl.find("atomicAdd(&(gPxgArena_0") == std::string::npos &&
+	   wgsl.find("atomicOr(&(gPxgArena_0") == std::string::npos &&
+	   wgsl.find("atomicExchange(&(gPxgArena_0") == std::string::npos &&
+	   wgsl.find("atomicMax(&(gPxgArena_0") == std::string::npos &&
+	   wgsl.find("atomicMin(&(gPxgArena_0") == std::string::npos &&
+	   wgsl.find("atomicAnd(&(gPxgArena_0") == std::string::npos)
+		return;
+
+	struct Span { size_t start; size_t end; };
+	std::vector<Span> skipSpans;
+	const size_t N = wgsl.size();
+	for(size_t i = 0; i < N; )
+	{
+		if(!isWgslTokenChar(wgsl[i])) { ++i; continue; }
+		const size_t ts = i;
+		while(i < N && isWgslTokenChar(wgsl[i])) ++i;
+		if(i - ts == 2u && wgsl.compare(ts, 2u, "fn") == 0)
+		{
+			size_t p = i;
+			while(p < N && std::isspace(static_cast<unsigned char>(wgsl[p]))) ++p;
+			const size_t ns = p;
+			while(p < N && isWgslTokenChar(wgsl[p])) ++p;
+			const std::string fname = wgsl.substr(ns, p - ns);
+			if(fname == "pxgShfl_0" || fname == "pxgShfl_1" ||
+			   fname == "pxgBallot_0" || fname == "pxgBallot_1" ||
+			   fname == "pxgWgUniform_0" || fname == "_pxgUniBool")
+			{
+				const size_t po = wgsl.find('(', p);
+				if(po != std::string::npos)
+				{
+					const size_t pc = findMatchingDelim(wgsl, po, N, '(', ')');
+					if(pc != std::string::npos)
+					{
+						const size_t bo = wgsl.find('{', pc + 1u);
+						if(bo != std::string::npos)
+						{
+							const size_t bc = findMatchingDelim(wgsl, bo, N, '{', '}');
+							if(bc != std::string::npos)
+							{
+								skipSpans.push_back({ bo, bc + 1u });
+								i = bc + 1u;
+								continue;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	auto inSkip = [&](size_t pos) -> bool {
+		for(const auto& sp : skipSpans)
+			if(pos >= sp.start && pos < sp.end) return true;
+		return false;
+	};
+
+	static const std::string kWb = "workgroupBarrier();";
+	static const std::string kSbWb = "storageBarrier(); workgroupBarrier();";
+	std::string out;
+	out.reserve(wgsl.size() + 256u);
+	size_t cur = 0;
+	while(cur < N)
+	{
+		const size_t pos = wgsl.find(kWb, cur);
+		if(pos == std::string::npos)
+		{
+			out.append(wgsl, cur, N - cur);
+			break;
+		}
+		bool alreadyHasSb = false;
+		if(pos > 0u)
+		{
+			size_t back = pos;
+			while(back > 0u && std::isspace(static_cast<unsigned char>(wgsl[back - 1u])))
+				--back;
+			static const char kSb[] = "storageBarrier();";
+			static constexpr size_t kSbLen = sizeof(kSb) - 1u;
+			if(back >= kSbLen && wgsl.compare(back - kSbLen, kSbLen, kSb) == 0)
+				alreadyHasSb = true;
+		}
+		out.append(wgsl, cur, pos - cur);
+		if(!alreadyHasSb && !inSkip(pos))
+			out.append(kSbWb);
+		else
+			out.append(kWb);
+		cur = pos + kWb.size();
+	}
+	wgsl = std::move(out);
 }
 
 // Slang lowers WaveGetLaneIndex() to @builtin(subgroup_invocation_id), which
@@ -774,6 +879,9 @@ static void lowerAtomicCasFallback(std::string& wgsl)
 		const std::string cmp = m[2].str();
 		const std::string v = m[3].str();
 		return "var _word : u32 = (" + w + " >> u32(2));\n"
+			"    if (" + cmp + " == u32(0)) {\n"
+			"        return atomicMax(&(gPxgArena_0[_word]), " + v + ");\n"
+			"    }\n"
 			"    var _done : bool = false;\n"
 			"    var _prev : u32 = u32(0);\n"
 			"    loop {\n"
@@ -1062,7 +1170,9 @@ static size_t replaceWordCallInSlice(std::string& s, size_t begin, size_t end,
 
 static void optimizeWgslArenaAccess(std::string& wgsl, bool supportsSubgroups)
 {
-	if(!hasWgslRmwAtomics(wgsl))
+	const char* noDemoteEnv = std::getenv("PXG_WEBGPU_NO_DEMOTE");
+	const bool allowDemote = !(noDemoteEnv && noDemoteEnv[0] == '1');
+	if(allowDemote && !hasWgslRmwAtomics(wgsl))
 	{
 		if(tryDemoteNonAtomicArena(wgsl))
 			return;
@@ -3594,7 +3704,10 @@ public:
 		if(device.supportsNativeSubgroups() && is1dFullWaves)
 			upgradeWgslForSubgroups(e.wgsl);
 		else
+		{
 			stripSubgroupBuiltin(e.wgsl, e.workgroup);
+			upgradeWorkgroupBarriersForDeviceCoherence(e.wgsl);
+		}
 		optimizeWgslArenaAccess(e.wgsl, device.supportsNativeSubgroups());
 		e.wgslPrepared = true;
 		if(const char* dumpDir = std::getenv("PXG_WGSL_DUMP"))

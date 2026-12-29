@@ -767,7 +767,7 @@ function buildViewerUrl(id, includeFirstOnly = true) {
   const vq = new URLSearchParams();
   vq.set('snippet', id);
   vq.set('lang', currentLang);
-  for (const key of ['cdn', 'assetBase', 'mode', 'noprewarm']) {
+  for (const key of ['cdn', 'assetBase', 'mode', 'noprewarm', 'splitPass', 'noDemote', 'simIos', 'diag']) {
     const val = params.get(key);
     if (val) vq.set(key, val);
   }
@@ -2735,8 +2735,9 @@ async function gunzipBase64(b64) {
 
     globalThis.Module = {
       preRun: [() => {
-        if (autoArenaMb >= 64 && globalThis.Module && globalThis.Module.ENV) {
-          globalThis.Module.ENV.PXG_WEBGPU_ARENA_MB = String(autoArenaMb);
+        if (globalThis.Module && globalThis.Module.ENV) {
+          if (autoArenaMb >= 64) globalThis.Module.ENV.PXG_WEBGPU_ARENA_MB = String(autoArenaMb);
+          if (qs.get('noDemote') === '1') globalThis.Module.ENV.PXG_WEBGPU_NO_DEMOTE = '1';
         }
       }],
       locateFile: (p, prefix) => {
@@ -2749,6 +2750,7 @@ async function gunzipBase64(b64) {
       preinitializedWebGPUDevice: dev,
       preinitializedWebGPUAdapterInfo: preInfo,
       ...(simIos ? { forceDisableAtomicCas: true } : {}),
+      ...(qs.get('splitPass') === '1' ? { forceSplitComputePasses: true } : {}),
       prewarmWebGPUKernels: prewarmList,
       print: (t) => {
         console.log('[PX]', t);

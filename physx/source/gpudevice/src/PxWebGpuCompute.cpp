@@ -573,6 +573,7 @@ EM_JS(uint32_t, pxWebGpuJsSubmitTape, (uint32_t devId, const uint32_t* tapeU32Pt
 	const uBase = Number(tapeU32Ptr) >>> 2;
 	const fBase = Number(tapeF64Ptr) >>> 3;
 	const enc = rec.device.createCommandEncoder();
+	const splitPasses = !!(typeof Module !== 'undefined' && Module.forceSplitComputePasses);
 	let pass = null;
 	let lastPipeId = 0;
 	let lastBg1Id = 0;
@@ -618,6 +619,7 @@ EM_JS(uint32_t, pxWebGpuJsSubmitTape, (uint32_t devId, const uint32_t* tapeU32Pt
 			}
 			pass.dispatchWorkgroups(gx, gy, gz);
 			rec.dispatches++;
+			if (splitPasses) { pass.end(); pass = null; }
 		} else if (op === 4) {
 			const pipeId = HEAPU32[uBase + ui++];
 			const bg0Id = HEAPU32[uBase + ui++];
@@ -656,6 +658,7 @@ EM_JS(uint32_t, pxWebGpuJsSubmitTape, (uint32_t devId, const uint32_t* tapeU32Pt
 			}
 			pass.dispatchWorkgroupsIndirect(indBuf, indOff);
 			rec.dispatches++;
+			if (splitPasses) { pass.end(); pass = null; }
 		} else if (op === 1) {
 			if (pass) { pass.end(); pass = null; }
 			const src = objs[HEAPU32[uBase + ui++]];
