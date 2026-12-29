@@ -180,7 +180,7 @@ const isFileProto = location.protocol === 'file:';
 const rawAssetBase = (qs.get('cdn') || qs.get('assetBase') || globalThis.__PX_ASSET_BASE__ || '').trim();
 const assetBase = rawAssetBase ? (rawAssetBase.endsWith('/') ? rawAssetBase : rawAssetBase + '/') : '';
 const forceRawAssets = qs.get('mode') === 'raw' && !isFileProto;
-const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=1798474940');
+const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=1798477543');
 const autorunFrames = parseInt(qs.get('autorun') || '0', 10) || 0;
 const canPostTelemetry = autorunFrames > 0 && !isFileProto;
 const diagPanelEl = document.getElementById('diagPanel');
@@ -1867,8 +1867,9 @@ async function gunzipBase64(b64) {
 
     globalThis.Module = {
       preRun: [() => {
-        if (autoArenaMb >= 64 && globalThis.Module && globalThis.Module.ENV) {
-          globalThis.Module.ENV.PXG_WEBGPU_ARENA_MB = String(autoArenaMb);
+        if (globalThis.Module && globalThis.Module.ENV) {
+          if (autoArenaMb >= 64) globalThis.Module.ENV.PXG_WEBGPU_ARENA_MB = String(autoArenaMb);
+          if (qs.get('noDemote') === '1') globalThis.Module.ENV.PXG_WEBGPU_NO_DEMOTE = '1';
         }
       }],
       locateFile: (p, prefix) => {
@@ -1881,6 +1882,7 @@ async function gunzipBase64(b64) {
       preinitializedWebGPUDevice: dev,
       preinitializedWebGPUAdapterInfo: preInfo,
       ...(simIos ? { forceDisableAtomicCas: true } : {}),
+      ...(qs.get('splitPass') === '1' ? { forceSplitComputePasses: true } : {}),
       prewarmWebGPUKernels: prewarmList,
       print: (t) => {
         console.log('[PX]', t);

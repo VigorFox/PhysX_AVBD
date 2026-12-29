@@ -318,7 +318,7 @@ function buildViewerUrl(id, includeFirstOnly = true) {
   const vq = new URLSearchParams();
   vq.set('snippet', id);
   vq.set('lang', currentLang);
-  for (const key of ['cdn', 'assetBase', 'mode', 'noprewarm']) {
+  for (const key of ['cdn', 'assetBase', 'mode', 'noprewarm', 'splitPass', 'noDemote', 'simIos', 'diag']) {
     const val = params.get(key);
     if (val) vq.set(key, val);
   }
@@ -331,7 +331,7 @@ function buildViewerUrl(id, includeFirstOnly = true) {
       if (val) vq.set(key, val);
     }
   }
-  if (!isFileProto) vq.set('v', '1798474940');
+  if (!isFileProto) vq.set('v', '1798477543');
   return 'viewer.html?' + vq.toString();
 }
 
