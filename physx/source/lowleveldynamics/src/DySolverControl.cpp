@@ -665,6 +665,8 @@ void solveVParallelAndWriteBack(SolverIslandParams& params, Cm::SpatialVectorF* 
 	const SolverDt solverDt = {params.dt, params.dt, params.invDt};	
 	AvbdEmbeddedIslandBlock* const avbdEmbedded = (params.avbdEmbedded && params.avbdEmbedded->hasJoints())
 		? params.avbdEmbedded : NULL;
+	const bool avbdParallel = avbdEmbedded && avbdEmbedded->canSolveParallel();
+	PxU32 avbdSlotCursor = 0u;
 	PxI32 avbdStepToken = 0;
 	const auto runAvbdBarrier = [&](auto&& fn)
 	{
@@ -709,10 +711,18 @@ void solveVParallelAndWriteBack(SolverIslandParams& params, Cm::SpatialVectorF* 
 				 maxNormalIndex, index, endIndexCount, targetConstraintIndex,
 				 constraintIndex, constraintIndexCompleted);
 
-			runAvbdBarrier([&]() {
-				avbdEmbedded->solvePositionIterPGS(params.solverBodyPoolBase, params.bodyDataList,
-					params.dt, a, PxU32(positionIterations), params.lengthScale);
-			});
+			if (avbdParallel)
+			{
+				avbdEmbedded->solvePositionIterPGSParallel(params.solverBodyPoolBase, params.bodyDataList,
+					params.dt, a, PxU32(positionIterations), params.lengthScale, avbdSlotCursor);
+			}
+			else
+			{
+				runAvbdBarrier([&]() {
+					avbdEmbedded->solvePositionIterPGS(params.solverBodyPoolBase, params.bodyDataList,
+						params.dt, a, PxU32(positionIterations), params.lengthScale);
+				});
+			}
 
 			++normalIteration;
 		}
@@ -752,9 +762,16 @@ void solveVParallelAndWriteBack(SolverIslandParams& params, Cm::SpatialVectorF* 
 				maxNormalIndex, index, endIndexCount, targetConstraintIndex,
 				constraintIndex, constraintIndexCompleted);
 
-		runAvbdBarrier([&]() {
-			avbdEmbedded->solveVelIterPGS(params.solverBodyPoolBase, params.bodyDataList, params.dt);
-		});
+		if (avbdParallel)
+		{
+			avbdEmbedded->solveVelIterPGSParallel(params.solverBodyPoolBase, params.bodyDataList, params.dt, avbdSlotCursor);
+		}
+		else
+		{
+			runAvbdBarrier([&]() {
+				avbdEmbedded->solveVelIterPGS(params.solverBodyPoolBase, params.bodyDataList, params.dt);
+			});
+		}
 
 		++normalIteration;
 	}
@@ -789,11 +806,24 @@ void solveVParallelAndWriteBack(SolverIslandParams& params, Cm::SpatialVectorF* 
 				maxNormalIndex, index, endIndexCount, targetConstraintIndex,
 				constraintIndex, constraintIndexCompleted);
 
-		runAvbdBarrier([&]() {
-			avbdEmbedded->solveVelIterPGS(params.solverBodyPoolBase, params.bodyDataList, params.dt);
+		if (avbdParallel)
+		{
+			avbdEmbedded->solveVelIterPGSParallel(params.solverBodyPoolBase, params.bodyDataList, params.dt, avbdSlotCursor);
 			if (params.writebackPool)
-				avbdEmbedded->writebackAndSaveHistory(*params.writebackPool, params.dt, params.avbdHistoryCache);
-		});
+			{
+				runAvbdBarrier([&]() {
+					avbdEmbedded->writebackAndSaveHistory(*params.writebackPool, params.dt, params.avbdHistoryCache);
+				});
+			}
+		}
+		else
+		{
+			runAvbdBarrier([&]() {
+				avbdEmbedded->solveVelIterPGS(params.solverBodyPoolBase, params.bodyDataList, params.dt);
+				if (params.writebackPool)
+					avbdEmbedded->writebackAndSaveHistory(*params.writebackPool, params.dt, params.avbdHistoryCache);
+			});
+		}
 
 		// At this point we've awaited the completion all rigid partitions and all articulations
 		// No more syncing on the outside of this function is required.
