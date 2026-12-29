@@ -103,8 +103,13 @@ struct SurfaceTable
     PxU32 pairCapacity;
     SurfaceLevel levels[3];
     PxVec3 *residual, *supportNormals;
-    AvbdSoftRigidAccum* rigidAccum;
+    AvbdGpuCouplingRow* couplingRows;
+    PxU32* coupleHeads;
+    AvbdGpuFemAttachRow* femAttachRows;
+    PxU32* femAttachHeads;
     PxU32* dynamicCount;
+    PxU32* femAttachCount;
+    PxU32* solvedStandalone;
     PxU32 numRigidBodies;
     PxU32 hasJoints;
     PxVec3 gravity;

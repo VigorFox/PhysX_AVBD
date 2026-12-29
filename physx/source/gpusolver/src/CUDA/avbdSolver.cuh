@@ -30,6 +30,7 @@
 #include "avbd/DyAvbdRigidPrediction.h"
 #include "avbd/DyAvbdRigidContactStep.h"
 #include "avbd/DyAvbdVelocityContact.h"
+#include "avbd/AvbdSoftRigidCoupling.h"
 
 namespace physx
 {
@@ -462,6 +463,17 @@ namespace physx
 		PxReal beta;
 		PxReal bounceThreshold;
 		PxReal lengthScale;
+
+		// Unified soft-rigid coupling CSR (Route B).
+		AvbdGpuCouplingRow* softCouplingRows;
+		AvbdGpuFemAttachRow* softFemAttachRows;
+		AvbdCouplingCounters* softCouplingCounters;
+		PxU32* softCouplingCounts;
+		PxU32* softCouplingOffsets;
+		PxU32* softCouplingCursors;
+		PxU32* softCouplingRowIds;
+		PxU32 softCouplingCapacity;
+		PxU32 softFemAttachCapacity;
 	};
 }
 

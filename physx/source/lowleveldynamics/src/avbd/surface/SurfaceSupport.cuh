@@ -91,7 +91,7 @@ AVBD_SHEET_FN void restrictSurfaceElastic(const SurfaceTable& t,float dt,PxU32 i
 
 AVBD_SHEET_FN void seedSurfaceRowSlip(const SurfaceTable& t,SurfaceRigidRow& row)
 {
-    if(!row.arity)return;
+    if(!row.arity || row.slot!=t.slot)return;
     float w=row.rigidMobility;
     PxVec3 trial=-row.rigidTravel,elastic(0);
     const auto& level=t.levels[2];
@@ -194,6 +194,26 @@ AVBD_SHEET_FN PxVec3 predictOnSupport(const SurfaceTable& t,const SurfaceView& f
             }
             ref=row.next[ref%3];
         }
+#if defined(__CUDACC__)
+        if(t.coupleHeads && t.couplingRows)
+        {
+            for(PxU32 ref=t.coupleHeads[i];ref!=PX_MAX_U32;)
+            {
+                const AvbdGpuCouplingRow& row=t.couplingRows[ref>>2];
+                if((row.flags & (eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT)) ==
+                    (eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT))
+                {
+                    const float pen=row.gap+row.normal.dot(seed-t.state[i].start);
+                    if(pen<0.f)
+                    {
+                        const float share=invM/(invM+row.rigidMobility);
+                        seed-=row.normal*(pen*share);
+                    }
+                }
+                ref=row.next[ref&3u];
+            }
+        }
+#endif
     }
     return seed;
 }

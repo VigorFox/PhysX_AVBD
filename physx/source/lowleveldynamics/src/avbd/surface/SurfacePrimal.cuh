@@ -97,7 +97,39 @@ extern "C" __global__ void beginSurfaceEpoch(SurfaceTable t,SurfaceView* cloths,
         t.state[i]={start,x.w>0?start+xyz(fc.mVelocity_InvMass[i])*dt:start,start,x.w};
         t.heads[i]=PX_MAX_U32;
         if(t.attachHeads) t.attachHeads[i]=PX_MAX_U32;
+        if(t.coupleHeads) t.coupleHeads[i]=PX_MAX_U32;
+        if(t.femAttachHeads) t.femAttachHeads[i]=PX_MAX_U32;
         surfaceElasticSeed(t,fc,i);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuSurfaceBeginAllLaunch(
+    SurfaceTable* tables, PxU32 nbTables, SurfaceView* cloths,
+    const PxgSolverSharedDesc<IterativeSolveDataAvbd>* sharedDesc)
+{
+    const PxU32 a = blockIdx.y;
+    if(a >= nbTables) return;
+    SurfaceTable& t = tables[a];
+    auto& fc = cloths[t.slot];
+    const float dt = sharedDesc->dt;
+    const PxU32 tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const PxU32 stride = gridDim.x * blockDim.x;
+    if(tid == 0u)
+    {
+        if(t.dynamicCount) *t.dynamicCount = 0u;
+        if(t.femAttachCount) *t.femAttachCount = 0u;
+        if(t.solvedStandalone) *t.solvedStandalone = 0u;
+    }
+    for(PxU32 i = tid; i < t.count; i += stride)
+    {
+        auto x = fc.mPosition_InvMass[i];
+        const PxVec3 start = xyz(x);
+        t.state[i] = {start, x.w > 0.f ? start + xyz(fc.mVelocity_InvMass[i]) * dt : start, start, x.w};
+        t.heads[i] = PX_MAX_U32;
+        if(t.attachHeads) t.attachHeads[i] = PX_MAX_U32;
+        if(t.coupleHeads) t.coupleHeads[i] = PX_MAX_U32;
+        if(t.femAttachHeads) t.femAttachHeads[i] = PX_MAX_U32;
+        surfaceElasticSeed(t, fc, i);
     }
 }
 
@@ -221,7 +253,11 @@ AVBD_SHEET_NOINLINE void solveStaticSurfaceContact(const SurfaceTable& t, PxU32 
 }
 
 template<bool residualOnly>
-AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,PxU32 id,float dt,bool substepped=false)
+AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,PxU32 id,float dt,bool substepped=false
+#if defined(__CUDACC__)
+    ,const AvbdGpuLivePose* livePoses=NULL
+#endif
+)
 {
     const auto state=t.state[id];
     if(state.invMass==0)
@@ -380,6 +416,86 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
             ref=aRow.next[k];
         }
     }
+#if defined(__CUDACC__)
+    if(t.coupleHeads && t.couplingRows)
+    {
+        for(PxU32 ref=t.coupleHeads[id];ref!=PX_MAX_U32;)
+        {
+            const AvbdGpuCouplingRow& row=t.couplingRows[ref>>2];
+            const PxU32 k=ref&3u;
+            if((row.flags & eAVBD_COUPLE_ACTIVE) && (row.rho>0.f))
+            {
+                const float w=row.weights[k];
+                if(row.flags & eAVBD_COUPLE_CONTACT)
+                {
+                    PxVec3 n=row.normal;
+                    PxVec3 rigidDisp(0.f);
+                    if(row.body!=0u && livePoses)
+                    {
+                        const AvbdGpuLivePose lp=livePoses[row.body];
+                        n=lp.q.rotate(row.localNormal);
+                        rigidDisp=(lp.p+lp.q.rotate(row.localAnchor))-row.startAnchor;
+                    }
+                    PxVec3 delta=-rigidDisp;
+                    for(PxU32 m=0u;m<row.arity;++m)
+                        delta+=(xyz(fc.mPosition_InvMass[row.nodes[m]])-t.state[row.nodes[m]].start)*row.weights[m];
+                    PxVec3 f(0.f);
+                    float sn=0.f,st=0.f;
+                    softCoupling::evalContactForce(row,n,delta,f,sn,st);
+                    g+=f*w;
+                    if(residualOnly) extraStiff+=st*(w*w);
+                    else H+=(avbdNodalOuter(n,n)*(sn-st)+PxMat33(PxIdentity)*st)*(w*w);
+                }
+                else
+                {
+                    PxVec3 xc(0.f);
+                    for(PxU32 m=0u;m<row.arity;++m)
+                        xc+=xyz(fc.mPosition_InvMass[row.nodes[m]])*row.weights[m];
+                    PxVec3 pRb=row.localAnchor;
+                    if(row.body!=0u && livePoses)
+                    {
+                        const AvbdGpuLivePose lp=livePoses[row.body];
+                        pRb=lp.p+lp.q.rotate(row.localAnchor);
+                    }
+                    const PxVec3 f=row.dual+(xc-pRb)*row.rho;
+                    g+=f*w;
+                    if(residualOnly) extraStiff+=row.rho*(w*w);
+                    else H+=PxMat33(PxIdentity)*(row.rho*(w*w));
+                }
+            }
+            ref=row.next[k];
+        }
+    }
+    if(t.femAttachHeads && t.femAttachRows)
+    {
+        for(PxU32 ref=t.femAttachHeads[id];ref!=PX_MAX_U32;)
+        {
+            const AvbdGpuFemAttachRow& fRow=t.femAttachRows[ref>>3];
+            const PxU32 side=(ref>>2)&1u;
+            const PxU32 k=ref&3u;
+            if((fRow.flags & eAVBD_FEM_ATT_ACTIVE) && (fRow.rho>0.f))
+            {
+                const PxU32 arity=(side==0u)?fRow.arity0:fRow.arity1;
+                const PxU32* nds=(side==0u)?fRow.nodes0:fRow.nodes1;
+                const PxReal* wts=(side==0u)?fRow.weights0:fRow.weights1;
+                PxVec3 pSelf(0.f);
+                for(PxU32 m=0u;m<arity;++m)
+                    pSelf+=xyz(fc.mPosition_InvMass[nds[m]])*wts[m];
+                const PxVec3 pOther=(side==0u)?fRow.p1:fRow.p0;
+                const PxVec3 err=(side==0u)?(pSelf-pOther):(pOther-pSelf);
+                const PxVec3 f=fRow.dual+err*fRow.rho;
+                const float sign=(side==0u)?1.f:-1.f;
+                const float w=wts[k];
+                const bool sameDomainJacobi=!(fRow.flags & (eAVBD_FEM_ATT_VOL0 | eAVBD_FEM_ATT_VOL1));
+                const float mmScale=sameDomainJacobi ? 2.f : 1.f;
+                g+=f*(sign*w);
+                if(residualOnly) extraStiff+=mmScale*fRow.rho*(w*w);
+                else H+=PxMat33(PxIdentity)*(mmScale*fRow.rho*(w*w));
+            }
+            ref=(side==0u)?fRow.next0[k]:fRow.next1[k];
+        }
+    }
+#endif
     PxVec3 dp(0.f);
     PxVec3 staticNormal(0.f), staticResidual(0.f);
     bool hasStaticResidual=false;
@@ -413,6 +529,34 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
             if(gap<=guard && load>inward){normal=row.normal;inward=load;}
             ref=row.next[ref%3];
         }
+#if defined(__CUDACC__)
+        if(t.coupleHeads && t.couplingRows)
+        {
+            for(PxU32 ref=t.coupleHeads[id];ref!=PX_MAX_U32;)
+            {
+                const AvbdGpuCouplingRow& row=t.couplingRows[ref>>2];
+                if((row.flags & (eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT)) ==
+                    (eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT))
+                {
+                    PxVec3 n=row.normal;
+                    PxVec3 rigidDisp(0.f);
+                    if(row.body!=0u && livePoses)
+                    {
+                        const AvbdGpuLivePose lp=livePoses[row.body];
+                        n=lp.q.rotate(row.localNormal);
+                        rigidDisp=(lp.p+lp.q.rotate(row.localAnchor))-row.startAnchor;
+                    }
+                    PxVec3 delta=-rigidDisp;
+                    for(PxU32 m=0u;m<row.arity;++m)
+                        delta+=(xyz(fc.mPosition_InvMass[row.nodes[m]])-t.state[row.nodes[m]].start)*row.weights[m];
+                    const float gap=row.gap+delta.dot(n);
+                    const float load=n.dot(g);
+                    if(gap<=guard && load>inward){normal=n;inward=load;}
+                }
+                ref=row.next[ref&3u];
+            }
+        }
+#endif
         t.supportNormals[id]=normal;
         t.residual[id]=g-normal*inward;
         t.snapshot[id]=PxVec3(extraStiff,0.f,0.f);
@@ -434,7 +578,9 @@ AVBD_SHEET_FN void seedSurface(const SurfaceTable& t,SurfaceView& fc,PxU32 tid,P
 #include "SurfaceEndPlane.cuh"
 
 #if defined(__CUDACC__)
-AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt,PxU32 tid,PxU32 stride,PxU32 iteration,PxU32 totalIterations=4u,bool substepped=false)
+template<bool BlockLocal = false>
+AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt,PxU32 tid,PxU32 stride,
+    PxU32 iteration,PxU32 totalIterations=4u,bool substepped=false,const AvbdGpuLivePose* livePoses=NULL)
 {
     if (iteration == 0)
     {
@@ -444,14 +590,14 @@ AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt
         for (PxU32 sweep = 0; sweep < sweeps; ++sweep)
         {
             recenterSurfaceEndPlanes(t,fc,tid,stride);
-            avbdGridSync();
+            surfaceBarrier<BlockLocal>();
             for (PxU32 v = tid; v < t.count; v += stride)
             {
                 const SurfacePosition accepted = fc.mPosition_InvMass[v];
                 if (accepted.w > 0)
                     fc.mPosition_InvMass[v] = pack(projectSurfaceOgc<true>(t,fc,v,t.seeds[v],xyz(accepted)),accepted.w);
             }
-            avbdGridSync();
+            surfaceBarrier<BlockLocal>();
         }
     }
     const bool finalIter = (iteration + 1u >= totalIterations);
@@ -461,17 +607,17 @@ AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt
         // velocity publication always follows a converged local contact/friction
         // polish sweep rather than raw coarse-basis prolongation.
         recenterSurfaceEndPlanes(t,fc,tid,stride);
-        avbdGridSync();
-        surfaceBasisPrimal(t,fc,dt,tid,stride,t.levels[0]);
+        surfaceBarrier<BlockLocal>();
+        surfaceBasisPrimal<BlockLocal>(t,fc,dt,tid,stride,t.levels[0],livePoses);
     }
     recenterSurfaceEndPlanes(t,fc,tid,stride);
     for(PxU32 i=tid;i<t.count;i+=stride)t.snapshot[i]=xyz(fc.mPosition_InvMass[i]);
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     for(PxU32 c=0;c<t.colors;++c)
     {
         for(PxU32 j=t.colorEnds[c]+tid;j<t.colorEnds[c+1];j+=stride)
-            solveSurfaceNode<false>(t,fc,t.order[j],dt,substepped);
-        avbdGridSync();
+            solveSurfaceNode<false>(t,fc,t.order[j],dt,substepped,livePoses);
+        surfaceBarrier<BlockLocal>();
     }
     recenterSurfaceEndPlanes(t,fc,tid,stride);
     if (!finalIter)
@@ -479,7 +625,7 @@ AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt
         // Cycle coarse basis corrections across spans 2, 4 and 8; omit level 2 on
         // compact sheets where span 8 collapses into fewer than 16 whole-sheet patches.
         const PxU32 numLevels = (substepped && t.levels[2].count < 16u) ? 2u : 3u;
-        surfaceBasisPrimal(t,fc,dt,tid,stride,t.levels[iteration % numLevels]);
+        surfaceBasisPrimal<BlockLocal>(t,fc,dt,tid,stride,t.levels[iteration % numLevels],livePoses);
     }
 }
 #endif
@@ -495,7 +641,7 @@ AVBD_SHEET_FN void surfaceDual(const SurfaceTable& t,SurfaceView& fc,PxU32 tid,P
     for(PxU32 i=tid;i<end && i<PxMin(*t.nrRows,t.capacity);i+=stride)
     {
         auto& r=t.rows[i];
-        if(r.arity==0)continue;
+        if(r.arity==0 || r.slot!=t.slot)continue;
         PxVec3 force;float sn,st;
         surfaceForce(r,surfaceDelta(t,r,fc),force,sn,st);
         r.dual=force;

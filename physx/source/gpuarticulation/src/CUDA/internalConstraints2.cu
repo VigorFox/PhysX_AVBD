@@ -4028,19 +4028,22 @@ __device__ __forceinline__ void artiAvbdSolveInternalAndFlushImpl(
 		(blockData.mNumFixedTendons[lane] != 0u) ||
 		(blockData.mNumMimicJoints[lane] != 0u));
 
+	const PxReal effDt = (sharedDesc != NULL) ? sharedDesc->dt : dt;
+	const PxReal effInvDt = (sharedDesc != NULL) ? sharedDesc->invDtF32 : invDt;
+
 	for (PxU32 sw = 0u; sw < numSweeps; ++sw)
 	{
 		if (WithTendonMimic && hasTendonOrMimic)
 		{
 			solveInternalSpatialConstraints(scDesc, false, lane);
 			solveInternalFixedConstraints(scDesc, false, lane);
-			solveInternalMimicJointConstraints(scDesc, articulationBiasCoefficient, dt, invDt, velocityIteration, false, lane);
+			solveInternalMimicJointConstraints(scDesc, articulationBiasCoefficient, effDt, effInvDt, velocityIteration, false, lane);
 			PxcFsFlushVelocity(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
 			blockData.mStateDirty[lane] = 0u;
 		}
 
 		artiSolveInternalConstraints1T<IterativeSolveData, false>(
-			scDesc, dt, invDt, 0.0f, velocityIteration, NULL, NULL,
+			scDesc, effDt, effInvDt, 0.0f, velocityIteration, NULL, NULL,
 			sharedDesc, articulationBiasCoefficient, 0.0f,
 			false, false,
 			true, Dy::ArticulationConstraintProcessingConfig::VelLimit::eBEFORE_STATIC_CONSTRAINTS, false);

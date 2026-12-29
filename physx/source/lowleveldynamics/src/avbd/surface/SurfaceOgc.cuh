@@ -81,6 +81,14 @@ AVBD_SHEET_FN void collectSurfacePairs(const SurfaceTable& t,PxU32 a)
 }
 
 #if defined(__CUDACC__)
+template<bool BlockLocal = false>
+AVBD_SHEET_FN void surfaceBarrier()
+{
+    if(BlockLocal) __syncthreads();
+    else avbdGridSync();
+}
+
+template<bool BlockLocal = false>
 AVBD_SHEET_FN void buildSurfaceOgc(const SurfaceTable& t,SurfaceView& fc,float dt,PxU32 tid,PxU32 stride)
 {
     if(!tid)
@@ -93,37 +101,37 @@ AVBD_SHEET_FN void buildSurfaceOgc(const SurfaceTable& t,SurfaceView& fc,float d
     {
         const PxU32 rows=PxMin(*t.nrRows,t.capacity);
         for(PxU32 i=tid;i<t.levels[2].count;i+=stride)restrictSurfaceElastic(t,dt,i);
-        avbdGridSync();
+        surfaceBarrier<BlockLocal>();
         for(PxU32 i=tid;i<rows;i+=stride)seedSurfaceRowSlip(t,t.rows[i]);
-        avbdGridSync();
+        surfaceBarrier<BlockLocal>();
         for(PxU32 v=tid;v<t.count;v+=stride)t.residual[v]=surfaceSlipSeed(t,v);
-        avbdGridSync();
+        surfaceBarrier<BlockLocal>();
         for(PxU32 i=tid;i<t.levels[0].count;i+=stride)restrictSurfaceSlip(t,i);
-        avbdGridSync();
+        surfaceBarrier<BlockLocal>();
     }
     for(PxU32 v=tid;v<t.count;v+=stride)
     {
         t.selfHeads[v]=PX_MAX_U32;
         t.seeds[v]=t.state[v].invMass>0?predictOnSupport(t,fc,v):t.state[v].start;
     }
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     for(PxU32 f=tid;f<t.faces;f+=stride)
         boundSurfaceFace(t,f,fc,dt);
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     for(PxU32 l=tid;l<t.leaves;l+=stride)
         boundSurfaceLeaf(t,l);
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     for(PxU32 base=t.leaves/2;base>0;base/=2)
     {
         for(PxU32 j=tid;j<base;j+=stride)
         {
             const auto node=base+j;t.boxes[node]=mergeSurfaceBox(t.boxes[2*node],t.boxes[2*node+1]);
         }
-        avbdGridSync();
+        surfaceBarrier<BlockLocal>();
     }
     for(PxU32 a=tid;a<t.faces;a+=stride)
         collectSurfacePairs(t,a);
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     const auto pairCount=*t.pairCount;
     if(pairCount>t.pairCapacity)return;
     for(unsigned long long j=tid;j<pairCount;j+=stride)
@@ -131,10 +139,10 @@ AVBD_SHEET_FN void buildSurfaceOgc(const SurfaceTable& t,SurfaceView& fc,float d
         const auto pair=t.pairs[j];
         querySurfacePair(t,fc,pair.x,pair.y,dt);
     }
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     if(t.diagnostics[3])return;
     for(PxU32 v=tid;v<t.count;v+=stride)packSurfacePlaneRange(t,v);
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     if(!tid){atomicMax(t.diagnostics+4,*t.featureCount);if(*t.featureCount)surfaceAdd(t.diagnostics+5,1u);}
 }
 

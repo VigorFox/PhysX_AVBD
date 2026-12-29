@@ -814,8 +814,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneInitCoop
 		const bool dyn = (poses[b].isDynamic != 0u);
 		const PxU32 jCnt = dyn ? jobs.bodyJointCount[b] : 0u;
 		const PxU32 cCnt = dyn ? iter.bodyRowCounts[b] : 0u;
+		const PxU32 sCnt = (dyn && iter.softCouplingCounts) ? iter.softCouplingCounts[b] : 0u;
 		localJSum += jCnt;
-		localASum += (jCnt > 0u || cCnt > 0u) ? 1u : 0u;
+		localASum += (jCnt > 0u || cCnt > 0u || sCnt > 0u) ? 1u : 0u;
 	}
 
 	__shared__ PxU32 shJ[128];
@@ -892,7 +893,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneInitCoop
 		const bool dyn = (b < chunkEnd) && (poses[b].isDynamic != 0u);
 		const PxU32 jCnt = dyn ? jobs.bodyJointCount[b] : 0u;
 		const PxU32 cCnt = dyn ? iter.bodyRowCounts[b] : 0u;
-		const PxU32 act = (jCnt > 0u || cCnt > 0u) ? 1u : 0u;
+		const PxU32 sCnt = (dyn && iter.softCouplingCounts) ? iter.softCouplingCounts[b] : 0u;
+		const PxU32 act = (jCnt > 0u || cCnt > 0u || sCnt > 0u) ? 1u : 0u;
 
 		shJ[threadIdx.x] = jCnt;
 		shA[threadIdx.x] = act;
@@ -915,7 +917,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneInitCoop
 			const PxU32 exclA = carryA + ((threadIdx.x > 0u) ? shA[threadIdx.x - 1u] : 0u);
 			jobs.genBodyJointOffsets[b] = exclJ;
 			jobs.genBodyJointCursors[b] = exclJ;
-			iter.bodiesCold[b].pairLane = (jCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u;
+			iter.bodiesCold[b].pairLane = (jCnt > 0u || sCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u;
 			if (act)
 			{
 				jobs.genActiveBodies[exclA] = b;

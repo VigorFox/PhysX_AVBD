@@ -26,6 +26,7 @@
 
 #ifndef DY_AVBD_VOLUME_TABLE_H
 #define DY_AVBD_VOLUME_TABLE_H
+
 #include "avbd/DyAvbdNodalVolume.h"
 #include "avbd/AvbdSoftRigidCoupling.h"
 
@@ -39,84 +40,81 @@ class PxgFEMFEMAttachment;
 class PxgFEMCloth;
 class PxgSoftBody;
 
-// A packed contact in the same displacement coordinates as the material.
-// reaction is dt times impulse. It belongs to this witness for one step.
-struct AvbdVolumeContact
-{
-    PxVec3 normal;
-    PxReal gap;
-    PxVec4 weights;
-    PxVec3 reaction;
-    PxReal friction;
-    PxU32 next, vertex;
-    PxVec3 localArm;
-    PxU32 body;
-    PxVec3 startPoint;
-    PxReal rigidMobility;
-    PxVec3 rigidDisp;
-    PxU32 isDynamic;
-};
-struct AvbdVolumeAttach
-{
-    PxU32 nodes[4];
-    PxVec4 weights;
-    PxVec3 localAnchor;
-    PxU32 body;
-    PxVec3 startPoint;
-    PxU32 isDynamic;
-    PxVec3 targetDisp;
-    PxReal rigidMobility;
-    PxVec3 reaction;
-    PxU32 active;
-};
 struct AvbdVolumeNp
 {
-    const PxgFemOtherContactInfo* info;
-    const float4 *points, *normals, *barycentrics;
-    const PxsMaterialData* rigidMaterials;
-    const PxsDeformableVolumeMaterialData* volumeMaterials;
-    PxU32 rigidMaterialCount, volumeMaterialCount, capacity;
+	const PxgFemOtherContactInfo* info;
+	const float4* points;
+	const float4* normals;
+	const float4* barycentrics;
+	const PxsMaterialData* rigidMaterials;
+	const PxsDeformableVolumeMaterialData* volumeMaterials;
+	PxU32 rigidMaterialCount;
+	PxU32 volumeMaterialCount;
+	PxU32 capacity;
 };
-struct AvbdVolumeTable
+
+// Per-active-volume material & offset metadata uploaded once per step (64 bytes).
+PX_ALIGN_PREFIX(16)
+struct AvbdVolumeActorDesc
 {
-    enum { MaxColors=32, MaxValence=64, MaxContactsPerTet=32 };
-    const Dy::AvbdNodalVolumeElement* elements;
-    const PxU32* colors;
-    PxMat33* stress;
-    PxVec3* motion;
-    PxU32 slot, count, rows, nbColors;
-    PxReal mu, lambda;
-    PxVec3 gravity;
-    const PxU32 *rigidContacts, *volumeContacts;
-    AvbdVolumeNp np;
-    const PxU32 *tetColors, *tetToSorted;
-    AvbdVolumeContact* contacts;
-    PxU32 *heads, *activeTets, *activeCounts, *stats;
-    PxU32 *support, *activeVertices;
-    PxU32* invalid;
-    volatile PxU32* failure;
-    const PxU32* solverIndices;
-    AvbdSoftRigidAccum* rigidAccum;
-    PxU32* dynamicCount;
-    PxU32 numRigidBodies;
-    PxU32 hasJoints;
-    PxReal linearDamping;
-    PxReal elasticityDamping;
-    const PxgFEMRigidAttachment* rawAttach;
-    const PxU32* activeAttachIds;
-    const PxgFEMFEMAttachment* rawVvAttach;
-    const PxU32* activeVvIds;
-    const PxgFEMFEMAttachment* rawCvAttach;
-    const PxU32* activeCvIds;
-    const PxgFEMCloth* cloths;
-    const PxgSoftBody* allSoftBodies;
-    AvbdVolumeAttach* attachments;
-    PxU32 attachCount;
-    PxU32 nbRigidAttach;
-    PxU32 nbVvAttach;
-    PxU32 nbCvAttach;
-    PxU32 numCloths;
-    PxU32 numSoftBodies;
+	PxVec3 gravity;
+	PxReal mu;
+	PxReal lambda;
+	PxReal linearDamping;
+	PxReal elasticityDamping;
+	PxReal maxLinearVelocity;
+	PxU32 slot;
+	PxU32 vertexBase;
+	PxU32 vertexCount;
+	PxU32 tetBase;
+	PxU32 tetCount;
+	PxU32 hasElasticDamp;
+	PxU32 pad[2];
+}
+PX_ALIGN_SUFFIX(16);
+
+// Scene-wide batched SoA pool for vertex-colored 3x3 AVBD Neo-Hookean softbodies.
+// All active deformable volumes share one contiguous color-bucketed vertex table,
+// eliminating per-actor serial cooperative launches and tet-color overflow limits.
+struct AvbdGlobalVolumePool
+{
+	const Dy::AvbdNodalVolumeElement* elements; // totalTets, global vertex indices
+	const PxU32* tetActor;                      // totalTets -> active actor index
+	const PxU32* vertexTetOffsets;              // totalVerts + 1
+	const PxU32* vertexTetRefs;                 // 4 * totalTets: (globalTet << 2) | corner
+	const PxU32* vertexActor;                   // totalVerts -> active actor index
+	const PxU32* vertexLocalId;                 // totalVerts -> local sim vertex index
+	const PxU32* globalColorOrder;              // totalVerts sorted by global vertex color
+	const PxU32* globalColorOffsets;            // nbColors + 1
+	const AvbdVolumeActorDesc* actors;          // nbActiveActors
+	const PxU32* slotToActive;                  // numSoftBodySlots -> active index or PX_MAX_U32
+
+	PxVec3* posStart;                           // totalVerts
+	PxVec3* posCurr;                            // totalVerts
+	PxVec3* posHat;                             // totalVerts
+	PxReal* invMass;                            // totalVerts
+	PxU32* coupleHeads;                         // totalVerts (AvbdGpuCouplingRow list)
+	PxU32* femAttachHeads;                      // totalVerts (AvbdGpuFemAttachRow list)
+	PxReal* tetMinJ;                            // totalTets
+	PxMat33* startMetrics;                      // totalTets (NULL when no actor has elasticityDamping)
+	PxU32* actorInvalid;                        // nbActiveActors
+	PxU32* actorHatBad;                         // nbActiveActors
+	volatile PxU32* failure;                    // mapped host failure word
+
+	PxU32 totalVerts;
+	PxU32 totalTets;
+	PxU32 nbColors;
+	PxU32 nbActiveActors;
+	PxU32 numSoftBodySlots;
+	PxU32 numRigidBodies;
+	const PxU32* solverIndices;
+	AvbdVolumeNp np;
+	const PxU32* rigidContacts;
+	const PxU32* volumeContacts;
+
+	const PxgFEMRigidAttachment* rawAttach;
+	const PxU32* activeAttachIds;
+	PxU32 nbRigidAttach;
 };
 }
 

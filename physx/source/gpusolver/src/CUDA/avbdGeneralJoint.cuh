@@ -849,6 +849,8 @@ __device__ __noinline__ PxReal evalGeneralBodyScalarEnergy(const Program& p, con
 			}
 		}
 	}
+	if (iter.softCouplingRows && iter.softCouplingCounts && iter.softCouplingCounts[b] != 0u)
+		energy += softCoupling::evalScalarEnergyOnRigid(iter, b, cand);
 	return energy;
 }
 
@@ -1514,7 +1516,8 @@ __device__ __noinline__ bool solveFastLockPrimalBody(const Program& p, const Ite
 	const PxU32 cEnd = WithContacts ? iter.bodyOffsets[b + 1u] : 0u;
 	const PxU32 jBegin = p.genBodyJointOffsets[b];
 	const PxU32 jEnd = p.genBodyJointOffsets[b + 1u];
-	if (cBegin == cEnd && jBegin == jEnd)
+	const PxU32 sCnt = (iter.softCouplingRows && iter.softCouplingCounts) ? iter.softCouplingCounts[b] : 0u;
+	if (cBegin == cEnd && jBegin == jEnd && sCnt == 0u)
 		return true;
 
 	const AvbdGpuBodyPrimal& bp = iter.bodiesPrimal[b];
@@ -1553,7 +1556,9 @@ __device__ __noinline__ bool solveFastLockPrimalBody(const Program& p, const Ite
 	}
 
 	bool scalarObjective = true;
-	const bool anyNonlinearOrBound = WithContacts && (cBegin != cEnd);
+	const bool anyNonlinearOrBound = (WithContacts && (cBegin != cEnd)) || (sCnt != 0u);
+	if (sCnt != 0u)
+		softCoupling::gatherOnRigid<true>(iter, b, pose, h, rhs, scalarObjective, initialEnergy);
 
 	if (WithContacts && cBegin != cEnd)
 	{
@@ -1852,7 +1857,8 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 	const PxU32 cEnd = hasRows ? iter.bodyOffsets[b + 1u] : 0u;
 	const PxU32 jBegin = p.genBodyJointOffsets[b];
 	const PxU32 jEnd = p.genBodyJointOffsets[b + 1u];
-	if (cBegin == cEnd && jBegin == jEnd)
+	const PxU32 sCnt = (iter.softCouplingRows && iter.softCouplingCounts) ? iter.softCouplingCounts[b] : 0u;
+	if (cBegin == cEnd && jBegin == jEnd && sCnt == 0u)
 		return true;
 
 	const AvbdGpuBodyPrimal& bp = iter.bodiesPrimal[b];
@@ -1917,7 +1923,9 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 	}
 
 	bool scalarObjective = true;
-	bool anyNonlinearOrBound = WithContacts && (cBegin != cEnd);
+	bool anyNonlinearOrBound = (WithContacts && (cBegin != cEnd)) || (sCnt != 0u);
+	if (sCnt != 0u)
+		softCoupling::gatherOnRigid<true>(iter, b, pose, h, rhs, scalarObjective, initialEnergy);
 
 	// 1) Incident contact rows (single-pose-load, single-arm-rotate, unrolled 3/6-DOF accumulator).
 	if (WithContacts && cBegin != cEnd)

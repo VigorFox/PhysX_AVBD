@@ -100,29 +100,30 @@ AVBD_SHEET_FN PxVec3 prolongSurfaceBasisPos(const SurfaceTable& t, const Surface
 #if defined(__CUDACC__)
 // Restrict the gradient of the same incremental potential, then prolongate a
 // smooth displacement. No new spring, multiplier or velocity publication.
+template<bool BlockLocal = false>
 AVBD_SHEET_FN void surfaceBasisPrimal(const SurfaceTable& t,SurfaceView& fc,float dt,
-    PxU32 tid,PxU32 stride,const SurfaceLevel& level)
+    PxU32 tid,PxU32 stride,const SurfaceLevel& level,const AvbdGpuLivePose* livePoses=NULL)
 {
-    for(PxU32 v=tid;v<t.count;v+=stride)solveSurfaceNode<true>(t,fc,v,dt);
-    avbdGridSync();
+    for(PxU32 v=tid;v<t.count;v+=stride)solveSurfaceNode<true>(t,fc,v,dt,false,livePoses);
+    surfaceBarrier<BlockLocal>();
     const PxU32 lane=threadIdx.x%32;
     for(PxU32 i=tid/32;i<level.count;i+=stride/32)
     {
         restrictSurfaceBasis(t,fc,dt,level,i,lane,32);
 
     }
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     for(PxU32 v=tid;v<t.count;v+=stride)
     {
         t.residual[v]=prolongSurfaceBasisPos(t,fc,level,v);
     }
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     for(PxU32 v=tid;v<t.count;v+=stride)
     {
         const auto x=fc.mPosition_InvMass[v];
         if(x.w!=0) fc.mPosition_InvMass[v]=pack(t.residual[v],x.w);
     }
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
 }
 #endif
 

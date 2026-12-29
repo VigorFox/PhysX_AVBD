@@ -43,6 +43,7 @@ struct SurfaceRigidRow
     PxVec3 localAnchor = PxVec3(0.f); PxU32 isDynamic = 0u;
     PxVec3 startAnchor = PxVec3(0.f); PxReal rigidMobility = 0.f;
     PxVec3 localNormal = PxVec3(0.f); PxU32 isHalfSpace = 0u;
+    PxU32 slot = 0u;
 };
 struct SurfaceAttachRow
 {

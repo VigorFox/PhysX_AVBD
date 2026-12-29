@@ -52,879 +52,1314 @@
 
 namespace physx
 {
-// Multi-actor GPU nodal deformable program (cloths and Neo-Hookean volumes)
-// running inside the shared AVBD solver step. All device allocations go through
-// PxgHeapMemoryAllocator (PxsHeapStats::eSOLVER) and pinned status memory goes
-// through PX_PINNED_MEMORY_ALLOC_FLAGS / PX_PINNED_MEMORY_FREE.
+// Route B scene-wide batched GPU nodal deformable program (cloths + Neo-Hookean volumes)
+// coupled directly into the unified AVBD outer primal-dual loop via AvbdGpuCouplingRow CSR.
 struct PxgAvbdCudaSolverCore::SurfaceProgram : public PxUserAllocated
 {
-    PX_NOCOPY(SurfaceProgram)
+	PX_NOCOPY(SurfaceProgram)
 public:
-    struct ClothAsset : public PxUserAllocated
-    {
-        PX_NOCOPY(ClothAsset)
-    public:
-        SurfaceTable table = {};
-        PxArray<void*> allocations;
-        PxgTypedCudaBuffer<PxU32> totals;
-        PxgTypedCudaBuffer<PxU32> dynamicCount;
-        const PxTriangleMesh* bakedMesh = NULL;
-        PxReal youngs = 0.f, poissons = 0.f, bend = 0.f;
-        PxU32 slot = PX_MAX_U32;
-        PxU32 grid = 0u;
-        PxU32 epochs = 0u;
-        bool seen = false;
+	static constexpr PxU32 kCompactClothMaxVerts = 1024u;
 
-        explicit ClothAsset(PxgHeapMemoryAllocator& alloc)
-            : totals(alloc, PxsHeapStats::eSOLVER)
-            , dynamicCount(alloc, PxsHeapStats::eSOLVER)
-        {
-        }
+	struct ClothAsset : public PxUserAllocated
+	{
+		PX_NOCOPY(ClothAsset)
+	public:
+		SurfaceTable table = {};
+		PxArray<void*> allocations;
+		PxgTypedCudaBuffer<PxU32> totals;
+		PxgTypedCudaBuffer<PxU32> flagsBuf; // [0]=dynamicCount, [1]=femAttachCount, [2]=solvedStandalone
+		const PxTriangleMesh* bakedMesh = NULL;
+		PxReal youngs = 0.f, poissons = 0.f, bend = 0.f;
+		PxU32 slot = PX_MAX_U32;
+		PxU32 grid = 0u;
+		PxU32 epochs = 0u;
+		bool seen = false;
 
-        void releaseAllocations(PxgHeapMemoryAllocator& alloc)
-        {
-            for(PxU32 i = 0u; i < allocations.size(); ++i)
-                alloc.deallocate(allocations[i]);
-            allocations.clear();
-            bakedMesh = NULL;
-            grid = 0u;
-        }
-    };
+		explicit ClothAsset(PxgHeapMemoryAllocator& alloc)
+			: totals(alloc, PxsHeapStats::eSOLVER)
+			, flagsBuf(alloc, PxsHeapStats::eSOLVER)
+		{
+		}
 
-    struct VolumeAsset : public PxUserAllocated
-    {
-        PX_NOCOPY(VolumeAsset)
-    public:
-        AvbdVolumeTable volume = {};
-        PxArray<void*> allocations;
-        PxgTypedCudaBuffer<PxU32> dynamicCount;
-        const PxTetrahedronMesh* simMesh = NULL;
-        const void* auxData = NULL;
-        PxU32 slot = PX_MAX_U32;
-        PxU32 grid = 0u;
-        PxU32 epochs = 0u;
-        bool seen = false;
+		void releaseAllocations(PxgHeapMemoryAllocator& alloc)
+		{
+			for (PxU32 i = 0u; i < allocations.size(); ++i)
+				alloc.deallocate(allocations[i]);
+			allocations.clear();
+			bakedMesh = NULL;
+			grid = 0u;
+		}
+	};
 
-        explicit VolumeAsset(PxgHeapMemoryAllocator& alloc)
-            : dynamicCount(alloc, PxsHeapStats::eSOLVER)
-        {
-        }
+	struct VolumeAsset : public PxUserAllocated
+	{
+		PX_NOCOPY(VolumeAsset)
+	public:
+		AvbdVolumeCook cook;
+		const PxTetrahedronMesh* simMesh = NULL;
+		const void* auxData = NULL;
+		PxU32 slot = PX_MAX_U32;
+		PxU32 vertCount = 0u;
+		PxU32 tetCount = 0u;
+		PxU32 cookVersion = 0u;
+		PxU32 epochs = 0u;
+		bool seen = false;
+		VolumeAsset() {}
+	};
 
-        void releaseAllocations(PxgHeapMemoryAllocator& alloc)
-        {
-            for(PxU32 i = 0u; i < allocations.size(); ++i)
-                alloc.deallocate(allocations[i]);
-            allocations.clear();
-            volume.stats = NULL;
-            volume.count = 0u;
-            simMesh = NULL;
-            auxData = NULL;
-            grid = 0u;
-        }
-    };
+	PxgAvbdCudaSolverCore& solver;
+	PxgHeapMemoryAllocator& deviceAlloc;
 
-    PxgAvbdCudaSolverCore& solver;
-    PxgHeapMemoryAllocator& deviceAlloc;
-    CUfunction compileRows = NULL, solveSurface = NULL, solveVolume = NULL, beginEpoch = NULL, writeRange = NULL, femAttachCouple = NULL;
-    PxgTypedCudaBuffer<float> queryDistances;
-    PxgTypedCudaBuffer<SurfaceRigidRow> rows;
-    PxgTypedCudaBuffer<AvbdSoftRigidAccum> rigidAccum;
-    PxgTypedCudaBuffer<SurfaceAttachRow> clothAttachRows;
-    PxgTypedCudaBuffer<AvbdVolumeAttach> volumeAttachRows;
-    PxArray<ClothAsset*> mCloths;
-    PxArray<VolumeAsset*> mVolumes;
-    PxArray<PxU32> mActiveClothIndices;
-    PxArray<PxU32> mActiveVolumeIndices;
-    const PxgFEMCloth* clothBuffer = NULL;
-    PxgSoftBody* softBodies = NULL;
-    PxU32* mappedFailure = NULL; // [0]: cloth failure, [1]: volume failure
-    volatile PxU32* deviceClothFailure = NULL;
-    volatile PxU32* deviceVolumeFailure = NULL;
-    bool failed = false, prepared = false, released = false;
+	// Resolved CUDA kernel functions.
+	CUfunction writeRange = NULL;
+	CUfunction surfaceBeginAll = NULL;
+	CUfunction surfaceCompileAll = NULL;
+	CUfunction femFemCompile = NULL;
+	CUfunction surfacePrepareBatch = NULL;
+	CUfunction surfaceIterBatch = NULL;
+	CUfunction surfacePrepareCoop = NULL;
+	CUfunction surfaceIterCoop = NULL;
+	CUfunction surfacePublishAll = NULL;
+	CUfunction volBeginVerts = NULL;
+	CUfunction volBeginTets = NULL;
+	CUfunction volAdmitHat = NULL;
+	CUfunction volCompileContacts = NULL;
+	CUfunction volCompileAttach = NULL;
+	CUfunction volPrimalColor = NULL;
+	CUfunction volPrimalFused = NULL;
+	CUfunction volCertifyTets = NULL;
+	CUfunction volPublishVerts = NULL;
+	CUfunction volSyncColl = NULL;
+	CUfunction softCoupleReset = NULL;
+	CUfunction softCoupleCsr = NULL;
+	CUfunction softCoupleSyncFem = NULL;
+	CUfunction softCoupleDual = NULL;
 
-    bool check(CUresult err, const char* op)
-    {
-        if(err == CUDA_SUCCESS)
-            return true;
-        failed = true;
-        const char* detail = NULL;
-        cuGetErrorString(err, &detail);
-        PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "Native AVBD nodal %s failed (%s)", op, detail ? detail : "CUDA error");
-        return false;
-    }
+	// Surface scene-wide device buffers.
+	PxgTypedCudaBuffer<float> queryDistances;
+	PxgTypedCudaBuffer<SurfaceRigidRow> rows;
+	PxgTypedCudaBuffer<SurfaceTable> activeClothTablesDev;
+	PxgTypedCudaBuffer<PxU32> clothSlotToActiveDev;
+	PxgTypedCudaBuffer<PxU32> compactClothIndicesDev;
 
-    template<class T> T* allocateInto(PxArray<void*>& list, size_t count, const T* src = NULL)
-    {
-        const size_t bytes = sizeof(T) * count;
-        if(bytes == 0u)
-            return NULL;
-        void* mem = deviceAlloc.allocate(bytes, PxsHeapStats::eSOLVER, PX_FL);
-        if(!mem)
-        {
-            failed = true;
-            PxGetFoundation().error(PxErrorCode::eOUT_OF_MEMORY, PX_FL,
-                "Native AVBD nodal cache allocation failed (%llu bytes)", static_cast<unsigned long long>(bytes));
-            return NULL;
-        }
-        list.pushBack(mem);
-        const CUdeviceptr ptr = reinterpret_cast<CUdeviceptr>(mem);
-        if(src && !check(solver.mCudaContext->memcpyHtoD(ptr, src, bytes), "asset upload"))
-            return NULL;
-        return reinterpret_cast<T*>(ptr);
-    }
+	// Global batched volume SoA pool device buffers.
+	AvbdGlobalVolumePool volPool = {};
+	PxgTypedCudaBuffer<AvbdGlobalVolumePool> volPoolDev;
+	PxArray<void*> volPoolAllocations;
+	PxgTypedCudaBuffer<AvbdVolumeActorDesc> volActorsDev;
+	PxArray<AvbdVolumeActorDesc> hostVolActors;
+	PxArray<PxU32> hostVolColorCounts;
+	PxU64 volPoolTopologyHash = 0ull;
+	PxU32 mMaxActiveClothVerts = 0u;
+	bool volPoolHasStartMetrics = false;
 
-    bool ensureMappedStatus()
-    {
-        if(mappedFailure)
-            return true;
-        mappedFailure = PX_PINNED_MEMORY_ALLOC_FLAGS(PxU32, *solver.mCudaContextManager, 2,
-            CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP);
-        if(!mappedFailure)
-        {
-            failed = true;
-            PxGetFoundation().error(PxErrorCode::eOUT_OF_MEMORY, PX_FL, "Native AVBD nodal status allocation failed");
-            return false;
-        }
-        mappedFailure[0] = 0u;
-        mappedFailure[1] = 0u;
-        CUdeviceptr deviceStatus = 0;
-        if(!check(solver.mCudaContext->memHostGetDevicePointer(&deviceStatus, mappedFailure, 0), "status mapping"))
-            return false;
-        deviceClothFailure = reinterpret_cast<volatile PxU32*>(deviceStatus);
-        deviceVolumeFailure = reinterpret_cast<volatile PxU32*>(deviceStatus + sizeof(PxU32));
-        return true;
-    }
+	PxArray<ClothAsset*> mCloths;
+	PxArray<VolumeAsset*> mVolumes;
+	PxArray<PxU32> mActiveClothIndices;
+	PxArray<PxU32> mActiveVolumeIndices;
+	PxArray<PxU32> mCompactClothLocalIndices;
+	PxArray<PxU32> mLargeClothLocalIndices;
+	PxArray<SurfaceTable> mHostActiveClothTables;
+	PxArray<PxU32> mHostClothSlotToActive;
 
-    bool configureGrid(CUfunction fn, PxU32 count, PxU32& outGrid)
-    {
-        if(count <= 512u)
-        {
-            outGrid = 1u;
-            return true;
-        }
-        int blocks = 0, sms = 0;
-        if(!check(cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 128, 0), "cooperative occupancy") ||
-           !check(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, solver.mCudaContextManager->getDevice()), "device query"))
-            return false;
-        outGrid = PxMin(PxU32(sms * blocks), (count + 127u) / 128u);
-        return outGrid != 0u;
-    }
+	const PxgFEMCloth* clothBuffer = NULL;
+	PxgSoftBody* softBodies = NULL;
+	PxU32* mappedFailure = NULL; // [0]: cloth failure, [1]: volume failure
+	volatile PxU32* deviceClothFailure = NULL;
+	volatile PxU32* deviceVolumeFailure = NULL;
+	PxU32 mNumClothSlots = 0u;
+	PxU32 mNumSoftBodySlots = 0u;
+	PxU32 mTotalCouplingEst = 256u;
+	PxU32 mNbFemAttachments = 0u;
+	bool failed = false, prepared = false, released = false;
 
-    bool resolveSurfaceKernels()
-    {
-        if(writeRange && solveSurface)
-            return !failed;
-        auto* wrangler = solver.mGpuKernelWranglerManager->getKernelWrangler();
-        writeRange = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_QUERY);
-        compileRows = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ROWS);
-        beginEpoch = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_EPOCH);
-        solveSurface = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_COOP);
-        if(writeRange && compileRows && beginEpoch && solveSurface)
-            return true;
-        failed = true;
-        PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD surface kernels are unavailable.");
-        return false;
-    }
+	bool check(CUresult err, const char* op)
+	{
+		if (err == CUDA_SUCCESS)
+			return true;
+		failed = true;
+		const char* detail = NULL;
+		cuGetErrorString(err, &detail);
+		PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL,
+			"Native AVBD nodal %s failed (%s)", op, detail ? detail : "CUDA error");
+		return false;
+	}
 
-    bool resolveVolumeKernels()
-    {
-        if(solveVolume)
-            return !failed;
-        auto* wrangler = solver.mGpuKernelWranglerManager->getKernelWrangler();
-        solveVolume = wrangler->getCuFunction(PxgKernelIds::AVBD_VOLUME_COOP);
-        if(solveVolume)
-            return true;
-        failed = true;
-        PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD volume kernel is unavailable.");
-        return false;
-    }
+	template<class T> T* allocateInto(PxArray<void*>& list, size_t count, const T* src = NULL)
+	{
+		const size_t bytes = sizeof(T) * count;
+		if (bytes == 0u)
+			return NULL;
+		void* mem = deviceAlloc.allocate(bytes, PxsHeapStats::eSOLVER, PX_FL);
+		if (!mem)
+		{
+			failed = true;
+			PxGetFoundation().error(PxErrorCode::eOUT_OF_MEMORY, PX_FL,
+				"Native AVBD nodal cache allocation failed (%llu bytes)", static_cast<unsigned long long>(bytes));
+			return NULL;
+		}
+		list.pushBack(mem);
+		const CUdeviceptr ptr = reinterpret_cast<CUdeviceptr>(mem);
+		if (src && !check(solver.mCudaContext->memcpyHtoD(ptr, src, bytes), "asset upload"))
+			return NULL;
+		return reinterpret_cast<T*>(ptr);
+	}
 
-    bool resolveFemAttachKernel()
-    {
-        if(femAttachCouple)
-            return !failed;
-        auto* wrangler = solver.mGpuKernelWranglerManager->getKernelWrangler();
-        femAttachCouple = wrangler->getCuFunction(PxgKernelIds::AVBD_FEM_ATTACH_COUPLE);
-        if(femAttachCouple)
-            return true;
-        failed = true;
-        PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD FEM-FEM attachment kernel is unavailable.");
-        return false;
-    }
+	bool ensureMappedStatus()
+	{
+		if (mappedFailure)
+			return true;
+		mappedFailure = PX_PINNED_MEMORY_ALLOC_FLAGS(PxU32, *solver.mCudaContextManager, 2,
+			CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP);
+		if (!mappedFailure)
+		{
+			failed = true;
+			PxGetFoundation().error(PxErrorCode::eOUT_OF_MEMORY, PX_FL, "Native AVBD nodal status allocation failed");
+			return false;
+		}
+		mappedFailure[0] = 0u;
+		mappedFailure[1] = 0u;
+		CUdeviceptr deviceStatus = 0;
+		if (!check(solver.mCudaContext->memHostGetDevicePointer(&deviceStatus, mappedFailure, 0), "status mapping"))
+			return false;
+		deviceClothFailure = reinterpret_cast<volatile PxU32*>(deviceStatus);
+		deviceVolumeFailure = reinterpret_cast<volatile PxU32*>(deviceStatus + sizeof(PxU32));
+		return true;
+	}
 
-    ClothAsset* findOrCreateCloth(PxU32 slot)
-    {
-        for(PxU32 i = 0u; i < mCloths.size(); ++i)
-        {
-            if(mCloths[i]->slot == slot)
-                return mCloths[i];
-        }
-        ClothAsset* asset = PX_NEW(ClothAsset)(deviceAlloc);
-        asset->slot = slot;
-        mCloths.pushBack(asset);
-        return asset;
-    }
+	bool configureCoopGrid(CUfunction fn, PxU32 count, PxU32& outGrid)
+	{
+		if (count <= kCompactClothMaxVerts)
+		{
+			outGrid = 1u;
+			return true;
+		}
+		int blocks = 0, sms = 0;
+		if (!check(cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 128, 0), "cooperative occupancy") ||
+			!check(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, solver.mCudaContextManager->getDevice()), "device query"))
+			return false;
+		outGrid = PxMin(PxU32(sms * blocks), (count + 127u) / 128u);
+		return outGrid != 0u;
+	}
 
-    VolumeAsset* findOrCreateVolume(PxU32 slot)
-    {
-        for(PxU32 i = 0u; i < mVolumes.size(); ++i)
-        {
-            if(mVolumes[i]->slot == slot)
-                return mVolumes[i];
-        }
-        VolumeAsset* asset = PX_NEW(VolumeAsset)(deviceAlloc);
-        asset->slot = slot;
-        mVolumes.pushBack(asset);
-        return asset;
-    }
+	bool resolveCouplingKernels()
+	{
+		if (softCoupleReset && softCoupleCsr && softCoupleSyncFem && softCoupleDual && femFemCompile)
+			return !failed;
+		auto* wrangler = solver.mGpuKernelWranglerManager->getKernelWrangler();
+		softCoupleReset = wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_COUPLE_RESET);
+		softCoupleCsr = wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_COUPLE_CSR);
+		softCoupleSyncFem = wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_COUPLE_SYNC_FEM);
+		softCoupleDual = wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_COUPLE_DUAL);
+		femFemCompile = wrangler->getCuFunction(PxgKernelIds::AVBD_FEM_FEM_COMPILE);
+		if (softCoupleReset && softCoupleCsr && softCoupleSyncFem && softCoupleDual && femFemCompile)
+			return true;
+		failed = true;
+		PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD soft-rigid coupling kernels are unavailable.");
+		return false;
+	}
 
-    bool bindClothSlot(PxgSimulationController& controller, PxU32 slot, PxU32& outAssetIndex, const char*& failReason)
-    {
-        auto* surface = controller.getBodySimManager().mDeformableSurfaces[slot];
-        const auto* mesh = surface ? surface->getTriangleMesh() : NULL;
-        if(!mesh || surface->getCore().materialHandles.size() != 1)
-            { failReason = "mesh_or_mat_count"; return false; }
-        PxgGpuNarrowphaseCore* npCore = solver.mGpuContext->getNarrowphaseCore();
-        const PxU16 gpuMatIdx = npCore ? npCore->findFEMClothMaterialIndex(surface->getCore().materialHandles[0]) : PX_INVALID_U16;
-        if(gpuMatIdx == PX_INVALID_U16)
-            { failReason = "mat_index"; return false; }
-        auto& material = npCore->mGpuFEMClothMaterialManager.getCPUMaterialData()[gpuMatIdx];
-        const auto& core = surface->getCore();
-        if((core.bodyFlags & PxDeformableBodyFlag::eDISABLE_SELF_COLLISION) || core.linearDamping < 0.f || !PxIsFinite(core.linearDamping) ||
-           core.nbCollisionSubsteps != 1 || core.nbCollisionPairUpdatesPerTimestep != 1 ||
-           !(material.elasticityDamping >= 0.f && PxIsFinite(material.elasticityDamping)) ||
-           !(material.bendingDamping >= 0.f && PxIsFinite(material.bendingDamping)))
-            { failReason = "core_or_damping"; return false; }
+	bool resolveSurfaceKernels()
+	{
+		if (writeRange && surfaceBeginAll && surfaceCompileAll && surfacePrepareBatch &&
+			surfaceIterBatch && surfacePrepareCoop && surfaceIterCoop && surfacePublishAll)
+			return !failed;
+		auto* wrangler = solver.mGpuKernelWranglerManager->getKernelWrangler();
+		writeRange = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_QUERY);
+		surfaceBeginAll = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_BEGIN_ALL);
+		surfaceCompileAll = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_COMPILE_ALL);
+		surfacePrepareBatch = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_PREPARE_BATCH);
+		surfaceIterBatch = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_BATCH);
+		surfacePrepareCoop = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_PREPARE_COOP);
+		surfaceIterCoop = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_COOP);
+		surfacePublishAll = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_PUBLISH_ALL);
+		if (writeRange && surfaceBeginAll && surfaceCompileAll && surfacePrepareBatch &&
+			surfaceIterBatch && surfacePrepareCoop && surfaceIterCoop && surfacePublishAll)
+			return resolveCouplingKernels();
+		failed = true;
+		PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD surface kernels are unavailable.");
+		return false;
+	}
 
-        if(!resolveSurfaceKernels() || !ensureMappedStatus())
-            { failReason = "kernels_or_status"; return false; }
+	bool resolveVolumeKernels()
+	{
+		if (volBeginVerts && volBeginTets && volAdmitHat && volCompileContacts &&
+			volCompileAttach && volPrimalColor && volPrimalFused && volCertifyTets && volPublishVerts && volSyncColl)
+			return !failed;
+		auto* wrangler = solver.mGpuKernelWranglerManager->getKernelWrangler();
+		volBeginVerts = wrangler->getCuFunction(PxgKernelIds::AVBD_VOLUME_BEGIN_VERTS);
+		volBeginTets = wrangler->getCuFunction(PxgKernelIds::AVBD_VOLUME_BEGIN_TETS);
+		volAdmitHat = wrangler->getCuFunction(PxgKernelIds::AVBD_VOLUME_ADMIT_HAT);
+		volCompileContacts = wrangler->getCuFunction(PxgKernelIds::AVBD_VOLUME_COMPILE_CONTACTS);
+		volCompileAttach = wrangler->getCuFunction(PxgKernelIds::AVBD_VOLUME_COMPILE_ATTACH);
+		volPrimalColor = wrangler->getCuFunction(PxgKernelIds::AVBD_VOLUME_PRIMAL_COLOR);
+		volPrimalFused = wrangler->getCuFunction(PxgKernelIds::AVBD_VOLUME_PRIMAL_FUSED);
+		volCertifyTets = wrangler->getCuFunction(PxgKernelIds::AVBD_VOLUME_CERTIFY_TETS);
+		volPublishVerts = wrangler->getCuFunction(PxgKernelIds::AVBD_VOLUME_PUBLISH_VERTS);
+		volSyncColl = wrangler->getCuFunction(PxgKernelIds::AVBD_VOLUME_SYNC_COLL);
+		if (volBeginVerts && volBeginTets && volAdmitHat && volCompileContacts &&
+			volCompileAttach && volPrimalColor && volPrimalFused && volCertifyTets && volPublishVerts && volSyncColl)
+			return resolveCouplingKernels();
+		failed = true;
+		PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "AVBD volume kernels are unavailable.");
+		return false;
+	}
 
-        ClothAsset* asset = findOrCreateCloth(slot);
-        asset->seen = true;
-        outAssetIndex = PX_MAX_U32;
-        for(PxU32 i = 0u; i < mCloths.size(); ++i)
-            if(mCloths[i] == asset) { outAssetIndex = i; break; }
+	void releaseVolumePoolAllocations()
+	{
+		for (PxU32 i = 0u; i < volPoolAllocations.size(); ++i)
+			deviceAlloc.deallocate(volPoolAllocations[i]);
+		volPoolAllocations.clear();
+		volPool = {};
+		volPoolTopologyHash = 0ull;
+		volPoolHasStartMetrics = false;
+	}
 
-        SurfaceTable& table = asset->table;
-        table.elasticDamp = material.elasticityDamping;
-        table.bendDamp = material.bendingDamping;
+	ClothAsset* findOrCreateCloth(PxU32 slot)
+	{
+		for (PxU32 i = 0u; i < mCloths.size(); ++i)
+			if (mCloths[i]->slot == slot)
+				return mCloths[i];
+		ClothAsset* asset = PX_NEW(ClothAsset)(deviceAlloc);
+		asset->slot = slot;
+		mCloths.pushBack(asset);
+		return asset;
+	}
 
-        const bool cacheValid = (asset->bakedMesh == mesh) && (table.slot == slot) &&
-            (asset->youngs == material.youngs) && (asset->poissons == material.poissons) &&
-            (asset->bend == material.bendingStiffness) && (table.radius == material.thickness);
+	VolumeAsset* findOrCreateVolume(PxU32 slot)
+	{
+		for (PxU32 i = 0u; i < mVolumes.size(); ++i)
+			if (mVolumes[i]->slot == slot)
+				return mVolumes[i];
+		VolumeAsset* asset = PX_NEW(VolumeAsset)();
+		asset->slot = slot;
+		mVolumes.pushBack(asset);
+		return asset;
+	}
 
-        if(!cacheValid)
-        {
-            if(asset->bakedMesh)
-                asset->releaseAllocations(deviceAlloc);
-            asset->youngs = material.youngs;
-            asset->poissons = material.poissons;
-            asset->bend = material.bendingStiffness;
-            SurfaceCook cook;
-            if(!cook.build(*mesh, material))
-                { failReason = "surface_cook"; return false; }
-            table = {};
-            table.elasticDamp = material.elasticityDamping;
-            table.bendDamp = material.bendingDamping;
-            table.failure = deviceClothFailure;
-            table.slot = slot;
-            table.count = mesh->getNbVertices();
-            table.elements = allocateInto(asset->allocations, cook.elements.size(), cook.elements.begin());
-            table.refs = allocateInto(asset->allocations, cook.refs.size(), cook.refs.begin());
-            table.offsets = allocateInto(asset->allocations, cook.offsets.size(), cook.offsets.begin());
-            table.order = allocateInto(asset->allocations, cook.order.size(), cook.order.begin());
-            table.colorEnds = allocateInto(asset->allocations, cook.colorEnds.size(), cook.colorEnds.begin());
-            table.colors = PxU32(cook.colorEnds.size() - 1);
-            table.radius = material.thickness;
-            table.ogcSep = (table.count <= 4096u) ? PxMin(material.thickness, 0.45f * cook.minEdge) : (0.5f * material.thickness);
-            table.faces = mesh->getNbTriangles();
-            table.leaves = 1u;
-            while(table.leaves < (table.faces + 7u) / 8u)
-                table.leaves *= 2u;
-            table.boxes = allocateInto<SurfaceBox>(asset->allocations, 2u * table.leaves);
-            table.faceBoxes = allocateInto<SurfaceBox>(asset->allocations, table.faces);
-            table.selfHeads = allocateInto<PxU32>(asset->allocations, table.count);
-            table.featureCount = allocateInto<PxU32>(asset->allocations, 1u);
-            table.featureCapacity = 32u * table.count;
-            table.features = allocateInto<SurfaceFeature>(asset->allocations, table.featureCapacity);
-            table.seeds = allocateInto<PxVec3>(asset->allocations, table.count);
-            table.snapshot = allocateInto<PxVec3>(asset->allocations, table.count);
-            table.nodeColor = allocateInto(asset->allocations, cook.colors.size(), cook.colors.begin());
-            table.heads = allocateInto<PxU32>(asset->allocations, table.count);
-            table.attachHeads = allocateInto<PxU32>(asset->allocations, table.count);
-            table.state = allocateInto<SurfaceState>(asset->allocations, table.count);
-            table.residual = allocateInto<PxVec3>(asset->allocations, table.count);
-            table.supportNormals = allocateInto<PxVec3>(asset->allocations, table.count);
-            if(table.featureCapacity > PX_MAX_U32 / 6u)
-                return false;
-            table.pairCapacity = 6u * table.featureCapacity;
-            table.pairs = allocateInto<uint2>(asset->allocations, table.pairCapacity);
-            table.pairCount = allocateInto<unsigned long long>(asset->allocations, 1u);
-            const size_t maxIncidence = size_t(6u) * table.featureCapacity;
-            table.planeRanges = allocateInto<uint4>(asset->allocations, table.count);
-            table.planes = allocateInto<float4>(asset->allocations, maxIncidence);
-            table.planeRows = allocateInto<PxU32>(asset->allocations, maxIncidence);
-            table.forceRefs = allocateInto<PxU32>(asset->allocations, maxIncidence);
-            table.planeCount = allocateInto<PxU32>(asset->allocations, 1u);
-            table.planeShift = allocateInto<float>(asset->allocations, table.featureCapacity);
-            for(PxU32 k = 0u; k < sizeof(table.levels) / sizeof(table.levels[0]); ++k)
-            {
-                SurfaceBasisCook basis;
-                if(!basis.build(*mesh, cook, 2u << k))
-                    { failReason = "basis_cook"; return false; }
-                auto& l = table.levels[k];
-                l.count = PxU32(basis.stiffness.size());
-                l.interpolation = allocateInto(asset->allocations, basis.interpolation.size(), basis.interpolation.begin());
-                l.terms = allocateInto(asset->allocations, basis.terms.size(), basis.terms.begin());
-                l.offsets = allocateInto(asset->allocations, basis.offsets.size(), basis.offsets.begin());
-                l.stiffness = allocateInto(asset->allocations, l.count, basis.stiffness.begin());
-                l.diagonal = allocateInto(asset->allocations, l.count, basis.diagonal.begin());
-                l.delta = allocateInto<PxVec3>(asset->allocations, l.count);
-                l.centers = allocateInto<PxVec3>(asset->allocations, l.count);
-                l.rotations = allocateInto<PxVec3>(asset->allocations, l.count);
-            }
-            asset->totals.allocate(8u * sizeof(PxU32), PX_FL);
-            table.diagnostics = reinterpret_cast<PxU32*>(asset->totals.getDevicePtr());
-            if(!check(solver.mCudaContext->memsetD32Async(asset->totals.getDevicePtr(), 0u, 8u, solver.mStream), "reset counters"))
-                return false;
-            if(!configureGrid(solveSurface, table.count, asset->grid))
-                return false;
-            asset->bakedMesh = mesh;
-            if(std::getenv("PHYSX_AVBD_SURFACE_STATS"))
-                std::printf("[NATIVE_SURFACE_ASSET] slot=%u vertices=%u faces=%u materialRows=%u colors=%u cooperativeBlocks=%u\n",
-                    slot, table.count, mesh->getNbTriangles(), cook.elements.size(), table.colors, asset->grid);
-        }
-        return !failed && asset->grid > 0u;
-    }
+	bool bindClothSlot(PxgSimulationController& controller, PxU32 slot, PxU32& outAssetIndex, const char*& failReason)
+	{
+		auto* surface = controller.getBodySimManager().mDeformableSurfaces[slot];
+		const auto* mesh = surface ? surface->getTriangleMesh() : NULL;
+		if (!mesh || surface->getCore().materialHandles.size() != 1)
+			{ failReason = "mesh_or_mat_count"; return false; }
+		PxgGpuNarrowphaseCore* npCore = solver.mGpuContext->getNarrowphaseCore();
+		const PxU16 gpuMatIdx = npCore ? npCore->findFEMClothMaterialIndex(surface->getCore().materialHandles[0]) : PX_INVALID_U16;
+		if (gpuMatIdx == PX_INVALID_U16)
+			{ failReason = "mat_index"; return false; }
+		auto& material = npCore->mGpuFEMClothMaterialManager.getCPUMaterialData()[gpuMatIdx];
+		const auto& core = surface->getCore();
+		if ((core.bodyFlags & PxDeformableBodyFlag::eDISABLE_SELF_COLLISION) || core.linearDamping < 0.f || !PxIsFinite(core.linearDamping) ||
+			core.nbCollisionSubsteps != 1 || core.nbCollisionPairUpdatesPerTimestep != 1 ||
+			!(material.elasticityDamping >= 0.f && PxIsFinite(material.elasticityDamping)) ||
+			!(material.bendingDamping >= 0.f && PxIsFinite(material.bendingDamping)))
+			{ failReason = "core_or_damping"; return false; }
 
-    bool bindVolumeSlot(PxgSimulationController& controller, PxU32 slot, PxU32& outAssetIndex)
-    {
-        auto& sim = *controller.getSimulationCore();
-        auto* body = controller.getBodySimManager().mDeformableVolumes[slot];
-        if(!body || !body->getSimulationMesh() || !body->getAuxData())
-            return false;
-        const auto& c = body->getCore();
-        if(c.materialHandles.size() != 1 || c.cpuMaterialModel != PxDeformableVolumeMaterialModel::eNEO_HOOKEAN ||
-           !(c.cpuElasticityDamping >= 0.f && PxIsFinite(c.cpuElasticityDamping)) ||
-           !(c.linearDamping >= 0.f && PxIsFinite(c.linearDamping)) || c.kinematicTarget || c.volumeFlags ||
-           c.bodyFlags != PxDeformableBodyFlag::eDISABLE_SELF_COLLISION ||
-           (c.solverIterationCounts & 255) != 4 || c.maxLinearVelocity != PX_MAX_REAL)
-            return false;
-        const PxReal E = c.cpuYoungs, nu = c.cpuPoissons;
-        if(!(E > 0.f && PxIsFinite(E) && nu > -1.f && nu < 0.5f))
-            return false;
+		if (!resolveSurfaceKernels() || !ensureMappedStatus())
+			{ failReason = "kernels_or_status"; return false; }
 
-        if(!resolveVolumeKernels() || !ensureMappedStatus())
-            return false;
+		ClothAsset* asset = findOrCreateCloth(slot);
+		asset->seen = true;
+		outAssetIndex = PX_MAX_U32;
+		for (PxU32 i = 0u; i < mCloths.size(); ++i)
+			if (mCloths[i] == asset) { outAssetIndex = i; break; }
 
-        VolumeAsset* asset = findOrCreateVolume(slot);
-        asset->seen = true;
-        outAssetIndex = PX_MAX_U32;
-        for(PxU32 i = 0u; i < mVolumes.size(); ++i)
-            if(mVolumes[i] == asset) { outAssetIndex = i; break; }
+		SurfaceTable& table = asset->table;
+		table.elasticDamp = material.elasticityDamping;
+		table.bendDamp = material.bendingDamping;
 
-        AvbdVolumeTable& volume = asset->volume;
-        auto* np = controller.getSoftBodyCore();
-        const PxU32 limit = PxU32(np->getRigidContactInfos().getSize() / sizeof(PxgFemOtherContactInfo));
-        const PxTetrahedronMesh* simMesh = body->getSimulationMesh();
-        const void* auxData = body->getAuxData();
+		const bool cacheValid = (asset->bakedMesh == mesh) && (table.slot == slot) &&
+			(asset->youngs == material.youngs) && (asset->poissons == material.poissons) &&
+			(asset->bend == material.bendingStiffness) && (table.radius == material.thickness);
 
-        const bool cacheValid = (volume.count != 0u) && (asset->simMesh == simMesh) && (asset->auxData == auxData) &&
-            (volume.slot == slot) && (volume.count == simMesh->getNbVertices()) && (volume.rows == simMesh->getNbTetrahedrons());
+		if (!cacheValid)
+		{
+			if (asset->bakedMesh)
+				asset->releaseAllocations(deviceAlloc);
+			asset->youngs = material.youngs;
+			asset->poissons = material.poissons;
+			asset->bend = material.bendingStiffness;
+			SurfaceCook cook;
+			if (!cook.build(*mesh, material))
+				{ failReason = "surface_cook"; return false; }
+			table = {};
+			table.elasticDamp = material.elasticityDamping;
+			table.bendDamp = material.bendingDamping;
+			table.failure = deviceClothFailure;
+			table.slot = slot;
+			table.count = mesh->getNbVertices();
+			table.elements = allocateInto(asset->allocations, cook.elements.size(), cook.elements.begin());
+			table.refs = allocateInto(asset->allocations, cook.refs.size(), cook.refs.begin());
+			table.offsets = allocateInto(asset->allocations, cook.offsets.size(), cook.offsets.begin());
+			table.order = allocateInto(asset->allocations, cook.order.size(), cook.order.begin());
+			table.colorEnds = allocateInto(asset->allocations, cook.colorEnds.size(), cook.colorEnds.begin());
+			table.colors = PxU32(cook.colorEnds.size() - 1);
+			table.radius = material.thickness;
+			table.ogcSep = (table.count <= 4096u) ? PxMin(material.thickness, 0.45f * cook.minEdge) : (0.5f * material.thickness);
+			table.faces = mesh->getNbTriangles();
+			table.leaves = 1u;
+			while (table.leaves < (table.faces + 7u) / 8u)
+				table.leaves *= 2u;
+			table.boxes = allocateInto<SurfaceBox>(asset->allocations, 2u * table.leaves);
+			table.faceBoxes = allocateInto<SurfaceBox>(asset->allocations, table.faces);
+			table.selfHeads = allocateInto<PxU32>(asset->allocations, table.count);
+			table.featureCount = allocateInto<PxU32>(asset->allocations, 1u);
+			table.featureCapacity = 32u * table.count;
+			table.features = allocateInto<SurfaceFeature>(asset->allocations, table.featureCapacity);
+			table.seeds = allocateInto<PxVec3>(asset->allocations, table.count);
+			table.snapshot = allocateInto<PxVec3>(asset->allocations, table.count);
+			table.nodeColor = allocateInto(asset->allocations, cook.colors.size(), cook.colors.begin());
+			table.heads = allocateInto<PxU32>(asset->allocations, table.count);
+			table.coupleHeads = allocateInto<PxU32>(asset->allocations, table.count);
+			table.femAttachHeads = allocateInto<PxU32>(asset->allocations, table.count);
+			table.state = allocateInto<SurfaceState>(asset->allocations, table.count);
+			table.residual = allocateInto<PxVec3>(asset->allocations, table.count);
+			table.supportNormals = allocateInto<PxVec3>(asset->allocations, table.count);
+			if (table.featureCapacity > PX_MAX_U32 / 6u)
+				return false;
+			table.pairCapacity = 6u * table.featureCapacity;
+			table.pairs = allocateInto<uint2>(asset->allocations, table.pairCapacity);
+			table.pairCount = allocateInto<unsigned long long>(asset->allocations, 1u);
+			const size_t maxIncidence = size_t(6u) * table.featureCapacity;
+			table.planeRanges = allocateInto<uint4>(asset->allocations, table.count);
+			table.planes = allocateInto<float4>(asset->allocations, maxIncidence);
+			table.planeRows = allocateInto<PxU32>(asset->allocations, maxIncidence);
+			table.forceRefs = allocateInto<PxU32>(asset->allocations, maxIncidence);
+			table.planeCount = allocateInto<PxU32>(asset->allocations, 1u);
+			table.planeShift = allocateInto<float>(asset->allocations, table.featureCapacity);
+			for (PxU32 k = 0u; k < sizeof(table.levels) / sizeof(table.levels[0]); ++k)
+			{
+				SurfaceBasisCook basis;
+				if (!basis.build(*mesh, cook, 2u << k))
+					{ failReason = "basis_cook"; return false; }
+				auto& l = table.levels[k];
+				l.count = PxU32(basis.stiffness.size());
+				l.interpolation = allocateInto(asset->allocations, basis.interpolation.size(), basis.interpolation.begin());
+				l.terms = allocateInto(asset->allocations, basis.terms.size(), basis.terms.begin());
+				l.offsets = allocateInto(asset->allocations, basis.offsets.size(), basis.offsets.begin());
+				l.stiffness = allocateInto(asset->allocations, l.count, basis.stiffness.begin());
+				l.diagonal = allocateInto(asset->allocations, l.count, basis.diagonal.begin());
+				l.delta = allocateInto<PxVec3>(asset->allocations, l.count);
+				l.centers = allocateInto<PxVec3>(asset->allocations, l.count);
+				l.rotations = allocateInto<PxVec3>(asset->allocations, l.count);
+			}
+			asset->totals.allocate(8u * sizeof(PxU32), PX_FL);
+			asset->flagsBuf.allocate(3u * sizeof(PxU32), PX_FL);
+			table.diagnostics = reinterpret_cast<PxU32*>(asset->totals.getDevicePtr());
+			PxU32* fPtr = reinterpret_cast<PxU32*>(asset->flagsBuf.getDevicePtr());
+			table.dynamicCount = fPtr + 0;
+			table.femAttachCount = fPtr + 1;
+			table.solvedStandalone = fPtr + 2;
+			if (!check(solver.mCudaContext->memsetD32Async(asset->totals.getDevicePtr(), 0u, 8u, solver.mStream), "reset counters"))
+				return false;
+			if (!configureCoopGrid(surfacePrepareCoop, table.count, asset->grid))
+				return false;
+			asset->bakedMesh = mesh;
+			if (std::getenv("PHYSX_AVBD_SURFACE_STATS"))
+				std::printf("[NATIVE_SURFACE_ASSET] slot=%u vertices=%u faces=%u materialRows=%u colors=%u blocks=%u\n",
+					slot, table.count, mesh->getNbTriangles(), cook.elements.size(), table.colors, asset->grid);
+		}
+		return !failed && asset->grid > 0u;
+	}
 
-        if(!cacheValid)
-        {
-            if(volume.count)
-                asset->releaseAllocations(deviceAlloc);
-            AvbdVolumeCook cook;
-            if(!cook.build(*simMesh, *static_cast<Gu::DeformableVolumeAuxData*>(body->getAuxData())))
-                return false;
-            volume = {};
-            volume.slot = slot;
-            volume.failure = deviceVolumeFailure;
-            volume.count = simMesh->getNbVertices();
-            volume.rows = cook.elements.size();
-            volume.nbColors = cook.colors.size() - 1u;
-            volume.elements = allocateInto(asset->allocations, volume.rows, cook.elements.begin());
-            volume.stress = allocateInto<PxMat33>(asset->allocations, volume.rows);
-            volume.colors = allocateInto(asset->allocations, cook.colors.size(), cook.colors.begin());
-            volume.motion = allocateInto<PxVec3>(asset->allocations, volume.count);
-            volume.invalid = allocateInto<PxU32>(asset->allocations, 1u);
-            volume.activeVertices = allocateInto<PxU32>(asset->allocations, volume.count);
-            volume.support = allocateInto<PxU32>(asset->allocations, volume.count);
-            volume.np.capacity = PxU32(PxMin(PxU64(limit), PxU64(volume.rows) * AvbdVolumeTable::MaxContactsPerTet));
-            if(!volume.np.capacity)
-                return false;
-            volume.tetColors = allocateInto(asset->allocations, volume.rows, cook.tetColors.begin());
-            volume.tetToSorted = allocateInto(asset->allocations, volume.rows, cook.originalToSorted.begin());
-            volume.heads = allocateInto<PxU32>(asset->allocations, volume.rows);
-            volume.activeTets = allocateInto<PxU32>(asset->allocations, volume.rows);
-            volume.activeCounts = allocateInto<PxU32>(asset->allocations, volume.nbColors + 2u);
-            volume.contacts = allocateInto<AvbdVolumeContact>(asset->allocations, volume.np.capacity);
-            if(std::getenv("PHYSX_AVBD_VOLUME_STATS"))
-            {
-                const PxU32 zero[5] = {};
-                volume.stats = allocateInto(asset->allocations, 5u, zero);
-            }
-            if(failed || !configureGrid(solveVolume, PxMax(volume.rows, volume.count), asset->grid))
-                return false;
-            asset->simMesh = simMesh;
-            asset->auxData = auxData;
-            if(std::getenv("PHYSX_AVBD_VOLUME_STATS"))
-                std::printf("[NATIVE_VOLUME_ASSET] slot=%u vertices=%u tets=%u colors=%u blocks=%u\n",
-                    slot, volume.count, volume.rows, volume.nbColors, asset->grid);
-        }
+	bool bindVolumeSlot(PxgSimulationController& controller, PxU32 slot, PxU32& outAssetIndex)
+	{
+		auto* body = controller.getBodySimManager().mDeformableVolumes[slot];
+		if (!body || !body->getSimulationMesh() || !body->getAuxData())
+			return false;
+		const auto& c = body->getCore();
+		// Route B relaxed admission gates: accepts any solverIterationCounts >= 1,
+		// any finite maxLinearVelocity > 0, and default or disabled self-collision flags.
+		if (c.materialHandles.size() != 1 || c.cpuMaterialModel != PxDeformableVolumeMaterialModel::eNEO_HOOKEAN ||
+			!(c.cpuElasticityDamping >= 0.f && PxIsFinite(c.cpuElasticityDamping)) ||
+			!(c.linearDamping >= 0.f && PxIsFinite(c.linearDamping)) ||
+			c.kinematicTarget || c.volumeFlags ||
+			c.bodyFlags.isSet(PxDeformableBodyFlag::eENABLE_SPECULATIVE_CCD) ||
+			c.bodyFlags.isSet(PxDeformableBodyFlag::eKINEMATIC) ||
+			(c.solverIterationCounts & 255u) < 1u ||
+			!(c.maxLinearVelocity > 0.f && PxIsFinite(c.maxLinearVelocity)))
+			return false;
+		const PxReal E = c.cpuYoungs, nu = c.cpuPoissons;
+		if (!(E > 0.f && PxIsFinite(E) && nu > -1.f && nu < 0.5f))
+			return false;
 
-        if(limit < volume.np.capacity)
-            return false;
+		if (!resolveVolumeKernels() || !ensureMappedStatus())
+			return false;
 
-        volume.mu = E / (2.f * (1.f + nu));
-        volume.lambda = E * nu / ((1.f + nu) * (1.f - 2.f * nu));
-        volume.linearDamping = c.linearDamping;
-        volume.elasticityDamping = c.cpuElasticityDamping;
-        auto& in = volume.np;
-        in.info = np->getRigidContactInfos().getTypedPtr();
-        in.points = np->getRigidContacts().getTypedPtr();
-        in.normals = np->getRigidNormalPens().getTypedPtr();
-        in.barycentrics = np->getRigidBarycentrics().getTypedPtr();
-        auto* materials = solver.mGpuContext->getNarrowphaseCore();
-        const auto& rigid = materials->mGpuMaterialManager.mGpuMaterialBuffer;
-        const auto& soft = materials->mGpuFEMMaterialManager.mGpuMaterialBuffer;
-        in.rigidMaterials = reinterpret_cast<const PxsMaterialData*>(rigid.getDevicePtr());
-        in.volumeMaterials = reinterpret_cast<const PxsDeformableVolumeMaterialData*>(soft.getDevicePtr());
-        in.rigidMaterialCount = PxU32(rigid.getSize() / sizeof(PxsMaterialData));
-        in.volumeMaterialCount = PxU32(soft.getSize() / sizeof(PxsDeformableVolumeMaterialData));
-        volume.slot = slot;
-        volume.rigidContacts = np->getRigidContactCount().getTypedPtr();
-        volume.volumeContacts = np->getVolumeContactOrVTContactCount().getTypedPtr();
-        const PxU32 numRigid = PxMax(1u, solver.mTotalBodies);
-        asset->dynamicCount.allocate(sizeof(PxU32), PX_FL);
-        volume.solverIndices = reinterpret_cast<const PxU32*>(solver.getSolverBodyIndices().mPtr);
-        volume.rigidAccum = reinterpret_cast<AvbdSoftRigidAccum*>(rigidAccum.getDevicePtr());
-        volume.dynamicCount = reinterpret_cast<PxU32*>(asset->dynamicCount.getDevicePtr());
-        volume.numRigidBodies = numRigid;
-        volume.hasJoints = (solver.mPairs.count > 0u || solver.mNbActiveArticulations > 0u) ? 1u : 0u;
-        const PxU32 nbRigidVolAtt = sim.getNbRigidSoftBodyAttachments();
-        const PxU32 nbVvAtt = sim.getNbSoftBodySoftBodyAttachments();
-        const PxU32 nbCvAtt = sim.getNbClothSoftBodyAttachments();
-        const PxU32 totalVolAtt = nbRigidVolAtt + 2u * nbVvAtt + nbCvAtt;
-        if(totalVolAtt > 0u)
-        {
-            volumeAttachRows.allocate(size_t(totalVolAtt) * sizeof(AvbdVolumeAttach), PX_FL);
-            volume.rawAttach = nbRigidVolAtt ? reinterpret_cast<const PxgFEMRigidAttachment*>(sim.getRigidSoftBodyAttachments().mPtr) : NULL;
-            volume.activeAttachIds = nbRigidVolAtt ? reinterpret_cast<const PxU32*>(sim.getActiveRigidSoftBodyAttachments().mPtr) : NULL;
-            volume.rawVvAttach = nbVvAtt ? reinterpret_cast<const PxgFEMFEMAttachment*>(sim.getSoftBodySoftBodyAttachments().mPtr) : NULL;
-            volume.activeVvIds = nbVvAtt ? reinterpret_cast<const PxU32*>(sim.getActiveSoftBodySoftAttachments().mPtr) : NULL;
-            volume.rawCvAttach = nbCvAtt ? reinterpret_cast<const PxgFEMFEMAttachment*>(sim.getClothSoftBodyAttachments().mPtr) : NULL;
-            volume.activeCvIds = nbCvAtt ? reinterpret_cast<const PxU32*>(sim.getActiveClothSoftBodyAttachments().mPtr) : NULL;
-            volume.cloths = reinterpret_cast<const PxgFEMCloth*>(sim.getFEMClothBuffer().getDevicePtr());
-            volume.allSoftBodies = reinterpret_cast<const PxgSoftBody*>(sim.getSoftBodyBuffer().getDevicePtr());
-            volume.attachments = reinterpret_cast<AvbdVolumeAttach*>(volumeAttachRows.getDevicePtr());
-            volume.attachCount = totalVolAtt;
-            volume.nbRigidAttach = nbRigidVolAtt;
-            volume.nbVvAttach = nbVvAtt;
-            volume.nbCvAttach = nbCvAtt;
-            volume.numCloths = controller.getNbFEMCloths();
-            volume.numSoftBodies = controller.getNbSoftBodies();
-        }
-        else
-        {
-            volume.rawAttach = NULL;
-            volume.activeAttachIds = NULL;
-            volume.rawVvAttach = NULL;
-            volume.activeVvIds = NULL;
-            volume.rawCvAttach = NULL;
-            volume.activeCvIds = NULL;
-            volume.cloths = NULL;
-            volume.allSoftBodies = NULL;
-            volume.attachments = NULL;
-            volume.attachCount = 0u;
-            volume.nbRigidAttach = 0u;
-            volume.nbVvAttach = 0u;
-            volume.nbCvAttach = 0u;
-            volume.numCloths = 0u;
-            volume.numSoftBodies = 0u;
-        }
-        return !failed && asset->grid > 0u;
-    }
+		VolumeAsset* asset = findOrCreateVolume(slot);
+		asset->seen = true;
+		outAssetIndex = PX_MAX_U32;
+		for (PxU32 i = 0u; i < mVolumes.size(); ++i)
+			if (mVolumes[i] == asset) { outAssetIndex = i; break; }
 
-    void checkVolumeResult()
-    {
-        if(!mVolumes.empty() && mappedFailure && *static_cast<volatile PxU32*>(mappedFailure + 1))
-        {
-            const PxU32 reason = mappedFailure[1];
-            mappedFailure[1] = 0u;
-            PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
-                "AVBD device volume step not published (contact 1, material 2, local solve 4, determinant 8, capacity 16, NP 32, status %u).", reason);
-        }
-    }
+		const PxTetrahedronMesh* simMesh = body->getSimulationMesh();
+		const void* auxData = body->getAuxData();
+		const bool cacheValid = (asset->vertCount != 0u) && (asset->simMesh == simMesh) &&
+			(asset->auxData == auxData) && (asset->slot == slot) &&
+			(asset->vertCount == simMesh->getNbVertices()) && (asset->tetCount == simMesh->getNbTetrahedrons());
 
-    SurfaceProgram(PxgAvbdCudaSolverCore& owner, PxgAllocatorDesc& alloc)
-        : solver(owner)
-        , deviceAlloc(alloc.deviceAlloc)
-        , queryDistances(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
-        , rows(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
-        , rigidAccum(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
-        , clothAttachRows(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
-        , volumeAttachRows(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
-    {
-    }
+		if (!cacheValid)
+		{
+			if (!asset->cook.build(*simMesh, *static_cast<Gu::DeformableVolumeAuxData*>(body->getAuxData())))
+				return false;
+			asset->simMesh = simMesh;
+			asset->auxData = auxData;
+			asset->vertCount = simMesh->getNbVertices();
+			asset->tetCount = simMesh->getNbTetrahedrons();
+			++asset->cookVersion;
+			if (std::getenv("PHYSX_AVBD_VOLUME_STATS"))
+				std::printf("[NATIVE_VOLUME_ASSET] slot=%u vertices=%u tets=%u vertexColors=%u\n",
+					slot, asset->vertCount, asset->tetCount, asset->cook.nbColors);
+		}
+		return !failed && asset->cook.nbColors > 0u;
+	}
 
-    ~SurfaceProgram() { release(); }
+	bool rebuildGlobalVolumePoolIfNeeded(PxgSimulationController& controller)
+	{
+		const PxU32 nbAct = mActiveVolumeIndices.size();
+		if (nbAct == 0u)
+		{
+			volPool.nbActiveActors = 0u;
+			volPool.totalVerts = 0u;
+			volPool.totalTets = 0u;
+			volPool.nbColors = 0u;
+			return true;
+		}
 
-    CUdeviceptr queryRange(CUdeviceptr base, size_t bytes, CUstream stream)
-    {
-        if(failed)
-            return 0;
-        auto* ctrl = solver.mGpuContext->getSimulationController();
-        PxU32 n = ctrl->getNbActiveFEMCloths();
-        if(!n)
-            return base;
-        if(!resolveSurfaceKernels())
-            return 0;
-        auto* sim = ctrl->getSimulationCore();
-        queryDistances.allocate(bytes, PX_FL);
-        CUdeviceptr dst = queryDistances.getDevicePtr(), cloth = sim->getFEMClothBuffer().getDevicePtr(),
-            ids = sim->getActiveFEMClothBuffer().getDevicePtr(), elems = sim->getFEMClothElementIndexBuffer().getDevicePtr(),
-            travel = ctrl->getFEMClothCore()->getSpeculativeCCDContactOffset().mPtr;
-        void* args[] = { &cloth, &ids, &elems, &travel, &dst, &n };
-        if(!check(solver.mCudaContext->memcpyDtoDAsync(dst, base, bytes, stream), "NP query table") ||
-           !check(solver.mCudaContext->launchKernel(writeRange, (n + 63u) / 64u, 1u, 1u, 64u, 1u, 1u, 0u, stream, args, NULL, PX_FL), "swept NP range"))
-            return 0;
-        return dst;
-    }
+		const auto& simMgr = controller.getBodySimManager();
+		bool anyElasticDamp = false;
+		PxU64 hash = 14695981039346656037ull;
+		auto mix = [&](PxU32 v)
+		{
+			hash ^= PxU64(v);
+			hash *= 1099511628211ull;
+		};
+		mix(nbAct);
+		mix(mNumSoftBodySlots);
+		for (PxU32 a = 0u; a < nbAct; ++a)
+		{
+			const VolumeAsset& va = *mVolumes[mActiveVolumeIndices[a]];
+			const auto& core = simMgr.mDeformableVolumes[va.slot]->getCore();
+			if (core.cpuElasticityDamping > 0.f)
+				anyElasticDamp = true;
+			mix(va.slot);
+			mix(va.cookVersion);
+			mix(va.vertCount);
+			mix(va.tetCount);
+		}
+		mix(anyElasticDamp ? 1u : 0u);
 
-    void prepare()
-    {
-        auto* controller = solver.mGpuContext->getSimulationController();
-        prepared = false;
-        mActiveClothIndices.clear();
-        mActiveVolumeIndices.clear();
-        if(failed)
-            return;
+		if (hash == volPoolTopologyHash && volPool.nbActiveActors == nbAct &&
+			volPoolHasStartMetrics == anyElasticDamp && volPool.totalVerts > 0u)
+			return true;
 
-        if(mappedFailure && *static_cast<volatile PxU32*>(mappedFailure) && !failed)
-        {
-            failed = true;
-            PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
-                "CUDA surface rejected the previous step; the last valid positions were retained.");
-            return;
-        }
+		releaseVolumePoolAllocations();
 
-        const PxU32 nbCloths = controller->getNbActiveFEMCloths();
-        const PxU32 nbVolumes = controller->getNbActiveSoftBodies();
-        if(!nbCloths && !nbVolumes)
-            return;
+		PxU32 totalVerts = 0u;
+		PxU32 totalTets = 0u;
+		PxU32 maxColors = 0u;
+		for (PxU32 a = 0u; a < nbAct; ++a)
+		{
+			const VolumeAsset& va = *mVolumes[mActiveVolumeIndices[a]];
+			totalVerts += va.vertCount;
+			totalTets += va.tetCount;
+			maxColors = PxMax(maxColors, va.cook.nbColors);
+		}
+		if (totalVerts == 0u || totalTets == 0u || maxColors == 0u)
+			return false;
 
-        const PxU32 numRigid = PxMax(1u, solver.mTotalBodies);
-        rigidAccum.allocate(numRigid * sizeof(AvbdSoftRigidAccum), PX_FL);
+		PxArray<Dy::AvbdNodalVolumeElement> gElems;
+		PxArray<PxU32> gTetActor;
+		PxArray<PxU32> gVertTetOffsets;
+		PxArray<PxU32> gVertTetRefs;
+		PxArray<PxU32> gVertActor;
+		PxArray<PxU32> gVertLocalId;
+		PxArray<PxU32> gSlotToActive;
+		PxArray<PxU32> gColorOffsets;
+		PxArray<PxU32> gColorOrder;
 
-        for(PxU32 i = 0u; i < mCloths.size(); ++i) mCloths[i]->seen = false;
-        for(PxU32 i = 0u; i < mVolumes.size(); ++i) mVolumes[i]->seen = false;
+		gElems.resize(totalTets);
+		gTetActor.resize(totalTets);
+		gVertTetOffsets.resize(totalVerts + 1u, 0u);
+		gVertTetRefs.resize(4u * totalTets);
+		gVertActor.resize(totalVerts);
+		gVertLocalId.resize(totalVerts);
+		gSlotToActive.resize(PxMax(1u, mNumSoftBodySlots), PX_MAX_U32);
+		hostVolColorCounts.forceSize_Unsafe(0);
+		hostVolColorCounts.resize(maxColors, 0u);
 
-        if(nbCloths > 0u)
-        {
-            auto* np = controller->getFEMClothCore();
-            auto* simCore = controller->getSimulationCore();
-            clothBuffer = reinterpret_cast<const PxgFEMCloth*>(simCore->getFEMClothBuffer().getDevicePtr());
-            synchronizeStreams(solver.mCudaContext, np->getStream(), solver.mStream);
-            const PxU32 capacity = np->getMaxContacts();
-            rows.allocate(size_t(capacity) * sizeof(SurfaceRigidRow), PX_FL);
-            const PxU32 nbRigidClothAtt = simCore->getNbActiveRigidClothAttachments();
-            const PxU32 nbCCAtt = simCore->getNbActiveClothClothAttachments();
-            const PxU32 nbCVAtt = simCore->getNbClothSoftBodyAttachments();
-            const PxU32 totalClothAtt = nbRigidClothAtt + 2u * nbCCAtt + nbCVAtt;
-            if(totalClothAtt > 0u)
-                clothAttachRows.allocate(size_t(totalClothAtt) * sizeof(SurfaceAttachRow), PX_FL);
+		PxU32 vBase = 0u;
+		PxU32 tBase = 0u;
+		PxU32 refBase = 0u;
+		for (PxU32 a = 0u; a < nbAct; ++a)
+		{
+			const VolumeAsset& va = *mVolumes[mActiveVolumeIndices[a]];
+			if (va.slot < gSlotToActive.size())
+				gSlotToActive[va.slot] = a;
+			for (PxU32 k = 0u; k < va.tetCount; ++k)
+			{
+				Dy::AvbdNodalVolumeElement e = va.cook.elements[k];
+				for (PxU32 j = 0u; j < 4u; ++j)
+					e.nodes[j] += vBase;
+				gElems[tBase + k] = e;
+				gTetActor[tBase + k] = a;
+			}
+			for (PxU32 v = 0u; v < va.vertCount; ++v)
+			{
+				gVertActor[vBase + v] = a;
+				gVertLocalId[vBase + v] = v;
+				gVertTetOffsets[vBase + v] = refBase + va.cook.vertexTetOffsets[v];
+			}
+			const PxU32 nbRefs = va.cook.vertexTetRefs.size();
+			for (PxU32 r = 0u; r < nbRefs; ++r)
+			{
+				const PxU32 packed = va.cook.vertexTetRefs[r];
+				gVertTetRefs[refBase + r] = (((packed >> 2) + tBase) << 2) | (packed & 3u);
+			}
+			for (PxU32 c = 0u; c < va.cook.nbColors; ++c)
+				hostVolColorCounts[c] += (va.cook.vertexColorEnds[c + 1u] - va.cook.vertexColorEnds[c]);
 
-            const PxU32* activeCloths = controller->getActiveFEMCloths();
-            for(PxU32 i = 0u; i < nbCloths; ++i)
-            {
-                PxU32 assetIdx = PX_MAX_U32;
-                const char* reason = "unknown";
-                if(!bindClothSlot(*controller, activeCloths[i], assetIdx, reason))
-                {
-                    failed = true;
-                    PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
-                        "CUDA AVBD cloth rejected (slot=%u reason=%s).", activeCloths[i], reason);
-                    return;
-                }
-                ClothAsset& asset = *mCloths[assetIdx];
-                asset.dynamicCount.allocate(sizeof(PxU32), PX_FL);
-                asset.table.capacity = capacity;
-                asset.table.nrRows = reinterpret_cast<const PxU32*>(np->getRigidContactCount().getDevicePtr());
-                asset.table.rows = reinterpret_cast<SurfaceRigidRow*>(rows.getDevicePtr());
-                asset.table.rigidAccum = reinterpret_cast<AvbdSoftRigidAccum*>(rigidAccum.getDevicePtr());
-                asset.table.dynamicCount = reinterpret_cast<PxU32*>(asset.dynamicCount.getDevicePtr());
-                asset.table.numRigidBodies = numRigid;
-                asset.table.hasJoints = (solver.mPairs.count > 0u || solver.mNbActiveArticulations > 0u) ? 1u : 0u;
-                asset.table.attachRows = totalClothAtt ? reinterpret_cast<SurfaceAttachRow*>(clothAttachRows.getDevicePtr()) : NULL;
-                asset.table.attachCount = totalClothAtt;
-                mActiveClothIndices.pushBack(assetIdx);
-            }
-        }
+			vBase += va.vertCount;
+			tBase += va.tetCount;
+			refBase += nbRefs;
+		}
+		gVertTetOffsets[totalVerts] = refBase;
 
-        if(nbVolumes > 0u)
-        {
-            auto* np = controller->getSoftBodyCore();
-            softBodies = controller->getSimulationCore()->getSoftBodyBuffer().getTypedPtr();
-            synchronizeStreams(solver.mCudaContext, np->getStream(), solver.mStream);
+		gColorOffsets.resize(maxColors + 1u, 0u);
+		PxArray<PxU32> writeCursor;
+		writeCursor.resize(maxColors, 0u);
+		for (PxU32 c = 0u; c < maxColors; ++c)
+		{
+			gColorOffsets[c + 1u] = gColorOffsets[c] + hostVolColorCounts[c];
+			writeCursor[c] = gColorOffsets[c];
+		}
+		gColorOrder.resize(totalVerts);
+		vBase = 0u;
+		for (PxU32 a = 0u; a < nbAct; ++a)
+		{
+			const VolumeAsset& va = *mVolumes[mActiveVolumeIndices[a]];
+			for (PxU32 c = 0u; c < va.cook.nbColors; ++c)
+			{
+				const PxU32 beg = va.cook.vertexColorEnds[c];
+				const PxU32 end = va.cook.vertexColorEnds[c + 1u];
+				for (PxU32 idx = beg; idx < end; ++idx)
+					gColorOrder[writeCursor[c]++] = vBase + va.cook.vertexOrder[idx];
+			}
+			vBase += va.vertCount;
+		}
 
-            const PxU32* activeVols = controller->getActiveSoftBodies();
-            for(PxU32 i = 0u; i < nbVolumes; ++i)
-            {
-                PxU32 assetIdx = PX_MAX_U32;
-                if(!bindVolumeSlot(*controller, activeVols[i], assetIdx))
-                {
-                    failed = true;
-                    PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
-                        "AVBD device volume requires Neo-Hookean mesh, four iterations, nonnegative damping, no speculative CCD, and self-collision disabled.");
-                    return;
-                }
-                mActiveVolumeIndices.pushBack(assetIdx);
-            }
-        }
+		volPool = {};
+		volPool.elements = allocateInto(volPoolAllocations, totalTets, gElems.begin());
+		volPool.tetActor = allocateInto(volPoolAllocations, totalTets, gTetActor.begin());
+		volPool.vertexTetOffsets = allocateInto(volPoolAllocations, totalVerts + 1u, gVertTetOffsets.begin());
+		volPool.vertexTetRefs = allocateInto(volPoolAllocations, gVertTetRefs.size(), gVertTetRefs.begin());
+		volPool.vertexActor = allocateInto(volPoolAllocations, totalVerts, gVertActor.begin());
+		volPool.vertexLocalId = allocateInto(volPoolAllocations, totalVerts, gVertLocalId.begin());
+		volPool.globalColorOrder = allocateInto(volPoolAllocations, totalVerts, gColorOrder.begin());
+		volPool.globalColorOffsets = allocateInto(volPoolAllocations, maxColors + 1u, gColorOffsets.begin());
+		volPool.slotToActive = allocateInto(volPoolAllocations, gSlotToActive.size(), gSlotToActive.begin());
+		volPool.posStart = allocateInto<PxVec3>(volPoolAllocations, totalVerts);
+		volPool.posCurr = allocateInto<PxVec3>(volPoolAllocations, totalVerts);
+		volPool.posHat = allocateInto<PxVec3>(volPoolAllocations, totalVerts);
+		volPool.invMass = allocateInto<PxReal>(volPoolAllocations, totalVerts);
+		volPool.coupleHeads = allocateInto<PxU32>(volPoolAllocations, totalVerts);
+		volPool.femAttachHeads = allocateInto<PxU32>(volPoolAllocations, totalVerts);
+		volPool.tetMinJ = allocateInto<PxReal>(volPoolAllocations, totalTets);
+		volPool.startMetrics = anyElasticDamp ? allocateInto<PxMat33>(volPoolAllocations, totalTets) : NULL;
+		volPool.actorInvalid = allocateInto<PxU32>(volPoolAllocations, nbAct);
+		volPool.actorHatBad = allocateInto<PxU32>(volPoolAllocations, nbAct);
+		volPool.failure = deviceVolumeFailure;
+		volPool.totalVerts = totalVerts;
+		volPool.totalTets = totalTets;
+		volPool.nbColors = maxColors;
+		volPool.nbActiveActors = nbAct;
+		volPool.numSoftBodySlots = mNumSoftBodySlots;
 
-        // Retire cached assets whose actors were removed from the scene.
-        const auto& simMgr = controller->getBodySimManager();
-        for(PxU32 i = mCloths.size(); i-- > 0u;)
-        {
-            ClothAsset* a = mCloths[i];
-            if(!a->seen && (a->slot >= simMgr.mDeformableSurfaces.size() || simMgr.mDeformableSurfaces[a->slot] == NULL))
-            {
-                a->releaseAllocations(deviceAlloc);
-                PX_DELETE(a);
-                mCloths.remove(i);
-                for(PxU32 k = 0u; k < mActiveClothIndices.size(); ++k)
-                    if(mActiveClothIndices[k] > i) --mActiveClothIndices[k];
-            }
-        }
-        for(PxU32 i = mVolumes.size(); i-- > 0u;)
-        {
-            VolumeAsset* a = mVolumes[i];
-            if(!a->seen && (a->slot >= simMgr.mDeformableVolumes.size() || simMgr.mDeformableVolumes[a->slot] == NULL))
-            {
-                a->releaseAllocations(deviceAlloc);
-                PX_DELETE(a);
-                mVolumes.remove(i);
-                for(PxU32 k = 0u; k < mActiveVolumeIndices.size(); ++k)
-                    if(mActiveVolumeIndices[k] > i) --mActiveVolumeIndices[k];
-            }
-        }
+		volActorsDev.allocate(size_t(nbAct) * sizeof(AvbdVolumeActorDesc), PX_FL);
+		volPool.actors = reinterpret_cast<const AvbdVolumeActorDesc*>(volActorsDev.getDevicePtr());
 
-        auto* simCoreCheck = controller->getSimulationCore();
-        if(simCoreCheck && (simCoreCheck->getNbActiveClothClothAttachments() ||
-            simCoreCheck->getNbSoftBodySoftBodyAttachments() ||
-            simCoreCheck->getNbClothSoftBodyAttachments()))
-        {
-            if(!resolveFemAttachKernel())
-                return;
-        }
+		volPoolTopologyHash = hash;
+		volPoolHasStartMetrics = anyElasticDamp;
+		return !failed;
+	}
 
-        prepared = (!mActiveClothIndices.empty() || !mActiveVolumeIndices.empty()) && !failed;
-    }
+	void checkVolumeResult()
+	{
+		if (!mVolumes.empty() && mappedFailure && *static_cast<volatile PxU32*>(mappedFailure + 1))
+		{
+			const PxU32 reason = mappedFailure[1];
+			mappedFailure[1] = 0u;
+			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+				"AVBD device volume step not published (contact 1, material 2, local solve 4, determinant 8, capacity 16, NP 32, status %u).", reason);
+		}
+	}
 
-    void launch(const PxVec3& gravity)
-    {
-        auto* controller = solver.mGpuContext->getSimulationController();
-        const auto& simMgr = controller->getBodySimManager();
-        const PxU32 hasJoints = (solver.mPairs.count > 0u || solver.mNbActiveArticulations > 0u) ? 1u : 0u;
+	bool hasActiveCloths() const { return !mActiveClothIndices.empty(); }
+	bool hasActiveVolumes() const { return !mActiveVolumeIndices.empty(); }
+	bool hasLargeCloths() const { return !mLargeClothLocalIndices.empty(); }
+	bool hasActiveFemAttachments() const { return mNbFemAttachments > 0u; }
 
-        if(!mActiveClothIndices.empty())
-        {
-            auto* np = controller->getFEMClothCore();
-            CUdeviceptr cloth = controller->getSimulationCore()->getFEMClothBuffer().getDevicePtr();
-            const PxU32 slots = controller->getNbFEMCloths();
-            const PxU32 capacity = np->getMaxContacts();
-            CUdeviceptr count = np->getRigidContactCount().getDevicePtr();
-            CUdeviceptr infos = np->getRigidContactInfos().getDevicePtr();
-            CUdeviceptr points = np->getRigidContacts().getDevicePtr();
-            CUdeviceptr normals = np->getRigidNormalPens().getDevicePtr();
-            CUdeviceptr weights = np->getRigidBarycentrics().getDevicePtr();
-            CUdeviceptr map = solver.getSolverBodyIndices().mPtr;
-            CUdeviceptr out = rows.getDevicePtr();
-            PxU32 bodies = solver.mTotalBodies;
-            auto* materials = solver.mGpuContext->getNarrowphaseCore();
-            const auto& rigidBuffer = materials->mGpuMaterialManager.mGpuMaterialBuffer;
-            const auto& clothMaterials = materials->mGpuFEMClothMaterialManager.mGpuMaterialBuffer;
-            CUdeviceptr rigidData = rigidBuffer.getDevicePtr();
-            CUdeviceptr clothData = clothMaterials.getDevicePtr();
-            PxU32 rigidCount = PxU32(rigidBuffer.getSize() / sizeof(PxsMaterialData));
-            PxU32 clothCount = PxU32(clothMaterials.getSize() / sizeof(PxsDeformableSurfaceMaterialData));
-            float dt = solver.mGpuContext->getDt();
+	struct LoopGraphState
+	{
+		CUdeviceptr activeClothTablesPtr;
+		CUdeviceptr compactClothIdsPtr;
+		CUdeviceptr clothBufferPtr;
+		CUdeviceptr volPoolDevPtr;
+		CUdeviceptr volPosCurrPtr;
+		PxU64 volTopologyHash;
+		PxU32 nbCompactCloths;
+		PxU32 numClothSlots;
+		PxU32 volTotalVerts;
+		PxU32 volNbColors;
+		PxU32 couplingBlocks;
+	};
 
-            for(PxU32 idx = 0u; idx < mActiveClothIndices.size() && !failed; ++idx)
-            {
-                ClothAsset& asset = *mCloths[mActiveClothIndices[idx]];
-                SurfaceTable& table = asset.table;
-                table.hasJoints = hasJoints;
-                table.epoch = asset.epochs;
-                const auto* surf = simMgr.mDeformableSurfaces[table.slot];
-                table.gravity = (surf && (surf->getCore().actorFlags & PxActorFlag::eDISABLE_GRAVITY)) ? PxVec3(0) : gravity;
-                table.linearDamping = surf ? PxMax(0.f, surf->getCore().linearDamping) : 0.f;
+	LoopGraphState getLoopGraphState() const
+	{
+		LoopGraphState st = {};
+		st.activeClothTablesPtr = mCompactClothLocalIndices.empty() ? 0 : activeClothTablesDev.getDevicePtr();
+		st.compactClothIdsPtr = mCompactClothLocalIndices.empty() ? 0 : compactClothIndicesDev.getDevicePtr();
+		st.clothBufferPtr = mActiveClothIndices.empty() ? 0 : reinterpret_cast<CUdeviceptr>(clothBuffer);
+		st.volPoolDevPtr = (volPool.nbActiveActors > 0u) ? volPoolDev.getDevicePtr() : 0;
+		st.volPosCurrPtr = (volPool.nbActiveActors > 0u) ? reinterpret_cast<CUdeviceptr>(volPool.posCurr) : 0;
+		st.volTopologyHash = (volPool.nbActiveActors > 0u) ? volPoolTopologyHash : 0ull;
+		st.nbCompactCloths = mCompactClothLocalIndices.size();
+		st.numClothSlots = mActiveClothIndices.empty() ? 0u : mNumClothSlots;
+		st.volTotalVerts = (volPool.nbActiveActors > 0u) ? volPool.totalVerts : 0u;
+		st.volNbColors = (volPool.nbActiveActors > 0u) ? volPool.nbColors : 0u;
+		st.couplingBlocks = PxClamp((mTotalCouplingEst + 255u) / 256u, 1u, 64u);
+		return st;
+	}
 
-                if(!check(solver.mCudaContext->memsetD32Async(asset.dynamicCount.getDevicePtr(), 0u, 1u, solver.mStream), "reset dynamic contact count"))
-                    break;
-                void* initArgs[] = { &table, &cloth, &dt };
-                if(!check(solver.mCudaContext->launchKernel(beginEpoch, (table.count + 127u) / 128u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, initArgs, NULL, PX_FL), "epoch"))
-                    break;
+	SurfaceProgram(PxgAvbdCudaSolverCore& owner, PxgAllocatorDesc& alloc)
+		: solver(owner)
+		, deviceAlloc(alloc.deviceAlloc)
+		, queryDistances(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, rows(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, activeClothTablesDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, clothSlotToActiveDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, compactClothIndicesDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, volPoolDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, volActorsDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+	{
+	}
 
-                CUdeviceptr stats = asset.totals.getDevicePtr();
-                PxU32 capArg = capacity;
-                PxU32 slotsArg = slots;
-                auto* simCore = controller->getSimulationCore();
-                PxU32 nbAttArg = simCore->getNbActiveRigidClothAttachments();
-                CUdeviceptr rawAttArg = nbAttArg ? simCore->getRigidClothAttachments().mPtr : 0;
-                CUdeviceptr actAttArg = nbAttArg ? simCore->getActiveRigidClothAttachments().mPtr : 0;
-                PxU32 nbCCArg = simCore->getNbActiveClothClothAttachments();
-                CUdeviceptr rawCCArg = nbCCArg ? simCore->getClothClothAttachments().mPtr : 0;
-                CUdeviceptr actCCArg = nbCCArg ? simCore->getActiveClothClothAttachments().mPtr : 0;
-                PxU32 nbCVArg = simCore->getNbClothSoftBodyAttachments();
-                CUdeviceptr rawCVArg = nbCVArg ? simCore->getClothSoftBodyAttachments().mPtr : 0;
-                CUdeviceptr actCVArg = nbCVArg ? simCore->getActiveClothSoftBodyAttachments().mPtr : 0;
-                CUdeviceptr sbPtrArg = simCore->getSoftBodyBuffer().getDevicePtr();
-                PxU32 numSbArg = controller->getNbSoftBodies();
-                void* compileArgs[] = { &cloth, &slotsArg, &count, &capArg, &infos, &points, &normals, &weights, &map, &bodies, &out, &stats, &table, &solver.mSharedDescd,
-                    &rigidData, &rigidCount, &clothData, &clothCount,
-                    &rawAttArg, &actAttArg, &nbAttArg,
-                    &rawCCArg, &actCCArg, &nbCCArg,
-                    &rawCVArg, &actCVArg, &nbCVArg,
-                    &sbPtrArg, &numSbArg };
-                if(!check(solver.mCudaContext->launchKernel(compileRows, 128u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, compileArgs, NULL, PX_FL), "compile contacts"))
-                    break;
+	~SurfaceProgram() { release(); }
 
-                PxU32 sharedPose = 0u;
-                void* solveArgs[] = { &solver.mSolverCoreDescd, &solver.mSharedDescd, &sharedPose, &table, &clothBuffer };
-                const CUresult res = (asset.grid == 1u)
-                    ? CUresult(solver.mCudaContext->launchKernel(solveSurface, 1u, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, solveArgs, NULL, PX_FL))
-                    : cuLaunchCooperativeKernel(solveSurface, asset.grid, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, solveArgs);
-                if(check(res, "unified cooperative step"))
-                    ++asset.epochs;
-            }
-            synchronizeStreams(solver.mCudaContext, solver.mStream, np->getStream());
-        }
+	CUdeviceptr queryRange(CUdeviceptr base, size_t bytes, CUstream stream)
+	{
+		if (failed)
+			return 0;
+		auto* ctrl = solver.mGpuContext->getSimulationController();
+		PxU32 n = ctrl->getNbActiveFEMCloths();
+		if (!n)
+			return base;
+		if (!resolveSurfaceKernels())
+			return 0;
+		auto* sim = ctrl->getSimulationCore();
+		queryDistances.allocate(bytes, PX_FL);
+		CUdeviceptr dst = queryDistances.getDevicePtr(), cloth = sim->getFEMClothBuffer().getDevicePtr(),
+			ids = sim->getActiveFEMClothBuffer().getDevicePtr(), elems = sim->getFEMClothElementIndexBuffer().getDevicePtr(),
+			travel = ctrl->getFEMClothCore()->getSpeculativeCCDContactOffset().mPtr;
+		void* args[] = { &cloth, &ids, &elems, &travel, &dst, &n };
+		if (!check(solver.mCudaContext->memcpyDtoDAsync(dst, base, bytes, stream), "NP query table") ||
+			!check(solver.mCudaContext->launchKernel(writeRange, (n + 63u) / 64u, 1u, 1u, 64u, 1u, 1u, 0u, stream, args, NULL, PX_FL), "swept NP range"))
+			return 0;
+		return dst;
+	}
 
-        if(!mActiveVolumeIndices.empty())
-        {
-            for(PxU32 idx = 0u; idx < mActiveVolumeIndices.size() && !failed; ++idx)
-            {
-                VolumeAsset& asset = *mVolumes[mActiveVolumeIndices[idx]];
-                AvbdVolumeTable& volume = asset.volume;
-                volume.hasJoints = hasJoints;
-                const auto& c = simMgr.mDeformableVolumes[volume.slot]->getCore();
-                volume.gravity = (c.actorFlags & PxActorFlag::eDISABLE_GRAVITY) ? PxVec3(0) : gravity;
-                void* args[] = { &solver.mSolverCoreDescd, &solver.mSharedDescd, &volume, &softBodies };
-                const CUresult res = (asset.grid == 1u)
-                    ? CUresult(solver.mCudaContext->launchKernel(solveVolume, 1u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL))
-                    : cuLaunchCooperativeKernel(solveVolume, asset.grid, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args);
-            if(check(res, "cooperative volume step"))
-                ++asset.epochs;
-            }
-            synchronizeStreams(solver.mCudaContext, solver.mStream, controller->getSoftBodyCore()->getStream());
-        }
+	void prepare()
+	{
+		auto* controller = solver.mGpuContext->getSimulationController();
+		prepared = false;
+		mActiveClothIndices.clear();
+		mActiveVolumeIndices.clear();
+		mCompactClothLocalIndices.clear();
+		mLargeClothLocalIndices.clear();
+		if (failed)
+			return;
 
-        auto* simCore = controller->getSimulationCore();
-        const PxU32 nbCC = simCore->getNbActiveClothClothAttachments();
-        const PxU32 nbVV = simCore->getNbSoftBodySoftBodyAttachments();
-        const PxU32 nbCV = simCore->getNbClothSoftBodyAttachments();
-        if(!failed && femAttachCouple && (nbCC > 0u || nbVV > 0u || nbCV > 0u))
-        {
-            CUdeviceptr clothsPtr = simCore->getFEMClothBuffer().getDevicePtr();
-            PxU32 numClothsArg = controller->getNbFEMCloths();
-            CUdeviceptr sbPtr = simCore->getSoftBodyBuffer().getDevicePtr();
-            PxU32 numSbArg = controller->getNbSoftBodies();
-            CUdeviceptr ccPtr = nbCC ? simCore->getClothClothAttachments().mPtr : 0;
-            CUdeviceptr ccAct = nbCC ? simCore->getActiveClothClothAttachments().mPtr : 0;
-            PxU32 nbCCArg = nbCC;
-            CUdeviceptr vvPtr = nbVV ? simCore->getSoftBodySoftBodyAttachments().mPtr : 0;
-            CUdeviceptr vvAct = nbVV ? simCore->getActiveSoftBodySoftAttachments().mPtr : 0;
-            PxU32 nbVVArg = nbVV;
-            CUdeviceptr cvPtr = nbCV ? simCore->getClothSoftBodyAttachments().mPtr : 0;
-            CUdeviceptr cvAct = nbCV ? simCore->getActiveClothSoftBodyAttachments().mPtr : 0;
-            PxU32 nbCVArg = nbCV;
-            float dtArg = solver.mGpuContext->getDt();
-            PxU32 itersArg = 12u;
-            void* femArgs[] = {
-                &clothsPtr, &numClothsArg, &sbPtr, &numSbArg,
-                &ccPtr, &ccAct, &nbCCArg,
-                &vvPtr, &vvAct, &nbVVArg,
-                &cvPtr, &cvAct, &nbCVArg,
-                &dtArg, &itersArg
-            };
-            check(solver.mCudaContext->launchKernel(femAttachCouple, 1u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, femArgs, NULL, PX_FL), "FEM-FEM attachment couple");
-            if(!mActiveClothIndices.empty())
-                synchronizeStreams(solver.mCudaContext, solver.mStream, controller->getFEMClothCore()->getStream());
-            if(!mActiveVolumeIndices.empty())
-                synchronizeStreams(solver.mCudaContext, solver.mStream, controller->getSoftBodyCore()->getStream());
-        }
-    }
+		if (mappedFailure && *static_cast<volatile PxU32*>(mappedFailure) && !failed)
+		{
+			failed = true;
+			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+				"CUDA surface rejected the previous step; the last valid positions were retained.");
+			return;
+		}
 
-    void release()
-    {
-        if(released)
-            return;
-        released = true;
+		const PxU32 nbCloths = controller->getNbActiveFEMCloths();
+		const PxU32 nbVolumes = controller->getNbActiveSoftBodies();
+		if (!nbCloths && !nbVolumes)
+			return;
 
-        if(solver.mStream && (!mCloths.empty() || !mVolumes.empty()))
-        {
-            const CUresult sync = solver.mCudaContext->streamSynchronize(solver.mStream);
-            for(PxU32 i = 0u; i < mCloths.size(); ++i)
-            {
-                ClothAsset* a = mCloths[i];
-                if(a->totals.getDevicePtr())
-                {
-                    PxU32 stats[8] = {};
-                    const CUresult read = CUresult(solver.mCudaContext->memcpyDtoH(stats, a->totals.getDevicePtr(), sizeof(stats)));
-                    if(std::getenv("PHYSX_AVBD_SURFACE_STATS"))
-                    {
-                        std::printf("[NATIVE_SURFACE_ROWS] slot=%u epochs=%u vertex=%u face=%u inactive=%u invalid=%u status=%d read=%d\n",
-                            a->slot, a->epochs, stats[0], stats[1], stats[2], stats[3], int(sync), int(read));
-                        std::printf("[NATIVE_OGC] slot=%u maxFeatures=%u activeFrames=%u contact=%u topology=%u\n",
-                            a->slot, stats[4], stats[5], stats[6], stats[7]);
-                    }
-                    if(stats[3] || sync || read)
-                        PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "CUDA surface diagnostics failed.");
-                }
-            }
-            for(PxU32 i = 0u; i < mVolumes.size(); ++i)
-            {
-                VolumeAsset* a = mVolumes[i];
-                if(a->volume.count && std::getenv("PHYSX_AVBD_VOLUME_STATS"))
-                    std::printf("[NATIVE_VOLUME] slot=%u launches=%u vertices=%u rows=%u colors=%u\n",
-                        a->slot, a->epochs, a->volume.count, a->volume.rows, a->volume.nbColors);
-                if(a->volume.stats && !failed)
-                {
-                    PxU32 counters[5] = {};
-                    if(check(solver.mCudaContext->memcpyDtoH(counters, CUdeviceptr(a->volume.stats), sizeof(counters)), "volume counters"))
-                        std::printf("[VOLUME_NP] slot=%u frames=%u rows=%u groups=%u maxRows=%u nodal=%u\n",
-                            a->slot, counters[0], counters[1], counters[2], counters[3], counters[4]);
-                }
-            }
-        }
+		if (!resolveCouplingKernels())
+			return;
 
-        if(mappedFailure)
-        {
-            PX_PINNED_MEMORY_FREE(*solver.mCudaContextManager, mappedFailure);
-            mappedFailure = NULL;
-            deviceClothFailure = NULL;
-            deviceVolumeFailure = NULL;
-        }
-        for(PxU32 i = 0u; i < mCloths.size(); ++i)
-        {
-            mCloths[i]->releaseAllocations(deviceAlloc);
-            PX_DELETE(mCloths[i]);
-        }
-        mCloths.clear();
-        for(PxU32 i = 0u; i < mVolumes.size(); ++i)
-        {
-            mVolumes[i]->releaseAllocations(deviceAlloc);
-            PX_DELETE(mVolumes[i]);
-        }
-        mVolumes.clear();
-        mActiveClothIndices.clear();
-        mActiveVolumeIndices.clear();
-        prepared = false;
-    }
+		auto* simCore = controller->getSimulationCore();
+		mNumClothSlots = controller->getNbFEMCloths();
+		mNumSoftBodySlots = controller->getNbSoftBodies();
+		const PxU32 nbRigidClothAtt = simCore->getNbActiveRigidClothAttachments();
+		const PxU32 nbRigidVolAtt = simCore->getNbRigidSoftBodyAttachments();
+		const PxU32 nbCC = simCore->getNbActiveClothClothAttachments();
+		const PxU32 nbVV = simCore->getNbSoftBodySoftBodyAttachments();
+		const PxU32 nbCV = simCore->getNbClothSoftBodyAttachments();
+		mNbFemAttachments = nbCC + nbVV + nbCV;
+
+		PxU32 clothContactCap = 0u;
+		PxU32 volContactCap = 0u;
+		if (nbCloths > 0u)
+			clothContactCap = controller->getFEMClothCore()->getMaxContacts();
+		if (nbVolumes > 0u)
+			volContactCap = PxU32(controller->getSoftBodyCore()->getRigidContactInfos().getSize() / sizeof(PxgFemOtherContactInfo));
+
+		const PxU32 estRows = clothContactCap + volContactCap + nbRigidClothAtt + nbRigidVolAtt;
+		mTotalCouplingEst = PxMax(256u, estRows);
+		solver.bindSoftCouplingBuffers(mTotalCouplingEst, PxMax(16u, mNbFemAttachments));
+
+		AvbdGpuCouplingRow* couplingRowsPtr = solver.mSharedDesc->iterativeData.softCouplingRows;
+		AvbdGpuFemAttachRow* femAttachRowsPtr = solver.mSharedDesc->iterativeData.softFemAttachRows;
+		const PxU32 numRigid = PxMax(1u, solver.mTotalBodies);
+
+		for (PxU32 i = 0u; i < mCloths.size(); ++i) mCloths[i]->seen = false;
+		for (PxU32 i = 0u; i < mVolumes.size(); ++i) mVolumes[i]->seen = false;
+
+		if (nbCloths > 0u)
+		{
+			auto* np = controller->getFEMClothCore();
+			clothBuffer = reinterpret_cast<const PxgFEMCloth*>(simCore->getFEMClothBuffer().getDevicePtr());
+			synchronizeStreams(solver.mCudaContext, np->getStream(), solver.mStream);
+			rows.allocate(size_t(PxMax(1u, clothContactCap)) * sizeof(SurfaceRigidRow), PX_FL);
+
+			const PxU32* activeCloths = controller->getActiveFEMCloths();
+			for (PxU32 i = 0u; i < nbCloths; ++i)
+			{
+				PxU32 assetIdx = PX_MAX_U32;
+				const char* reason = "unknown";
+				if (!bindClothSlot(*controller, activeCloths[i], assetIdx, reason))
+				{
+					failed = true;
+					PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+						"CUDA AVBD cloth rejected (slot=%u reason=%s).", activeCloths[i], reason);
+					return;
+				}
+				ClothAsset& asset = *mCloths[assetIdx];
+				asset.table.capacity = clothContactCap;
+				asset.table.nrRows = reinterpret_cast<const PxU32*>(np->getRigidContactCount().getDevicePtr());
+				asset.table.rows = reinterpret_cast<SurfaceRigidRow*>(rows.getDevicePtr());
+				asset.table.couplingRows = couplingRowsPtr;
+				asset.table.femAttachRows = femAttachRowsPtr;
+				asset.table.numRigidBodies = numRigid;
+				asset.table.hasJoints = (solver.mPairs.count > 0u || solver.mNbActiveArticulations > 0u) ? 1u : 0u;
+				asset.table.attachRows = NULL;
+				asset.table.attachHeads = NULL;
+				asset.table.attachCount = 0u;
+				const PxU32 localIdx = mActiveClothIndices.size();
+				mActiveClothIndices.pushBack(assetIdx);
+				if (asset.table.count <= kCompactClothMaxVerts)
+					mCompactClothLocalIndices.pushBack(localIdx);
+				else
+					mLargeClothLocalIndices.pushBack(localIdx);
+			}
+		}
+
+		if (nbVolumes > 0u)
+		{
+			auto* np = controller->getSoftBodyCore();
+			softBodies = simCore->getSoftBodyBuffer().getTypedPtr();
+			synchronizeStreams(solver.mCudaContext, np->getStream(), solver.mStream);
+
+			const PxU32* activeVols = controller->getActiveSoftBodies();
+			for (PxU32 i = 0u; i < nbVolumes; ++i)
+			{
+				PxU32 assetIdx = PX_MAX_U32;
+				if (!bindVolumeSlot(*controller, activeVols[i], assetIdx))
+				{
+					failed = true;
+					PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+						"AVBD device volume requires Neo-Hookean mesh, nonnegative damping, finite maxLinearVelocity, and no speculative CCD.");
+					return;
+				}
+				mActiveVolumeIndices.pushBack(assetIdx);
+			}
+		}
+
+		// Retire cached assets whose actors were removed from the scene.
+		const auto& simMgr = controller->getBodySimManager();
+		for (PxU32 i = mCloths.size(); i-- > 0u;)
+		{
+			ClothAsset* a = mCloths[i];
+			if (!a->seen && (a->slot >= simMgr.mDeformableSurfaces.size() || simMgr.mDeformableSurfaces[a->slot] == NULL))
+			{
+				a->releaseAllocations(deviceAlloc);
+				PX_DELETE(a);
+				mCloths.remove(i);
+				for (PxU32 k = 0u; k < mActiveClothIndices.size(); ++k)
+					if (mActiveClothIndices[k] > i) --mActiveClothIndices[k];
+			}
+		}
+		for (PxU32 i = mVolumes.size(); i-- > 0u;)
+		{
+			VolumeAsset* a = mVolumes[i];
+			if (!a->seen && (a->slot >= simMgr.mDeformableVolumes.size() || simMgr.mDeformableVolumes[a->slot] == NULL))
+			{
+				PX_DELETE(a);
+				mVolumes.remove(i);
+				for (PxU32 k = 0u; k < mActiveVolumeIndices.size(); ++k)
+					if (mActiveVolumeIndices[k] > i) --mActiveVolumeIndices[k];
+			}
+		}
+
+		if (!mActiveVolumeIndices.empty())
+		{
+			if (!rebuildGlobalVolumePoolIfNeeded(*controller))
+			{
+				failed = true;
+				return;
+			}
+		}
+		else
+		{
+			volPool.nbActiveActors = 0u;
+			volPool.totalVerts = 0u;
+			volPool.totalTets = 0u;
+			volPool.nbColors = 0u;
+		}
+
+		prepared = (!mActiveClothIndices.empty() || !mActiveVolumeIndices.empty()) && !failed;
+	}
+
+	bool prepareStep(const PxVec3& gravity)
+	{
+		if (failed || !prepared)
+			return false;
+		auto* controller = solver.mGpuContext->getSimulationController();
+		auto* simCore = controller->getSimulationCore();
+		const auto& simMgr = controller->getBodySimManager();
+		const PxU32 numRigid = PxMax(1u, solver.mTotalBodies);
+		const PxU32 hasJoints = (solver.mPairs.count > 0u || solver.mNbActiveArticulations > 0u) ? 1u : 0u;
+
+		// 1) Reset unified coupling counters and per-body coupling counts.
+		{
+			const PxU32 resetBlocks = PxMax(1u, (numRigid + 255u) / 256u);
+			void* resetArgs[] = { &solver.mSharedDescd };
+			if (!check(solver.mCudaContext->launchKernel(softCoupleReset, resetBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, resetArgs, NULL, PX_FL), "reset coupling"))
+				return false;
+		}
+
+		// 2) Upload active cloth tables & compile ALL cloths in 2 scene-wide launches.
+		if (!mActiveClothIndices.empty())
+		{
+			const PxU32 nbAct = mActiveClothIndices.size();
+			mHostActiveClothTables.forceSize_Unsafe(0);
+			mHostActiveClothTables.reserve(nbAct);
+			mHostClothSlotToActive.forceSize_Unsafe(0);
+			mHostClothSlotToActive.resize(PxMax(1u, mNumClothSlots), PX_MAX_U32);
+			mMaxActiveClothVerts = 0u;
+			for (PxU32 i = 0u; i < nbAct; ++i)
+			{
+				ClothAsset& asset = *mCloths[mActiveClothIndices[i]];
+				SurfaceTable& t = asset.table;
+				t.hasJoints = hasJoints;
+				t.epoch = asset.epochs;
+				const auto* surf = simMgr.mDeformableSurfaces[t.slot];
+				t.gravity = (surf && (surf->getCore().actorFlags & PxActorFlag::eDISABLE_GRAVITY)) ? PxVec3(0.f) : gravity;
+				t.linearDamping = surf ? PxMax(0.f, surf->getCore().linearDamping) : 0.f;
+				mHostActiveClothTables.pushBack(t);
+				mMaxActiveClothVerts = PxMax(mMaxActiveClothVerts, t.count);
+				if (t.slot < mHostClothSlotToActive.size())
+					mHostClothSlotToActive[t.slot] = i;
+			}
+			activeClothTablesDev.allocate(size_t(nbAct) * sizeof(SurfaceTable), PX_FL);
+			clothSlotToActiveDev.allocate(size_t(mHostClothSlotToActive.size()) * sizeof(PxU32), PX_FL);
+			if (!check(solver.mCudaContext->memcpyHtoDAsync(activeClothTablesDev.getDevicePtr(), mHostActiveClothTables.begin(),
+					size_t(nbAct) * sizeof(SurfaceTable), solver.mStream), "upload cloth tables") ||
+				!check(solver.mCudaContext->memcpyHtoDAsync(clothSlotToActiveDev.getDevicePtr(), mHostClothSlotToActive.begin(),
+					size_t(mHostClothSlotToActive.size()) * sizeof(PxU32), solver.mStream), "upload cloth slot map"))
+				return false;
+			if (!mCompactClothLocalIndices.empty())
+			{
+				compactClothIndicesDev.allocate(size_t(mCompactClothLocalIndices.size()) * sizeof(PxU32), PX_FL);
+				if (!check(solver.mCudaContext->memcpyHtoDAsync(compactClothIndicesDev.getDevicePtr(), mCompactClothLocalIndices.begin(),
+					size_t(mCompactClothLocalIndices.size()) * sizeof(PxU32), solver.mStream), "upload compact cloth ids"))
+					return false;
+			}
+
+			CUdeviceptr tablesPtr = activeClothTablesDev.getDevicePtr();
+			PxU32 nbActArg = nbAct;
+			CUdeviceptr clothPtr = simCore->getFEMClothBuffer().getDevicePtr();
+			const PxU32 beginBlocksX = PxMax(1u, (mMaxActiveClothVerts + 255u) / 256u);
+			void* beginArgs[] = { &tablesPtr, &nbActArg, &clothPtr, &solver.mSharedDescd };
+			if (!check(solver.mCudaContext->launchKernel(surfaceBeginAll, beginBlocksX, nbAct, 1u, 256u, 1u, 1u, 0u, solver.mStream, beginArgs, NULL, PX_FL), "surface begin all"))
+				return false;
+
+			auto* np = controller->getFEMClothCore();
+			PxU32 clothSlotsArg = mNumClothSlots;
+			CUdeviceptr countPtr = np->getRigidContactCount().getDevicePtr();
+			PxU32 capArg = np->getMaxContacts();
+			CUdeviceptr infosPtr = np->getRigidContactInfos().getDevicePtr();
+			CUdeviceptr pointsPtr = np->getRigidContacts().getDevicePtr();
+			CUdeviceptr normalsPtr = np->getRigidNormalPens().getDevicePtr();
+			CUdeviceptr baryPtr = np->getRigidBarycentrics().getDevicePtr();
+			CUdeviceptr mapPtr = solver.getSolverBodyIndices().mPtr;
+			PxU32 bodiesArg = numRigid;
+			CUdeviceptr rowsOutPtr = rows.getDevicePtr();
+			CUdeviceptr slotMapPtr = clothSlotToActiveDev.getDevicePtr();
+			auto* materials = solver.mGpuContext->getNarrowphaseCore();
+			const auto& rigidBuffer = materials->mGpuMaterialManager.mGpuMaterialBuffer;
+			const auto& clothMaterials = materials->mGpuFEMClothMaterialManager.mGpuMaterialBuffer;
+			CUdeviceptr rigidData = rigidBuffer.getDevicePtr();
+			CUdeviceptr clothData = clothMaterials.getDevicePtr();
+			PxU32 rigidCount = PxU32(rigidBuffer.getSize() / sizeof(PxsMaterialData));
+			PxU32 clothCount = PxU32(clothMaterials.getSize() / sizeof(PxsDeformableSurfaceMaterialData));
+			PxU32 nbAttArg = simCore->getNbActiveRigidClothAttachments();
+			CUdeviceptr rawAttArg = nbAttArg ? simCore->getRigidClothAttachments().mPtr : 0;
+			CUdeviceptr actAttArg = nbAttArg ? simCore->getActiveRigidClothAttachments().mPtr : 0;
+			void* compArgs[] = {
+				&clothPtr, &clothSlotsArg, &countPtr, &capArg, &infosPtr, &pointsPtr, &normalsPtr, &baryPtr,
+				&mapPtr, &bodiesArg, &rowsOutPtr, &tablesPtr, &slotMapPtr, &nbActArg, &solver.mSharedDescd,
+				&rigidData, &rigidCount, &clothData, &clothCount,
+				&rawAttArg, &actAttArg, &nbAttArg
+			};
+			if (!check(solver.mCudaContext->launchKernel(surfaceCompileAll, 128u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, compArgs, NULL, PX_FL), "surface compile all"))
+				return false;
+		}
+
+		// 3) Upload per-frame volume actor metadata & compile ALL active volumes in GlobalVolumePool.
+		if (!mActiveVolumeIndices.empty())
+		{
+			const PxU32 nbAct = mActiveVolumeIndices.size();
+			hostVolActors.forceSize_Unsafe(0);
+			hostVolActors.reserve(nbAct);
+			PxU32 vBase = 0u, tBase = 0u;
+			for (PxU32 a = 0u; a < nbAct; ++a)
+			{
+				const VolumeAsset& va = *mVolumes[mActiveVolumeIndices[a]];
+				const auto& c = simMgr.mDeformableVolumes[va.slot]->getCore();
+				const PxReal E = c.cpuYoungs, nu = c.cpuPoissons;
+				AvbdVolumeActorDesc desc = {};
+				desc.gravity = (c.actorFlags & PxActorFlag::eDISABLE_GRAVITY) ? PxVec3(0.f) : gravity;
+				desc.mu = E / (2.f * (1.f + nu));
+				desc.lambda = E * nu / ((1.f + nu) * (1.f - 2.f * nu));
+				desc.linearDamping = c.linearDamping;
+				desc.elasticityDamping = c.cpuElasticityDamping;
+				desc.maxLinearVelocity = c.maxLinearVelocity;
+				desc.slot = va.slot;
+				desc.vertexBase = vBase;
+				desc.vertexCount = va.vertCount;
+				desc.tetBase = tBase;
+				desc.tetCount = va.tetCount;
+				desc.hasElasticDamp = (c.cpuElasticityDamping > 0.f) ? 1u : 0u;
+				hostVolActors.pushBack(desc);
+				vBase += va.vertCount;
+				tBase += va.tetCount;
+			}
+			if (!check(solver.mCudaContext->memcpyHtoDAsync(volActorsDev.getDevicePtr(), hostVolActors.begin(),
+				size_t(nbAct) * sizeof(AvbdVolumeActorDesc), solver.mStream), "upload volume actors"))
+				return false;
+
+			auto* np = controller->getSoftBodyCore();
+			auto* materials = solver.mGpuContext->getNarrowphaseCore();
+			const auto& rigidMatBuf = materials->mGpuMaterialManager.mGpuMaterialBuffer;
+			const auto& softMatBuf = materials->mGpuFEMMaterialManager.mGpuMaterialBuffer;
+			volPool.np.info = np->getRigidContactInfos().getTypedPtr();
+			volPool.np.points = np->getRigidContacts().getTypedPtr();
+			volPool.np.normals = np->getRigidNormalPens().getTypedPtr();
+			volPool.np.barycentrics = np->getRigidBarycentrics().getTypedPtr();
+			volPool.np.rigidMaterials = reinterpret_cast<const PxsMaterialData*>(rigidMatBuf.getDevicePtr());
+			volPool.np.volumeMaterials = reinterpret_cast<const PxsDeformableVolumeMaterialData*>(softMatBuf.getDevicePtr());
+			volPool.np.rigidMaterialCount = PxU32(rigidMatBuf.getSize() / sizeof(PxsMaterialData));
+			volPool.np.volumeMaterialCount = PxU32(softMatBuf.getSize() / sizeof(PxsDeformableVolumeMaterialData));
+			volPool.np.capacity = PxU32(np->getRigidContactInfos().getSize() / sizeof(PxgFemOtherContactInfo));
+			volPool.rigidContacts = np->getRigidContactCount().getTypedPtr();
+			volPool.volumeContacts = np->getVolumeContactOrVTContactCount().getTypedPtr();
+			volPool.numRigidBodies = numRigid;
+			volPool.solverIndices = reinterpret_cast<const PxU32*>(solver.getSolverBodyIndices().mPtr);
+			volPool.nbRigidAttach = simCore->getNbRigidSoftBodyAttachments();
+			volPool.rawAttach = volPool.nbRigidAttach ? reinterpret_cast<const PxgFEMRigidAttachment*>(simCore->getRigidSoftBodyAttachments().mPtr) : NULL;
+			volPool.activeAttachIds = volPool.nbRigidAttach ? reinterpret_cast<const PxU32*>(simCore->getActiveRigidSoftBodyAttachments().mPtr) : NULL;
+			volPoolDev.allocate(sizeof(AvbdGlobalVolumePool), PX_FL);
+			if (!check(solver.mCudaContext->memcpyHtoDAsync(volPoolDev.getDevicePtr(), &volPool, sizeof(AvbdGlobalVolumePool), solver.mStream), "upload volume pool desc"))
+				return false;
+
+			const PxU32 vertBlocks = PxMax(1u, (volPool.totalVerts + 255u) / 256u);
+			const PxU32 tetBlocks = PxMax(1u, (volPool.totalTets + 255u) / 256u);
+			void* bvArgs[] = { &volPool, &softBodies, &solver.mSharedDescd };
+			void* btArgs[] = { &volPool };
+			if (!check(solver.mCudaContext->launchKernel(volBeginVerts, vertBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, bvArgs, NULL, PX_FL), "volume begin verts") ||
+				!check(solver.mCudaContext->launchKernel(volBeginTets, tetBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, btArgs, NULL, PX_FL), "volume begin tets") ||
+				!check(solver.mCudaContext->launchKernel(volAdmitHat, vertBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, btArgs, NULL, PX_FL), "volume admit hat"))
+				return false;
+
+			void* vcArgs[] = { &volPool, &softBodies, &solver.mSharedDescd };
+			if (!check(solver.mCudaContext->launchKernel(volCompileContacts, 64u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, vcArgs, NULL, PX_FL), "volume compile contacts"))
+				return false;
+
+			if (volPool.nbRigidAttach > 0u)
+			{
+				const PxU32 attBlocks = PxClamp((volPool.nbRigidAttach + 127u) / 128u, 1u, 32u);
+				if (!check(solver.mCudaContext->launchKernel(volCompileAttach, attBlocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, vcArgs, NULL, PX_FL), "volume compile attach"))
+					return false;
+			}
+		}
+
+		// 4) Compile ALL FEM-FEM bilateral attachments (cloth-cloth, volume-volume, cloth-volume).
+		const PxU32 nbCC = simCore->getNbActiveClothClothAttachments();
+		const PxU32 nbVV = simCore->getNbSoftBodySoftBodyAttachments();
+		const PxU32 nbCV = simCore->getNbClothSoftBodyAttachments();
+		if (nbCC > 0u || nbVV > 0u || nbCV > 0u)
+		{
+			CUdeviceptr clothsPtr = mActiveClothIndices.empty() ? 0 : simCore->getFEMClothBuffer().getDevicePtr();
+			PxU32 numClothsArg = mNumClothSlots;
+			CUdeviceptr cTablesPtr = mActiveClothIndices.empty() ? 0 : activeClothTablesDev.getDevicePtr();
+			CUdeviceptr cSlotMapPtr = mActiveClothIndices.empty() ? 0 : clothSlotToActiveDev.getDevicePtr();
+			PxU32 nbActClothsArg = mActiveClothIndices.size();
+			CUdeviceptr sbPtr = mActiveVolumeIndices.empty() ? 0 : simCore->getSoftBodyBuffer().getDevicePtr();
+			CUdeviceptr ccPtr = nbCC ? simCore->getClothClothAttachments().mPtr : 0;
+			CUdeviceptr ccAct = nbCC ? simCore->getActiveClothClothAttachments().mPtr : 0;
+			PxU32 nbCCArg = nbCC;
+			CUdeviceptr vvPtr = nbVV ? simCore->getSoftBodySoftBodyAttachments().mPtr : 0;
+			CUdeviceptr vvAct = nbVV ? simCore->getActiveSoftBodySoftAttachments().mPtr : 0;
+			PxU32 nbVVArg = nbVV;
+			CUdeviceptr cvPtr = nbCV ? simCore->getClothSoftBodyAttachments().mPtr : 0;
+			CUdeviceptr cvAct = nbCV ? simCore->getActiveClothSoftBodyAttachments().mPtr : 0;
+			PxU32 nbCVArg = nbCV;
+			void* ffArgs[] = {
+				&solver.mSharedDescd,
+				&clothsPtr, &numClothsArg, &cTablesPtr, &cSlotMapPtr, &nbActClothsArg,
+				&sbPtr, &volPool,
+				&ccPtr, &ccAct, &nbCCArg,
+				&vvPtr, &vvAct, &nbVVArg,
+				&cvPtr, &cvAct, &nbCVArg
+			};
+			const PxU32 ffBlocks = PxClamp((PxMax(nbCC, PxMax(nbVV, nbCV)) + 127u) / 128u, 1u, 32u);
+			if (!check(solver.mCudaContext->launchKernel(femFemCompile, ffBlocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, ffArgs, NULL, PX_FL), "compile FEM-FEM attach"))
+				return false;
+		}
+
+		// 5) Build per-rigid-body soft-coupling CSR (1 non-cooperative block).
+		{
+			void* csrArgs[] = { &solver.mSharedDescd };
+			if (!check(solver.mCudaContext->launchKernel(softCoupleCsr, 1u, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, csrArgs, NULL, PX_FL), "build soft coupling CSR"))
+				return false;
+		}
+
+		// 6) Prepare surfaces (uncoupled compact sheets finish in 4 substeps; coupled/large sheets build OGC + seed).
+		if (!mCompactClothLocalIndices.empty())
+		{
+			CUdeviceptr tablesPtr = activeClothTablesDev.getDevicePtr();
+			CUdeviceptr compactPtr = compactClothIndicesDev.getDevicePtr();
+			PxU32 nbCompact = mCompactClothLocalIndices.size();
+			void* prepArgs[] = { &solver.mSharedDescd, &tablesPtr, &compactPtr, &nbCompact, &clothBuffer };
+			if (!check(solver.mCudaContext->launchKernel(surfacePrepareBatch, nbCompact, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, prepArgs, NULL, PX_FL), "surface prepare batch"))
+				return false;
+		}
+		for (PxU32 li = 0u; li < mLargeClothLocalIndices.size(); ++li)
+		{
+			const PxU32 localIdx = mLargeClothLocalIndices[li];
+			ClothAsset& asset = *mCloths[mActiveClothIndices[localIdx]];
+			SurfaceTable t = mHostActiveClothTables[localIdx];
+			void* prepArgs[] = { &solver.mSharedDescd, &t, &clothBuffer };
+			const CUresult res = (asset.grid == 1u)
+				? CUresult(solver.mCudaContext->launchKernel(surfacePrepareCoop, 1u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, prepArgs, NULL, PX_FL))
+				: cuLaunchCooperativeKernel(surfacePrepareCoop, asset.grid, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, prepArgs);
+			if (!check(res, "surface prepare coop"))
+				return false;
+		}
+
+		return !failed;
+	}
+
+	bool stepIteration(PxU32 iterIdx, PxU32 totalIters, bool syncCouplingFem)
+	{
+		if (failed)
+			return false;
+
+		// 1) Surface primal + static/OGC dual (skips standalone-finished sheets).
+		if (!mCompactClothLocalIndices.empty())
+		{
+			CUdeviceptr tablesPtr = activeClothTablesDev.getDevicePtr();
+			CUdeviceptr compactPtr = compactClothIndicesDev.getDevicePtr();
+			PxU32 nbCompact = mCompactClothLocalIndices.size();
+			PxU32 itArg = iterIdx;
+			PxU32 totArg = totalIters;
+			void* iterArgs[] = { &solver.mSharedDescd, &tablesPtr, &compactPtr, &nbCompact, &clothBuffer, &itArg, &totArg };
+			if (!check(solver.mCudaContext->launchKernel(surfaceIterBatch, nbCompact, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, iterArgs, NULL, PX_FL), "surface iter batch"))
+				return false;
+		}
+		for (PxU32 li = 0u; li < mLargeClothLocalIndices.size(); ++li)
+		{
+			const PxU32 localIdx = mLargeClothLocalIndices[li];
+			ClothAsset& asset = *mCloths[mActiveClothIndices[localIdx]];
+			SurfaceTable t = mHostActiveClothTables[localIdx];
+			PxU32 itArg = iterIdx;
+			PxU32 totArg = totalIters;
+			void* iterArgs[] = { &solver.mSharedDescd, &t, &clothBuffer, &itArg, &totArg };
+			const CUresult res = (asset.grid == 1u)
+				? CUresult(solver.mCudaContext->launchKernel(surfaceIterCoop, 1u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, iterArgs, NULL, PX_FL))
+				: cuLaunchCooperativeKernel(surfaceIterCoop, asset.grid, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, iterArgs);
+			if (!check(res, "surface iter coop"))
+				return false;
+		}
+
+		// 2) Volume global vertex-colored 3x3 AVBD primal sweeps (symmetric forward/backward order).
+		if (volPool.nbActiveActors > 0u && volPool.nbColors > 0u)
+		{
+			CUdeviceptr poolPtr = volPoolDev.getDevicePtr();
+			PxU32 volSweeps = (volPool.totalVerts <= 64u || totalIters < 8u) ? 2u : 1u;
+			if (volPool.totalVerts <= 2048u)
+			{
+				PxU32 parityArg = iterIdx & 1u;
+				void* vArgs[] = { &poolPtr, &solver.mSharedDescd, &volSweeps, &parityArg };
+				if (!check(solver.mCudaContext->launchKernel(volPrimalFused, 1u, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, vArgs, NULL, PX_FL), "volume primal fused"))
+					return false;
+			}
+			else
+			{
+				for (PxU32 sw = 0u; sw < volSweeps; ++sw)
+				{
+					const bool rev = (((sw + iterIdx) & 1u) != 0u);
+					for (PxU32 ci = 0u; ci < volPool.nbColors; ++ci)
+					{
+						const PxU32 c = rev ? (volPool.nbColors - 1u - ci) : ci;
+						const PxU32 cCount = hostVolColorCounts[c];
+						if (cCount == 0u)
+							continue;
+						PxU32 colArg = c;
+						const PxU32 blocks = PxMax(1u, (cCount + 127u) / 128u);
+						void* vArgs[] = { &poolPtr, &solver.mSharedDescd, &colArg };
+						if (!check(solver.mCudaContext->launchKernel(volPrimalColor, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, vArgs, NULL, PX_FL), "volume primal color"))
+							return false;
+					}
+				}
+			}
+		}
+
+		// 3) Sync live FEM positions onto AvbdGpuCouplingRow & AvbdGpuFemAttachRow before rigid/joint/RC primal.
+		if (syncCouplingFem)
+		{
+			const PxgFEMCloth* cPtr = mActiveClothIndices.empty() ? NULL : clothBuffer;
+			PxU32 nCloths = mNumClothSlots;
+			const PxVec3* vPosPtr = (volPool.nbActiveActors > 0u) ? volPool.posCurr : NULL;
+			PxU32 vVerts = volPool.totalVerts;
+			const PxU32 blocks = PxClamp((mTotalCouplingEst + 255u) / 256u, 1u, 64u);
+			void* sArgs[] = { &solver.mSharedDescd, &cPtr, &nCloths, &vPosPtr, &vVerts };
+			if (!check(solver.mCudaContext->launchKernel(softCoupleSyncFem, blocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, sArgs, NULL, PX_FL), "sync coupling fem"))
+				return false;
+		}
+		return !failed;
+	}
+
+	bool updateCouplingDuals(PxReal contactGrow, PxReal attachGrow)
+	{
+		if (failed)
+			return false;
+		const PxgFEMCloth* cPtr = mActiveClothIndices.empty() ? NULL : clothBuffer;
+		PxU32 nCloths = mNumClothSlots;
+		const PxVec3* vPosPtr = (volPool.nbActiveActors > 0u) ? volPool.posCurr : NULL;
+		PxU32 vVerts = volPool.totalVerts;
+		PxReal cGrow = contactGrow;
+		PxReal aGrow = attachGrow;
+		const PxU32 blocks = PxClamp((mTotalCouplingEst + 255u) / 256u, 1u, 64u);
+		void* dArgs[] = { &solver.mSharedDescd, &cPtr, &nCloths, &vPosPtr, &vVerts, &cGrow, &aGrow };
+		return check(solver.mCudaContext->launchKernel(softCoupleDual, blocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, dArgs, NULL, PX_FL), "update coupling dual");
+	}
+
+	bool publishStep()
+	{
+		if (failed)
+			return false;
+		auto* controller = solver.mGpuContext->getSimulationController();
+
+		if (!mActiveClothIndices.empty())
+		{
+			CUdeviceptr tablesPtr = activeClothTablesDev.getDevicePtr();
+			PxU32 nbAct = mActiveClothIndices.size();
+			const PxU32 pubBlocksX = PxMax(1u, (mMaxActiveClothVerts + 255u) / 256u);
+			void* pubArgs[] = { &solver.mSharedDescd, &tablesPtr, &nbAct, &clothBuffer };
+			if (!check(solver.mCudaContext->launchKernel(surfacePublishAll, pubBlocksX, nbAct, 1u, 256u, 1u, 1u, 0u, solver.mStream, pubArgs, NULL, PX_FL), "surface publish all"))
+				return false;
+			for (PxU32 i = 0u; i < nbAct; ++i)
+				++mCloths[mActiveClothIndices[i]]->epochs;
+			synchronizeStreams(solver.mCudaContext, solver.mStream, controller->getFEMClothCore()->getStream());
+		}
+
+		if (volPool.nbActiveActors > 0u)
+		{
+			const PxU32 tetBlocks = PxMax(1u, (volPool.totalTets + 255u) / 256u);
+			const PxU32 vertBlocks = PxMax(1u, (volPool.totalVerts + 255u) / 256u);
+			void* certArgs[] = { &volPool };
+			void* pubArgs[] = { &volPool, &softBodies, &solver.mSharedDescd };
+			void* syncArgs[] = { &volPool, &softBodies };
+			if (!check(solver.mCudaContext->launchKernel(volCertifyTets, tetBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, certArgs, NULL, PX_FL), "volume certify tets") ||
+				!check(solver.mCudaContext->launchKernel(volPublishVerts, vertBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, pubArgs, NULL, PX_FL), "volume publish verts") ||
+				!check(solver.mCudaContext->launchKernel(volSyncColl, volPool.nbActiveActors, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, syncArgs, NULL, PX_FL), "volume sync coll"))
+				return false;
+			for (PxU32 i = 0u; i < mActiveVolumeIndices.size(); ++i)
+				++mVolumes[mActiveVolumeIndices[i]]->epochs;
+			synchronizeStreams(solver.mCudaContext, solver.mStream, controller->getSoftBodyCore()->getStream());
+		}
+		return !failed;
+	}
+
+	void release()
+	{
+		if (released)
+			return;
+		released = true;
+
+		if (solver.mStream && (!mCloths.empty() || !mVolumes.empty()))
+		{
+			const CUresult sync = solver.mCudaContext->streamSynchronize(solver.mStream);
+			for (PxU32 i = 0u; i < mCloths.size(); ++i)
+			{
+				ClothAsset* a = mCloths[i];
+				if (a->totals.getDevicePtr())
+				{
+					PxU32 stats[8] = {};
+					const CUresult read = CUresult(solver.mCudaContext->memcpyDtoH(stats, a->totals.getDevicePtr(), sizeof(stats)));
+					if (std::getenv("PHYSX_AVBD_SURFACE_STATS"))
+					{
+						std::printf("[NATIVE_SURFACE_ROWS] slot=%u epochs=%u vertex=%u face=%u inactive=%u invalid=%u status=%d read=%d\n",
+							a->slot, a->epochs, stats[0], stats[1], stats[2], stats[3], int(sync), int(read));
+						std::printf("[NATIVE_OGC] slot=%u maxFeatures=%u activeFrames=%u contact=%u topology=%u\n",
+							a->slot, stats[4], stats[5], stats[6], stats[7]);
+					}
+					if (stats[3] || sync || read)
+						PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "CUDA surface diagnostics failed.");
+				}
+			}
+			for (PxU32 i = 0u; i < mVolumes.size(); ++i)
+			{
+				VolumeAsset* a = mVolumes[i];
+				if (a->vertCount && std::getenv("PHYSX_AVBD_VOLUME_STATS"))
+					std::printf("[NATIVE_VOLUME] slot=%u launches=%u vertices=%u tets=%u vertexColors=%u\n",
+						a->slot, a->epochs, a->vertCount, a->tetCount, a->cook.nbColors);
+			}
+		}
+
+		releaseVolumePoolAllocations();
+		if (mappedFailure)
+		{
+			PX_PINNED_MEMORY_FREE(*solver.mCudaContextManager, mappedFailure);
+			mappedFailure = NULL;
+			deviceClothFailure = NULL;
+			deviceVolumeFailure = NULL;
+		}
+		for (PxU32 i = 0u; i < mCloths.size(); ++i)
+		{
+			mCloths[i]->releaseAllocations(deviceAlloc);
+			PX_DELETE(mCloths[i]);
+		}
+		mCloths.clear();
+		for (PxU32 i = 0u; i < mVolumes.size(); ++i)
+			PX_DELETE(mVolumes[i]);
+		mVolumes.clear();
+		mActiveClothIndices.clear();
+		mActiveVolumeIndices.clear();
+		mCompactClothLocalIndices.clear();
+		mLargeClothLocalIndices.clear();
+		prepared = false;
+	}
 };
 }
 

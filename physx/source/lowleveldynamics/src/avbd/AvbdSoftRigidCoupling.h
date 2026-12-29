@@ -28,21 +28,83 @@
 #define DY_AVBD_SOFT_RIGID_COUPLING_H
 
 #include "foundation/PxSimpleTypes.h"
+#include "foundation/PxVec3.h"
 
 namespace physx
 {
-struct AvbdSoftRigidAccum
+enum AvbdCouplingRowFlag
 {
-	double rhs[6];
-	double h[21];
-	PxU32 touched;
+	eAVBD_COUPLE_ACTIVE = 1u << 0,
+	eAVBD_COUPLE_CONTACT = 1u << 1,
+	eAVBD_COUPLE_IS_VOLUME = 1u << 2,
+	eAVBD_COUPLE_DYNAMIC_RB = 1u << 3
+};
+
+// Unified GPU soft-rigid coupling row (unilateral Coulomb contact or 3D bilateral attachment)
+// shared between Surface (cloth), Volume (softbody), Rigid, Joint, and RC Articulation solvers.
+PX_ALIGN_PREFIX(16)
+struct AvbdGpuCouplingRow
+{
+	PxVec3 normal;          // Live world contact normal (from rigid into FEM)
+	PxReal gap;             // Initial signed gap at start-of-step (n.w - restOffset)
+	PxVec3 localNormal;     // Contact normal in rigid startPose local frame
+	PxReal friction;        // Combined dynamic friction (contact only)
+	PxVec3 localAnchor;     // Contact/attach anchor in rigid local frame (or world pos if body == 0)
+	PxReal rho;             // Current augmented-Lagrangian penalty stiffness
+	PxVec3 startAnchor;     // Start-of-step rigid anchor in world frame
+	PxU32 body;             // Solver rigid/RC body index (0 = static world)
+	PxVec3 dual;            // Lagrange multiplier (dE/d(delta) or dE/d(err))
+	PxU32 flags;            // AvbdCouplingRowFlag bitmask
+	PxVec3 femPoint;        // Live evaluated FEM world point (synced before rigid primal)
+	PxU32 actorSlot;        // Actor slot index in PxgFEMCloth or PxgSoftBody buffer
+	PxVec3 femStartPoint;   // Start-of-step FEM world point
+	PxU32 arity;            // 1..4 FEM vertices
+	PxU32 nodes[4];         // FEM vertex indices
+	PxReal weights[4];      // Barycentric weights
+	PxU32 next[4];          // Intrusive per-FEM-vertex linked list (rowIdx * 4 + corner)
+	PxReal rigidMobility;   // Rigid inverse effective mass
+	PxReal femMobility;     // FEM inverse effective mass sum_k w_k^2 * invMass_k
+	PxU32 srcRowIdx;        // Optional source row index (e.g. SurfaceRigidRow / SurfaceAttachRow)
 	PxU32 pad;
-	float subStartP[3];
-	float subStartQ[4];
-	float subTargetP[3];
-	float subTargetQ[4];
-	float subVelLin[3];
-	float subVelAng[3];
+}
+PX_ALIGN_SUFFIX(16);
+
+enum AvbdFemAttachFlag
+{
+	eAVBD_FEM_ATT_ACTIVE = 1u << 0,
+	eAVBD_FEM_ATT_VOL0 = 1u << 1,
+	eAVBD_FEM_ATT_VOL1 = 1u << 2
+};
+
+// Unified GPU FEM-FEM bilateral attachment row (cloth-cloth, volume-volume, cloth-volume).
+PX_ALIGN_PREFIX(16)
+struct AvbdGpuFemAttachRow
+{
+	PxVec3 dual;
+	PxReal rho;
+	PxVec3 p0;
+	PxU32 actor0;
+	PxVec3 p1;
+	PxU32 actor1;
+	PxU32 nodes0[4];
+	PxReal weights0[4];
+	PxU32 nodes1[4];
+	PxReal weights1[4];
+	PxU32 next0[4];         // Intrusive list on endpoint 0 vertices (rowIdx * 8 + corner)
+	PxU32 next1[4];         // Intrusive list on endpoint 1 vertices (rowIdx * 8 + 4 + corner)
+	PxU32 arity0;
+	PxU32 arity1;
+	PxU32 flags;
+	PxReal invW;
+}
+PX_ALIGN_SUFFIX(16);
+
+struct AvbdCouplingCounters
+{
+	PxU32 numRows;
+	PxU32 numDynamicRows;
+	PxU32 numFemAttachRows;
+	PxU32 overflow;
 };
 }
 
