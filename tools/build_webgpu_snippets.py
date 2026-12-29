@@ -400,7 +400,9 @@ def build_all(empp: Path, out_dir: Path, wgsl_dir: Path, target_ids: set[str] | 
     def compile_one(item: tuple[str, Path]) -> None:
         rel, obj = item
         src = SNIPPETS_ROOT / rel
-        if obj.exists() and obj.stat().st_mtime >= src.stat().st_mtime:
+        deps = [src, *src.parent.glob("*.h")]
+        latest_mtime = max(p.stat().st_mtime for p in deps)
+        if obj.exists() and obj.stat().st_mtime >= latest_mtime:
             return
         print(f"[CC] {rel}", flush=True)
         run_cmd([str(empp), "-c", str(src), "-o", str(obj), *flags], env, f"compile {rel}")

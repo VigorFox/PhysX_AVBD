@@ -14,16 +14,16 @@
 // Shared pure-math helpers (SPIR-V + WGSL)
 // ===========================================================================
 
-void avbdFsJacobiEigen6x6(AvbdDf64 A[36], out AvbdDf64 evals[6], out AvbdDf64 Q[36])
+// In-place 6x6 symmetric Jacobi eigendecomposition using AvbdDf64 double-float.
+// Kept compact (D[36] + Q[36] only, no by-value matrix copies) so Apple Metal
+// thread-local stack allocation stays well within hardware limits while
+// preserving full double-float accuracy.
+void avbdFsJacobiEigen6x6InPlace(inout AvbdDf64 D[36], out AvbdDf64 Q[36])
 {
-    AvbdDf64 D[36];
     for (uint r = 0u; r < 6u; ++r)
     {
         for (uint c = 0u; c < 6u; ++c)
-        {
-            D[r * 6u + c] = avbdDf64Mul(avbdDf64(0.5f), avbdDf64Add(A[r * 6u + c], A[c * 6u + r]));
             Q[r * 6u + c] = avbdDf64((r == c) ? 1.0f : 0.0f);
-        }
     }
     const AvbdDf64 one = avbdDf64(1.0f);
     const AvbdDf64 two = avbdDf64(2.0f);
@@ -53,12 +53,23 @@ void avbdFsJacobiEigen6x6(AvbdDf64 A[36], out AvbdDf64 evals[6], out AvbdDf64 Q[
         const AvbdDf64 app = D[p * 6u + p];
         const AvbdDf64 aqq = D[q * 6u + q];
         const AvbdDf64 apq = D[p * 6u + q];
-        const AvbdDf64 tau = avbdDf64Div(avbdDf64Sub(aqq, app), avbdDf64Mul(two, apq));
-        const AvbdDf64 root = avbdDf64Sqrt(avbdDf64Add(one, avbdDf64Mul(tau, tau)));
-        const bool tauPos = (avbdDf64ToFloat(tau) >= 0.0f);
-        const AvbdDf64 t = tauPos
-            ? avbdDf64Div(one, avbdDf64Add(tau, root))
-            : avbdDf64Neg(avbdDf64Div(one, avbdDf64Add(avbdDf64Neg(tau), root)));
+        const AvbdDf64 diff = avbdDf64Sub(aqq, app);
+        const AvbdDf64 tau = avbdDf64Div(diff, avbdDf64Mul(two, apq));
+        const float tauF = avbdDf64ToFloat(tau);
+        AvbdDf64 t;
+        if (abs(tauF) > 1.0e8f)
+        {
+            // Avoid f32 overflow in tau*tau (fma(inf, -inf) = NaN);
+            // for |tau| > 1e8, 1/(tau + sqrt(1+tau^2)) == 1/(2*tau) to < 5e-17.
+            t = avbdDf64Div(apq, diff);
+        }
+        else
+        {
+            const AvbdDf64 root = avbdDf64Sqrt(avbdDf64Add(one, avbdDf64Mul(tau, tau)));
+            t = (tauF >= 0.0f)
+                ? avbdDf64Div(one, avbdDf64Add(tau, root))
+                : avbdDf64Neg(avbdDf64Div(one, avbdDf64Add(avbdDf64Neg(tau), root)));
+        }
         const AvbdDf64 cs = avbdDf64Div(one, avbdDf64Sqrt(avbdDf64Add(one, avbdDf64Mul(t, t))));
         const AvbdDf64 sn = avbdDf64Mul(t, cs);
 
@@ -86,98 +97,10 @@ void avbdFsJacobiEigen6x6(AvbdDf64 A[36], out AvbdDf64 evals[6], out AvbdDf64 Q[
             Q[k * 6u + q] = avbdDf64Add(avbdDf64Mul(sn, qkp), avbdDf64Mul(cs, qkq));
         }
     }
-    for (uint i = 0u; i < 6u; ++i)
-        evals[i] = D[i * 6u + i];
 }
 
-bool avbdFsBuildProxySpectral(
-    float respCol[36], float4 invInertiaInvMass, PxgQuat startQ,
-    out float respExact[36], out float baseEffMass[36], out float movEffMass[36],
-    out float baseInvMass, out PxgVec3 baseInvInertia)
+void avbdFsComputeBaseInvInertia(inout AvbdDf64 Wreg[36], PxgQuat startQ, float lockedEps, out float baseInvMass, out PxgVec3 baseInvInertia)
 {
-    AvbdDf64 W[36];
-    for (uint col = 0u; col < 6u; ++col)
-    {
-        for (uint d = 0u; d < 3u; ++d)
-        {
-            W[d * 6u + col] = avbdDf64(respCol[col * 6u + 3u + d]);
-            W[(3u + d) * 6u + col] = avbdDf64(respCol[col * 6u + d]);
-        }
-    }
-    for (uint r = 0u; r < 6u; ++r)
-    {
-        for (uint c = r + 1u; c < 6u; ++c)
-        {
-            const AvbdDf64 sym = avbdDf64Mul(avbdDf64(0.5f), avbdDf64Add(W[r * 6u + c], W[c * 6u + r]));
-            W[r * 6u + c] = sym;
-            W[c * 6u + r] = sym;
-        }
-    }
-    for (uint i = 0u; i < 36u; ++i)
-        respExact[i] = avbdDf64ToFloat(W[i]);
-
-    AvbdDf64 evals[6];
-    AvbdDf64 Q[36];
-    avbdFsJacobiEigen6x6(W, evals, Q);
-
-    float maxEval = 0.0f;
-    for (uint d = 0u; d < 6u; ++d)
-        maxEval = max(maxEval, avbdDf64ToFloat(evals[d]));
-
-    if (maxEval <= 1.0e-10f)
-    {
-        // Zero spatial mobility (e.g. eFIX link rigidly welded to a fixed base):
-        // signal caller to treat this link as immovable (hasEffMass=0, isDynamic=0).
-        for (uint i = 0u; i < 36u; ++i)
-        {
-            baseEffMass[i] = 0.0f;
-            movEffMass[i] = 0.0f;
-        }
-        baseInvMass = 0.0f;
-        baseInvInertia = pxgVec3Zero();
-        return false;
-    }
-
-    const float movableTol = max(maxEval * 1.0e-4f, 1.0e-10f);
-    const float lockedEps = max(maxEval * 1.0e-3f, 1.0e-8f);
-
-    AvbdDf64 Wreg[36];
-    AvbdDf64 M0[36];
-    AvbdDf64 Mmov[36];
-    for (uint i = 0u; i < 36u; ++i)
-    {
-        Wreg[i] = avbdDf64(0.0f);
-        M0[i] = avbdDf64(0.0f);
-        Mmov[i] = avbdDf64(0.0f);
-    }
-
-    const AvbdDf64 one = avbdDf64(1.0f);
-    const AvbdDf64 lockDf = avbdDf64(lockedEps);
-    for (uint k = 0u; k < 6u; ++k)
-    {
-        const float ek = avbdDf64ToFloat(evals[k]);
-        const bool movable = (ek > movableTol);
-        const AvbdDf64 lamReg = movable ? evals[k] : lockDf;
-        const AvbdDf64 invLam0 = avbdDf64Div(one, lamReg);
-        const AvbdDf64 invLamMov = movable ? avbdDf64Div(one, evals[k]) : avbdDf64(0.0f);
-        for (uint r = 0u; r < 6u; ++r)
-        {
-            for (uint c = 0u; c < 6u; ++c)
-            {
-                const AvbdDf64 qrk = avbdDf64Mul(Q[r * 6u + k], Q[c * 6u + k]);
-                Wreg[r * 6u + c] = avbdDf64Add(Wreg[r * 6u + c], avbdDf64Mul(lamReg, qrk));
-                M0[r * 6u + c] = avbdDf64Add(M0[r * 6u + c], avbdDf64Mul(invLam0, qrk));
-                Mmov[r * 6u + c] = avbdDf64Add(Mmov[r * 6u + c], avbdDf64Mul(invLamMov, qrk));
-            }
-        }
-    }
-
-    for (uint i = 0u; i < 36u; ++i)
-    {
-        baseEffMass[i] = avbdDf64ToFloat(M0[i]);
-        movEffMass[i] = avbdDf64ToFloat(Mmov[i]);
-    }
-
     baseInvMass = max(max(avbdDf64ToFloat(Wreg[0]), max(avbdDf64ToFloat(Wreg[7]), avbdDf64ToFloat(Wreg[14]))), lockedEps);
     const PxgMat33 rotM = pxgMat33FromQuat(startQ);
     const PxgVec3 basis[3] = { rotM.column0, rotM.column1, rotM.column2 };
@@ -192,20 +115,6 @@ bool avbdFsBuildProxySpectral(
         locI[ax] = max(avbdDf64ToFloat(respAx), lockedEps);
     }
     baseInvInertia = pxgVec3(locI[0], locI[1], locI[2]);
-    return true;
-}
-
-void avbdFsUnpackSpatialMatrix6x6(float4 v[9], out float col[36])
-{
-    col[0] = v[0].x; col[1] = v[0].y; col[2] = v[0].z; col[3] = v[0].w;
-    col[4] = v[1].x; col[5] = v[1].y; col[6] = v[1].z; col[7] = v[1].w;
-    col[8] = v[2].x; col[9] = v[2].y; col[10] = v[2].z; col[11] = v[2].w;
-    col[12] = v[3].x; col[13] = v[3].y; col[14] = v[3].z; col[15] = v[3].w;
-    col[16] = v[4].x; col[17] = v[4].y; col[18] = v[4].z; col[19] = v[4].w;
-    col[20] = v[5].x; col[21] = v[5].y; col[22] = v[5].z; col[23] = v[5].w;
-    col[24] = v[6].x; col[25] = v[6].y; col[26] = v[6].z; col[27] = v[6].w;
-    col[28] = v[7].x; col[29] = v[7].y; col[30] = v[7].z; col[31] = v[7].w;
-    col[32] = v[8].x; col[33] = v[8].y; col[34] = v[8].z; col[35] = v[8].w;
 }
 
 static const uint AVBD_FS_LOOP_WIDTH = 30u;
@@ -904,18 +813,85 @@ void avbdGpuFeatherstonePrepareLaunch(
         return;
     }
 
-    float4 respVecs[9];
+    AvbdDf64 D[36];
     for (uint k = 0u; k < 9u; ++k)
-        respVecs[k] = avbdSpvLdF4(linkBlockPtr, 3584u + (k * 32u + lane) * 16u);
-    float respCol[36];
-    avbdFsUnpackSpatialMatrix6x6(respVecs, respCol);
+    {
+        const float4 v = avbdSpvLdF4(linkBlockPtr, 3584u + (k * 32u + lane) * 16u);
+        const float vals[4] = { v.x, v.y, v.z, v.w };
+        for (uint j = 0u; j < 4u; ++j)
+        {
+            const uint idx = k * 4u + j;
+            const uint col = idx / 6u;
+            const uint rowRaw = idx % 6u;
+            const uint row = (rowRaw >= 3u) ? (rowRaw - 3u) : (rowRaw + 3u);
+            D[row * 6u + col] = avbdDf64(vals[j]);
+        }
+    }
+    for (uint r = 0u; r < 6u; ++r)
+    {
+        for (uint c = r + 1u; c < 6u; ++c)
+        {
+            const AvbdDf64 sym = avbdDf64Mul(avbdDf64(0.5f), avbdDf64Add(D[r * 6u + c], D[c * 6u + r]));
+            D[r * 6u + c] = sym;
+            D[c * 6u + r] = sym;
+        }
+    }
+    for (uint i = 0u; i < 36u; ++i)
+        proxy->respExact[i] = avbdDf64ToFloat(D[i]);
 
-    float respExact[36];
-    float baseEffMass[36];
-    float movEffMass[36];
+    AvbdDf64 Q[36];
+    avbdFsJacobiEigen6x6InPlace(D, Q);
+
+    AvbdDf64 evals[6];
+    float maxEval = 0.0f;
+    for (uint d = 0u; d < 6u; ++d)
+    {
+        evals[d] = D[d * 6u + d];
+        maxEval = max(maxEval, avbdDf64ToFloat(evals[d]));
+    }
+
     float baseInvM = 0.0f;
     PxgVec3 baseInvI = pxgVec3Zero();
-    const bool isMovable = avbdFsBuildProxySpectral(respCol, invI_invM, startPose.q, respExact, baseEffMass, movEffMass, baseInvM, baseInvI);
+    const bool isMovable = (maxEval > 1.0e-10f);
+    if (isMovable)
+    {
+        const float movableTol = max(maxEval * 1.0e-4f, 1.0e-10f);
+        const float lockedEps = max(maxEval * 1.0e-3f, 1.0e-8f);
+        const AvbdDf64 one = avbdDf64(1.0f);
+        const AvbdDf64 lockDf = avbdDf64(lockedEps);
+        AvbdDf64 lamReg[6];
+        AvbdDf64 invLam0[6];
+        AvbdDf64 invLamMov[6];
+        for (uint k = 0u; k < 6u; ++k)
+        {
+            const float ek = avbdDf64ToFloat(evals[k]);
+            const bool mov = (ek > movableTol);
+            lamReg[k] = mov ? evals[k] : lockDf;
+            invLam0[k] = avbdDf64Div(one, lamReg[k]);
+            invLamMov[k] = mov ? avbdDf64Div(one, evals[k]) : avbdDf64(0.0f);
+        }
+        for (uint r = 0u; r < 6u; ++r)
+        {
+            for (uint c = 0u; c < 6u; ++c)
+            {
+                AvbdDf64 wreg = avbdDf64(0.0f);
+                AvbdDf64 m0 = avbdDf64(0.0f);
+                AvbdDf64 mmov = avbdDf64(0.0f);
+                for (uint k = 0u; k < 6u; ++k)
+                {
+                    const AvbdDf64 qrk = avbdDf64Mul(Q[r * 6u + k], Q[c * 6u + k]);
+                    wreg = avbdDf64Add(wreg, avbdDf64Mul(lamReg[k], qrk));
+                    m0 = avbdDf64Add(m0, avbdDf64Mul(invLam0[k], qrk));
+                    mmov = avbdDf64Add(mmov, avbdDf64Mul(invLamMov[k], qrk));
+                }
+                const uint idx = r * 6u + c;
+                D[idx] = wreg;
+                proxy->baseEffMass[idx] = avbdDf64ToFloat(m0);
+                proxy->movEffMass[idx] = avbdDf64ToFloat(mmov);
+            }
+        }
+        avbdFsComputeBaseInvInertia(D, startPose.q, lockedEps, baseInvM, baseInvI);
+    }
 
     const float dt = sharedDesc->dt;
     const float invDt = sharedDesc->invDtF32;
@@ -929,6 +905,12 @@ void avbdGpuFeatherstonePrepareLaunch(
 
     if (!isMovable)
     {
+        for (uint i = 0u; i < 36u; ++i)
+        {
+            proxy->respExact[i] = 0.0f;
+            proxy->baseEffMass[i] = 0.0f;
+            proxy->movEffMass[i] = 0.0f;
+        }
         proxy->hasEffMass = 0u;
         AvbdGpuLivePose lp; lp.p = proxy->fsPos; lp.isDynamic = 0u; lp.q = proxy->fsRot;
         iter.livePoses[b] = lp;
@@ -949,12 +931,6 @@ void avbdGpuFeatherstonePrepareLaunch(
         return;
     }
 
-    for (uint i = 0u; i < 36u; ++i)
-    {
-        proxy->respExact[i] = respExact[i];
-        proxy->baseEffMass[i] = baseEffMass[i];
-        proxy->movEffMass[i] = movEffMass[i];
-    }
     proxy->baseInvMass = baseInvM;
     proxy->baseInvInertia = baseInvI;
     proxy->hasEffMass = 1u;
@@ -2450,18 +2426,85 @@ void avbdGpuFeatherstonePrepareLaunch(
         return;
     }
 
-    float4 respVecs[9];
+    AvbdDf64 D[36];
     for (uint k = 0u; k < 9u; ++k)
-        respVecs[k] = pxgArenaLdFloat4(linkBlockBase + 3584u + (k * 32u + lane) * 16u);
-    float respCol[36];
-    avbdFsUnpackSpatialMatrix6x6(respVecs, respCol);
+    {
+        const float4 v = pxgArenaLdFloat4(linkBlockBase + 3584u + (k * 32u + lane) * 16u);
+        const float vals[4] = { v.x, v.y, v.z, v.w };
+        for (uint j = 0u; j < 4u; ++j)
+        {
+            const uint idx = k * 4u + j;
+            const uint col = idx / 6u;
+            const uint rowRaw = idx % 6u;
+            const uint row = (rowRaw >= 3u) ? (rowRaw - 3u) : (rowRaw + 3u);
+            D[row * 6u + col] = avbdDf64(vals[j]);
+        }
+    }
+    for (uint r = 0u; r < 6u; ++r)
+    {
+        for (uint c = r + 1u; c < 6u; ++c)
+        {
+            const AvbdDf64 sym = avbdDf64Mul(avbdDf64(0.5f), avbdDf64Add(D[r * 6u + c], D[c * 6u + r]));
+            D[r * 6u + c] = sym;
+            D[c * 6u + r] = sym;
+        }
+    }
+    for (uint i = 0u; i < 36u; ++i)
+        pxgArenaSetF(pBase + 0u + i * 4u, avbdDf64ToFloat(D[i]));
 
-    float respExact[36];
-    float baseEffMass[36];
-    float movEffMass[36];
+    AvbdDf64 Q[36];
+    avbdFsJacobiEigen6x6InPlace(D, Q);
+
+    AvbdDf64 evals[6];
+    float maxEval = 0.0f;
+    for (uint d = 0u; d < 6u; ++d)
+    {
+        evals[d] = D[d * 6u + d];
+        maxEval = max(maxEval, avbdDf64ToFloat(evals[d]));
+    }
+
     float baseInvM = 0.0f;
     PxgVec3 baseInvI = pxgVec3Zero();
-    const bool isMovable = avbdFsBuildProxySpectral(respCol, invI_invM, startPose.q, respExact, baseEffMass, movEffMass, baseInvM, baseInvI);
+    const bool isMovable = (maxEval > 1.0e-10f);
+    if (isMovable)
+    {
+        const float movableTol = max(maxEval * 1.0e-4f, 1.0e-10f);
+        const float lockedEps = max(maxEval * 1.0e-3f, 1.0e-8f);
+        const AvbdDf64 one = avbdDf64(1.0f);
+        const AvbdDf64 lockDf = avbdDf64(lockedEps);
+        AvbdDf64 lamReg[6];
+        AvbdDf64 invLam0[6];
+        AvbdDf64 invLamMov[6];
+        for (uint k = 0u; k < 6u; ++k)
+        {
+            const float ek = avbdDf64ToFloat(evals[k]);
+            const bool mov = (ek > movableTol);
+            lamReg[k] = mov ? evals[k] : lockDf;
+            invLam0[k] = avbdDf64Div(one, lamReg[k]);
+            invLamMov[k] = mov ? avbdDf64Div(one, evals[k]) : avbdDf64(0.0f);
+        }
+        for (uint r = 0u; r < 6u; ++r)
+        {
+            for (uint c = 0u; c < 6u; ++c)
+            {
+                AvbdDf64 wreg = avbdDf64(0.0f);
+                AvbdDf64 m0 = avbdDf64(0.0f);
+                AvbdDf64 mmov = avbdDf64(0.0f);
+                for (uint k = 0u; k < 6u; ++k)
+                {
+                    const AvbdDf64 qrk = avbdDf64Mul(Q[r * 6u + k], Q[c * 6u + k]);
+                    wreg = avbdDf64Add(wreg, avbdDf64Mul(lamReg[k], qrk));
+                    m0 = avbdDf64Add(m0, avbdDf64Mul(invLam0[k], qrk));
+                    mmov = avbdDf64Add(mmov, avbdDf64Mul(invLamMov[k], qrk));
+                }
+                const uint idx = r * 6u + c;
+                D[idx] = wreg;
+                pxgArenaSetF(pBase + 144u + idx * 4u, avbdDf64ToFloat(m0));
+                pxgArenaSetF(pBase + 288u + idx * 4u, avbdDf64ToFloat(mmov));
+            }
+        }
+        avbdFsComputeBaseInvInertia(D, startPose.q, lockedEps, baseInvM, baseInvI);
+    }
 
     const float dt = iter.dt;
     const float invDt = iter.invDtF32;
@@ -2476,6 +2519,8 @@ void avbdGpuFeatherstonePrepareLaunch(
 
     if (!isMovable)
     {
+        for (uint i = 0u; i < 36u; ++i)
+            pxgArenaSetF(pBase + 0u + i * 4u, 0.0f);
         pxgArenaSetU(pBase + 620u, 0u);
         pxgArenaStVec3(lpBase + 0u, fsPos); pxgArenaSetU(lpBase + 12u, 0u); pxgArenaStQuat(lpBase + 16u, fsRot);
         AvbdBodyPrimalWgsl bp;
@@ -2495,12 +2540,6 @@ void avbdGpuFeatherstonePrepareLaunch(
         return;
     }
 
-    for (uint i = 0u; i < 36u; ++i)
-    {
-        pxgArenaSetF(pBase + 0u + i * 4u, respExact[i]);
-        pxgArenaSetF(pBase + 144u + i * 4u, baseEffMass[i]);
-        pxgArenaSetF(pBase + 288u + i * 4u, movEffMass[i]);
-    }
     pxgArenaSetF(pBase + 604u, baseInvM);
     pxgArenaStVec3(pBase + 608u, baseInvI);
     pxgArenaSetU(pBase + 620u, 1u);
