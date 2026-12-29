@@ -1178,7 +1178,14 @@ namespace
 				if(!partitionEdge)
 					continue;
 
-				if(!output.nbPatches && output.prevPatches)
+				PxU32 existingCnt = 0;
+				for (PartitionEdge* pe = partitionEdge; pe; pe = pe->mNextPatch)
+					existingCnt++;
+				const PxU32 toRemove = (existingCnt > output.nbPatches) ? (existingCnt - output.nbPatches) : 0u;
+				if (!toRemove)
+					continue;
+
+				if(!output.nbPatches && existingCnt)
 				{
 					decreaseNodeInteractionCountsMT(nodeInteractionCountArray, partitionEdge->mNode0, partitionEdge->mNode1);
 
@@ -1188,7 +1195,7 @@ namespace
 #endif
 				}
 
-				for(PxU32 b = output.nbPatches; b < output.prevPatches; ++b)
+				for(PxU32 b = 0; b < toRemove; ++b)
 				{
 					if(!partitionEdge)
 						break;
@@ -1414,7 +1421,11 @@ namespace
 				if(!partitionEdge)
 					continue;
 
-				for(PxU32 b = output.nbPatches; b < output.prevPatches; ++b)
+				PxU32 existingCnt = 0;
+				for (PartitionEdge* pe = partitionEdge; pe; pe = pe->mNextPatch)
+					existingCnt++;
+				const PxU32 toRemove = (existingCnt > output.nbPatches) ? (existingCnt - output.nbPatches) : 0u;
+				for(PxU32 b = 0; b < toRemove; ++b)
 				{
 					if(!partitionEdge)
 						break;
@@ -1694,7 +1705,11 @@ void PxgIncrementalPartition::processLostPatches_Reference(
 				//PX_ASSERT(partitionEdge != NULL || containedInDestroyedEdges(manager, destroyedEdges, destroyedEdgeCount));
 				if (partitionEdge)
 				{
-					if (output.nbPatches == 0 && output.prevPatches != 0)
+					PxU32 existingCnt = 0;
+					for (PartitionEdge* pe = partitionEdge; pe; pe = pe->mNextPatch)
+						existingCnt++;
+					const PxU32 toRemove = (existingCnt > output.nbPatches) ? (existingCnt - output.nbPatches) : 0u;
+					if (output.nbPatches == 0 && existingCnt != 0)
 					{
 						decreaseNodeInteractionCounts(mNodeInteractionCountArray, partitionEdge->mNode0, partitionEdge->mNode1);
 
@@ -1703,7 +1718,7 @@ void PxgIncrementalPartition::processLostPatches_Reference(
 #endif
 					}
 
-					for (PxU32 b = output.nbPatches; b < output.prevPatches; ++b)
+					for (PxU32 b = 0; b < toRemove; ++b)
 					{
 						if(!partitionEdge)
 							break;
@@ -1746,7 +1761,6 @@ void PxgIncrementalPartition::processFoundPatches_Reference(IG::IslandSim& islan
 			const PxsContactManagerOutputCounts& output = lostFoundPairOutputs[a];
 			if(!isFoundPatch(output))
 				continue;
-			const PxU32 prevPatches = output.prevPatches;
 
 			const PxsContactManager* manager = lostFoundPatchManagers[a];
 			const PxcNpWorkUnit& unit = manager->getWorkUnit();
@@ -1754,9 +1768,12 @@ void PxgIncrementalPartition::processFoundPatches_Reference(IG::IslandSim& islan
 
 			if (!(unit.mFlags & PxcNpWorkUnitFlag::eDISABLE_RESPONSE) && activeCMBitmap.boundedTest(unit.mEdgeIndex))
 			{
-				//We either add all patches, or we add only the new patches. This decision is made based on whether there is already
-				//a partition edge
-				const PxU32 startIndex = islandSimGpuData.getFirstPartitionEdge(edgeIndex) ? prevPatches : 0;
+				// Reconcile against the actual existing PartitionEdge list length so deferred/pipelined
+				// NP notifications can never create duplicate PartitionEdges on an edge.
+				PxU32 existingCnt = 0;
+				for (PartitionEdge* pe = islandSimGpuData.getFirstPartitionEdge(edgeIndex); pe; pe = pe->mNextPatch)
+					existingCnt++;
+				const PxU32 startIndex = existingCnt;
 
 				const PxNodeIndex node1 = islandSimCpuData.getNodeIndex1(edgeIndex);
 				const PxNodeIndex node2 = islandSimCpuData.getNodeIndex2(edgeIndex);
@@ -1768,7 +1785,7 @@ void PxgIncrementalPartition::processFoundPatches_Reference(IG::IslandSim& islan
 					addEdge_Stage2(islandSimGpuData, edgeIndex, edge, specialHandled, true, true);
 				}
 
-				if (startIndex == 0)
+				if (existingCnt == 0 && output.nbPatches > 0)
 				{
 #if RECORD_DESTROYED_EDGES_IN_FOUND_LOST_PASSES
 					mDestroyedContactEdgeIndices.pushBack(edgeIndex); //KS - this will potentially hit *if* CCD is enabled

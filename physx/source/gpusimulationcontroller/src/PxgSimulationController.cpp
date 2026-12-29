@@ -666,7 +666,7 @@ namespace physx
 
 		if (mPBDParticleSystemCore)
 		{
-			CUresult syncResult = mPBDParticleSystemCore->mCudaContext->streamSynchronize(mPBDParticleSystemCore->getFinalizeStream());
+			CUresult syncResult = mPBDParticleSystemCore->mCudaContext->streamSynchronizeSolverEnd(mPBDParticleSystemCore->getFinalizeStream());
 			
 			if (syncResult != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "PhysX Internal CUDA error. Simulation can not continue! Error code %i!\n", PxI32(syncResult));
@@ -2431,12 +2431,22 @@ namespace physx
 			bodySim.disableGravity = bcLL.disableGravity;
 			bodySim.lockFlags = bcLL.lockFlags;
 			bodySim.internalFlags = rbLL.mInternalFlags;
+			const bool pipeMode = !mDynamicContext->getEnableDirectGPUAPI() &&
+				mCudaContextManager->getCudaContext()->usesPipelinedReadback();
+			if (pipeMode)
+			{
+				if (rbLL.isKinematic() || (rbLL.mCpuWriteFlags & PxsRigidBody::eCPU_POSE_DIRTY))
+					bodySim.internalFlags |= PxsRigidBody::eFIRST_BODY_COPY_GPU;
+				else if (rbLL.mCpuWriteFlags & PxsRigidBody::eCPU_VEL_DIRTY)
+					bodySim.internalFlags |= PxsRigidBody::eVELOCITY_COPY_GPU;
+			}
 			//Note: it might be tempting to copy the pattern for new articulations and use this opportunity to raise bodySim.internalFlags with eFIRST_BODY_COPY_GPU.
 			//This is possible for new articulations because we process new articulations in a single function that iterates over mBodySimManager.mNewArticulationSims.
 			//It is not possible for rigid bodies because we bundle new and updated bodies here so we cannot tell which bodies are new and which are updated.
 			//The way we distinguish new and updated bodies is that we raise eFIRST_BODY_COPY_GPU when the add the body through the cpu api.
 			rbLL.mInternalFlags &= ~PxsRigidBody::eFIRST_BODY_COPY_GPU;
 			rbLL.mInternalFlags &= ~PxsRigidBody::eVELOCITY_COPY_GPU;
+			rbLL.mCpuWriteFlags = 0;
 			bodySim.offsetSlop = bcLL.offsetSlop;
 
 			//if the body sim is not articulation, remapId will be invalid 

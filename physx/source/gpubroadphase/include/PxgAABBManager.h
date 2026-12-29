@@ -222,31 +222,14 @@ namespace physx
 		//         - TODO: investigate what happens there
 		//     - to skip kernel launches of AGG_ADD_AGGPAIRS_STAGE_1/AGG_ADD_AGGPAIRS_STAGE_2
 		bool								mGPUStateChanged; //non-rigid body, direct API calls
-
-		// PT: this flag is set:
-		// - via setPersistentStateChanged():
-		//     - when a contact distance changes
-		// - when an aggregate is removed (PxgAABBManager::destroyAggregate)
-		// - when an object is added (PxgAABBManager::addBounds)
-		// - when an aggregated is added (PxgAABBManager::addBounds)
-		// - when an object is removed (PxgAABBManager::removeBounds)
-		// - when an aggregated is removed (PxgAABBManager::removeBounds)
-		// - in PxgAABBManager::updateBPFirstPass if hasContactDistanceUpdated is true
-		// - when mOriginShifted is true, during PxgAABBManager::updateBPFirstPass
-		//
-		// It is unclear whether we need to set the flag in all of these cases.
-		//
-		// The flag is used:
-		// - in PxgAABBManager::preBpUpdate_GPU
-		//     - to skip DMAs of mAddedHandleMap/mRemovedHandleMap
-		//     - to skip DMA of mAggregatedBoundMap / mVolumeData
-		//     - to skip the preBroadphase call
-		//     - to skip DMA of mChangedHandleMap
-		// - in PxgAABBManager::updateBPSecondPass
-		//     - in the GPU broadphase (passed there as part of the updateData structure)
-		//         - TODO: investigate what happens there
-		//     - to skip kernel launches of AGG_ADD_AGGPAIRS_STAGE_1/AGG_ADD_AGGPAIRS_STAGE_2
 		bool								mPersistentStateChanged;
+
+		Cm::PinnableObject<PxgAggregateDesc> mDeferredAggregateDesc;
+		PxArray<PxgBroadPhasePair>			mCarryAggFoundPairs;
+		PxArray<PxgBroadPhasePair>			mCarryAggLostPairs;
+		PxU64								mLastConsumedAggReadbackGen;
+		bool								mDeferredAggPending;
+		bool								mForceSyncNextAgg;
 	};
 
 	class PxgBoundsArray : public Bp::BoundsArray

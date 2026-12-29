@@ -750,7 +750,8 @@ void PxgCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 for
 	//Make mStream2 wait for mStream to finish its work before continuing
 	synchronizeStreams(mCudaContext, mStream, mStream2, mEventDmaBack);
 
-	mCudaContext->memcpyDtoHAsync(mSolverCoreDesc, mSolverCoreDescd, sizeof(PxgSolverCoreDesc), mStream2);
+	PxgSolverCoreDesc* descDst = mSolverCoreDescReadback.isValid() ? mSolverCoreDescReadback.data() : mSolverCoreDesc;
+	mCudaContext->memcpyDtoHAsync(descDst, mSolverCoreDescd, sizeof(PxgSolverCoreDesc), mStream2);
 
 	if ((copyAllToHost || mGpuContext->enforceConstraintWriteBackToHostCopy()) && writeBackSize)
 	{
@@ -823,12 +824,18 @@ void PxgCudaSolverCore::syncDmaBack(PxU32& nbChangedThresholdElements)
 		
 	volatile PxU32* pEvent = mEventMapped;
 	if (!mCudaContext->usesCoherentPinnedEvent() || !spinWait(*pEvent, 0.1f))
-		mCudaContext->streamSynchronize(mStream);
+	{
+		if (mGpuContext && mGpuContext->allowPipelinedSolverSync())
+			mCudaContext->streamSynchronizeSolverEnd(mStream);
+		else
+			mCudaContext->streamSynchronize(mStream);
+	}
 
-	PX_ASSERT(PxU32(mSolverCoreDesc->sharedThresholdStreamIndex) >= mSolverCoreDesc->nbExceededThresholdElements);
+	const PxgSolverCoreDesc* descRead = mSolverCoreDescReadback.isValid() ? mSolverCoreDescReadback.data() : mSolverCoreDesc;
+	PX_ASSERT(PxU32(descRead->sharedThresholdStreamIndex) >= descRead->nbExceededThresholdElements);
 
-	nbChangedThresholdElements = mSolverCoreDesc->nbForceChangeElements;
-	mNbPrevExceededForceElements = mSolverCoreDesc->nbExceededThresholdElements;
+	nbChangedThresholdElements = descRead->nbForceChangeElements;
+	mNbPrevExceededForceElements = descRead->nbExceededThresholdElements;
 
 	// AD: safety in case we are in abort mode.
 	if (mCudaContext->isInAbortMode())

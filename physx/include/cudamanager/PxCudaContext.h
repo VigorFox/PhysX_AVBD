@@ -231,6 +231,28 @@ virtual PxCUresult moduleGetGlobal(CUdeviceptr *dptr, size_t *bytesize, CUmodule
 
 		virtual bool usesCoherentPinnedEvent() const { return true; }
 
+		// True when the backend prefers deferring mid-frame BP/NP host readbacks
+		// to the end-of-frame solver sync so BP -> NP -> Solver fuse into 1 submit.
+		virtual bool usesDeferredMidFrameSync() const { return false; }
+
+		// True when end-of-frame solver readbacks are overlapped 1 frame behind GPU.
+		virtual bool usesPipelinedReadback() const { return false; }
+
+		// End-of-frame solver sync hook. Backends that support 1-frame pipelined
+		// readback may overlap this sync with the next frame's GPU submission.
+		virtual PxCUresult streamSynchronizeSolverEnd(CUstream hStream)
+		{
+			return streamSynchronize(hStream);
+		}
+
+		// Monotonic counter incremented whenever host-visible readback buffers
+		// are updated from the GPU (used to prevent double-consuming deferred
+		// BP/NP results across pipelined transitions).
+		virtual PxU64 getCompletedReadbackGeneration() const { return 0; }
+
+		// Drain any in-flight pipelined readback into host memory immediately.
+		virtual void flushPipelinedReadback() {}
+
 		virtual void setMappedHostActiveBytes(void* /*hostBase*/, size_t /*activeBytes*/) {}
 
 		virtual void setMappedHostGpuToCpuOnly(void* /*hostBase*/, bool /*gpuToCpuOnly*/) {}

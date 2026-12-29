@@ -2707,6 +2707,7 @@ void Sc::Scene::afterIntegration(PxBaseTask* continuation)
 				// that also update the same bitmap.
 				bodySim->updateCached_NotThreadSafe(params, &changedAABBMgrActorHandles, false, true);
 
+				rigid->mCpuWriteFlags |= (PxsRigidBody::eCPU_POSE_DIRTY | PxsRigidBody::eCPU_VEL_DIRTY);
 				gpu_updateBodySim(*bodySim);
 
 				//solver is running in parallel with IG(so solver might solving the body which IG identify as deactivatedNodes). After we moved sleepCheck into the solver after integration, sleepChecks
@@ -2838,6 +2839,7 @@ void Sc::Scene::finalizationPhase(PxBaseTask* /*continuation*/)
 			for(PxU32 a=0; a<nbUpdatedBodies; ++a)
 			{
 				BodySim* bodySim = reinterpret_cast<BodySim*>(reinterpret_cast<PxU8*>(updatedBodies[a]) - rigidBodyOffset);
+				updatedBodies[a]->mCpuWriteFlags |= (PxsRigidBody::eCPU_POSE_DIRTY | PxsRigidBody::eCPU_VEL_DIRTY);
 				gpu_updateBodySim(*bodySim);
 			}
 		}

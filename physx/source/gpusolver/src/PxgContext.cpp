@@ -392,6 +392,12 @@ namespace physx
 		mEnableDirectGPUAPI(sceneFlags & PxSceneFlag::eENABLE_DIRECT_GPU_API),
 		mRecomputeArticulationBlockFormat(false),
 		mEnforceConstraintWriteBackToHostCopy(false),
+		mPrevSolverBodyCount(0),
+		mPrevKinematicCount(0),
+		mPrevArticulationCount(0),
+		mPrevArticulationStartIndex(0),
+		mSolverStepCount(0),
+		mAllowPipelinedSolverSync(false),
 
 		mPreIntegrationTask	(*this),
 		mPrepTask			(*this),
@@ -674,10 +680,12 @@ namespace physx
 
 				//copy sleep check data
 				bodyCore.solverWakeCounter = sleepData.wakeCounter;
-				// PT: set sleeping flags but preserve other non-sleeping-related flags (see similar code in DySleep.cpp)
+				// PT: set sleeping flags but preserve other non-sleeping-related flags (see similar code in DySleep.cpp).
+				// Mask sleepData.internalFlags to eSLEEPING_FLAGS so GPU-side flags (e.g. eFIRST_BODY_COPY_GPU)
+				// are never resurrected onto CPU mInternalFlags after the initial body upload.
 				PxU16 flags = originalBody.mInternalFlags;
 				flags &= ~PxsRigidBody::eSLEEPING_FLAGS;
-				flags |= sleepData.internalFlags;
+				flags |= (sleepData.internalFlags & PxsRigidBody::eSLEEPING_FLAGS);
 				originalBody.mInternalFlags = flags;
 
 				PX_ASSERT(bodyCore.linearVelocity.isFinite());
@@ -876,6 +884,44 @@ namespace physx
 			core->onPostSolve(); // call the callback.
 		}
 
+		{
+			const PxU32 curActiveCount = mActiveNodeIndex.size();
+			const bool activeOrderSame =
+				(mSolverStepCount >= 2u) &&
+				(mPrevSolverBodyCount == mSolverBodyPool.size()) &&
+				(mPrevKinematicCount == mKinematicCount) &&
+				(mPrevArticulationCount == mArticulationCount) &&
+				(mPrevArticulationStartIndex == mArticulationStartIndex) &&
+				(mPrevActiveNodeIndex.size() == curActiveCount) &&
+				(curActiveCount == 0u || memcmp(mPrevActiveNodeIndex.begin(), mActiveNodeIndex.begin(), curActiveCount * sizeof(PxNodeIndex)) == 0);
+			const PxgJointManager& jm = getSimulationController()->getJointManager();
+			const bool hasCpuJoints = !jm.getCpuRigidConstraints().empty() || !jm.getCpuArtiConstraints().empty();
+			mAllowPipelinedSolverSync = activeOrderSame && !hasCpuJoints;
+
+			mPrevActiveNodeIndex.resizeUninitialized(curActiveCount);
+			if (curActiveCount > 0u)
+				PxMemCopy(mPrevActiveNodeIndex.begin(), mActiveNodeIndex.begin(), curActiveCount * sizeof(PxNodeIndex));
+			mPrevSolverBodyCount = mSolverBodyPool.size();
+			mPrevKinematicCount = mKinematicCount;
+			mPrevArticulationCount = mArticulationCount;
+			mPrevArticulationStartIndex = mArticulationStartIndex;
+			mSolverStepCount++;
+		}
+
+		if (!mAllowPipelinedSolverSync)
+		{
+			PxgGpuNarrowphaseCore* npCore = getNarrowphaseCore();
+			if (npCore && npCore->mCudaContext && npCore->mCudaContext->usesDeferredMidFrameSync())
+			{
+				// Complete any in-flight Frame N-1 pipelined readback and snapshot its deferred NP
+				// results before syncDmaBack()'s synchronous streamSynchronize overwrites host with Frame N.
+				mGpuSolverCore->acquireContext();
+				npCore->mCudaContext->flushPipelinedReadback();
+				npCore->snapshotDeferredNpIfNeeded(true);
+				mGpuSolverCore->releaseContext();
+			}
+		}
+
 		PxU32 nbThresholdElems = 0;
 		mGpuSolverCore->syncDmaBack(nbThresholdElems);
 		mForceChangedThresholdStream.forceSize_Unsafe(nbThresholdElems); 
@@ -928,7 +974,10 @@ namespace physx
 		{
 			PxgParticleSystemCore* core = mGpuParticleSystemCores[i];
 			
-			getNarrowphaseCore()->mCudaContext->streamQuery(core->getFinalizeStream()); //Flush particle work
+			if (getNarrowphaseCore()->mCudaContext->usesWgslLayout())
+				getNarrowphaseCore()->mCudaContext->streamSynchronizeSolverEnd(core->getFinalizeStream());
+			else
+				getNarrowphaseCore()->mCudaContext->streamQuery(core->getFinalizeStream()); //Flush particle work
 		}
 
 		mGpuSolverCore->releaseContext();

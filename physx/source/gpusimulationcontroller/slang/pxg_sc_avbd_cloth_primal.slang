@@ -1289,7 +1289,7 @@ void avbdClothNodeSheet<let residualOnly : bool>(
         if (!avbdSolveSym3Packed(H, -grad, step))
         {
 #if PXG_WGSL
-            pxgArenaAtomicOr(d.ogcCounts + 4u, 32u);
+            pxgArenaSetU(d.ogcCounts + 4u, pxgArenaU(d.ogcCounts + 4u) | 32u);
 #else
             InterlockedOr(avbdDescPtr->mOgcCounts[1], 32u);
 #endif
@@ -1953,7 +1953,7 @@ void avbd_clothBdfFinalizeLaunch(
     pxgArenaStFloat4(d.xStart + gVert * 16u, float4(cur4.xyz, suppFrac));
     const float wakeDispEps = max(1.0e-6f, 2.0e-4f * max(m.charEdgeLen, 1.0e-4f) * (dtSafe * 60.0f));
     if (cur4.w > 0.0f && length(cur4.xyz - start4.xyz) > wakeDispEps)
-        pxgArenaAtomicOr(femClothsd + m.remapIndex * 400u + 380u, 1u);
+        pxgArenaSetU(femClothsd + m.remapIndex * 400u + 380u, 1u);
 #else
     if (gVert >= avbdDescPtr->mTotalVerts) return;
     const uint slot = avbdFindClothSlot(avbdDescPtr, gVert);

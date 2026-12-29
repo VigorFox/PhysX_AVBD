@@ -153,6 +153,8 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsInit, (char* devNameOut, int devNameMax, char* b
 		adapterLabel: String(rawLabel),
 		nextObjId: 1,
 		objs: [null],
+		nextMapId: 1,
+		pendingMaps: new Map(),
 		dynBuf: new Uint32Array(2),
 		arenaBufId: 0,
 		arenaSize: 0,
@@ -712,6 +714,59 @@ EM_ASYNC_JS(uint32_t, pxWebGpuJsReadBuffer, (uint32_t devId, uint32_t bufId,
 	}
 });
 
+EM_JS(uint32_t, pxWebGpuJsBeginReadBuffer, (uint32_t devId, uint32_t bufId,
+	double alignedOffset, double alignedSize, uint32_t shift, double bytes), {
+	const st = globalThis.__pxWebGpuState;
+	const rec = st ? st.devs.get(devId) : null;
+	if (!rec) return 0;
+	const buf = rec.objs[bufId >>> 0];
+	if (!buf) return 0;
+	try {
+		const id = rec.nextMapId++;
+		const promise = buf.mapAsync(GPUMapMode.READ, alignedOffset, alignedSize);
+		promise.catch(() => {});
+		rec.pendingMaps.set(id, {
+			buf: buf,
+			promise: promise,
+			alignedOffset: alignedOffset,
+			alignedSize: alignedSize,
+			shift: shift >>> 0,
+			bytes: bytes
+		});
+		return id;
+	} catch (e) {
+		rec.uncapturedErrors++;
+		console.error('[AVBD_WEBGPU_ERROR] beginReadBuffer failed:', e);
+		return 0;
+	}
+});
+
+EM_ASYNC_JS(uint32_t, pxWebGpuJsFinishReadBuffer, (uint32_t devId, uint32_t mapId, void* dstHost), {
+	const st = globalThis.__pxWebGpuState;
+	const rec = st ? st.devs.get(devId) : null;
+	if (!rec) return 0;
+	const id = mapId >>> 0;
+	const entry = rec.pendingMaps.get(id);
+	if (!entry) return 0;
+	rec.pendingMaps.delete(id);
+	try {
+		await entry.promise;
+		const dstAddr = Number(dstHost);
+		if (dstAddr && entry.bytes > 0) {
+			const range = entry.buf.getMappedRange(entry.alignedOffset, entry.alignedSize);
+			const view = new Uint8Array(range, entry.shift, entry.bytes);
+			HEAPU8.set(view, dstAddr);
+		}
+		entry.buf.unmap();
+		return 1;
+	} catch (e) {
+		rec.uncapturedErrors++;
+		try { entry.buf.unmap(); } catch (_e) {}
+		console.error('[AVBD_WEBGPU_ERROR] finishReadBuffer failed:', e);
+		return 0;
+	}
+});
+
 } // namespace
 
 WebGpuComputeDevice::WebGpuComputeDevice() = default;
@@ -1222,6 +1277,36 @@ bool WebGpuComputeDevice::readBuffer(const WebGpuBuffer& readbackSrc, size_t off
 		shift,
 		static_cast<double>(bytes),
 		dstHost) != 0u;
+	mErrorCount = pxWebGpuJsGetErrorCount(mImpl->jsDevId);
+	return ok;
+}
+
+uint32_t WebGpuComputeDevice::beginReadBuffer(const WebGpuBuffer& readbackSrc, size_t offset, size_t bytes)
+{
+	if(!mImpl || !mImpl->jsDevId || !readbackSrc.handle || !bytes) return 0u;
+	if(offset + bytes > readbackSrc.size) return 0u;
+	if(mImpl->recording && !submitAsync())
+		return 0u;
+	const size_t alignedOffset = offset & ~size_t(7u);
+	const uint32_t shift = static_cast<uint32_t>(offset - alignedOffset);
+	const size_t alignedSize = ((bytes + shift + 3u) & ~size_t(3u));
+	if(alignedOffset + alignedSize > readbackSrc.size) return 0u;
+
+	const uint32_t id = pxWebGpuJsBeginReadBuffer(mImpl->jsDevId,
+		static_cast<uint32_t>(readbackSrc.handle),
+		static_cast<double>(alignedOffset),
+		static_cast<double>(alignedSize),
+		shift,
+		static_cast<double>(bytes));
+	mErrorCount = pxWebGpuJsGetErrorCount(mImpl->jsDevId);
+	return id;
+}
+
+bool WebGpuComputeDevice::finishReadBuffer(uint32_t pendingHandle, void* dstHost)
+{
+	if(!mImpl || !mImpl->jsDevId || !pendingHandle) return false;
+	const bool ok = pxWebGpuJsFinishReadBuffer(mImpl->jsDevId, pendingHandle, dstHost) != 0u;
+	mImpl->hasPendingSubmission = false;
 	mErrorCount = pxWebGpuJsGetErrorCount(mImpl->jsDevId);
 	return ok;
 }
@@ -2373,6 +2458,9 @@ bool WebGpuComputeDevice::readBuffer(const WebGpuBuffer& readbackSrc, size_t off
 	return true;
 }
 
+uint32_t WebGpuComputeDevice::beginReadBuffer(const WebGpuBuffer&, size_t, size_t) { return 0u; }
+bool WebGpuComputeDevice::finishReadBuffer(uint32_t, void*) { return false; }
+
 } } // namespace physx::gpudevice
 
 #endif // defined(__EMSCRIPTEN__)
@@ -2408,6 +2496,8 @@ bool WebGpuComputeDevice::submitAsync() { return false; }
 bool WebGpuComputeDevice::waitIdle() { return false; }
 bool WebGpuComputeDevice::submitAndWait() { return false; }
 bool WebGpuComputeDevice::readBuffer(const WebGpuBuffer&, size_t, void*, size_t) { return false; }
+uint32_t WebGpuComputeDevice::beginReadBuffer(const WebGpuBuffer&, size_t, size_t) { return 0u; }
+bool WebGpuComputeDevice::finishReadBuffer(uint32_t, void*) { return false; }
 } } // namespace physx::gpudevice
 
 #endif // PX_AVBD_SLANG_WEBGPU || PX_PHYSX_WEBGPU

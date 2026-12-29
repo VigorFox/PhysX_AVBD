@@ -7488,7 +7488,7 @@ bool avbdGenColorGraphAndScatterWgsl(
             pxgArenaSetU(jobs.state + 60u, (numRows > 0u) ? 1u : 0u);
         }
         if (carryJ > jobs.maxGenJointRefs)
-            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_SCOPE);
+            pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_SCOPE);
     }
     pxgStorageGroupBarrier();
 
@@ -8080,7 +8080,7 @@ void avbdGpuJointSetupCoopLaunch(
             (p.count != p.rigidJointCount + p.artiExtJointCount + p.artiIntJointCount) ||
             ((p.dense != 0u) && (p.staticCount != 0u || p.artiExtJointCount != 0u || p.artiIntJointCount != 0u || p.count != pxgArenaU(p.pre + 28u)));
         if (p.unsupported != 0u || badDt || badCount)
-            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_SCOPE);
+            pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_SCOPE);
         if (iter.nbActiveArticulations > 0u)
             pxgArenaSetU(p.state + 12u, 1u);
     }
@@ -8168,7 +8168,7 @@ void avbdGpuJointSetupCoopLaunch(
                     }
                 }
             }
-            if (fault != 0u) pxgArenaAtomicOr(iter.counters + 60u, fault);
+            if (fault != 0u) pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | fault);
             continue;
         }
 
@@ -8383,7 +8383,7 @@ void avbdGpuJointSetupCoopLaunch(
             }
         }
         if (fault != 0u)
-            pxgArenaAtomicOr(iter.counters + 60u, fault);
+            pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | fault);
     }
     pxgStorageGroupBarrier();
 
@@ -8424,7 +8424,7 @@ void avbdGpuActivePairs(
         {
             const uint N = (pxgArenaU(jobs.work + k * 328u + 16u) == 7u) ? 3u : 6u;
             if (!avbdSweepDisjointPairWgsl(jobs, iter, k, it, N, dt, invDt))
-                pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_NUMERICAL);
+                pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_NUMERICAL);
         }
 
         for (uint c = 0u; c < numColors; ++c)
@@ -8701,7 +8701,7 @@ void avbdGpuPreIntegrateArticulationsLaunch(
     const uint artiDesc = iter.artiCoreDesc;
     if (artiDesc == 0u)
     {
-        pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_SCOPE);
+        pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_SCOPE);
         return;
     }
 
@@ -8744,7 +8744,7 @@ void avbdGpuPreIntegrateArticulationsLaunch(
         const uint jAcc = pxgArenaU(artiBase + 120u);
         if (jAcc != 0u)
             for (uint d = 0u; d < numJointDofs; ++d) pxgArenaSetF(jAcc + d * 4u, 0.0f);
-        pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_SCOPE);
+        pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_SCOPE);
         return;
     }
 
@@ -9126,7 +9126,7 @@ void avbdGenReportRejectThread0Wgsl(AvbdProgramWgsl p, AvbdFullIterWgsl iter)
     if (reason != 0u)
     {
         if (reason == 1u)
-            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_MISMATCH);
+            pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_MISMATCH);
         if (p.status != 0u)
             pxgArenaSetU(p.status, reason);
     }
@@ -9156,7 +9156,7 @@ void avbdGpuJointSetupZeroLaunch(
             (p.count != p.rigidJointCount + p.artiExtJointCount + p.artiIntJointCount) ||
             ((p.dense != 0u) && (p.staticCount != 0u || p.artiExtJointCount != 0u || p.artiIntJointCount != 0u || p.count != pxgArenaU(p.pre + 28u)));
         if (p.unsupported != 0u || badDt || badCount)
-            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_SCOPE);
+            pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_SCOPE);
         if (iter.nbActiveArticulations > 0u)
             pxgArenaSetU(p.state + 12u, 1u);
     }
@@ -9245,7 +9245,7 @@ void avbdGpuJointSetupWorkLaunch(
                 }
             }
         }
-        if (fault != 0u) pxgArenaAtomicOr(iter.counters + 60u, fault);
+        if (fault != 0u) pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | fault);
         return;
     }
 
@@ -9460,7 +9460,7 @@ void avbdGpuJointSetupWorkLaunch(
         }
     }
     if (fault != 0u)
-        pxgArenaAtomicOr(iter.counters + 60u, fault);
+        pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | fault);
 }
 
 [shader("compute")]
@@ -9509,7 +9509,7 @@ void avbdGpuActivePairsSweepLaunch(
         return;
     const uint N = (pxgArenaU(jobs.work + k * 328u + 16u) == 7u) ? 3u : 6u;
     if (!avbdSweepDisjointPairWgsl(jobs, iter, k, it, N, iter.dt, iter.invDtF32))
-        pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_NUMERICAL);
+        pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_NUMERICAL);
 }
 
 [shader("compute")]
@@ -9753,7 +9753,7 @@ void avbdGpuGenGraphScanPrefixLaunch(
         pxgArenaSetU(jobs.state + 60u, (numRows > 0u) ? 1u : 0u);
         if (totalJ > jobs.maxGenJointRefs)
         {
-            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_SCOPE);
+            pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_SCOPE);
             avbdGenReportRejectThread0Wgsl(jobs, iter);
             return;
         }

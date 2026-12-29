@@ -1750,7 +1750,7 @@ void avbdFsReadLinkVelWgsl(uint linkBlockBase, uint lane, out PxgVec3 linVel, ou
     avbdFsReadSpatialVecWgsl(linkBlockBase, 9472u, lane, angVel, linVel);
     if (!avbdIsFiniteV3(linVel) || !avbdIsFiniteV3(angVel))
     {
-        pxgArenaAtomicOr(counters + 60u, AVBD_FAULT_NUMERICAL);
+        pxgArenaSetU(counters + 60u, pxgArenaU(counters + 60u) | AVBD_FAULT_NUMERICAL);
         linVel = pxgVec3Zero();
         angVel = pxgVec3Zero();
     }
@@ -2341,7 +2341,7 @@ void avbdGpuFeatherstonePrepareLaunch(
     const uint artiDesc = iter.artiCoreDesc;
     if (artiDesc == 0u)
     {
-        pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_SCOPE);
+        pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_SCOPE);
         return;
     }
 
@@ -2350,7 +2350,7 @@ void avbdGpuFeatherstonePrepareLaunch(
     const uint l = packed & 0xFFFFu;
     if (a >= iter.nbActiveArticulations)
     {
-        pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_SCOPE);
+        pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_SCOPE);
         return;
     }
 
@@ -2370,7 +2370,7 @@ void avbdGpuFeatherstonePrepareLaunch(
 
     if (l >= numLinks || artiRemapId >= iter.totalArticulationCapacity || b >= iter.totalBodies)
     {
-        pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_SCOPE);
+        pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_SCOPE);
         return;
     }
 

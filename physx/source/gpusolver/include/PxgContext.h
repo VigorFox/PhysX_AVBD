@@ -598,6 +598,16 @@ namespace physx
 		bool									mEnforceConstraintWriteBackToHostCopy;
 		bool									mRigidJointDataChanged = false;
 
+		PxArray<PxNodeIndex>					mPrevActiveNodeIndex;
+		PxU32									mPrevSolverBodyCount;
+		PxU32									mPrevKinematicCount;
+		PxU32									mPrevArticulationCount;
+		PxU32									mPrevArticulationStartIndex;
+		PxU32									mSolverStepCount;
+		bool									mAllowPipelinedSolverSync;
+
+		PX_FORCE_INLINE bool					allowPipelinedSolverSync() const { return mAllowPipelinedSolverSync; }
+
 		PxgCpuPreIntegrationTask				mPreIntegrationTask;
 		PxgCpuPrepTask							mPrepTask;
 		PxgGpuPrePrepTask						mGpuPrePrepTask;

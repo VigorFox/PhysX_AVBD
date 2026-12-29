@@ -9551,7 +9551,7 @@ void avbdGpuEmbedPrimalColorLaunch(
     }
     pxgStorageGroupBarrier();
     if (tid == 0u && isStep != 0u && sweep >= 1u && gAvbdEmbedExceeded.load() != 0u)
-        pxgArenaAtomicOr(p.state + 68u, 1u << sweep);
+        pxgArenaSetU(p.state + 68u, pxgArenaU(p.state + 68u) | (1u << sweep));
 }
 
 [shader("compute")]
@@ -9616,7 +9616,7 @@ void avbdGpuEmbedPrimalTailLaunch(
         pxgStorageGroupBarrier();
     }
     if (tid == 0u && isStep != 0u && sweep >= 1u && gAvbdEmbedExceeded.load() != 0u)
-        pxgArenaAtomicOr(p.state + 68u, 1u << sweep);
+        pxgArenaSetU(p.state + 68u, pxgArenaU(p.state + 68u) | (1u << sweep));
 }
 
 [shader("compute")]
@@ -9706,7 +9706,7 @@ void avbdGpuEmbedStepDualConvLaunch(
     }
     pxgStorageGroupBarrier();
     if (tid == 0u && sweep >= 1u && gAvbdEmbedExceeded.load() != 0u)
-        pxgArenaAtomicOr(p.state + 68u, 1u << sweep);
+        pxgArenaSetU(p.state + 68u, pxgArenaU(p.state + 68u) | (1u << sweep));
 }
 
 [shader("compute")]

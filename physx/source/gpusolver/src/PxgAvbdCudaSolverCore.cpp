@@ -1305,7 +1305,8 @@ void PxgAvbdCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32
 
 	if (hasForceThresholds)
 	{
-		mCudaContext->memcpyDtoHAsync(mSolverCoreDesc, mSolverCoreDescd, sizeof(PxgSolverCoreDesc), mStream2);
+		PxgSolverCoreDesc* descDst = mSolverCoreDescReadback.isValid() ? mSolverCoreDescReadback.data() : mSolverCoreDesc;
+		mCudaContext->memcpyDtoHAsync(descDst, mSolverCoreDescd, sizeof(PxgSolverCoreDesc), mStream2);
 
 		CUdeviceptr pDeviceAddress = 0;
 		CUresult result = mCudaContext->memHostGetDevicePointer(&pDeviceAddress, changedElems, 0);
@@ -1329,7 +1330,12 @@ void PxgAvbdCudaSolverCore::syncDmaBack(PxU32& nbChangedThresholdElements)
 	mCudaContextManager->acquireContext();
 	volatile PxU32* pEvent = mEventMapped;
 	if (!mCudaContext->usesCoherentPinnedEvent() || !spinWait(*pEvent, 0.1f))
-		mCudaContext->streamSynchronize(mStream);
+	{
+		if (mGpuContext && mGpuContext->allowPipelinedSolverSync())
+			mCudaContext->streamSynchronizeSolverEnd(mStream);
+		else
+			mCudaContext->streamSynchronize(mStream);
+	}
 	mSurface->checkVolumeResult();
 
 	if (mEventMapped && mEventMapped[1])
@@ -1339,10 +1345,11 @@ void PxgAvbdCudaSolverCore::syncDmaBack(PxU32& nbChangedThresholdElements)
 		mEventMapped[1] = 0u;
 	}
 
-	PX_ASSERT(PxU32(mSolverCoreDesc->sharedThresholdStreamIndex) >= mSolverCoreDesc->nbExceededThresholdElements);
+	const PxgSolverCoreDesc* descRead = mSolverCoreDescReadback.isValid() ? mSolverCoreDescReadback.data() : mSolverCoreDesc;
+	PX_ASSERT(PxU32(descRead->sharedThresholdStreamIndex) >= descRead->nbExceededThresholdElements);
 
-	nbChangedThresholdElements = mSolverCoreDesc->nbForceChangeElements;
-	mNbPrevExceededForceElements = mSolverCoreDesc->nbExceededThresholdElements;
+	nbChangedThresholdElements = descRead->nbForceChangeElements;
+	mNbPrevExceededForceElements = descRead->nbExceededThresholdElements;
 
 	if (mCudaContext->isInAbortMode())
 	{

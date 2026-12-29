@@ -5809,7 +5809,7 @@ void avbdWgFaultFlush(uint counters, uint tid)
         const uint bits = gAvbdWgFaultBits.load();
         if (bits != 0u)
         {
-            pxgArenaAtomicOr(counters + AVBD_CTR_INVALID * 4u, bits);
+            pxgArenaSetU(counters + AVBD_CTR_INVALID * 4u, pxgArenaU(counters + AVBD_CTR_INVALID * 4u) | bits);
             gAvbdWgFaultBits.store(0u);
         }
     }
@@ -8290,7 +8290,7 @@ void avbdGpuVelocitySolveCoopLaunch(
         {
             const AvbdVelStateVal st = avbdLdVelStateWgsl(iter.velStateRW + r * 16u);
             if (!avbdIsFiniteF(st.normalImpulse) || !avbdIsFiniteF(st.tangentImpulse0) || !avbdIsFiniteF(st.tangentImpulse1))
-                pxgArenaAtomicOr(iter.counters + AVBD_CTR_INVALID * 4u, 1u);
+                pxgArenaSetU(iter.counters + AVBD_CTR_INVALID * 4u, pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u) | 1u);
 
             const float nImp = st.normalImpulse;
             totalNormalImpulse += nImp;
@@ -9494,7 +9494,7 @@ void avbdGpuVelMixStaticPassLaunch(
             pxgStorageGroupBarrier();
         }
         if (tid == 0u && gAvbdRigidShRow[0] != 0u)
-            pxgArenaAtomicOr(iter.counters + AVBD_CTR_VEL_PENDING * 4u, nextBit);
+            pxgArenaSetU(iter.counters + AVBD_CTR_VEL_PENDING * 4u, pxgArenaU(iter.counters + AVBD_CTR_VEL_PENDING * 4u) | nextBit);
     }
 }
 
@@ -9561,7 +9561,7 @@ void avbdGpuVelMixPartPassLaunch(
             pxgStorageGroupBarrier();
         }
         if (tid == 0u && gAvbdRigidShRow[0] != 0u)
-            pxgArenaAtomicOr(iter.counters + AVBD_CTR_VEL_PENDING * 4u, nextBit);
+            pxgArenaSetU(iter.counters + AVBD_CTR_VEL_PENDING * 4u, pxgArenaU(iter.counters + AVBD_CTR_VEL_PENDING * 4u) | nextBit);
     }
 }
 
@@ -9629,7 +9629,7 @@ void avbdGpuVelMixTailPartsLaunch(
             pxgStorageGroupBarrier();
         }
         if (tid == 0u && gAvbdRigidShRow[0] != 0u)
-            pxgArenaAtomicOr(iter.counters + AVBD_CTR_VEL_PENDING * 4u, nextBit);
+            pxgArenaSetU(iter.counters + AVBD_CTR_VEL_PENDING * 4u, pxgArenaU(iter.counters + AVBD_CTR_VEL_PENDING * 4u) | nextBit);
     }
 }
 
@@ -9687,7 +9687,7 @@ void avbdGpuVelCheckConvLaunch(
         pxgStorageGroupBarrier();
     }
     if (tid == 0u && gAvbdRigidShRow[0] != 0u)
-        pxgArenaAtomicOr(iter.counters + AVBD_CTR_VEL_PENDING * 4u, nextBit);
+        pxgArenaSetU(iter.counters + AVBD_CTR_VEL_PENDING * 4u, pxgArenaU(iter.counters + AVBD_CTR_VEL_PENDING * 4u) | nextBit);
 }
 
 [shader("compute")]
@@ -9893,7 +9893,7 @@ void avbdGpuVelWritebackLaunch(
     {
         const AvbdVelStateVal st = avbdLdVelStateWgsl(iter.velStateRW + r * 16u);
         if (!avbdIsFiniteF(st.normalImpulse) || !avbdIsFiniteF(st.tangentImpulse0) || !avbdIsFiniteF(st.tangentImpulse1))
-            pxgArenaAtomicOr(iter.counters + AVBD_CTR_INVALID * 4u, 1u);
+            pxgArenaSetU(iter.counters + AVBD_CTR_INVALID * 4u, pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u) | 1u);
         const float nImp = st.normalImpulse;
         totalNormalImpulse += nImp;
         const uint wbIdx = pxgArenaU(iter.rowsCold + r * 80u + 68u);

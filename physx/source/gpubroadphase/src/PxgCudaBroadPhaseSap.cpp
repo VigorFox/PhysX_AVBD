@@ -175,8 +175,17 @@ PxgCudaBroadPhaseSap::PxgCudaBroadPhaseSap(const PxGpuBroadPhaseDesc& desc, PxgC
 #else
 	PX_CATCH_UNDEFINED_ENABLE_SIM_STATS
 #endif
-	mForceUpdate						(true)
+	mForceUpdate						(true),
+	mDeferredBpDesc						(allocDesc.hostAlloc, PxsHeapStats::eBROADPHASE),
+	mLastConsumedReadbackGen			(0),
+	mBpStepCount						(0),
+	mAllowDeferFetch					(false),
+	mDeferredBpPending					(false),
+	mLastFetchDeferred					(false),
+	mForceSyncNextBp					(false)
 {
+	if (mDeferredBpDesc.isValid())
+		PxMemZero(mDeferredBpDesc.data(), sizeof(PxgBroadPhaseDesc));
 	PxScopedCudaLock _lock_(*mCudaContextManager);
 
 	for(PxU32 i = 0; i < 3; ++i)
@@ -406,6 +415,52 @@ void PxgCudaBroadPhaseSap::freeBuffers()
 	mFoundActorPairsMapped.forceSize_Unsafe(0);
 	mCreatedActorPairs.forceSize_Unsafe(0);
 	mDeletedActorPairs.forceSize_Unsafe(0);
+	mCarryFoundPairs.forceSize_Unsafe(0);
+	mCarryLostPairs.forceSize_Unsafe(0);
+}
+
+bool PxgCudaBroadPhaseSap::canDeferFetch(bool forceSync) const
+{
+	return mCudaContext->usesDeferredMidFrameSync()
+		&& !forceSync
+		&& !mForceSyncNextBp
+		&& !mCudaContext->isInAbortMode()
+		&& mBpStepCount >= 2u
+		&& mUpdateData_CreatedHandleSize == 0u
+		&& mUpdateData_RemovedHandleSize == 0u;
+}
+
+void PxgCudaBroadPhaseSap::snapshotPendingDeferredPairs()
+{
+	if (!mDeferredBpPending || !mDeferredBpDesc.isValid() || mCudaContext->isInAbortMode())
+		return;
+	const PxU64 curGen = mCudaContext->getCompletedReadbackGeneration();
+	if (curGen == mLastConsumedReadbackGen)
+		return;
+	mLastConsumedReadbackGen = curGen;
+	const PxgBroadPhaseDesc& prevBp = mDeferredBpDesc.get();
+	const PxU32 prevFoundTotal = PxMin(mMaxFoundLostPairs, prevBp.sharedFoundPairIndex);
+	const PxU32 prevLostTotal = PxMin(mMaxFoundLostPairs, prevBp.sharedLostPairIndex);
+	const PxU32 prevFoundCount = (prevFoundTotal >= prevBp.sharedFoundAggPairIndex)
+		? (prevFoundTotal - prevBp.sharedFoundAggPairIndex) : 0u;
+	const PxU32 prevLostCount = (prevLostTotal >= prevBp.sharedLostAggPairIndex)
+		? (prevLostTotal - prevBp.sharedLostAggPairIndex) : 0u;
+	if (prevFoundCount > 0u)
+	{
+		const PxU32 oldSz = mCarryFoundPairs.size();
+		mCarryFoundPairs.reserve(oldSz + prevFoundCount);
+		mCarryFoundPairs.forceSize_Unsafe(oldSz + prevFoundCount);
+		PxMemCopy(mCarryFoundPairs.begin() + oldSz, mFoundActorPairsMapped.begin(),
+			prevFoundCount * sizeof(PxgBroadPhasePair));
+	}
+	if (prevLostCount > 0u)
+	{
+		const PxU32 oldSz = mCarryLostPairs.size();
+		mCarryLostPairs.reserve(oldSz + prevLostCount);
+		mCarryLostPairs.forceSize_Unsafe(oldSz + prevLostCount);
+		PxMemCopy(mCarryLostPairs.begin() + oldSz, mLostActorPairsMapped.begin(),
+			prevLostCount * sizeof(PxgBroadPhasePair));
+	}
 }
 
 void PxgCudaBroadPhaseSap::runCopyResultsKernel(PxgBroadPhaseDesc& /*desc*/)
@@ -433,6 +488,81 @@ void PxgCudaBroadPhaseSap::runCopyResultsKernel(PxgBroadPhaseDesc& /*desc*/)
 void PxgCudaBroadPhaseSap::gpuDMABack(const PxgBroadPhaseDesc& desc)
 {
 	PX_PROFILE_ZONE("PxgCudaBroadPhaseSap.gpuDMABack", mContextID);
+
+	const bool deferSync = canDeferFetch(!mAllowDeferFetch);
+	if (deferSync && mDeferredBpDesc.isValid())
+	{
+		// Consume Frame N-1 (or N-2 in pipelined mode)'s already-synced descriptor & mapped pairs
+		// BEFORE queuing Frame N's async descriptor DtoH (which completes at end-of-frame solver sync).
+		const PxU64 curGen = mCudaContext->getCompletedReadbackGeneration();
+		const PxgBroadPhaseDesc prevDesc = mDeferredBpDesc.get();
+		const bool hasFreshDeferred = mDeferredBpPending && (curGen != mLastConsumedReadbackGen);
+
+		CUdeviceptr bpBuff = mBPDescBuf.getDevicePtr();
+		mCudaContext->memcpyDtoHAsync(mDeferredBpDesc.data(), bpBuff, sizeof(PxgBroadPhaseDesc), mStream);
+
+		mDeferredBpPending = true;
+		mLastFetchDeferred = true;
+
+		if (!hasFreshDeferred)
+		{
+			// No new readback has completed since last consumption (e.g. first deferred
+			// frame or initial pipelined frame); report 0 pairs to avoid double-consumption.
+			mFoundActorPairsMapped.forceSize_Unsafe(0);
+			mLostActorPairsMapped.forceSize_Unsafe(0);
+			return;
+		}
+		mLastConsumedReadbackGen = curGen;
+
+		mOverlapChecksTotalRegion = prevDesc.overlapChecksTotalRegion;
+		mStartRegionAccumTotal = prevDesc.startRegionAccumTotal;
+		mRegionAccumTotal = prevDesc.regionAccumTotal;
+
+		const PxU32 foundLostPairsNeeded = PxMax(prevDesc.sharedFoundPairIndex, prevDesc.sharedLostPairIndex);
+#if PX_ENABLE_SIM_STATS
+		mFoundLostPairsStats = PxMax(mFoundLostPairsStats, foundLostPairsNeeded);
+#else
+		PX_CATCH_UNDEFINED_ENABLE_SIM_STATS
+#endif
+		if (prevDesc.found_lost_pairs_overflow_flags)
+		{
+			mForceSyncNextBp = true;
+			PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL,
+				"The application needs to increase PxGpuDynamicsMemoryConfig::foundLostPairsCapacity to %i, otherwise, the simulation will miss interactions\n", foundLostPairsNeeded);
+		}
+
+		if (!mCudaContext->isInAbortMode())
+		{
+			const PxU32 foundTotal = PxMin(mMaxFoundLostPairs, prevDesc.sharedFoundPairIndex);
+			const PxU32 lostTotal = PxMin(mMaxFoundLostPairs, prevDesc.sharedLostPairIndex);
+			mFoundActorPairsMapped.forceSize_Unsafe(foundTotal >= prevDesc.sharedFoundAggPairIndex
+				? foundTotal - prevDesc.sharedFoundAggPairIndex : 0u);
+			mLostActorPairsMapped.forceSize_Unsafe(lostTotal >= prevDesc.sharedLostAggPairIndex
+				? lostTotal - prevDesc.sharedLostAggPairIndex : 0u);
+		}
+		else
+		{
+			mFoundActorPairsMapped.forceSize_Unsafe(0);
+			mLostActorPairsMapped.forceSize_Unsafe(0);
+			mCreatedActorPairs.forceSize_Unsafe(0);
+			mDeletedActorPairs.forceSize_Unsafe(0);
+		}
+		// Keep mapped host active bytes intact so Frame N's end-of-frame solver sync
+		// diffs BP(N)'s written pairs to host for Frame N+1.
+		return;
+	}
+
+	// Synchronous path: snapshot any unconsumed deferred pairs (both already in host
+	// and any in-flight pipelined slot) before streamSynchronize overwrites them with Frame N.
+	if (mDeferredBpPending)
+	{
+		snapshotPendingDeferredPairs();
+		mCudaContext->flushPipelinedReadback();
+		snapshotPendingDeferredPairs();
+	}
+	mDeferredBpPending = false;
+	mLastFetchDeferred = false;
+	mForceSyncNextBp = false;
 
 	//mCudaContext->eventRecord(mEvent, mStream);
 
@@ -519,6 +649,7 @@ void PxgCudaBroadPhaseSap::gpuDMABack(const PxgBroadPhaseDesc& desc)
 	}
 	mCudaContext->setMappedHostActiveBytes(mFoundActorPairsMapped.begin(), 0u);
 	mCudaContext->setMappedHostActiveBytes(mLostActorPairsMapped.begin(), 0u);
+	mLastConsumedReadbackGen = mCudaContext->getCompletedReadbackGeneration();
 }
 
 struct ReportMore
@@ -612,11 +743,13 @@ void PxgCudaBroadPhaseSap::sortBuffer(PxgBroadPhasePair* PX_RESTRICT reportBuffe
 #endif
 }
 
-void PxgCudaBroadPhaseSap::purgeDuplicates(const Cm::PinnableArray<PxgBroadPhasePair>& srcPairs, PxArray<PxgBroadPhasePair>& dstPairs)
+void PxgCudaBroadPhaseSap::purgeDuplicates(const Cm::PinnableArray<PxgBroadPhasePair>& srcPairs, PxArray<PxgBroadPhasePair>& carryPairs, PxArray<PxgBroadPhasePair>& dstPairs)
 {
 	PX_PROFILE_ZONE("PxgCudaBroadPhaseSap.purgeDuplicates", mContextID);
 
-	const PxU32 nbPairs = srcPairs.size();
+	const PxU32 nbCarry = carryPairs.size();
+	const PxU32 nbSrc = srcPairs.size();
+	const PxU32 nbPairs = nbCarry + nbSrc;
 	dstPairs.forceSize_Unsafe(0);
 	if (!nbPairs)
 		return;
@@ -624,7 +757,13 @@ void PxgCudaBroadPhaseSap::purgeDuplicates(const Cm::PinnableArray<PxgBroadPhase
 	if (dstPairs.capacity() < nbPairs)
 		dstPairs.reserve(nbPairs);
 	dstPairs.forceSize_Unsafe(nbPairs);
-	PxMemCopy(dstPairs.begin(), srcPairs.begin(), nbPairs * sizeof(PxgBroadPhasePair));
+	if (nbCarry)
+	{
+		PxMemCopy(dstPairs.begin(), carryPairs.begin(), nbCarry * sizeof(PxgBroadPhasePair));
+		carryPairs.forceSize_Unsafe(0);
+	}
+	if (nbSrc)
+		PxMemCopy(dstPairs.begin() + nbCarry, srcPairs.begin(), nbSrc * sizeof(PxgBroadPhasePair));
 	sortBuffer(dstPairs.begin(), nbPairs);
 
 	PxU32 actor0 = dstPairs[0].mVolA;
@@ -654,12 +793,12 @@ void PxgCudaBroadPhaseSap::purgeDuplicates(const Cm::PinnableArray<PxgBroadPhase
 
 void PxgCudaBroadPhaseSap::purgeDuplicateFoundPairs()
 {
-	purgeDuplicates(mFoundActorPairsMapped, mCreatedActorPairs);
+	purgeDuplicates(mFoundActorPairsMapped, mCarryFoundPairs, mCreatedActorPairs);
 }
 
 void PxgCudaBroadPhaseSap::purgeDuplicateLostPairs()
 {
-	purgeDuplicates(mLostActorPairsMapped, mDeletedActorPairs);
+	purgeDuplicates(mLostActorPairsMapped, mCarryLostPairs, mDeletedActorPairs);
 }
 
 void PxgCudaBroadPhaseSap::runRadixSort(const PxU32 numOfKeys, CUdeviceptr radixSortDescBuf)
@@ -1276,6 +1415,8 @@ void PxgCudaBroadPhaseSap::fetchBroadPhaseResults()
 	PxScopedCudaLock _lock_(*mCudaContextManager);
 
 	gpuDMABack(mBpDesc.get());
+	mAllowDeferFetch = false;
+	mBpStepCount++;
 
 	//purgeDuplicateFoundPairs();
 	//purgeDuplicateLostPairs();

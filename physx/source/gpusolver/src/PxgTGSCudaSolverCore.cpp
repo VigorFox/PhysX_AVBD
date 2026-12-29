@@ -707,7 +707,8 @@ void PxgTGSCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 
 	//Make mStream2 wait for mStream to finish its work before continuing
 	synchronizeStreams(mCudaContext, mStream, mStream2, mEventDmaBack);
 
-	mCudaContext->memcpyDtoHAsync(mSolverCoreDesc, mSolverCoreDescd, sizeof(PxgSolverCoreDesc), mStream2);
+	PxgSolverCoreDesc* descDst = mSolverCoreDescReadback.isValid() ? mSolverCoreDescReadback.data() : mSolverCoreDesc;
+	mCudaContext->memcpyDtoHAsync(descDst, mSolverCoreDescd, sizeof(PxgSolverCoreDesc), mStream2);
 
 	if ((copyAllToHost || mGpuContext->enforceConstraintWriteBackToHostCopy()) && writeBackSize)
 	{
@@ -730,8 +731,7 @@ void PxgTGSCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 
 
 	if (hasForceThresholds)
 	{
-		// AD: we copy back this whole thing because of 2 PxU32s: nbExceededThresholdElements and nbForceChangeElements.
-		mCudaContext->memcpyDtoHAsync(mSolverCoreDesc, mSolverCoreDescd, sizeof(PxgSolverCoreDesc), mStream2);
+		// descDst already received mSolverCoreDescd on mStream2 above.
 
 		CUdeviceptr pDeviceAddress = 0;
 		CUresult result = mCudaContext->memHostGetDevicePointer(&pDeviceAddress, changedElems, 0);
@@ -781,12 +781,18 @@ void PxgTGSCudaSolverCore::syncDmaBack(PxU32& nbChangedThresholdElements)
 	PX_UNUSED(result);*/
 	volatile PxU32* pEvent = mEventMapped;
 	if (!mCudaContext->usesCoherentPinnedEvent() || !spinWait(*pEvent, 0.1f))
-		mCudaContext->streamSynchronize(mStream);
+	{
+		if (mGpuContext && mGpuContext->allowPipelinedSolverSync())
+			mCudaContext->streamSynchronizeSolverEnd(mStream);
+		else
+			mCudaContext->streamSynchronize(mStream);
+	}
 
-	PX_ASSERT(PxU32(mSolverCoreDesc->sharedThresholdStreamIndex) >= mSolverCoreDesc->nbExceededThresholdElements);
+	const PxgSolverCoreDesc* descRead = mSolverCoreDescReadback.isValid() ? mSolverCoreDescReadback.data() : mSolverCoreDesc;
+	PX_ASSERT(PxU32(descRead->sharedThresholdStreamIndex) >= descRead->nbExceededThresholdElements);
 
-	nbChangedThresholdElements = mSolverCoreDesc->nbForceChangeElements;
-	mNbPrevExceededForceElements = mSolverCoreDesc->nbExceededThresholdElements;
+	nbChangedThresholdElements = descRead->nbForceChangeElements;
+	mNbPrevExceededForceElements = descRead->nbExceededThresholdElements;
 
 	// AD: safety in case we are in skip mode.
 	if (mCudaContext->isInAbortMode())

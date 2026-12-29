@@ -168,8 +168,14 @@ PxgAABBManager::PxgAABBManager(PxgCudaKernelWranglerManager* gpuKernelWrangler,
 	mFoundPairTask				(this),
 	mLostPairTask				(this),
 	mGPUStateChanged			(false),
-	mPersistentStateChanged		(true)
+	mPersistentStateChanged		(true),
+	mDeferredAggregateDesc		(allocDesc.hostAlloc, PxsHeapStats::eBROADPHASE),
+	mLastConsumedAggReadbackGen	(0),
+	mDeferredAggPending			(false),
+	mForceSyncNextAgg			(false)
 {
+	if (mDeferredAggregateDesc.isValid())
+		PxMemZero(mDeferredAggregateDesc.data(), sizeof(PxgAggregateDesc));
 	getGPUBroadPhase(bp).setGPUAABBManager(this);
 
 	mNumAggregatesSlots = 0;
@@ -753,8 +759,8 @@ void PxgAABBManager::updateBPSecondPass(PxcScratchAllocator* scratchAllocator, P
 			const PxU32 numThreadsPerWarp = 32;
 			const PxU32 numWarpsPerBlocks = PxgBPKernelBlockDim::BP_AGGREGATE_SORT / numThreadsPerWarp;
 			//const PxU32 numBlocks = (mNumAggregatesSlots + numWarpsPerBlocks - 1) / numWarpsPerBlocks;
-			//KS - we have no idea how many agg-actor pairs we might have, so we just have to launch a large-ish grid
-			const PxU32 numBlocks = 8192;
+			//KS - we have no idea how many agg-actor pairs we might have, so launch a grid-stride grid scaled to aggregate slots
+			const PxU32 numBlocks = PxClamp(PxMax(32u, mNumAggregatesSlots * 4u), 32u, 1024u);
 
 			_launch<GPU_AABB_DEBUG>(PROLOG, PxgKernelIds::AGG_PAIR_COLLISION, numBlocks, 1, 1, numThreadsPerWarp, numWarpsPerBlocks, 1, 0, EPILOG);
 
@@ -787,7 +793,10 @@ void PxgAABBManager::updateBPSecondPass(PxcScratchAllocator* scratchAllocator, P
 			_launch<GPU_AABB_DEBUG>(PROLOG, PxgKernelIds::AGG_COPY_REPORTS, 64, 1, 1, 256, 1, 1, 0, EPILOG);
 
 			//dma back descriptor
-			mCudaContext->memcpyDtoHAsync((void*)mAggregateDesc.data(), aggDescd, sizeof(PxgAggregateDesc), bpStream);
+			void* aggDescDst = (mCudaContext->usesDeferredMidFrameSync() && mDeferredAggregateDesc.isValid())
+				? static_cast<void*>(mDeferredAggregateDesc.data())
+				: static_cast<void*>(mAggregateDesc.data());
+			mCudaContext->memcpyDtoHAsync(aggDescDst, aggDescd, sizeof(PxgAggregateDesc), bpStream);
 		}
 
 		clearDirtyAggs();
@@ -864,6 +873,50 @@ void PxgAABBManager::postBroadPhase(PxBaseTask* continuation, Cm::FlushPool& /*f
 	//if (updated)
 	{
 		PX_PROFILE_ZONE("AABBManager::postBroadPhase - fetchResults", mContextID);
+		PxgCudaBroadPhaseSap& gpuBP = getGPUBroadPhase(mBroadPhase);
+		const bool forceBpSync = mForceSyncNextAgg
+			|| !mAddedHandles.empty()
+			|| !mRemovedHandles.empty()
+			|| !mDirtyAggregateIndices.empty()
+			|| !mRemovedAggregatedBounds.empty()
+			|| !mAddedAggregatedBounds.empty();
+		const bool willDefer = gpuBP.canDeferFetch(forceBpSync);
+		if (!willDefer)
+		{
+			auto captureAgg = [&]()
+			{
+				if (!mDeferredAggPending || !mDeferredAggregateDesc.isValid() || mNumAggregatesSlots == 0 || mCudaContext->isInAbortMode())
+					return;
+				const PxU64 curGen = mCudaContext->getCompletedReadbackGeneration();
+				if (curGen == mLastConsumedAggReadbackGen)
+					return;
+				mLastConsumedAggReadbackGen = curGen;
+				const PxU32 prevFound = PxMin(mDeferredAggregateDesc.get().sharedFoundPairIndex, mMaxFoundLostPairs);
+				const PxU32 prevLost = PxMin(mDeferredAggregateDesc.get().sharedLostPairIndex, mMaxFoundLostPairs);
+				if (prevFound > 0u)
+				{
+					const PxU32 oldSz = mCarryAggFoundPairs.size();
+					mCarryAggFoundPairs.reserve(oldSz + prevFound);
+					mCarryAggFoundPairs.forceSize_Unsafe(oldSz + prevFound);
+					PxMemCopy(mCarryAggFoundPairs.begin() + oldSz, mFoundPairsMapped.begin(), prevFound * sizeof(PxgBroadPhasePair));
+				}
+				if (prevLost > 0u)
+				{
+					const PxU32 oldSz = mCarryAggLostPairs.size();
+					mCarryAggLostPairs.reserve(oldSz + prevLost);
+					mCarryAggLostPairs.forceSize_Unsafe(oldSz + prevLost);
+					PxMemCopy(mCarryAggLostPairs.begin() + oldSz, mLostPairsMapped.begin(), prevLost * sizeof(PxgBroadPhasePair));
+				}
+			};
+			// Snapshot any unconsumed deferred BP & AGG pairs BEFORE flushing pipelined readback,
+			// then drain any in-flight pipelined slot and capture it too before synchronous fetch.
+			gpuBP.snapshotPendingDeferredPairs();
+			captureAgg();
+			mCudaContext->flushPipelinedReadback();
+			gpuBP.snapshotPendingDeferredPairs();
+			captureAgg();
+		}
+		gpuBP.setAllowDeferFetch(!forceBpSync);
 		mBroadPhase.fetchBroadPhaseResults();
 	}
 
@@ -913,27 +966,41 @@ void PxgAABBManager::processFoundPairs()
 		{
 			const BroadPhasePair& pair = createdPairs[i];
 
-			PX_ASSERT(!mVolumeData[pair.mVolA].isAggregated());
-			PX_ASSERT(!mVolumeData[pair.mVolB].isAggregated());
+			if (pair.mVolA >= mVolumeData.size() || pair.mVolB >= mVolumeData.size())
+				continue;
+			if (mVolumeData[pair.mVolA].isAggregated() || mVolumeData[pair.mVolB].isAggregated())
+				continue;
+			void* userDataA = mVolumeData[pair.mVolA].getUserData();
+			void* userDataB = mVolumeData[pair.mVolB].getUserData();
+			if (!userDataA || !userDataB)
+				continue;
 
 			//actor vs actor pairs
 			const ElementType::Enum volumeType = PxMax(mVolumeData[pair.mVolA].getVolumeType(), mVolumeData[pair.mVolB].getVolumeType());
-			mCreatedOverlaps[volumeType].pushBack(AABBOverlap(mVolumeData[pair.mVolA].getUserData(), mVolumeData[pair.mVolB].getUserData()));
+			mCreatedOverlaps[volumeType].pushBack(AABBOverlap(userDataA, userDataB));
 		}
 	}
 
-	if (mNumAggregatesSlots > 0)
+	if (mNumAggregatesSlots > 0 || !mCarryAggFoundPairs.empty())
 	{
 		PX_PROFILE_ZONE("PxgAABBManager::processFoundPairs - process created pairs", mContextID);
 
+		const PxU32 nbCarry = mCarryAggFoundPairs.size();
 		const PxU32 nbFound = mFoundPairsMapped.size();
+		const PxU32 nbTotal = nbCarry + nbFound;
 		mSortedFoundPairs.forceSize_Unsafe(0);
-		if (nbFound)
+		if (nbTotal)
 		{
-			if (mSortedFoundPairs.capacity() < nbFound)
-				mSortedFoundPairs.reserve(nbFound);
-			mSortedFoundPairs.forceSize_Unsafe(nbFound);
-			PxMemCopy(mSortedFoundPairs.begin(), mFoundPairsMapped.begin(), nbFound * sizeof(PxgBroadPhasePair));
+			if (mSortedFoundPairs.capacity() < nbTotal)
+				mSortedFoundPairs.reserve(nbTotal);
+			mSortedFoundPairs.forceSize_Unsafe(nbTotal);
+			if (nbCarry)
+			{
+				PxMemCopy(mSortedFoundPairs.begin(), mCarryAggFoundPairs.begin(), nbCarry * sizeof(PxgBroadPhasePair));
+				mCarryAggFoundPairs.forceSize_Unsafe(0);
+			}
+			if (nbFound)
+				PxMemCopy(mSortedFoundPairs.begin() + nbCarry, mFoundPairsMapped.begin(), nbFound * sizeof(PxgBroadPhasePair));
 		}
 		gpuBP.sortPairs(mSortedFoundPairs);
 
@@ -1012,8 +1079,10 @@ void PxgAABBManager::processLostPairs()
 		{
 			const BroadPhasePair& pair = deletedPairs[i];
 
-			PX_ASSERT(!mVolumeData[pair.mVolA].isAggregated());
-			PX_ASSERT(!mVolumeData[pair.mVolB].isAggregated());
+			if (pair.mVolA >= mVolumeData.size() || pair.mVolB >= mVolumeData.size())
+				continue;
+			if (mVolumeData[pair.mVolA].isAggregated() || mVolumeData[pair.mVolB].isAggregated())
+				continue;
 
 			//actor vs actor pairs
 			void* userDataA = mVolumeData[pair.mVolA].getUserData();
@@ -1027,18 +1096,26 @@ void PxgAABBManager::processLostPairs()
 		}
 	}
 
-	if (mNumAggregatesSlots > 0)
+	if (mNumAggregatesSlots > 0 || !mCarryAggLostPairs.empty())
 	{
 		PX_PROFILE_ZONE("PxgAABBManager::processLostPairs - process lost pairs", mContextID);
 
+		const PxU32 nbCarry = mCarryAggLostPairs.size();
 		const PxU32 nbLost = mLostPairsMapped.size();
+		const PxU32 nbTotal = nbCarry + nbLost;
 		mSortedLostPairs.forceSize_Unsafe(0);
-		if (nbLost)
+		if (nbTotal)
 		{
-			if (mSortedLostPairs.capacity() < nbLost)
-				mSortedLostPairs.reserve(nbLost);
-			mSortedLostPairs.forceSize_Unsafe(nbLost);
-			PxMemCopy(mSortedLostPairs.begin(), mLostPairsMapped.begin(), nbLost * sizeof(PxgBroadPhasePair));
+			if (mSortedLostPairs.capacity() < nbTotal)
+				mSortedLostPairs.reserve(nbTotal);
+			mSortedLostPairs.forceSize_Unsafe(nbTotal);
+			if (nbCarry)
+			{
+				PxMemCopy(mSortedLostPairs.begin(), mCarryAggLostPairs.begin(), nbCarry * sizeof(PxgBroadPhasePair));
+				mCarryAggLostPairs.forceSize_Unsafe(0);
+			}
+			if (nbLost)
+				PxMemCopy(mSortedLostPairs.begin() + nbCarry, mLostPairsMapped.begin(), nbLost * sizeof(PxgBroadPhasePair));
 		}
 		gpuBP.sortPairs(mSortedLostPairs);
 
@@ -1311,7 +1388,41 @@ void PxgAABBManager::clearDirtyAggs()
 
 void PxgAABBManager::resizeFoundAndLostPairs()
 {
-	PxgAggregateDesc& desc = mAggregateDesc.get();
+	const bool deferMode = mCudaContext->usesDeferredMidFrameSync();
+	if (deferMode)
+	{
+		if (mNumAggregatesSlots == 0u)
+		{
+			mFoundPairsMapped.forceSize_Unsafe(0);
+			mLostPairsMapped.forceSize_Unsafe(0);
+			mDeferredAggPending = false;
+			mForceSyncNextAgg = false;
+			return;
+		}
+		PxgCudaBroadPhaseSap& gpuBP = getGPUBroadPhase(mBroadPhase);
+		const PxU64 curGen = mCudaContext->getCompletedReadbackGeneration();
+		if (gpuBP.isLastFetchDeferred())
+		{
+			if (!mDeferredAggPending || curGen == mLastConsumedAggReadbackGen)
+			{
+				mFoundPairsMapped.forceSize_Unsafe(0);
+				mLostPairsMapped.forceSize_Unsafe(0);
+				mDeferredAggPending = true;
+				return;
+			}
+			mLastConsumedAggReadbackGen = curGen;
+		}
+		else
+		{
+			mDeferredAggPending = false;
+			mForceSyncNextAgg = false;
+			mLastConsumedAggReadbackGen = curGen;
+		}
+	}
+
+	PxgAggregateDesc& desc = (deferMode && mDeferredAggregateDesc.isValid()) ? mDeferredAggregateDesc.get() : mAggregateDesc.get();
+	if (deferMode && (desc.found_pairs_overflow_flags || desc.lost_pairs_overflow_flags || desc.agg_pairs_overflow_flags))
+		mForceSyncNextAgg = true;
 	// The counts come from the GPU; never let them exceed the arrays they index.
 	PxU32 sharedFoundPairIndex = PxMin(desc.sharedFoundPairIndex, mMaxFoundLostPairs);
 	PxU32 sharedLostPairIndex = PxMin(desc.sharedLostPairIndex, mMaxFoundLostPairs);

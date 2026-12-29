@@ -3718,7 +3718,7 @@ void cloth_finalizeVelocitiesLaunch(uint3 groupThreadId : SV_GroupThreadID, uint
                 anyAwake = true;
         }
         if (anyAwake)
-            pxgArenaAtomicOr(femCloths + id * 400u + 380u, 1u);
+            pxgArenaSetU(femCloths + id * 400u + 380u, 1u);
     }
 }
 #endif

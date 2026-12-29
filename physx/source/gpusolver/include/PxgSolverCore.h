@@ -30,6 +30,7 @@
 #define PXG_SOLVER_CORE_H
 
 #include "CmPinnableArray.h"
+#include "CmPinnableObject.h"
 #include "foundation/PxUserAllocated.h"
 #include "PxgConstraint.h"
 #include "PxgSolverCoreDesc.h"
@@ -163,6 +164,7 @@ namespace physx
 		/*PxgArticulationCore*			mArticulationCore;*/
 
 		PxgSolverCoreDesc*				mSolverCoreDesc;
+		Cm::PinnableObject<PxgSolverCoreDesc> mSolverCoreDescReadback;
 		PxgConstraintPrepareDesc*		mPrepareDesc;
 		PxgPrePrepDesc*					mPrePrepDesc;
 		PxgRadixSortDesc*				mRsDesc;

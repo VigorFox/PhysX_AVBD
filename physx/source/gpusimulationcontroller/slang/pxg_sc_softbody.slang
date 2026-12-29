@@ -4435,7 +4435,7 @@ void sb_gm_finalizeVelocitiesLaunch(uint3 groupThreadId : SV_GroupThreadID, uint
                 anyAwake = true;
         }
         if (anyAwake)
-            pxgArenaAtomicOr(gSoftbodies + softbodyId * 432u + 408u, 1u);
+            pxgArenaSetU(gSoftbodies + softbodyId * 432u + 408u, 1u);
     }
 }
 #endif

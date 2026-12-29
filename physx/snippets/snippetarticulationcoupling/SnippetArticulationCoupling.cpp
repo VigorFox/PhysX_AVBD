@@ -174,6 +174,7 @@ struct ArenaState
 	PxDeformableSurfaceMaterial* b6ClothMat = NULL;
 	PxDeformableSurface* b6Cloth = NULL;
 	bool b6ClothIsGpu = false;
+	bool b6ClothPosSynced = false;
 	PxVec4* b6GpuPinnedPos = NULL;
 	PxVec4* b6GpuPinnedVel = NULL;
 	PxVec4* b6GpuPinnedRest = NULL;
@@ -181,6 +182,29 @@ struct ArenaState
 };
 
 static ArenaState gArena;
+
+#if PX_SUPPORT_GPU_PHYSX
+class CouplingClothPostSolveCallback : public PxPostSolveCallback
+{
+public:
+	virtual void onPostSolve(CUevent) PX_OVERRIDE
+	{
+		if (gArena.b6ClothIsGpu && gArena.b6Cloth && gArena.b6GpuPinnedPos &&
+			gArena.b6ClothNbVerts > 0u && gArena.cudaManager)
+		{
+			PxScopedCudaLock lock(*gArena.cudaManager);
+			auto* cu = gArena.cudaManager->getCudaContext();
+			const size_t bytes = sizeof(PxVec4) * gArena.b6ClothNbVerts;
+			if (cu && cu->memcpyDtoHAsync(gArena.b6GpuPinnedPos,
+				reinterpret_cast<CUdeviceptr>(gArena.b6Cloth->getPositionInvMassBufferD()), bytes, 0) == 0)
+			{
+				gArena.b6ClothPosSynced = true;
+			}
+		}
+	}
+};
+static CouplingClothPostSolveCallback gCouplingClothPostSolveCb;
+#endif
 
 static bool isGpuBackend(BackendMode mode)
 {
@@ -1188,9 +1212,13 @@ static void releaseSceneOnly()
 	gArena.b5Art = NULL; gArena.b5Arm = NULL; gArena.b5ArmJ = NULL; gArena.b5Wedge = NULL;
 	gArena.b6Art = NULL; gArena.b6Arm = NULL; gArena.b6ArmJ = NULL;
 	gArena.b6ClothNbVerts = 0u;
+	gArena.b6ClothPosSynced = false;
 
 	if (gArena.scene)
 	{
+#if PX_SUPPORT_GPU_PHYSX
+		gArena.scene->setDeformableSurfaceGpuPostSolveCallback(NULL);
+#endif
 		gArena.scene->release();
 		gArena.scene = NULL;
 	}
@@ -1263,6 +1291,10 @@ static bool buildScene()
 	buildBay4(-9.0f, -9.0f);
 	buildBay5( 0.0f, -9.0f);
 	buildBay6( 9.0f, -9.0f);
+#if PX_SUPPORT_GPU_PHYSX
+	if (gArena.b6ClothIsGpu && gArena.b6Cloth)
+		gArena.scene->setDeformableSurfaceGpuPostSolveCallback(&gCouplingClothPostSolveCb);
+#endif
 
 	std::printf("\n[COUPLING_ARENA] Built 6-bay scene: backend=%s forceAvbdOnMc=%u cloth=%s\n",
 		getBackendName(gArena.backend), unsigned(gArena.forceAvbdOnMc),
@@ -1316,6 +1348,7 @@ static void updateDrivesAndMetrics(PxReal dt)
 	for (size_t i = 0; i < gArena.mcArticulations.size(); ++i)
 		gArena.mcArticulations[i]->preStep();
 
+	gArena.b6ClothPosSynced = false;
 	const auto t0 = std::chrono::steady_clock::now();
 	gArena.scene->simulate(dt);
 	PxU32 errState = 0u;
@@ -1440,14 +1473,21 @@ static void updateDrivesAndMetrics(PxReal dt)
 		if (gArena.b6ClothIsGpu)
 		{
 #if PX_SUPPORT_GPU_PHYSX
-			PxScopedCudaLock lock(*gArena.cudaManager);
-			auto* cu = gArena.cudaManager->getCudaContext();
-			const size_t bytes = sizeof(PxVec4) * gArena.b6ClothNbVerts;
-			if (cu->memcpyDtoH(gArena.b6GpuPinnedPos,
-				reinterpret_cast<CUdeviceptr>(gArena.b6Cloth->getPositionInvMassBufferD()), bytes) == 0)
+			if (gArena.b6ClothPosSynced)
+			{
 				posPtr = gArena.b6GpuPinnedPos;
+			}
 			else
-				m.finite = false;
+			{
+				PxScopedCudaLock lock(*gArena.cudaManager);
+				auto* cu = gArena.cudaManager->getCudaContext();
+				const size_t bytes = sizeof(PxVec4) * gArena.b6ClothNbVerts;
+				if (cu->memcpyDtoH(gArena.b6GpuPinnedPos,
+					reinterpret_cast<CUdeviceptr>(gArena.b6Cloth->getPositionInvMassBufferD()), bytes) == 0)
+					posPtr = gArena.b6GpuPinnedPos;
+				else
+					m.finite = false;
+			}
 #endif
 		}
 		else

@@ -91,6 +91,7 @@ PxgSolverCore::PxgSolverCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, Px
 	mCudaContext(cudaContextManager->getCudaContext()),
 	mGpuContext(dynamicContext), 
 	mSolverCoreDesc(NULL),
+	mSolverCoreDescReadback(allocDesc.hostAlloc, PxsHeapStats::eSOLVER),
 	mPrepareDesc(NULL),
 	mPrePrepDesc(NULL),
 	mRsDesc(NULL),
@@ -180,7 +181,10 @@ PxgSolverCore::PxgSolverCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, Px
 	mCpuIslandNodeIndices(NULL),
 	mSolverBodyOutputVelocityOffset(0),
 	mRadixSort(allocDesc.deviceAlloc)
-{}
+{
+	if (mSolverCoreDescReadback.isValid())
+		PxMemZero(mSolverCoreDescReadback.data(), sizeof(PxgSolverCoreDesc));
+}
 
 // These two structures must have the same layout
 PX_COMPILE_TIME_ASSERT(sizeof(PxgFrictionPatchGPU) == sizeof(PxFrictionPatch));

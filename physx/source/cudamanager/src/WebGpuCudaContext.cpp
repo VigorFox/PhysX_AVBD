@@ -1774,6 +1774,7 @@ public:
 	gpudevice::WebGpuBuffer atomicScratch;
 	gpudevice::WebGpuBuffer indirectStageBuf;
 	gpudevice::WebGpuBuffer staging;
+	gpudevice::WebGpuBuffer pipeStaging[2];
 	gpudevice::WebGpuBuffer pinnedShadowBuf;
 	gpudevice::WebGpuBuffer pinnedMetaBuf;
 	gpudevice::WebGpuBuffer pinnedDiffBuf;
@@ -1783,6 +1784,7 @@ public:
 	gpudevice::WebGpuBuffer pendingDtoHBuf;
 	size_t arenaBytes = 0;
 	size_t stagingBytes = 0;
+	size_t pipeStagingBytes[2] = {0, 0};
 	size_t shadowBufBytes = 0;
 	size_t pinnedMetaBufBytes = 0;
 	size_t copyScratchBytes = 0;
@@ -1816,10 +1818,36 @@ public:
 	std::vector<void*> watchAddrs;
 	std::vector<uint8_t> syncReadScratch;
 	std::vector<uint8_t> diffReadScratch;
-	size_t diffReadPrefixBytes = 4096u;
+	size_t diffReadPrefixBytes = 65536u;
+	struct PipelinedReadbackSlot
+	{
+		bool inFlight = false;
+		uint32_t readHandle = 0;
+		uint64_t syncTarget = 0;
+		size_t pendingReadBytes = 0;
+		size_t initialDiffBytes = 0;
+		size_t totalStageRead = 0;
+		size_t maxRecords = 0;
+		bool hasDiff = false;
+		std::vector<PendingDtoHCopy> pendingDtoHList;
+		std::vector<PinnedRegionMetaGpu> metaRegions;
+		std::vector<PinnedRegion*> metaRegionPtrs;
+	};
+	PipelinedReadbackSlot pipeSlots[2];
+	uint32_t pipeCurSlot = 0;
+	uint32_t solverSyncCount = 0;
+	uint64_t completedReadbackGen = 1;
+	bool pipelinedReadback = false;
+	struct CpuWrittenWordKey
+	{
+		PinnedRegion* reg = nullptr;
+		uint32_t wordIdx = 0;
+	};
+	std::vector<CpuWrittenWordKey> cpuWrittenWhilePipelined;
 	std::vector<uint8_t> fillScratch;
 	std::vector<uint8_t> uniformHostStaging;
 	std::vector<uint8_t> globalDimsHostStaging;
+	std::vector<uint8_t> uploadRingHostStaging;
 	bool gpuWroteSinceSync = false;
 	bool batchRecording = false;
 	bool hostPinnedMayBeDirty = true;
@@ -1835,7 +1863,11 @@ public:
 	std::unordered_map<uintptr_t, uint64_t> eventSeq;
 	static constexpr uint32_t kUniformSlotStride = 512u;
 	static constexpr uint32_t kUniformRingSlots = 8192u;
-	static constexpr uint32_t kMaxDispatchesPerBatch = 64u;
+#if PX_EMSCRIPTEN
+	static constexpr uint32_t kMaxDispatchesPerBatch = 2048u;
+#else
+	static constexpr uint32_t kMaxDispatchesPerBatch = 512u;
+#endif
 	static constexpr uint32_t kGlobalSlotStride = 256u;
 	static constexpr size_t kActiveGranularity = 16384u;
 	static constexpr size_t kUploadRingBytes = 16ull * 1024ull * 1024ull;
@@ -1865,6 +1897,7 @@ public:
 	std::recursive_mutex mutex;
 	PxCUresult last = CUDA_SUCCESS;
 	bool launchSync = false;
+	bool deferMidFrameSync = false;
 	bool abortMode = false;
 	bool valid = false;
 	uint32_t nextStream = 1;
@@ -1891,6 +1924,7 @@ public:
 
 	~WebGpuCudaCtx()
 	{
+		drainPipelinedReadback(false);
 		flushBatchAsync();
 		device.waitIdle();
 		for(auto& kv : kernels)
@@ -1931,6 +1965,11 @@ public:
 			device.destroyBuffer(indirectStageBuf);
 		if(staging.handle)
 			device.destroyBuffer(staging);
+		for(int s = 0; s < 2; ++s)
+		{
+			if(pipeStaging[s].handle)
+				device.destroyBuffer(pipeStaging[s]);
+		}
 		device.release();
 		for(auto& kv : pinnedByHost)
 		{
@@ -2108,11 +2147,36 @@ public:
 #endif
 		shadowBump = kArenaAlign;
 		bump = kArenaAlign;
+#if PX_EMSCRIPTEN
+		deferMidFrameSync = (EM_ASM_INT({
+			try {
+				if (typeof Module !== 'undefined' && Module.webgpuDeferMidFrameSync === false) return 0;
+				if (typeof location !== 'undefined' && location.search &&
+					new URLSearchParams(location.search).get('deferSync') === '0') return 0;
+			} catch (e) {}
+			return 1;
+		}) != 0);
+		pipelinedReadback = (EM_ASM_INT({
+			try {
+				if (typeof Module !== 'undefined' && Module.webgpuPipelinedReadback === false) return 0;
+				if (typeof location !== 'undefined' && location.search &&
+					new URLSearchParams(location.search).get('pipelined') === '0') return 0;
+			} catch (e) {}
+			return 1;
+		}) != 0);
+#else
+		deferMidFrameSync = false;
+		pipelinedReadback = false;
+#endif
+		if(const char* envDefer = std::getenv("PXG_WEBGPU_DEFER_MIDFRAME_SYNC"))
+			deferMidFrameSync = (std::atoi(envDefer) != 0);
+		if(const char* envPipe = std::getenv("PXG_WEBGPU_PIPELINED_READBACK"))
+			pipelinedReadback = (std::atoi(envPipe) != 0);
 		valid = true;
-		std::fprintf(stderr, "[PXG_WEBGPU] device=\"%s\" backend=%s arena=%zuMB storageBufs=%u sharedMem=%u atomicCas=%u\n",
+		std::fprintf(stderr, "[PXG_WEBGPU] device=\"%s\" backend=%s arena=%zuMB storageBufs=%u sharedMem=%u atomicCas=%u deferSync=%u pipelined=%u\n",
 			device.deviceName(), device.backendName(), arenaBytes / (1024u * 1024u),
 			device.maxStorageBuffersPerShaderStage(), device.maxComputeSharedMemorySize(),
-			device.supportsAtomicCas() ? 1u : 0u);
+			device.supportsAtomicCas() ? 1u : 0u, deferMidFrameSync ? 1u : 0u, pipelinedReadback ? 1u : 0u);
 		std::fflush(stderr);
 		return true;
 	}
@@ -2122,6 +2186,16 @@ public:
 	bool isCudaBackend() const PX_OVERRIDE PX_FINAL { return false; }
 	bool usesWgslLayout() const PX_OVERRIDE PX_FINAL { return true; }
 	bool usesCoherentPinnedEvent() const PX_OVERRIDE PX_FINAL { return false; }
+	bool usesDeferredMidFrameSync() const PX_OVERRIDE PX_FINAL { return deferMidFrameSync && !launchSync; }
+	bool usesPipelinedReadback() const PX_OVERRIDE PX_FINAL { return pipelinedReadback && !launchSync; }
+	PxU64 getCompletedReadbackGeneration() const PX_OVERRIDE PX_FINAL { return completedReadbackGen; }
+	void flushPipelinedReadback() PX_OVERRIDE PX_FINAL
+	{
+		if(abortMode) return;
+		std::lock_guard<std::recursive_mutex> lock(mutex);
+		if(hasAnyPipelinedInFlight())
+			drainPipelinedReadback(true, "flushAPI");
+	}
 
 	bool allocSlice(size_t bytes, size_t& outOff)
 	{
@@ -2208,6 +2282,22 @@ public:
 		{
 			const PinnedRegion& r = kv.second;
 			if(!r.deviceMapped)
+				continue;
+			if(off < r.arenaOff + r.alignedBytes && endOff > r.arenaOff)
+				return true;
+		}
+		return false;
+	}
+
+	bool overlapsNonGpuToCpuPinned(size_t off, size_t bytes) const
+	{
+		if(!bytes)
+			return false;
+		const size_t endOff = off + bytes;
+		for(const auto& kv : pinnedByHost)
+		{
+			const PinnedRegion& r = kv.second;
+			if(!r.deviceMapped || r.gpuToCpuOnly)
 				continue;
 			if(off < r.arenaOff + r.alignedBytes && endOff > r.arenaOff)
 				return true;
@@ -2461,6 +2551,11 @@ public:
 				static_cast<size_t>(globalBatchSlot) * kGlobalSlotStride))
 				return false;
 		}
+		if(uploadRingCursor > 0u)
+		{
+			if(!device.writeBuffer(uploadRingBuf, 0u, uploadRingHostStaging.data(), uploadRingCursor))
+				return false;
+		}
 		return true;
 	}
 
@@ -2514,8 +2609,11 @@ public:
 			return device.writeBuffer(dstBuf, dstOff, src, bytes);
 		}
 		const size_t uOff = uploadRingCursor;
-		if(!device.writeBuffer(uploadRingBuf, uOff, src, bytes))
-			return false;
+		if(uploadRingHostStaging.size() < uOff + aligned)
+			uploadRingHostStaging.resize(PxMin<size_t>(uploadRingBuf.size, PxMax<size_t>(uOff + aligned, uploadRingHostStaging.size() * 2u + 65536u)));
+		std::memcpy(uploadRingHostStaging.data() + uOff, src, bytes);
+		if(aligned > bytes)
+			std::memset(uploadRingHostStaging.data() + uOff + bytes, 0, aligned - bytes);
 		uploadRingCursor += aligned;
 		if(!ensureBatchRecording())
 			return false;
@@ -2601,7 +2699,7 @@ public:
 			return false;
 		const size_t off = ptrOffset(dstDevice);
 		const size_t bytes = N * 4u;
-		if(off + bytes > arenaBytes || (off & 3u) != 0u || overlapsPinned(off, bytes))
+		if(off + bytes > arenaBytes || (off & 3u) != 0u || overlapsNonGpuToCpuPinned(off, bytes))
 			return false;
 		if(!ensureFillPipeline())
 			return false;
@@ -2663,6 +2761,8 @@ public:
 			return false;
 		if(!bytes)
 			return true;
+		if(hasAnyPipelinedInFlight() && !drainPipelinedReadback(true, "rawReadArena"))
+			return false;
 		const size_t alignedOff = alignDown(off, 4u);
 		const size_t shift = off - alignedOff;
 		const size_t alignedBytes = alignUp(bytes + shift, 4u);
@@ -2811,8 +2911,9 @@ public:
 				uploadRingCursor + spanBytes <= uploadRingBuf.size)
 			{
 				const size_t uOff = uploadRingCursor;
-				if(!device.writeBuffer(uploadRingBuf, uOff, r.hostPtr + byteOff, spanBytes))
-					return false;
+				if(uploadRingHostStaging.size() < uOff + spanBytes)
+					uploadRingHostStaging.resize(PxMin<size_t>(uploadRingBuf.size, PxMax<size_t>(uOff + spanBytes, uploadRingHostStaging.size() * 2u + 65536u)));
+				std::memcpy(uploadRingHostStaging.data() + uOff, r.hostPtr + byteOff, spanBytes);
 				uploadRingCursor += spanBytes;
 				device.cmdCopyBuffer(uploadRingBuf, uOff, arena, r.arenaOff + byteOff, spanBytes);
 				if(pinnedShadowBuf.handle)
@@ -2827,6 +2928,11 @@ public:
 					return false;
 			}
 			std::memcpy(r.shadowPtr + byteOff, r.hostPtr + byteOff, spanBytes);
+			if(hasAnyPipelinedInFlight())
+			{
+				for(size_t k = start; k < w; ++k)
+					cpuWrittenWhilePipelined.push_back({&r, static_cast<uint32_t>(k)});
+			}
 		}
 		return true;
 	}
@@ -3080,6 +3186,8 @@ public:
 			const size_t needBytes = metaRegions.size() * sizeof(PinnedRegionMetaGpu);
 			if(needBytes > pinnedMetaBufBytes)
 			{
+				if(hasAnyPipelinedInFlight() && !drainPipelinedReadback(true, "pinnedMetaRealloc"))
+					return false;
 				if(!flushBatchAsync() || !device.waitIdle())
 					return false;
 				device.destroyBuffer(pinnedMetaBuf);
@@ -3130,8 +3238,316 @@ public:
 		return true;
 	}
 
+	bool hasAnyPipelinedInFlight() const
+	{
+		return pipeSlots[0].inFlight || pipeSlots[1].inFlight;
+	}
+
+	bool ensurePipeStaging(uint32_t slotIdx, size_t bytes)
+	{
+		if(pipeStaging[slotIdx].handle && pipeStagingBytes[slotIdx] >= bytes)
+			return true;
+		const size_t newCap = alignUp(PxMax<size_t>(bytes, PxMax<size_t>(pipeStagingBytes[slotIdx] * 2u, 256u * 1024u)), 4096u);
+		if(pipeStaging[slotIdx].handle)
+		{
+			device.destroyBuffer(pipeStaging[slotIdx]);
+			pipeStagingBytes[slotIdx] = 0;
+		}
+		const uint32_t stageUsage = gpudevice::WebGpuComputeDevice::eCopyDst
+			| gpudevice::WebGpuComputeDevice::eMapRead;
+		if(!device.createBuffer(pipeStaging[slotIdx], newCap, stageUsage))
+			return false;
+		pipeStagingBytes[slotIdx] = pipeStaging[slotIdx].size;
+		return true;
+	}
+
+	bool completePipelinedSlot(uint32_t slotIdx, bool applyToHost,
+		const std::vector<CpuWrittenWordKey>& cpuWritten, bool& outNeedsFullResync)
+	{
+		outNeedsFullResync = false;
+		PipelinedReadbackSlot& sl = pipeSlots[slotIdx];
+		if(!sl.inFlight)
+			return true;
+		const uint32_t handle = sl.readHandle;
+		sl.inFlight = false;
+		sl.readHandle = 0;
+		if(applyToHost && sl.totalStageRead > 0u && diffReadScratch.size() < sl.totalStageRead)
+			diffReadScratch.resize(sl.totalStageRead);
+		const bool ok = device.finishReadBuffer(handle, (applyToHost && sl.totalStageRead > 0u) ? diffReadScratch.data() : nullptr);
+		if(!ok)
+		{
+			sl.pendingDtoHList.clear();
+			sl.metaRegions.clear();
+			sl.metaRegionPtrs.clear();
+			abortMode = true;
+			return false;
+		}
+		if(!applyToHost)
+		{
+			sl.pendingDtoHList.clear();
+			sl.metaRegions.clear();
+			sl.metaRegionPtrs.clear();
+			return true;
+		}
+		for(const PendingDtoHCopy& c : sl.pendingDtoHList)
+		{
+			const uint8_t* srcPtr = diffReadScratch.data() + c.srcOff + c.headPad;
+			std::memcpy(c.dstHostPtr + c.delta, srcPtr, c.bytes);
+		}
+		sl.pendingDtoHList.clear();
+
+		if(sl.hasDiff && sl.initialDiffBytes >= 4u)
+		{
+			const uint32_t* diffW = reinterpret_cast<const uint32_t*>(diffReadScratch.data() + sl.pendingReadBytes);
+			const uint32_t diffCount = diffW[0];
+			const size_t needTotal = (1ull + static_cast<size_t>(diffCount) * 2ull) * 4ull;
+			if(diffCount > sl.maxRecords || needTotal > sl.initialDiffBytes)
+			{
+				diffReadPrefixBytes = alignUp(PxMin<size_t>(PxMax<size_t>(needTotal * 2u, diffReadPrefixBytes * 2u), kDiffBufBytes), 65536u);
+				outNeedsFullResync = true;
+			}
+			else
+			{
+				const bool checkCpuOverwrite = !cpuWritten.empty();
+				size_t curIdx = 0u;
+				for(uint32_t i = 0; i < diffCount; ++i)
+				{
+					const uint32_t gid = diffW[1u + i * 2u];
+					const uint32_t val = diffW[2u + i * 2u];
+					if(curIdx >= sl.metaRegions.size() ||
+						gid < sl.metaRegions[curIdx].prefixStart ||
+						gid >= sl.metaRegions[curIdx].prefixStart + sl.metaRegions[curIdx].wordCount)
+					{
+						auto it = std::upper_bound(sl.metaRegions.begin(), sl.metaRegions.end(), gid,
+							[](uint32_t g, const PinnedRegionMetaGpu& m) { return g < m.prefixStart; });
+						if(it == sl.metaRegions.begin())
+							continue;
+						--it;
+						curIdx = static_cast<size_t>(it - sl.metaRegions.begin());
+					}
+					const PinnedRegionMetaGpu& m = sl.metaRegions[curIdx];
+					if(gid < m.prefixStart || gid >= m.prefixStart + m.wordCount)
+						continue;
+					PinnedRegion& r = *sl.metaRegionPtrs[curIdx];
+					const size_t localW = static_cast<size_t>(gid - m.prefixStart);
+					if(checkCpuOverwrite)
+					{
+						bool overwrittenByCpu = false;
+						for(const CpuWrittenWordKey& ck : cpuWritten)
+						{
+							if(ck.reg == &r && ck.wordIdx == static_cast<uint32_t>(localW))
+							{
+								overwrittenByCpu = true;
+								break;
+							}
+						}
+						if(overwrittenByCpu)
+							continue;
+					}
+					const size_t byteOff = localW << 2;
+					if(byteOff + 4u <= r.alignedBytes)
+					{
+						uint32_t* shadowW = reinterpret_cast<uint32_t*>(r.shadowPtr);
+						shadowW[localW] = val;
+						if(byteOff < r.bytes)
+						{
+							const size_t n = PxMin<size_t>(4u, r.bytes - byteOff);
+							std::memcpy(r.hostPtr + byteOff, &val, n);
+						}
+					}
+				}
+			}
+		}
+		sl.metaRegions.clear();
+		sl.metaRegionPtrs.clear();
+		completedReadbackGen++;
+		return true;
+	}
+
+	bool drainPipelinedReadback(bool applyToHost, const char* /*reason*/ = "unknown")
+	{
+		if(!hasAnyPipelinedInFlight())
+		{
+			cpuWrittenWhilePipelined.clear();
+			return true;
+		}
+		std::vector<CpuWrittenWordKey> cpuWritten;
+		cpuWritten.swap(cpuWrittenWhilePipelined);
+		// Complete oldest slot first (pipeCurSlot is next to write -> 1 - pipeCurSlot is oldest).
+		const uint32_t order[2] = { 1u - pipeCurSlot, pipeCurSlot };
+		bool anyResync = false;
+		for(uint32_t idx : order)
+		{
+			if(pipeSlots[idx].inFlight)
+			{
+				bool needsResync = false;
+				if(!completePipelinedSlot(idx, applyToHost, cpuWritten, needsResync))
+					return false;
+				anyResync |= needsResync;
+			}
+		}
+		if(applyToHost && anyResync)
+		{
+			gpuWroteSinceSync = true;
+			return syncArenaToPinnedHost();
+		}
+		return true;
+	}
+
+	bool syncArenaToPinnedHostPipelined()
+	{
+		if(!syncPinnedHostToArena())
+			return false;
+		const uint64_t syncTarget = nextSeq - 1u;
+		const size_t pendingReadBytes = alignUp(pendingDtoHCursor, 8u);
+		if(!gpuWroteSinceSync && pendingReadBytes == 0u && !batchRecording)
+		{
+			// Nothing new was queued since the previous solver end sync (e.g. PxgSimulationCore::syncDmaback).
+			return true;
+		}
+
+		bool canPipeline = pipelinedReadback && !launchSync && (solverSyncCount >= 2u);
+		if(canPipeline)
+		{
+			for(const PendingDtoHCopy& c : pendingDtoHList)
+			{
+				if(c.region && c.region->deviceMapped)
+				{
+					canPipeline = false;
+					break;
+				}
+			}
+		}
+		if(!canPipeline || !ensureDiffPipeline() || !rebuildPinnedMeta())
+		{
+			solverSyncCount++;
+			return syncArenaToPinnedHost();
+		}
+
+		const bool hasDiff = (gpuWroteSinceSync && totalPinnedWords > 0u);
+		const size_t maxRecords = hasDiff ? PxMin<size_t>(totalPinnedWords, kMaxDiffRecords) : 0u;
+		const size_t maxDiffBytes = hasDiff ? alignUp(sizeof(uint32_t) * (1u + 2u * maxRecords), 8u) : 0u;
+		const size_t initialDiffBytes = hasDiff ? PxMin<size_t>(diffReadPrefixBytes, maxDiffBytes) : 0u;
+		const size_t totalStageRead = pendingReadBytes + initialDiffBytes;
+		if(totalStageRead == 0u)
+		{
+			solverSyncCount++;
+			return syncArenaToPinnedHost();
+		}
+
+		const uint32_t cur = pipeCurSlot;
+		const uint32_t prev = 1u - cur;
+		if(pipeSlots[cur].inFlight)
+		{
+			std::vector<CpuWrittenWordKey> cpuWritten;
+			cpuWritten.swap(cpuWrittenWhilePipelined);
+			bool needsResync = false;
+			if(!completePipelinedSlot(cur, true, cpuWritten, needsResync))
+				return false;
+		}
+		if(!ensurePipeStaging(cur, totalStageRead))
+		{
+			solverSyncCount++;
+			return syncArenaToPinnedHost();
+		}
+
+		if(hasDiff)
+		{
+			const uint32_t gridX = PxMax<uint32_t>(1u, PxMin<uint32_t>((totalPinnedWords + 255u) / 256u, 4096u));
+			PinnedDiffParamsGpu params = {
+				totalPinnedWords,
+				static_cast<uint32_t>(metaRegions.size()),
+				kMaxDiffRecords,
+				gridX
+			};
+			if(!device.writeBuffer(diffUniformBuf, 0, &params, sizeof(params)))
+				return false;
+			if(!ensureBatchRecording() || !device.beginComputePass())
+				return false;
+			device.cmdDispatch(diffPipes, 0u, 1u, 1u, 1u, 0u);
+			device.cmdDispatch(diffPipes, 1u, gridX, 1u, 1u, 0u);
+			device.endComputePass();
+		}
+		else if(!ensureBatchRecording())
+		{
+			return false;
+		}
+		else
+		{
+			device.endComputePass();
+		}
+
+		if(pendingReadBytes > 0u)
+			device.cmdCopyBuffer(pendingDtoHBuf, 0u, pipeStaging[cur], 0u, pendingReadBytes);
+		if(initialDiffBytes > 0u)
+			device.cmdCopyBuffer(pinnedDiffBuf, 0u, pipeStaging[cur], pendingReadBytes, initialDiffBytes);
+
+		if(!uploadPendingBatchUniforms())
+		{
+			resetBatchState();
+			abortMode = true;
+			return false;
+		}
+		resetBatchState();
+		if(!submitForReadback())
+		{
+			abortMode = true;
+			return false;
+		}
+
+		const uint32_t readHandle = device.beginReadBuffer(pipeStaging[cur], 0u, totalStageRead);
+		if(!readHandle)
+		{
+			abortMode = true;
+			return false;
+		}
+
+		PipelinedReadbackSlot& curSlot = pipeSlots[cur];
+		curSlot.inFlight = true;
+		curSlot.readHandle = readHandle;
+		curSlot.syncTarget = syncTarget;
+		curSlot.pendingReadBytes = pendingReadBytes;
+		curSlot.initialDiffBytes = initialDiffBytes;
+		curSlot.totalStageRead = totalStageRead;
+		curSlot.maxRecords = maxRecords;
+		curSlot.hasDiff = hasDiff;
+		curSlot.pendingDtoHList.swap(pendingDtoHList);
+		pendingDtoHList.clear();
+		pendingDtoHCursor = 0;
+		curSlot.metaRegions = metaRegions;
+		curSlot.metaRegionPtrs = metaRegionPtrs;
+
+		gpuWroteSinceSync = false;
+		completedSeq = PxMax(completedSeq, syncTarget);
+		hostPinnedMayBeDirty = true;
+		pipeCurSlot = prev;
+		solverSyncCount++;
+
+		// Now await & unpack Frame N-1's already-in-flight readback slot!
+		std::vector<CpuWrittenWordKey> cpuWritten;
+		cpuWritten.swap(cpuWrittenWhilePipelined);
+		if(pipeSlots[prev].inFlight)
+		{
+			bool needsResync = false;
+			if(!completePipelinedSlot(prev, true, cpuWritten, needsResync))
+				return false;
+			if(needsResync)
+			{
+				// Diff buffer exceeded prefix budget: drain cur and run one synchronous
+				// readback now that diffReadPrefixBytes has been grown for future frames.
+				if(!drainPipelinedReadback(true))
+					return false;
+				gpuWroteSinceSync = true;
+				return syncArenaToPinnedHost();
+			}
+		}
+		return true;
+	}
+
 	bool syncArenaToPinnedHost()
 	{
+		if(hasAnyPipelinedInFlight() && !drainPipelinedReadback(true, "syncArena"))
+			return false;
 		if(!syncPinnedHostToArena())
 			return false;
 		const uint64_t syncTarget = nextSeq - 1u;
@@ -3154,6 +3570,7 @@ public:
 				return false;
 			gpuWroteSinceSync = false;
 			completedSeq = PxMax(completedSeq, syncTarget);
+			completedReadbackGen++;
 			hostPinnedMayBeDirty = true;
 			return true;
 		}
@@ -3182,6 +3599,7 @@ public:
 				return false;
 			gpuWroteSinceSync = false;
 			completedSeq = PxMax(completedSeq, syncTarget);
+			completedReadbackGen++;
 			hostPinnedMayBeDirty = true;
 			return true;
 		}
@@ -3222,6 +3640,7 @@ public:
 				}
 				gpuWroteSinceSync = false;
 				completedSeq = PxMax(completedSeq, syncTarget);
+				completedReadbackGen++;
 				hostPinnedMayBeDirty = true;
 				return true;
 			}
@@ -3336,6 +3755,7 @@ public:
 		{
 			gpuWroteSinceSync = false;
 			completedSeq = PxMax(completedSeq, syncTarget);
+			completedReadbackGen++;
 			hostPinnedMayBeDirty = true;
 			return true;
 		}
@@ -3459,6 +3879,7 @@ public:
 		}
 		gpuWroteSinceSync = false;
 		completedSeq = PxMax(completedSeq, syncTarget);
+		completedReadbackGen++;
 		hostPinnedMayBeDirty = true;
 		return true;
 	}
@@ -3518,6 +3939,7 @@ public:
 #endif
 		reg.shadowPtr = sh;
 		reg.arenaOff = off;
+		solverSyncCount = 0;
 		reg.shadowOff = shOff;
 		reg.activeBytes = reg.bytes;
 		reg.hasActiveHint = false;
@@ -3621,15 +4043,57 @@ public:
 		return last = CUDA_SUCCESS;
 	}
 
+	bool pipelinedReferencesHost(void* p, const PinnedRegion* reg) const
+	{
+		for(int s = 0; s < 2; ++s)
+		{
+			const PipelinedReadbackSlot& sl = pipeSlots[s];
+			if(!sl.inFlight)
+				continue;
+			for(const PendingDtoHCopy& c : sl.pendingDtoHList)
+			{
+				if(c.dstHostPtr == p || c.region == reg)
+					return true;
+			}
+			for(const PinnedRegion* mr : sl.metaRegionPtrs)
+			{
+				if(mr == reg)
+					return true;
+			}
+		}
+		return false;
+	}
+
 	PxCUresult memFreeHost(void* p) PX_OVERRIDE PX_FINAL
 	{
 		if(!p) return CUDA_SUCCESS;
 		std::lock_guard<std::recursive_mutex> lock(mutex);
-		if(!pendingDtoHList.empty() && !syncArenaToPinnedHost())
-			return last = CUDA_ERROR_UNKNOWN;
 		auto it = pinnedByHost.find(reinterpret_cast<uintptr_t>(p));
 		if(it == pinnedByHost.end())
 			return CUDA_ERROR_INVALID_VALUE;
+		const bool wasMapped = it->second.deviceMapped;
+		if(hasAnyPipelinedInFlight() && pipelinedReferencesHost(p, &it->second))
+		{
+			if(!drainPipelinedReadback(true, "memFreeHost"))
+				return last = CUDA_ERROR_UNKNOWN;
+			it = pinnedByHost.find(reinterpret_cast<uintptr_t>(p));
+			if(it == pinnedByHost.end())
+				return CUDA_SUCCESS;
+		}
+		bool pendingUses = false;
+		for(const PendingDtoHCopy& c : pendingDtoHList)
+		{
+			if(c.dstHostPtr == p || c.region == &it->second)
+			{
+				pendingUses = true;
+				break;
+			}
+		}
+		if(pendingUses && !syncArenaToPinnedHost())
+			return last = CUDA_ERROR_UNKNOWN;
+		it = pinnedByHost.find(reinterpret_cast<uintptr_t>(p));
+		if(it == pinnedByHost.end())
+			return CUDA_SUCCESS;
 		if(it->second.deviceMapped)
 		{
 			if(!flushBatchAsync())
@@ -3641,6 +4105,8 @@ public:
 		}
 		freePinnedHostPtr(it->second);
 		pinnedByHost.erase(it);
+		if(wasMapped)
+			solverSyncCount = 0;
 		return CUDA_SUCCESS;
 	}
 
@@ -4099,6 +4565,8 @@ public:
 	{
 		if(abortMode) return last;
 		std::lock_guard<std::recursive_mutex> lock(mutex);
+		if(hasAnyPipelinedInFlight() && !drainPipelinedReadback(true, "streamSync"))
+			return last = CUDA_ERROR_UNKNOWN;
 		if(hStream)
 		{
 			auto it = streamLastSeq.find(reinterpret_cast<uintptr_t>(hStream));
@@ -4108,6 +4576,15 @@ public:
 			return CUDA_SUCCESS;
 		}
 		if(!syncUpToSeq(nextSeq - 1u, true))
+			return last = CUDA_ERROR_UNKNOWN;
+		return CUDA_SUCCESS;
+	}
+
+	PxCUresult streamSynchronizeSolverEnd(CUstream /*hStream*/) PX_OVERRIDE PX_FINAL
+	{
+		if(abortMode) return last;
+		std::lock_guard<std::recursive_mutex> lock(mutex);
+		if(!syncArenaToPinnedHostPipelined())
 			return last = CUDA_ERROR_UNKNOWN;
 		return CUDA_SUCCESS;
 	}
@@ -4143,6 +4620,8 @@ public:
 	{
 		if(abortMode) return last;
 		std::lock_guard<std::recursive_mutex> lock(mutex);
+		if(hasAnyPipelinedInFlight() && !drainPipelinedReadback(true, "eventSync"))
+			return last = CUDA_ERROR_UNKNOWN;
 		auto it = eventSeq.find(reinterpret_cast<uintptr_t>(hEvent));
 		const uint64_t target = (it != eventSeq.end()) ? it->second : 0ull;
 		if(!syncUpToSeq(target, false))
@@ -4238,18 +4717,31 @@ public:
 			const size_t hi = PxMin(endOff, regEnd);
 			const size_t delta = lo - r.arenaOff;
 			const size_t len = hi - lo;
-			std::memcpy(r.hostPtr + delta, srcBytes + (lo - off), len);
-			std::memcpy(r.shadowPtr + delta, srcBytes + (lo - off), len);
 			if(r.hasActiveHint && delta + len > r.activeBytes)
 			{
 				r.activeBytes = PxMin<size_t>(r.bytes, alignUp(delta + len, kActiveGranularity));
 				pinnedMetaDirty = true;
 			}
+			if(r.gpuToCpuOnly)
+			{
+				// GPU-timeline write to a gpuToCpuOnly mapped region: leave hostPtr and
+				// pinnedShadowBuf untouched so pxgDiffPinned delivers this write to host
+				// in strict frame order without desyncing an in-flight pipelined slot.
+				gpuWroteSinceSync = true;
+				continue;
+			}
+			std::memcpy(r.hostPtr + delta, srcBytes + (lo - off), len);
+			std::memcpy(r.shadowPtr + delta, srcBytes + (lo - off), len);
 			const size_t wLo = alignDown(delta, 4u);
 			const size_t wHi = alignUp(delta + len, 4u);
 			if(pinnedShadowBuf.handle &&
 				!enqueueUploadCopy(pinnedShadowBuf, r.shadowOff + wLo, r.shadowPtr + wLo, wHi - wLo))
 				return false;
+			if(hasAnyPipelinedInFlight())
+			{
+				for(size_t w = (wLo >> 2); w < (wHi >> 2); ++w)
+					cpuWrittenWhilePipelined.push_back({&r, static_cast<uint32_t>(w)});
+			}
 		}
 		return true;
 	}
@@ -4423,7 +4915,7 @@ public:
 		const size_t srcOff = ptrOffset(srcDevice);
 		const size_t dstOff = ptrOffset(dstDevice);
 		if((srcOff & 3u) == 0u && (dstOff & 3u) == 0u && (ByteCount & 3u) == 0u &&
-			!overlapsPinned(dstOff, ByteCount) && ensureCopyScratch(ByteCount))
+			!overlapsNonGpuToCpuPinned(dstOff, ByteCount) && ensureCopyScratch(ByteCount))
 		{
 			if(!ensureBatchRecording())
 				return last = CUDA_ERROR_UNKNOWN;
@@ -4463,7 +4955,7 @@ public:
 		if(!isWebGpuPtr(dstDevice) || bytes == 0)
 			return false;
 		const size_t off = ptrOffset(dstDevice);
-		if(off + bytes > arenaBytes || ((off | bytes) & 3u) != 0u || overlapsPinned(off, bytes))
+		if(off + bytes > arenaBytes || ((off | bytes) & 3u) != 0u || overlapsNonGpuToCpuPinned(off, bytes))
 			return false;
 		if(!syncPinnedHostToArena() || !ensureBatchRecording())
 			return false;

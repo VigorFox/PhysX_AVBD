@@ -1526,7 +1526,10 @@ namespace physx
 	{
 		PX_PROFILE_ZONE("PxgFEMClothCore::syncCloths", 0);
 		mCudaContextManager->acquireContext();
-		mCudaContext->eventSynchronize(mFinalizeEvent);
+		if (mCudaContext->usesWgslLayout())
+			mCudaContext->streamSynchronizeSolverEnd(mStream);
+		else
+			mCudaContext->eventSynchronize(mFinalizeEvent);
 		mCudaContextManager->releaseContext();
 	}
 

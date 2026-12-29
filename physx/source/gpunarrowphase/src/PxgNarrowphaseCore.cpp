@@ -117,6 +117,7 @@ PxgGpuNarrowphaseCore::PxgGpuNarrowphaseCore(PxgCudaKernelWranglerManager* gpuKe
 	mRadixCountTotalBuf(allocDesc.deviceAlloc, PxsHeapStats::eNARROWPHASE),
 	mPatchAndContactCountersOnDevice(allocDesc.deviceAlloc, PxsHeapStats::eNARROWPHASE),
 	mPatchAndContactCountersReadback(allocDesc.hostAlloc, PxsHeapStats::eNARROWPHASE),
+	mDeferredPatchCounters(allocDesc.hostAlloc, PxsHeapStats::eNARROWPHASE),
 	mGpuShapesManager(allocDesc),
 	mGpuMaterialManager(allocDesc),
 	mGpuFEMMaterialManager(allocDesc),
@@ -157,6 +158,17 @@ PxgGpuNarrowphaseCore::PxgGpuNarrowphaseCore(PxgCudaKernelWranglerManager* gpuKe
 	mTotalLostFoundPatches = 0;
 	mTotalLostFoundPairs = 0;
 	mTotalNumPairs = 0;
+	if (mDeferredPatchCounters.isValid())
+		PxMemZero(mDeferredPatchCounters.data(), sizeof(PxgPatchAndContactCounters));
+	PxMemZero(mPrevDeferredPatchCountersRaw, sizeof(mPrevDeferredPatchCountersRaw));
+	PxMemZero(mBucketRanThisFrame, sizeof(mBucketRanThisFrame));
+	PxMemZero(mBucketEverRan, sizeof(mBucketEverRan));
+	mLastConsumedNpReadbackGen = 0;
+	mNpStepCount = 0;
+	mDeferredNpPending = false;
+	mHasPrevDeferredNp = false;
+	mDeferredNpSnapshotTaken = false;
+	mForceSyncNextNp = false;
 
 	for (PxU32 i = 0; i < GPU_BUCKET_ID::eCount; ++i)
 	{
@@ -339,6 +351,14 @@ void PxgGpuNarrowphaseCore::drawManifold(PxgPersistentContactManifold* manifolds
 void PxgGpuNarrowphaseCore::compactLostFoundPairs(PxgGpuContactManagers& gpuManagers, const PxU32 numTests, PxU32* touchChangeFlags, PxsContactManagerOutput* cmOutputs)
 {
 	CUresult result;
+
+	if (gpuManagers.mBucketIndex < GPU_BUCKET_ID::eCount)
+	{
+		const bool isNew = (&gpuManagers == &mGpuContactManagers[gpuManagers.mBucketIndex]->mNewContactManagers);
+		mBucketRanThisFrame[gpuManagers.mBucketIndex][isNew ? 1 : 0] = (numTests > 0u);
+		if (numTests > 0u)
+			mBucketEverRan[gpuManagers.mBucketIndex][isNew ? 1 : 0] = true;
+	}
 
 	PxU32* tempRunsum = (PxU32*)gpuManagers.mTempRunsumArray2.getDevicePtr();
 	if (mCudaContext->usesWgslLayout())
@@ -1573,6 +1593,101 @@ CUstream PxgGpuNarrowphaseCore::getStream()
 	return mStream;
 }
 
+void PxgGpuNarrowphaseCore::markBucketRan(GPU_BUCKET_ID::Enum type, bool isNew, bool ran)
+{
+	if (type < GPU_BUCKET_ID::eCount)
+	{
+		mBucketRanThisFrame[type][isNew ? 1 : 0] = ran;
+		if (ran)
+			mBucketEverRan[type][isNew ? 1 : 0] = true;
+	}
+}
+
+void PxgGpuNarrowphaseCore::clearEmptyBucketCountGpu(PxgGpuContactManagers& gpuManagers, GPU_BUCKET_ID::Enum type, bool isNew)
+{
+	if (type >= GPU_BUCKET_ID::eCount)
+		return;
+	if (!mBucketEverRan[type][isNew ? 1 : 0])
+		return;
+	if (!gpuManagers.mLostAndTotalReportedPairsCountMapped.isValid())
+		return;
+	mBucketEverRan[type][isNew ? 1 : 0] = false;
+	CUdeviceptr cntPtr = reinterpret_cast<CUdeviceptr>(getMappedDevicePtr(mCudaContext, gpuManagers.mLostAndTotalReportedPairsCountMapped.data()));
+	if (cntPtr)
+		mCudaContext->memsetD32Async(cntPtr, 0, 2, mStream);
+}
+
+void PxgGpuNarrowphaseCore::snapshotDeferredNpIfNeeded(bool append)
+{
+	if (!mDeferredNpPending)
+		return;
+	if (!append && mDeferredNpSnapshotTaken)
+		return;
+	const PxU64 curGen = mCudaContext->getCompletedReadbackGeneration();
+	if (curGen == mLastConsumedNpReadbackGen)
+	{
+		if (!append)
+			mDeferredNpSnapshotTaken = true;
+		return;
+	}
+	mLastConsumedNpReadbackGen = curGen;
+	mDeferredNpSnapshotTaken = true;
+	if (!append && !mHasPrevDeferredNp)
+	{
+		mPrevDeferredTouchOutputs.forceSize_Unsafe(0);
+		mPrevDeferredTouchCms.forceSize_Unsafe(0);
+		mPrevDeferredPatchOutputs.forceSize_Unsafe(0);
+		mPrevDeferredPatchCms.forceSize_Unsafe(0);
+	}
+	if (mDeferredPatchCounters.isValid())
+		PxMemCopy(mPrevDeferredPatchCountersRaw, mDeferredPatchCounters.data(), sizeof(PxgPatchAndContactCounters));
+	else
+		PxMemZero(mPrevDeferredPatchCountersRaw, sizeof(mPrevDeferredPatchCountersRaw));
+	mHasPrevDeferredNp = true;
+
+	if (mCudaContext->isInAbortMode())
+		return;
+
+	auto snapshotBucket = [&](PxgGpuContactManagers& gpuManagers)
+	{
+		if (!gpuManagers.mLostAndTotalReportedPairsCountMapped.isValid())
+			return;
+		const uint2 counts = gpuManagers.mLostAndTotalReportedPairsCountMapped.get();
+		if (counts.y == 0u && counts.x == 0u)
+			return;
+		const PxU32 cap = PxMin(gpuManagers.mLostFoundPairsOutputDataMapped.size(), gpuManagers.mLostFoundPairsCmsMapped.size());
+		const PxU32 touchCount = PxMin(counts.x, cap);
+		const PxU32 totalCount = PxMin(counts.y, cap);
+		if (touchCount > 0u)
+		{
+			const PxU32 oldSz = mPrevDeferredTouchOutputs.size();
+			mPrevDeferredTouchOutputs.reserve(oldSz + touchCount);
+			mPrevDeferredTouchOutputs.forceSize_Unsafe(oldSz + touchCount);
+			mPrevDeferredTouchCms.reserve(oldSz + touchCount);
+			mPrevDeferredTouchCms.forceSize_Unsafe(oldSz + touchCount);
+			PxMemCopy(mPrevDeferredTouchOutputs.begin() + oldSz, gpuManagers.mLostFoundPairsOutputDataMapped.begin(), sizeof(PxsContactManagerOutputCounts) * touchCount);
+			PxMemCopy(mPrevDeferredTouchCms.begin() + oldSz, gpuManagers.mLostFoundPairsCmsMapped.begin(), sizeof(PxsContactManager*) * touchCount);
+		}
+		if (totalCount > touchCount)
+		{
+			const PxU32 patchCount = totalCount - touchCount;
+			const PxU32 oldSz = mPrevDeferredPatchOutputs.size();
+			mPrevDeferredPatchOutputs.reserve(oldSz + patchCount);
+			mPrevDeferredPatchOutputs.forceSize_Unsafe(oldSz + patchCount);
+			mPrevDeferredPatchCms.reserve(oldSz + patchCount);
+			mPrevDeferredPatchCms.forceSize_Unsafe(oldSz + patchCount);
+			PxMemCopy(mPrevDeferredPatchOutputs.begin() + oldSz, gpuManagers.mLostFoundPairsOutputDataMapped.begin() + touchCount, sizeof(PxsContactManagerOutputCounts) * patchCount);
+			PxMemCopy(mPrevDeferredPatchCms.begin() + oldSz, gpuManagers.mLostFoundPairsCmsMapped.begin() + touchCount, sizeof(PxsContactManager*) * patchCount);
+		}
+	};
+
+	for (PxU32 i = GPU_BUCKET_ID::eConvex; i < GPU_BUCKET_ID::eCount; ++i)
+	{
+		snapshotBucket(mGpuContactManagers[i]->mContactManagers);
+		snapshotBucket(mGpuContactManagers[i]->mNewContactManagers);
+	}
+}
+
 void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 	PxcDataStreamPool*		contactStreamPool,
 	PxcDataStreamPool*		patchStreamPool,
@@ -1590,11 +1705,21 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 {
 	PX_PROFILE_ZONE("GpuNarrowPhase.fetchGpuNarrowPhaseResults", 0);
 
+	snapshotDeferredNpIfNeeded();
+
 	PxU32 numTests = 0;
 	for (PxU32 i = GPU_BUCKET_ID::eConvex; i < GPU_BUCKET_ID::eCount; ++i)
 	{
 		numTests += mContactManagers[i]->getNbPassTests();
 	}
+
+	const bool canDeferNpSync =
+		mCudaContext->usesDeferredMidFrameSync() &&
+		mDeferredPatchCounters.isValid() &&
+		!mCudaContext->isInAbortMode() &&
+		!mForceSyncNextNp &&
+		mNpStepCount >= 2u &&
+		!needsHostContactStreamReadback();
 
 	if (numTests)
 	{
@@ -1654,6 +1779,154 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 	mTotalNumPairs = numTests;
 
 	PxgPatchAndContactCounters& patchAndContactCountersReadback = mPatchAndContactCountersReadback.get();
+	if (canDeferNpSync)
+	{
+		if (numTests != 0)
+		{
+			mCudaContext->memcpyDtoHAsync(mDeferredPatchCounters.data(), mPatchAndContactCountersOnDevice.getDevicePtr(), sizeof(PxgPatchAndContactCounters), mStream);
+		}
+		else
+		{
+			PxMemZero(mDeferredPatchCounters.data(), sizeof(PxgPatchAndContactCounters));
+		}
+
+		if (mHasPrevDeferredNp)
+			PxMemCopy(&patchAndContactCountersReadback, mPrevDeferredPatchCountersRaw, sizeof(PxgPatchAndContactCounters));
+
+		const PxU32 err = patchAndContactCountersReadback.getOverflowError();
+		if (err)
+		{
+			mForceSyncNextNp = true;
+			if (err & PxgPatchAndContactCounters::CONTACT_BUFFER_OVERFLOW)
+			{
+				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "Contact buffer overflow detected, please increase its size to at least %u in the scene desc!\n",
+					patchAndContactCountersReadback.contactsBytes/sizeof(PxContact));
+			}
+			if (err & PxgPatchAndContactCounters::PATCH_BUFFER_OVERFLOW)
+			{
+				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "Patch buffer overflow detected, please increase its size to at least %u in the scene desc!\n",
+					patchAndContactCountersReadback.patchesBytes/sizeof(PxContactPatch));
+			}
+		}
+
+		const PxU32 maxConvexMeshTempMemory = mMaxConvexMeshTempMemoryMapped.isValid() ? mMaxConvexMeshTempMemoryMapped.get() : 0;
+		if (maxConvexMeshTempMemory > mCollisionStackSizeBytes)
+		{
+			mForceSyncNextNp = true;
+			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL,
+				"PxGpuDynamicsMemoryConfig::collisionStackSize buffer overflow detected, please increase its size to at least %u in the scene desc! Contacts have been dropped.\n",
+				maxConvexMeshTempMemory);
+		}
+#if PX_ENABLE_SIM_STATS
+		mGpuDynamicsRigidContactCountStats = PxMax(PxU32(patchAndContactCountersReadback.contactsBytes / sizeof(PxContact)), mGpuDynamicsRigidContactCountStats);
+		mGpuDynamicsRigidPatchCountStats = PxMax(PxU32(patchAndContactCountersReadback.patchesBytes / sizeof(PxContactPatch)), mGpuDynamicsRigidPatchCountStats);
+		mGpuDynamicsCollisionStackSizeStats = PxMax(maxConvexMeshTempMemory, mGpuDynamicsCollisionStackSizeStats);
+		mNphaseImplContext->getContext().getSimStats().mGpuDynamicsRigidContactCount = mGpuDynamicsRigidContactCountStats;
+		mNphaseImplContext->getContext().getSimStats().mGpuDynamicsRigidPatchCount = mGpuDynamicsRigidPatchCountStats;
+		mNphaseImplContext->getContext().getSimStats().mGpuDynamicsCollisionStackSize = PxMax(mGpuDynamicsCollisionStackSizeStats, mNphaseImplContext->getContext().getSimStats().mGpuDynamicsCollisionStackSize);
+#else
+		PX_CATCH_UNDEFINED_ENABLE_SIM_STATS
+#endif
+		if (mMaxConvexMeshTempMemoryMapped.isValid() && maxConvexMeshTempMemory != 0)
+			mMaxConvexMeshTempMemoryMapped.get() = 0;
+
+		const PxU32 rawTouch = mHasPrevDeferredNp ? mPrevDeferredTouchOutputs.size() : 0u;
+		const PxU32 rawPatch = mHasPrevDeferredNp ? mPrevDeferredPatchOutputs.size() : 0u;
+		const PxU32 maxLostFound = rawTouch + rawPatch + nbFoundPatchManagersFallback;
+		mLostFoundPairsOutputData.forceSize_Unsafe(0);
+		mLostFoundPairsOutputData.reserve(maxLostFound);
+		mLostFoundPairsCms.forceSize_Unsafe(0);
+		mLostFoundPairsCms.reserve(maxLostFound);
+
+		const bool filterRemoved = (mRemovedCmsThisFrame.size() > 0u || mRemovedCmsPrevFrame.size() > 0u);
+		auto isRemovedCm = [&](const PxsContactManager* cm) -> bool
+		{
+			if (!cm)
+				return true;
+			if (filterRemoved && (mRemovedCmsThisFrame.contains(cm) || mRemovedCmsPrevFrame.contains(cm)))
+				return true;
+			return (cm->getWorkUnit().mNpIndex == 0xFFFFFFFFu);
+		};
+		PxU32 nbTouch = 0u;
+		PxHashMap<const PxsContactManager*, PxU32> seenTouchIdx;
+		for (PxU32 k = 0; k < rawTouch; ++k)
+		{
+			PxsContactManager* cm = mPrevDeferredTouchCms[k];
+			if (isRemovedCm(cm))
+				continue;
+			if (const PxPair<const PxsContactManager* const, PxU32>* prev = seenTouchIdx.find(cm))
+			{
+				mLostFoundPairsOutputData[prev->second] = mPrevDeferredTouchOutputs[k];
+			}
+			else
+			{
+				seenTouchIdx.insert(cm, nbTouch);
+				mLostFoundPairsOutputData.pushBack(mPrevDeferredTouchOutputs[k]);
+				mLostFoundPairsCms.pushBack(cm);
+				nbTouch++;
+			}
+		}
+		PxU32 nbPatch = 0u;
+		PxHashMap<const PxsContactManager*, PxU32> seenPatchIdx;
+		for (PxU32 k = 0; k < rawPatch; ++k)
+		{
+			PxsContactManager* cm = mPrevDeferredPatchCms[k];
+			if (isRemovedCm(cm))
+				continue;
+			if (const PxPair<const PxsContactManager* const, PxU32>* prev = seenPatchIdx.find(cm))
+			{
+				mLostFoundPairsOutputData[nbTouch + prev->second] = mPrevDeferredPatchOutputs[k];
+			}
+			else
+			{
+				seenPatchIdx.insert(cm, nbPatch);
+				mLostFoundPairsOutputData.pushBack(mPrevDeferredPatchOutputs[k]);
+				mLostFoundPairsCms.pushBack(cm);
+				nbPatch++;
+			}
+		}
+		if (nbFoundPatchManagersFallback)
+		{
+			const PxU32 curSz = mLostFoundPairsOutputData.size();
+			mLostFoundPairsOutputData.forceSize_Unsafe(curSz + nbFoundPatchManagersFallback);
+			mLostFoundPairsCms.forceSize_Unsafe(curSz + nbFoundPatchManagersFallback);
+			PxMemCopy(mLostFoundPairsOutputData.begin() + curSz, foundPatchCountsFallback, sizeof(PxsContactManagerOutputCounts) * nbFoundPatchManagersFallback);
+			PxMemCopy(mLostFoundPairsCms.begin() + curSz, foundPatchManagersFallback, sizeof(PxsContactManager*) * nbFoundPatchManagersFallback);
+		}
+
+		mTotalLostFoundPairs = nbTouch;
+		mTotalLostFoundPatches = nbPatch + nbFoundPatchManagersFallback;
+
+		patchAndContactCountersReadback.contactsBytes = PxMin(patchAndContactCountersReadback.contactsBytes, contactStreamPool->mDataStreamSize);
+		patchAndContactCountersReadback.patchesBytes = PxMin(patchAndContactCountersReadback.patchesBytes, patchStreamPool->mDataStreamSize);
+		patchAndContactCountersReadback.forceAndIndiceBytes = PxMin(patchAndContactCountersReadback.forceAndIndiceBytes, forceStreamPool->mDataStreamSize);
+
+		contactStreamPool->mSharedDataIndexGPU = patchAndContactCountersReadback.contactsBytes;
+		patchStreamPool->mSharedDataIndexGPU = patchAndContactCountersReadback.patchesBytes;
+		forceStreamPool->mSharedDataIndexGPU = patchAndContactCountersReadback.forceAndIndiceBytes;
+		mGpuContext->getFrictionPatchStreamPool().mSharedDataIndexGPU = patchStreamPool->mSharedDataIndexGPU * sizeof(PxFrictionPatch) / sizeof(PxContactPatch);
+
+		mPrevDeferredTouchOutputs.forceSize_Unsafe(0);
+		mPrevDeferredTouchCms.forceSize_Unsafe(0);
+		mPrevDeferredPatchOutputs.forceSize_Unsafe(0);
+		mPrevDeferredPatchCms.forceSize_Unsafe(0);
+		mHasPrevDeferredNp = false;
+		mDeferredNpPending = true;
+		mDeferredNpSnapshotTaken = false;
+		PxMemZero(mBucketRanThisFrame, sizeof(mBucketRanThisFrame));
+		mRemovedCmsPrevFrame.clear();
+		for (PxHashSet<const PxsContactManager*>::Iterator it = mRemovedCmsThisFrame.getIterator(); !it.done(); ++it)
+			mRemovedCmsPrevFrame.insert(*it);
+		mRemovedCmsThisFrame.clear();
+		mNpStepCount++;
+	}
+	else
+	{
+	if (mDeferredNpPending)
+	{
+		mCudaContext->flushPipelinedReadback();
+		snapshotDeferredNpIfNeeded(true);
+	}
 	if (numTests != 0)
 	{
 		// This copies back the sizes and overflow status of the contact stream.
@@ -1738,8 +2011,14 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 
 		for (PxU32 i = GPU_BUCKET_ID::eConvex; i < GPU_BUCKET_ID::eCount; ++i)
 		{
-			const PxU32 lf = mGpuContactManagers[i]->getTotalLostFoundPairs();
-			const PxU32 lp = mGpuContactManagers[i]->getTotalLostFoundPatches();
+			const PxU32 lf = mCudaContext->usesWgslLayout()
+				? ((mBucketRanThisFrame[i][0] && mGpuContactManagers[i]->mContactManagers.mLostAndTotalReportedPairsCountMapped.isValid() ? mGpuContactManagers[i]->mContactManagers.mLostAndTotalReportedPairsCountMapped.get().y : 0u)
+				 + (mBucketRanThisFrame[i][1] && mGpuContactManagers[i]->mNewContactManagers.mLostAndTotalReportedPairsCountMapped.isValid() ? mGpuContactManagers[i]->mNewContactManagers.mLostAndTotalReportedPairsCountMapped.get().y : 0u))
+				: mGpuContactManagers[i]->getTotalLostFoundPairs();
+			const PxU32 lp = mCudaContext->usesWgslLayout()
+				? ((mBucketRanThisFrame[i][0] && mGpuContactManagers[i]->mContactManagers.mLostAndTotalReportedPairsCountMapped.isValid() ? mGpuContactManagers[i]->mContactManagers.mLostAndTotalReportedPairsCountMapped.get().x : 0u)
+				 + (mBucketRanThisFrame[i][1] && mGpuContactManagers[i]->mNewContactManagers.mLostAndTotalReportedPairsCountMapped.isValid() ? mGpuContactManagers[i]->mNewContactManagers.mLostAndTotalReportedPairsCountMapped.get().x : 0u))
+				: mGpuContactManagers[i]->getTotalLostFoundPatches();
 			totalLostFoundPairs += lf;
 			patchChangeOffset += lp; // this actually gets the touchchange counts to figure out where we should start wit the patch change counts.
 		}
@@ -1755,8 +2034,10 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 		// we are doing DtoH copies in here.
 		for (PxU32 i = GPU_BUCKET_ID::eConvex; i < GPU_BUCKET_ID::eCount; ++i)
 		{
-			fetchLostFoundPatchData(mGpuContactManagers[i]->mContactManagers, mLostFoundPairsOutputData, mLostFoundPairsCms, mCudaContext, mStream, touchChangeOffset, patchChangeOffset);
-			fetchLostFoundPatchData(mGpuContactManagers[i]->mNewContactManagers, mLostFoundPairsOutputData, mLostFoundPairsCms, mCudaContext, mStream, touchChangeOffset, patchChangeOffset);
+			if (!mCudaContext->usesWgslLayout() || mBucketRanThisFrame[i][0])
+				fetchLostFoundPatchData(mGpuContactManagers[i]->mContactManagers, mLostFoundPairsOutputData, mLostFoundPairsCms, mCudaContext, mStream, touchChangeOffset, patchChangeOffset);
+			if (!mCudaContext->usesWgslLayout() || mBucketRanThisFrame[i][1])
+				fetchLostFoundPatchData(mGpuContactManagers[i]->mNewContactManagers, mLostFoundPairsOutputData, mLostFoundPairsCms, mCudaContext, mStream, touchChangeOffset, patchChangeOffset);
 		}
 
 		// now we have touchChangeOffset holding the number of lost/found changes,
@@ -1791,12 +2072,82 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 
 		// AD: this streamsynchronize is placed quite randomly. Doesn't this one make the sync above unnecessary?
 		// we could just report the overflows after this?
+		// On WGSL, fetchLostFoundPatchData uses PxMemCopy (no DtoHAsync), so when numTests != 0
+		// the sync above already completed all GPU work; skip the redundant second sync.
+		if (!mCudaContext->usesWgslLayout() || numTests == 0)
 		{
 			PX_PROFILE_ZONE("GpuNarrowPhase.Synchronize", 0);
 
 			CUresult result =  mCudaContext->streamSynchronize(mStream);
 			if (result != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "Fetching GPU Narrowphase failed! %u\n", result);
+		}
+
+		// If Frame N-1 deferred and Frame N fell back to synchronous (e.g. actor/CM added or removed),
+		// merge any surviving Frame N-1 touch/patch transitions (excluding removed CMs and duplicates).
+		if (mHasPrevDeferredNp && !mCudaContext->isInAbortMode() &&
+			(!mPrevDeferredTouchOutputs.empty() || !mPrevDeferredPatchOutputs.empty()))
+		{
+			PxHashSet<const PxsContactManager*> seenTouch;
+			PxHashSet<const PxsContactManager*> seenPatch;
+			for (PxU32 k = 0; k < mTotalLostFoundPairs; ++k)
+				seenTouch.insert(mLostFoundPairsCms[k]);
+			for (PxU32 k = 0; k < mTotalLostFoundPatches; ++k)
+				seenPatch.insert(mLostFoundPairsCms[mTotalLostFoundPairs + k]);
+
+			PxArray<PxsContactManagerOutputCounts> mergedOut;
+			PxArray<PxsContactManager*> mergedCms;
+			const PxU32 maxOut = mLostFoundPairsOutputData.size() + mPrevDeferredTouchOutputs.size() + mPrevDeferredPatchOutputs.size();
+			mergedOut.reserve(maxOut);
+			mergedCms.reserve(maxOut);
+
+			for (PxU32 k = 0; k < mTotalLostFoundPairs; ++k)
+			{
+				mergedOut.pushBack(mLostFoundPairsOutputData[k]);
+				mergedCms.pushBack(mLostFoundPairsCms[k]);
+			}
+			for (PxU32 k = 0; k < mPrevDeferredTouchOutputs.size(); ++k)
+			{
+				PxsContactManager* cm = mPrevDeferredTouchCms[k];
+				if (!cm || mRemovedCmsThisFrame.contains(cm) || mRemovedCmsPrevFrame.contains(cm) ||
+					cm->getWorkUnit().mNpIndex == 0xFFFFFFFFu || seenTouch.contains(cm))
+					continue;
+				seenTouch.insert(cm);
+				mergedOut.pushBack(mPrevDeferredTouchOutputs[k]);
+				mergedCms.pushBack(cm);
+			}
+			const PxU32 newTouchCount = mergedOut.size();
+
+			for (PxU32 k = 0; k < mTotalLostFoundPatches; ++k)
+			{
+				mergedOut.pushBack(mLostFoundPairsOutputData[mTotalLostFoundPairs + k]);
+				mergedCms.pushBack(mLostFoundPairsCms[mTotalLostFoundPairs + k]);
+			}
+			for (PxU32 k = 0; k < mPrevDeferredPatchOutputs.size(); ++k)
+			{
+				PxsContactManager* cm = mPrevDeferredPatchCms[k];
+				if (!cm || mRemovedCmsThisFrame.contains(cm) || mRemovedCmsPrevFrame.contains(cm) ||
+					cm->getWorkUnit().mNpIndex == 0xFFFFFFFFu || seenPatch.contains(cm))
+					continue;
+				seenPatch.insert(cm);
+				mergedOut.pushBack(mPrevDeferredPatchOutputs[k]);
+				mergedCms.pushBack(cm);
+			}
+			const PxU32 newPatchCount = mergedOut.size() - newTouchCount;
+
+			mLostFoundPairsOutputData.forceSize_Unsafe(0);
+			mLostFoundPairsOutputData.reserve(mergedOut.size());
+			mLostFoundPairsOutputData.forceSize_Unsafe(mergedOut.size());
+			mLostFoundPairsCms.forceSize_Unsafe(0);
+			mLostFoundPairsCms.reserve(mergedCms.size());
+			mLostFoundPairsCms.forceSize_Unsafe(mergedCms.size());
+			if (!mergedOut.empty())
+			{
+				PxMemCopy(mLostFoundPairsOutputData.begin(), mergedOut.begin(), sizeof(PxsContactManagerOutputCounts) * mergedOut.size());
+				PxMemCopy(mLostFoundPairsCms.begin(), mergedCms.begin(), sizeof(PxsContactManager*) * mergedCms.size());
+			}
+			mTotalLostFoundPairs = newTouchCount;
+			mTotalLostFoundPatches = newPatchCount;
 		}
 		
 		//KS - no need for atomics - we now fetch all results at once!
@@ -1810,6 +2161,21 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 		forceStreamPool->mSharedDataIndexGPU = patchAndContactCountersReadback.forceAndIndiceBytes;
 
 		mGpuContext->getFrictionPatchStreamPool().mSharedDataIndexGPU = patchStreamPool->mSharedDataIndexGPU * sizeof(PxFrictionPatch) / sizeof(PxContactPatch);
+
+		mPrevDeferredTouchOutputs.forceSize_Unsafe(0);
+		mPrevDeferredTouchCms.forceSize_Unsafe(0);
+		mPrevDeferredPatchOutputs.forceSize_Unsafe(0);
+		mPrevDeferredPatchCms.forceSize_Unsafe(0);
+		mHasPrevDeferredNp = false;
+		mDeferredNpPending = false;
+		mDeferredNpSnapshotTaken = false;
+		mForceSyncNextNp = false;
+		mLastConsumedNpReadbackGen = mCudaContext->getCompletedReadbackGeneration();
+		PxMemZero(mBucketRanThisFrame, sizeof(mBucketRanThisFrame));
+		mRemovedCmsPrevFrame.clear();
+		mRemovedCmsThisFrame.clear();
+		mNpStepCount++;
+	}
 	}
 
 	// This function actually does not take these inputs. Just for fun. Maybe something to do with the virtual interface?
@@ -6085,8 +6451,8 @@ void PxgGpuNarrowphaseCore::testSDKFemClothBox(PxgGpuContactManagers& gpuManager
 		};
 
 		PxU32 numWarpsPerBlock = MIDPHASE_WARPS_PER_BLOCK;
-		PxU32 numBlocks = 4096;
-		//each warp deal with one test. 
+		PxU32 numBlocks = 256;
+		//each warp deal with one test via grid-stride loop. 
 		result = mCudaContext->launchKernel(fcCollisionKernelFunction, numBlocks, 1, 1, WARP_SIZE, numWarpsPerBlock, 1, 0, femClothStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 
 		if (result != CUDA_SUCCESS)
@@ -6352,8 +6718,8 @@ void PxgGpuNarrowphaseCore::testSDKFemClothConvexes(PxgGpuContactManagers& gpuMa
 		};
 
 		PxU32 numWarpsPerBlock = MIDPHASE_WARPS_PER_BLOCK;
-		PxU32 numBlocks = 4096;
-		//each warp deal with one test. 
+		PxU32 numBlocks = 256;
+		//each warp deal with one test via grid-stride loop. 
 		result = mCudaContext->launchKernel(fcCollisionKernelFunction, numBlocks, 1, 1, WARP_SIZE, numWarpsPerBlock, 1, 0, femClothStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 
 		if (result != CUDA_SUCCESS)
@@ -6504,8 +6870,8 @@ void PxgGpuNarrowphaseCore::testSDKFemClothConvexes(PxgGpuContactManagers& gpuMa
 		};
 
 		PxU32 numWarpsPerBlock = MIDPHASE_WARPS_PER_BLOCK;
-		PxU32 numBlocks = 4096;
-		//each warp deal with one test. 
+		PxU32 numBlocks = 256;
+		//each warp deal with one test via grid-stride loop. 
 		result = mCudaContext->launchKernel(fcCollisionKernelFunction, numBlocks, 1, 1, WARP_SIZE, numWarpsPerBlock, 1, 0, femClothStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 
 		if (result != CUDA_SUCCESS)
@@ -8097,6 +8463,8 @@ void PxgGpuNarrowphaseCore::registerContactManager(PxsContactManager* cm, const 
 
 void PxgGpuNarrowphaseCore::unregisterContactManager(PxsContactManager* cm, const PxU32 bucketId)
 {
+	if (mCudaContext->usesDeferredMidFrameSync())
+		mRemovedCmsThisFrame.insert(cm);
 	unregisterContactManagerInternal(cm, *mRemovedIndices[bucketId], mContactManagers[bucketId]->mNewContactManagers);
 }
 
@@ -8972,6 +9340,7 @@ void PxgGpuNarrowphaseCore::computeRigidsToShapes()
 void PxgGpuNarrowphaseCore::prepareGpuNarrowphase(PxsTransformCache& cache, const PxReal* contactDistances,
 	bool hasContactDistanceChanged)
 {
+	snapshotDeferredNpIfNeeded();
 
 	if (hasContactDistanceChanged)
 	{

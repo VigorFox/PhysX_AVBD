@@ -2282,7 +2282,7 @@ void PxgSimulationCore::syncDmaback(PxU32& nbFrozenShapesThisFrame, PxU32& nbUnf
 		volatile PxU32* pEvent = mEventMapped;
 			
 		if (!mCudaContext->usesCoherentPinnedEvent() || !spinWait(*pEvent, 0.1f))
-			mCudaContext->streamSynchronize(mStream);
+			mCudaContext->streamSynchronizeSolverEnd(mStream);
 	}
 
 	nbFrozenShapesThisFrame = mUpdatedCacheAndBoundsDesc.get().mTotalFrozenShapes;
@@ -2324,9 +2324,11 @@ void PxgSimulationCore::updateBodies(const PxU32 nbUpdatedBodies, const PxU32 nb
 			};
 
 			CUfunction kernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::UPDATE_BODIES);
-			// if direct GPU API is enabled, we must not write stale transform data to the GPU which the DIRECT_API kernel version implements
-			// this kernel will still write the full data in the first step - we check that inside the kernel. Otherwise this would not work with the immutability of the direct-GPU flag.
-			if(mGpuContext->getEnableDirectGPUAPI()) // AD: switch to initialization check as soon as possible, for now let's stay on the safe side.
+			// if direct GPU API or pipelined readback is enabled, we must not overwrite GPU body poses/velocities
+			// with stale CPU state on metadata-only updates (e.g. wakeUp/setWakeCounter). Explicit CPU pose/velocity
+			// writes in pipelined mode set eFIRST_BODY_COPY_GPU / eVELOCITY_COPY_GPU in copyToGpuBodySim.
+			const bool useDirectKernel = mGpuContext->getEnableDirectGPUAPI() || (mCudaContext && mCudaContext->usesPipelinedReadback());
+			if(useDirectKernel)
 			{
 				kernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::UPDATE_BODIES_DIRECT_API);
 			}

@@ -94,6 +94,7 @@ void Sc::BodyCore::setBody2World(const PxTransform& p)
 	BodySim* sim = getSim();
 	if(sim)
 	{
+		sim->getLowLevelBody().mCpuWriteFlags |= PxsRigidBody::eCPU_POSE_DIRTY;
 		sim->postBody2WorldChange();
 		sim->getScene().gpu_updateBodySim(*sim);
 	}
@@ -118,7 +119,11 @@ void Sc::BodyCore::setLinearVelocity(const PxVec3& v, bool skipBodySimUpdate)
 	PX_ASSERT(!skipBodySimUpdate || (getFlags() & PxRigidBodyFlag::eKINEMATIC));
 
 	if(!skipBodySimUpdate)
+	{
+		if(BodySim* sim = getSim())
+			sim->getLowLevelBody().mCpuWriteFlags |= PxsRigidBody::eCPU_VEL_DIRTY;
 		gpu_updateBodySim(*this);
+	}
 }
 
 void Sc::BodyCore::setAngularVelocity(const PxVec3& v, bool skipBodySimUpdate)
@@ -128,7 +133,11 @@ void Sc::BodyCore::setAngularVelocity(const PxVec3& v, bool skipBodySimUpdate)
 	PX_ASSERT(!skipBodySimUpdate || (getFlags() & PxRigidBodyFlag::eKINEMATIC));
 
 	if(!skipBodySimUpdate)
+	{
+		if(BodySim* sim = getSim())
+			sim->getLowLevelBody().mCpuWriteFlags |= PxsRigidBody::eCPU_VEL_DIRTY;
 		gpu_updateBodySim(*this);
+	}
 }
 
 void Sc::BodyCore::setCfmScale(PxReal cfmScale)
@@ -531,6 +540,8 @@ void Sc::BodyCore::putToSleep()
 
 	// important to clear all values before setting the wake counter because the values decide
 	// whether an object is ready to go to sleep or not.
+	if(BodySim* sim = getSim())
+		sim->getLowLevelBody().mCpuWriteFlags |= PxsRigidBody::eCPU_VEL_DIRTY;
 	setWakeCounter(0.0f);
 
 	BodySim* sim = getSim();

@@ -225,7 +225,7 @@ static const float AVBD_PRESCRIBED_ROW = 2.0f;
 void avbdRowError(AVBD_TABLE a, uint code)
 {
 #if PXG_WGSL
-    pxgArenaAtomicOr(a.ogcCounts + 4u,code);
+    pxgArenaSetU(a.ogcCounts + 4u, pxgArenaU(a.ogcCounts + 4u) | code);
 #else
     InterlockedOr(a->mOgcCounts[1],code);
 #endif

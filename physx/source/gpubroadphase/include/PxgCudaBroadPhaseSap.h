@@ -109,6 +109,11 @@ class PxgCudaBroadPhaseSap : public Bp::BroadPhase
 	PX_FORCE_INLINE	void						sortPairs(PxArray<PxgBroadPhasePair>& pairs)			{ sortBuffer(pairs.begin(), pairs.size());	}
 	PX_FORCE_INLINE	void						setGPUAABBManager(PxgAABBManager* manager)			{ mAABBManager = manager;					}
 
+					bool						canDeferFetch(bool forceSync) const;
+	PX_FORCE_INLINE	void						setAllowDeferFetch(bool allow)						{ mAllowDeferFetch = allow;					}
+	PX_FORCE_INLINE	bool						isLastFetchDeferred() const							{ return mLastFetchDeferred;				}
+					void						snapshotPendingDeferredPairs();
+
 #if PX_ENABLE_SIM_STATS
 	PX_FORCE_INLINE PxU32						getFoundLostPairsStats()		{ return mFoundLostPairsStats; }
 #else
@@ -143,7 +148,7 @@ class PxgCudaBroadPhaseSap : public Bp::BroadPhase
 					void						updateRadixSortDesc(PxgRadixSortDesc* rsDesc);
 					void						runRadixSort(const PxU32 numOfKeys, CUdeviceptr radixSortDescBuf);
 
-					void						purgeDuplicates(const Cm::PinnableArray<PxgBroadPhasePair>& srcPairs, PxArray<PxgBroadPhasePair>& dstPairs);
+					void						purgeDuplicates(const Cm::PinnableArray<PxgBroadPhasePair>& srcPairs, PxArray<PxgBroadPhasePair>& carryPairs, PxArray<PxgBroadPhasePair>& dstPairs);
 	
 					void						runCopyResultsKernel(PxgBroadPhaseDesc& desc);
 					void						sortBuffer(PxgBroadPhasePair* reportBuffer, PxU32 size);
@@ -270,6 +275,15 @@ class PxgCudaBroadPhaseSap : public Bp::BroadPhase
 #endif
 
 					bool						mForceUpdate;
+					Cm::PinnableObject<PxgBroadPhaseDesc>	mDeferredBpDesc;
+					PxArray<PxgBroadPhasePair>	mCarryFoundPairs;
+					PxArray<PxgBroadPhasePair>	mCarryLostPairs;
+					PxU64						mLastConsumedReadbackGen;
+					PxU32						mBpStepCount;
+					bool						mAllowDeferFetch;
+					bool						mDeferredBpPending;
+					bool						mLastFetchDeferred;
+					bool						mForceSyncNextBp;
 };
 
 }

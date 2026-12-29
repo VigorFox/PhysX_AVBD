@@ -2669,6 +2669,27 @@ PxgArticulationBlockDataWgsl pxgArenaLdArticulationBlockDataWgsl(uint w)
     return d;
 }
 
+groupshared uint gPxgArtiStateSh[64];
+
+// Coalesce per-lane mStateDirty[32] byte updates within each 32-lane warp into
+// 8 aligned u32 stores so WGSL articulation kernels stay completely non-atomic
+// (plain L1-cached array<u32>) while remaining 100% race-free and subgroup-free.
+void pxgArtiCommitStateDirtyWgsl(uint mStateDirtyBase, uint linTid, uint lane, bool validBlock, bool doWrite, uint newVal)
+{
+    const uint cur = validBlock ? pxgArenaLdU8(mStateDirtyBase + lane) : 0u;
+    gPxgArtiStateSh[linTid] = doWrite ? (newVal & 0xFFu) : cur;
+    GroupMemoryBarrierWithGroupSync();
+    if (validBlock && (lane & 3u) == 0u)
+    {
+        const uint packed = gPxgArtiStateSh[linTid]
+            | (gPxgArtiStateSh[linTid + 1u] << 8u)
+            | (gPxgArtiStateSh[linTid + 2u] << 16u)
+            | (gPxgArtiStateSh[linTid + 3u] << 24u);
+        pxgArenaSetU(mStateDirtyBase + lane, packed);
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
 struct PxgArticulationBlockLinkDataWgsl
 {
     uint mSpatialArticulatedInertia;
@@ -12832,8 +12853,10 @@ void pxgUpdateBodiesInternalWgsl(uint articulationBlock,
     uint maxDofs,
     uint globalThreadIndex,
     uint nbArticulations,
-    bool integrateJointPositions)
+    bool integrateJointPositions,
+    out bool outClearDirty)
 {
+    outClearDirty = false;
     const PxgArticulationBlockDataWgsl ab = pxgArenaLdArticulationBlockDataWgsl(articulationBlock);
 
     const uint linkCount = pxgArenaU(ab.mNumLinks + threadIndexInWarp * 4u);
@@ -12865,7 +12888,7 @@ void pxgUpdateBodiesInternalWgsl(uint articulationBlock,
         }
         pxgPxcFsFlushVelocityWgsl(articulationBlock, linkData, dofData, linkCount, fixBase, threadIndexInWarp);
 
-        pxgArenaStU8(ab.mStateDirty + threadIndexInWarp, 0u);
+        outClearDirty = true;
     }
 
     pxgConserveMomentumWgsl(articulationBlock, linkData, dofData, linkCount, fixBase, threadIndexInWarp, dt, integrateJointPositions);
@@ -13033,6 +13056,7 @@ void updateBodiesLaunch1T(
     const uint warpIndex = gtid.y;
     const uint globalWarpIndex = gid.x * blockDimY + warpIndex;
     const uint globalThreadIndex = globalWarpIndex * PXG_ARTI_WARP_SIZE + gtid.x;
+    bool clearDirty = false;
 
     if (globalThreadIndex < nbArticulations)
     {
@@ -13046,7 +13070,7 @@ void updateBodiesLaunch1T(
         const uint threadIndexInWarp = gtid.x & (PXG_ARTI_WARP_SIZE - 1u);
 
         pxgUpdateBodiesInternalWgsl(articulation, linkData, dofData, dt, threadIndexInWarp, scDesc,
-            maxLinks, maxDofs, globalThreadIndex, nbArticulations, integrate != 0u);
+            maxLinks, maxDofs, globalThreadIndex, nbArticulations, integrate != 0u, clearDirty);
 
         if (c.isExternalForcesEveryTgsIterationEnabled != 0u)
         {
@@ -13056,6 +13080,8 @@ void updateBodiesLaunch1T(
             pxgAccumulateExternalZAcrossChainWWgsl(c.articulations + articulationIndex * 496u, linkData, dofData, linkCount, threadIndexInWarp);
         }
     }
+    pxgArtiCommitStateDirtyWgsl(c.mArticulationBlocks + globalWarpIndex * 7168u + 7040u,
+        gtid.y * 32u + gtid.x, gtid.x & (PXG_ARTI_WARP_SIZE - 1u), (globalWarpIndex * PXG_ARTI_WARP_SIZE) < nbArticulations, clearDirty, 0u);
 }
 #else
 [shader("compute")]
@@ -13518,6 +13544,7 @@ void artiSaveVelocity1TPGS(uint scDesc,
     const uint threadIndexInWarp = gtid.x & (PXG_ARTI_WARP_SIZE - 1u);
 
     const uint globalThreadIndex = globalWarpIndex * PXG_ARTI_WARP_SIZE + gtid.x;
+    bool clearDirty = false;
 
     if (globalThreadIndex < nbArticulations)
     {
@@ -13539,7 +13566,7 @@ void artiSaveVelocity1TPGS(uint scDesc,
         {
             pxgPxcFsFlushVelocityWgsl(articulation, artiLinks, artiDofs, numLinks, fixBase,
                 threadIndexInWarp);
-            pxgArenaStU8(ab.mStateDirty + threadIndexInWarp, 0u);
+            clearDirty = true;
         }
 
         // copy back motion velocities and joint delta velocities
@@ -13561,6 +13588,8 @@ void artiSaveVelocity1TPGS(uint scDesc,
                 pxgArenaU(d.mJointVelocities + threadIndexInWarp * 4u));
         }
     }
+    pxgArtiCommitStateDirtyWgsl(c.mArticulationBlocks + globalWarpIndex * 7168u + 7040u,
+        gtid.y * 32u + gtid.x, threadIndexInWarp, (globalWarpIndex * PXG_ARTI_WARP_SIZE) < nbArticulations, clearDirty, 0u);
 }
 #else
 [shader("compute")]
@@ -14071,9 +14100,9 @@ void artiApplyTgsSubstepForces(uint scDesc, float stepDt,
             // reset scratch impulse again for future kernels
             pxgStoreSpatialVectorWgsl(ld.mScratchImpulse, zero, threadIndexInWarp);
         }
-
-        pxgArenaStU8(ab.mStateDirty + threadIndexInWarp, PXG_ARTI_VEL_DIRTY);
     }
+    pxgArtiCommitStateDirtyWgsl(c.mArticulationBlocks + globalWarpIndex * 7168u + 7040u,
+        gtid.x, threadIndexInWarp, (globalWarpIndex * PXG_ARTI_WARP_SIZE) < nbArticulations, globalThreadIndex < nbArticulations, PXG_ARTI_VEL_DIRTY);
 }
 #else
 [shader("compute")]
@@ -14321,6 +14350,7 @@ void pxgArtiPropagateImpulses2Wgsl(uint scDesc, uint solverDesc, uint solverEnco
     const uint globalWarpIndex = gid.x * blockDimY + gtid.y;
     const uint threadIndexInWarp = gtid.x & (PXG_ARTI_WARP_SIZE - 1u);
     const uint globalThreadIndex = globalWarpIndex * PXG_ARTI_WARP_SIZE + gtid.x;
+    bool clearDirty = false;
 
     if (globalThreadIndex < nbArticulations)
     {
@@ -14342,7 +14372,7 @@ void pxgArtiPropagateImpulses2Wgsl(uint scDesc, uint solverDesc, uint solverEnco
                 pxgPxcFsFlushVelocityWgsl(articulation, artiLinks, artiDofs, numLinks,
                     (pxgArenaU(ab.mFlags + threadIndexInWarp * 4u) & PXG_ARTI_FIX_BASE) != 0u,
                     threadIndexInWarp);
-                pxgArenaStU8(ab.mStateDirty + threadIndexInWarp, 0u);
+                clearDirty = true;
             }
             else if ((dirtyFlag & PXG_ARTI_HAS_IMPULSES) != 0u)
             {
@@ -14386,6 +14416,8 @@ void pxgArtiPropagateImpulses2Wgsl(uint scDesc, uint solverDesc, uint solverEnco
             }
         }
     }
+    pxgArtiCommitStateDirtyWgsl(c.mArticulationBlocks + globalWarpIndex * 7168u + 7040u,
+        gtid.y * 32u + gtid.x, threadIndexInWarp, (globalWarpIndex * PXG_ARTI_WARP_SIZE) < nbArticulations, clearDirty, 0u);
 }
 
 [shader("compute")]
@@ -14874,6 +14906,7 @@ void stepArticulation1TTGS(uint scDesc, float stepDt,
     const uint threadIndexInWarp = gtid.x & (PXG_ARTI_WARP_SIZE - 1u);
 
     const uint globalThreadIndex = globalWarpIndex * PXG_ARTI_WARP_SIZE + gtid.x;
+    bool clearDirty = false;
 
     if (globalThreadIndex < nbArticulations)
     {
@@ -14899,7 +14932,7 @@ void stepArticulation1TTGS(uint scDesc, float stepDt,
             }
             pxgPxcFsFlushVelocityWgsl(articulation, artiLinks, artiDofs, numLinks,
                 (pxgArenaU(ab.mFlags + threadIndexInWarp * 4u) & PXG_ARTI_FIX_BASE) != 0u, threadIndexInWarp);
-            pxgArenaStU8(ab.mStateDirty + threadIndexInWarp, 0u);
+            clearDirty = true;
         }
 
         // Now data has been flushed, we need to integrate by the tiny step...
@@ -14972,6 +15005,8 @@ void stepArticulation1TTGS(uint scDesc, float stepDt,
             pxgStoreSpatialTransformWgsl(l.mAccumulatedPose, threadIndexInWarp, body2World);
         }
     }
+    pxgArtiCommitStateDirtyWgsl(c.mArticulationBlocks + globalWarpIndex * 7168u + 7040u,
+        gtid.y * 32u + gtid.x, threadIndexInWarp, (globalWarpIndex * PXG_ARTI_WARP_SIZE) < nbArticulations, clearDirty, 0u);
 }
 #else
 [shader("compute")]
@@ -15331,6 +15366,7 @@ void artiOutputVelocity(uint scDesc,
     const uint threadIndexInWarp = gtid.x & (PXG_ARTI_WARP_SIZE - 1u);
 
     const uint globalThreadIndex = globalWarpIndex * PXG_ARTI_WARP_SIZE + gtid.x;
+    bool clearDirty = false;
 
     if (globalThreadIndex < nbArticulations)
     {
@@ -15353,7 +15389,7 @@ void artiOutputVelocity(uint scDesc,
                 (pxgArenaU(ab.mFlags + threadIndexInWarp * 4u) & PXG_ARTI_FIX_BASE) != 0u,
                 threadIndexInWarp, outArtiVelocity, offset);
 
-            pxgArenaStU8(ab.mStateDirty + threadIndexInWarp, 0u);
+            clearDirty = true;
         }
         else
         {
@@ -15383,6 +15419,8 @@ void artiOutputVelocity(uint scDesc,
             }
         }
     }
+    pxgArtiCommitStateDirtyWgsl(c.mArticulationBlocks + globalWarpIndex * 7168u + 7040u,
+        gtid.x, threadIndexInWarp, (globalWarpIndex * PXG_ARTI_WARP_SIZE) < nbArticulations, clearDirty, 0u);
 }
 #else
 [shader("compute")]
@@ -20371,6 +20409,7 @@ void artiSolveInternalTendonAndMimicJointConstraints1T(uint scDesc, float biasCo
     const PxgArticulationCoreDescWgsl d = pxgArenaLdArticulationCoreDescWgsl(scDesc);
     const uint globalThreadIndex = gid.x * PXG_ARTI_WARP_SIZE + gtid.x;
     const uint threadIndexInWarp = gtid.x;
+    bool setDirty = false;
 
     if (globalThreadIndex < d.nbArticulations)
     {
@@ -20390,13 +20429,15 @@ void artiSolveInternalTendonAndMimicJointConstraints1T(uint scDesc, float biasCo
                     globalThreadIndex, d.mMaxLinksPerArticulation, d.nbArticulations, d.nbSlabs, numLinks, gtid.x, 0.0f);
             }
 
-            pxgArenaStU8(ab.mStateDirty + gtid.x, PXG_ARTI_VEL_DIRTY);
+            setDirty = true;
             pxgSolveInternalSpatialConstraintsWgsl(d, isTGS != 0u, threadIndexInWarp, gid.x);
             pxgSolveInternalFixedConstraintsWgsl(d, threadIndexInWarp, gid.x);
             pxgSolveInternalMimicJointConstraintsWgsl(d, biasCoefficient, dt, velocityIteration != 0u,
                 threadIndexInWarp, gid.x);
         }
     }
+    pxgArtiCommitStateDirtyWgsl(d.mArticulationBlocks + gid.x * 7168u + 7040u,
+        gtid.x, gtid.x, (gid.x * PXG_ARTI_WARP_SIZE) < d.nbArticulations, setDirty, PXG_ARTI_VEL_DIRTY);
 }
 #endif
 
@@ -22198,8 +22239,6 @@ void pxgArtiSolveInternalConstraints1TWgsl<let kSkipDirtyWrite : bool = false>(u
             pxgAverageLinkImpulsesAndPropagateWgsl(c.slabHasChanges, c.impulses, blockData, data, dofData,
                 globalThreadIndex, c.mMaxLinksPerArticulation, nbArticulations, nbSlabs, numLinks, gtid.x, 0.0f);
         }
-        if (!kSkipDirtyWrite)
-            pxgArenaStU8(ab.mStateDirty + gtid.x, PXG_ARTI_VEL_DIRTY);
 
         const bool fixBase = (pxgArenaU(ab.mFlags + gtid.x * 4u) & PXG_ARTI_FIX_BASE) != 0u;
         const PxgSpatialVector rootDeferredZ = pxgLoadSpatialVectorWgsl(ab.mRootDeferredZ, gtid.x);
@@ -22536,6 +22575,11 @@ void pxgArtiSolveInternalConstraints1TWgsl<let kSkipDirtyWrite : bool = false>(u
         }
 
         pxgStoreSpatialVectorWgsl(ab.mRootDeferredZ, rootDeferredZ + parentImp, gtid.x);
+    }
+    if (!kSkipDirtyWrite)
+    {
+        pxgArtiCommitStateDirtyWgsl(c.mArticulationBlocks + gid.x * 7168u + 7040u,
+            gtid.x, gtid.x, (gid.x * PXG_ARTI_WARP_SIZE) < nbArticulations, globalThreadIndex < nbArticulations, PXG_ARTI_VEL_DIRTY);
     }
 }
 
@@ -24718,8 +24762,6 @@ void pxgArtiPropagateRigidImpulsesAndSolveSelfConstraints1TWgsl(uint scDesc,
         pxgResetSlabCountWgsl(articulationReferenceCountOffset + globalThreadIndex, nbSlabs, numTotalBodies,
             encodedReferenceCount);
 
-        pxgArenaStU8(ab.mStateDirty + gtid.x, PXG_ARTI_VEL_DIRTY);
-
         const uint nbSelfConstraints = pxgArenaU(ab.mTotalSelfConstraintCount);
         const uint startIndex = pxgArenaU(ab.mSelfConstraintOffset);
         const uint wordSize = (maxLinks + 63u) / 64u;
@@ -24927,6 +24969,8 @@ void pxgArtiPropagateRigidImpulsesAndSolveSelfConstraints1TWgsl(uint scDesc,
             pxgStoreSpatialVectorWgsl(ab.mRootDeferredZ, rootDeferredZ, gtid.x);
         }
     }
+    pxgArtiCommitStateDirtyWgsl(c.mArticulationBlocks + gid.x * 7168u + 7040u,
+        gtid.x, gtid.x, (gid.x * PXG_ARTI_WARP_SIZE) < nbArticulations, globalThreadIndex < nbArticulations, PXG_ARTI_VEL_DIRTY);
 }
 
 [shader("compute")]

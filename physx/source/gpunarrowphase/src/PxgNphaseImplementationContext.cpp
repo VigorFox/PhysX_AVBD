@@ -78,16 +78,26 @@ void PxgCMGpuDiscreteUpdateBase::processContactManagers(PxgContactManagers& mana
 {
 	PxRenderOutput renderOutput(mContext->mContext.getRenderBuffer());
 
-	if (managersGPU.mLostAndTotalReportedPairsCountMapped.isValid())
+	PxgGpuNarrowphaseCore* npCore = mContext->mGpuNarrowphaseCore;
+	npCore->snapshotDeferredNpIfNeeded();
+
+	const PxU32 numTests = managers.mCpuContactManagerMapping.size();
+
+	if (!npCore->mCudaContext->usesWgslLayout() && managersGPU.mLostAndTotalReportedPairsCountMapped.isValid())
 	{
 		managersGPU.mLostAndTotalReportedPairsCountMapped.get().y = 0;
 		managersGPU.mLostAndTotalReportedPairsCountMapped.get().x = 0;
 	}
 
-	const PxU32 numTests = managers.mCpuContactManagerMapping.size();
-
 	if (numTests == 0)
+	{
+		if (npCore->mCudaContext->usesWgslLayout())
+		{
+			const bool isNew = (&managersGPU == &npCore->mGpuContactManagers[type]->mNewContactManagers);
+			npCore->clearEmptyBucketCountGpu(managersGPU, type, isNew);
+		}
 		return;
+	}
 
 	PxU32 maxPatches = 1;
 
@@ -640,15 +650,22 @@ void PxgNphaseImplementationContext::processResults()
 			localChangeTouchCM.resize(maxCmIndx);
 
 			//KS - TODO - let's remove this loop entirely in the near future!
+			const bool deferredNp = mGpuNarrowphaseCore->mCudaContext->usesDeferredMidFrameSync();
 			for(PxU32 a = 0; a < nbLostFoundPairs; ++a)
 			{
 				PxsContactManager* cm = lostFoundIndIterator[a];
-
-				//PX_ASSERT(cm->getWorkUnit().statusFlags != itChangedOutputs[a].statusFlag);
+				const PxU8 prevFlags = cm->getWorkUnit().mStatusFlags;
+				const bool hadTouch = (prevFlags & PxcNpWorkUnitStatusFlag::eHAS_TOUCH) != 0;
+				const bool hasTouch = (itChangedOutputs[a].nbPatches != 0);
 
 				cm->getWorkUnit().mStatusFlags = itChangedOutputs[a].statusFlag; //KS - cache status flag in PxcNpWorkUnit to simplify logic elsewhere....
 
-				if(itChangedOutputs[a].nbPatches)
+				// In deferred/pipelined NP mode, ignore redundant same-state transitions
+				// (e.g. a delayed lost-touch for a pair whose CPU edge is already disconnected).
+				if (deferredNp && (hadTouch == hasTouch))
+					continue;
+
+				if(hasTouch)
 					newTouchCMCount++;
 				else
 					lostTouchCMCount++;

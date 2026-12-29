@@ -143,6 +143,8 @@ public:
 	bool waitIdle();
 	bool submitAndWait();
 	bool readBuffer(const WebGpuBuffer& readbackSrc, size_t offset, void* dstHost, size_t bytes);
+	uint32_t beginReadBuffer(const WebGpuBuffer& readbackSrc, size_t offset, size_t bytes);
+	bool finishReadBuffer(uint32_t pendingHandle, void* dstHost);
 
 private:
 	struct Impl;

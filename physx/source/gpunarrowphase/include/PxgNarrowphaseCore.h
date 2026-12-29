@@ -32,6 +32,7 @@
 #include "foundation/PxSimpleTypes.h"
 #include "foundation/PxVec3.h"
 #include "foundation/PxUserAllocated.h"
+#include "foundation/PxHashSet.h"
 
 #include "CmPinnableArray.h"
 #include "CmPinnableObject.h"
@@ -191,6 +192,11 @@ namespace physx
 			mBucketIndex(bucketIndex)
 		{
 			PX_ASSERT(bucketIndex < (1 << PxsContactManagerBase::MaxBucketBits));
+			if (mLostAndTotalReportedPairsCountMapped.isValid())
+			{
+				mLostAndTotalReportedPairsCountMapped.get().x = 0;
+				mLostAndTotalReportedPairsCountMapped.get().y = 0;
+			}
 		}
 
 		void allocateLostFoundPairs(PxCudaContext* ctx, PxU32 elemCount, const char* file, int line)
@@ -353,6 +359,24 @@ namespace physx
 		//device memory
 		PxgTypedCudaBuffer<PxgPatchAndContactCounters>	mPatchAndContactCountersOnDevice;
 		Cm::PinnableObject<PxgPatchAndContactCounters>	mPatchAndContactCountersReadback;
+
+		// Deferred mid-frame NP sync state (WebGPU single-submit mode).
+		Cm::PinnableObject<PxgPatchAndContactCounters>	mDeferredPatchCounters;
+		PxU32											mPrevDeferredPatchCountersRaw[sizeof(PxgPatchAndContactCounters) / sizeof(PxU32)];
+		PxArray<PxsContactManagerOutputCounts>			mPrevDeferredTouchOutputs;
+		PxArray<PxsContactManager*>						mPrevDeferredTouchCms;
+		PxArray<PxsContactManagerOutputCounts>			mPrevDeferredPatchOutputs;
+		PxArray<PxsContactManager*>						mPrevDeferredPatchCms;
+		PxHashSet<const PxsContactManager*>				mRemovedCmsThisFrame;
+		PxHashSet<const PxsContactManager*>				mRemovedCmsPrevFrame;
+		PxU64											mLastConsumedNpReadbackGen;
+		PxU32											mNpStepCount;
+		bool											mBucketRanThisFrame[GPU_BUCKET_ID::eCount][2];
+		bool											mBucketEverRan[GPU_BUCKET_ID::eCount][2];
+		bool											mDeferredNpPending;
+		bool											mHasPrevDeferredNp;
+		bool											mDeferredNpSnapshotTaken;
+		bool											mForceSyncNextNp;
 
 		PxgShapeManager							mGpuShapesManager;
 		PxgMaterialManager						mGpuMaterialManager;
@@ -550,6 +574,10 @@ namespace physx
 		void fetchNarrowPhaseResults(PxcDataStreamPool* contactStreamPool, PxcDataStreamPool* patchStreamPool, PxcDataStreamPool* forceStreamPool,
 			PxsContactManagerOutput* cmOutputs, const Sc::ShapeInteraction*const* shapeInteractions, const PxReal* restDistances, const PxsTorsionalFrictionData* torsionalData, PxU32 nbFallbackPairs,
 			const PxsContactManagerOutputCounts* foundPatchCounts, const PxsContactManager*const* foundPatchManagers, PxU32 nbFoundPatchManagers);
+
+		void snapshotDeferredNpIfNeeded(bool append = false);
+		void markBucketRan(GPU_BUCKET_ID::Enum type, bool isNew, bool ran);
+		void clearEmptyBucketCountGpu(PxgGpuContactManagers& gpuManagers, GPU_BUCKET_ID::Enum type, bool isNew);
 
 		bool needsHostContactStreamReadback() const;
 

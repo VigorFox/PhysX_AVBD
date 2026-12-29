@@ -70,9 +70,16 @@ class PxsRigidBody
 		eFREE_FLAGS				= eFREE_FLAG_1 | eFREE_FLAG_2 | eFREE_FLAG_3 | eFREE_FLAG_4 | eFREE_FLAG_5
 	};
 
+	enum CpuWriteFlag
+	{
+		eCPU_POSE_DIRTY			= 1 << 0,
+		eCPU_VEL_DIRTY			= 1 << 1
+	};
+
 	PX_FORCE_INLINE						PxsRigidBody(PxsBodyCore* core, PxReal freeze_count) :
 											mLastTransform	(core->body2World),
 											mInternalFlags	(0),
+											mCpuWriteFlags	(0),
 											mCCD			(NULL),
 											mCore			(core),
 											mSleepLinVelAcc	(PxVec3(0.0f)),
@@ -135,7 +142,7 @@ class PxsRigidBody
 					PxTransform			mLastTransform;
 
 					PxU16				mInternalFlags;			// PT: PxsRigidBodyFlags
-					PxU16				mPadding16;				// PT: free space here
+					PxU16				mCpuWriteFlags;			// CpuWriteFlag bits (used in pipelined readback mode)
 
 					PxsCCDBody*			mCCD;					// only valid during CCD	
 
