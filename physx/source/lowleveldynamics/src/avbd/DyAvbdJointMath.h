@@ -61,13 +61,11 @@ PX_FORCE_INLINE bool avbdIsPointLock1DRows(const Px1DConstraint* rows, PxU32 nbR
 }
 
 // Double-precision regularized 6x6 SPD Cholesky solve with PxRigidDynamicLockFlag
-// DOF projection (bits 0..5 = linear XYZ, angular XYZ).
+// DOF projection (bits 0..5 = linear XYZ, angular XYZ). Reads upper triangle of H.
 PX_FORCE_INLINE bool avbdSolveCholesky6Double(
 	double H[6][6], const double rhsIn[6], PxU16 lockFlags, double reg, double xOut[6])
 {
-	double rhs[6];
-	for(PxU32 i = 0; i < 6; ++i)
-		rhs[i] = rhsIn[i];
+	double rhs[6] = { rhsIn[0], rhsIn[1], rhsIn[2], rhsIn[3], rhsIn[4], rhsIn[5] };
 
 	if(lockFlags != 0u)
 	{
@@ -76,32 +74,35 @@ PX_FORCE_INLINE bool avbdSolveCholesky6Double(
 		{
 			if(locked & (1u << d))
 			{
-				for(PxU32 j = 0; j < 6; ++j)
-					H[d][j] = H[j][d] = 0.0;
+				for(PxU32 j = 0; j < d; ++j)
+					H[j][d] = 0.0;
+				for(PxU32 j = d + 1; j < 6; ++j)
+					H[d][j] = 0.0;
 				H[d][d] = 1.0;
 				rhs[d] = 0.0;
 			}
 		}
 	}
 
-	double L[6][6] = {};
+	double L[6][6];
+	double invD[6];
 	for(PxU32 i = 0; i < 6; ++i)
 	{
-		for(PxU32 j = i; j < 6; ++j)
+		double diag = H[i][i] + reg;
+		for(PxU32 k = 0; k < i; ++k)
+			diag -= L[i][k] * L[i][k];
+		if(diag <= 1.0e-12)
+			diag = 1.0e-12;
+		const double lii = std::sqrt(diag);
+		const double invLii = 1.0 / lii;
+		L[i][i] = lii;
+		invD[i] = invLii;
+		for(PxU32 j = i + 1; j < 6; ++j)
 		{
-			double sum = H[i][j] + (i == j ? reg : 0.0);
+			double sum = H[i][j];
 			for(PxU32 k = 0; k < i; ++k)
 				sum -= L[i][k] * L[j][k];
-			if(i == j)
-			{
-				if(sum <= 1.0e-12)
-					sum = 1.0e-12;
-				L[i][i] = std::sqrt(sum);
-			}
-			else
-			{
-				L[j][i] = sum / L[i][i];
-			}
+			L[j][i] = sum * invLii;
 		}
 	}
 
@@ -111,18 +112,17 @@ PX_FORCE_INLINE bool avbdSolveCholesky6Double(
 		double sum = rhs[i];
 		for(PxU32 k = 0; k < i; ++k)
 			sum -= L[i][k] * y[k];
-		y[i] = sum / L[i][i];
+		y[i] = sum * invD[i];
 	}
 	for(PxI32 i = 5; i >= 0; --i)
 	{
 		double sum = y[PxU32(i)];
 		for(PxU32 k = PxU32(i) + 1; k < 6; ++k)
 			sum -= L[k][PxU32(i)] * xOut[k];
-		xOut[PxU32(i)] = sum / L[PxU32(i)][PxU32(i)];
-		if(!PxIsFinite(PxReal(xOut[PxU32(i)])))
-			return false;
+		xOut[PxU32(i)] = sum * invD[PxU32(i)];
 	}
-	return true;
+	return PxIsFinite(PxReal(xOut[0])) && PxIsFinite(PxReal(xOut[1])) && PxIsFinite(PxReal(xOut[2])) &&
+		PxIsFinite(PxReal(xOut[3])) && PxIsFinite(PxReal(xOut[4])) && PxIsFinite(PxReal(xOut[5]));
 }
 
 } // namespace Dy

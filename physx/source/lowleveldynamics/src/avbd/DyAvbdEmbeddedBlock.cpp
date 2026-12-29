@@ -210,15 +210,41 @@ PxU32 AvbdEmbeddedIslandBlock::findOrAddBody(
 	b.q = frameStartPose.q;
 	b.pLin = frameStartPose.p;
 	b.qLin = frameStartPose.q;
+	syncBodyCachedDeltas(b);
 	mSolverIdxToLocal.insert(solverIdx, idx);
 	return idx;
+}
+
+void AvbdEmbeddedIslandBlock::syncBodyCachedDeltas(EmbedBody& b)
+{
+	b.dpLin = b.p - b.pLin;
+	b.dpStart = b.p - b.pStart;
+	if (b.q == b.qLin || b.q == -b.qLin)
+	{
+		b.linIdentical = 1u;
+		b.qErrLin = PxQuat(0.0f, 0.0f, 0.0f, 1.0f);
+		b.dAngLin = PxVec3(0.0f);
+	}
+	else
+	{
+		b.linIdentical = 0u;
+		PxQuat err = b.q * b.qLin.getConjugate();
+		if (err.w < 0.0f)
+			err = -err;
+		b.qErrLin = err;
+		b.dAngLin = PxVec3(err.x * 2.0f, err.y * 2.0f, err.z * 2.0f);
+	}
+	b.dAngStart = (b.q == b.qStart || b.q == -b.qStart)
+		? PxVec3(0.0f)
+		: avbdQuatDeltaApply(b.qStart, b.q);
 }
 
 void AvbdEmbeddedIslandBlock::buildIncidence()
 {
 	const PxU32 nbBodies = mBodies.size();
 	const PxU32 nbJoints = mJoints.size();
-	mBodyJointOffsets.resize(nbBodies + 1u, 0u);
+	mBodyJointOffsets.resize(nbBodies + 1u);
+	PxMemZero(mBodyJointOffsets.begin(), (nbBodies + 1u) * sizeof(PxU32));
 	for (PxU32 j = 0; j < nbJoints; ++j)
 	{
 		const EmbedJoint& jnt = mJoints[j];
@@ -231,17 +257,17 @@ void AvbdEmbeddedIslandBlock::buildIncidence()
 		mBodyJointOffsets[i + 1u] += mBodyJointOffsets[i];
 
 	mBodyJointIndices.resizeUninitialized(mBodyJointOffsets[nbBodies]);
-	PxArray<PxU32> cursor(nbBodies);
+	mIncidenceCursor.resizeUninitialized(nbBodies);
 	for (PxU32 i = 0; i < nbBodies; ++i)
-		cursor[i] = mBodyJointOffsets[i];
+		mIncidenceCursor[i] = mBodyJointOffsets[i];
 
 	for (PxU32 j = 0; j < nbJoints; ++j)
 	{
 		const EmbedJoint& jnt = mJoints[j];
 		if (jnt.bodyA < nbBodies && mBodies[jnt.bodyA].isDynamic)
-			mBodyJointIndices[cursor[jnt.bodyA]++] = j;
+			mBodyJointIndices[mIncidenceCursor[jnt.bodyA]++] = j;
 		if (jnt.bodyB < nbBodies && mBodies[jnt.bodyB].isDynamic && jnt.bodyB != jnt.bodyA)
-			mBodyJointIndices[cursor[jnt.bodyB]++] = j;
+			mBodyJointIndices[mIncidenceCursor[jnt.bodyB]++] = j;
 	}
 }
 
@@ -288,6 +314,50 @@ void AvbdEmbeddedIslandBlock::refreshJoint(PxU32 jointIdx, PxReal h, PxReal tota
 	if (!c.solverPrep)
 	{
 		jnt.nbRows = 0u;
+		return;
+	}
+
+	// Zero-solverPrep fast refresh for pure 3-axis point locks (spherical / ball-socket networks).
+	if (!beginSubstep && jnt.pointLock && jnt.pointInitialized && jnt.nbRows == 3u)
+	{
+		PxVec3 rWA(0.0f), rWB(0.0f);
+		PxVec3 anchorAWorld = jnt.pointLocalA;
+		PxVec3 anchorBWorld = jnt.pointLocalB;
+		if (jnt.bodyA < mBodies.size())
+		{
+			rWA = mBodies[jnt.bodyA].q.rotate(jnt.pointLocalA);
+			anchorAWorld = mBodies[jnt.bodyA].p + rWA;
+		}
+		if (jnt.bodyB < mBodies.size())
+		{
+			rWB = mBodies[jnt.bodyB].q.rotate(jnt.pointLocalB);
+			anchorBWorld = mBodies[jnt.bodyB].p + rWB;
+		}
+		const PxVec3 diff = anchorAWorld - anchorBWorld;
+		for (PxU32 r = 0; r < 3u; ++r)
+		{
+			EmbedRow& dst = jnt.rows[r];
+			const PxVec3 axis = (r == 0u) ? PxVec3(1.0f, 0.0f, 0.0f)
+				: ((r == 1u) ? PxVec3(0.0f, 1.0f, 0.0f) : PxVec3(0.0f, 0.0f, 1.0f));
+			dst.jAngA = (jnt.bodyA < mBodies.size()) ? rWA.cross(axis) : PxVec3(0.0f);
+			dst.jAngB = (jnt.bodyB < mBodies.size()) ? rWB.cross(-axis) : PxVec3(0.0f);
+			dst.C0 = diff[r];
+			dst.CLin = diff[r];
+			PxReal mobility = 0.0f;
+			if (jnt.bodyA < mBodies.size() && mBodies[jnt.bodyA].isDynamic)
+			{
+				const EmbedBody& b = mBodies[jnt.bodyA];
+				mobility += avbdEndpointRowMobility(b.invMass, b.invInertia, b.qStart,
+					dst.jLinA, dst.jAngA, jnt.invMassScale[0], jnt.invMassScale[1]);
+			}
+			if (jnt.bodyB < mBodies.size() && mBodies[jnt.bodyB].isDynamic)
+			{
+				const EmbedBody& b = mBodies[jnt.bodyB];
+				mobility += avbdEndpointRowMobility(b.invMass, b.invInertia, b.qStart,
+					dst.jLinB, dst.jAngB, jnt.invMassScale[2], jnt.invMassScale[3]);
+			}
+			dst.cachedInvMobility = (PxIsFinite(mobility) && mobility > 1.0e-12f) ? (1.0f / mobility) : 0.0f;
+		}
 		return;
 	}
 
@@ -572,11 +642,58 @@ PxReal AvbdEmbeddedIslandBlock::evalRowC(
 	if (row.flags & eROW_INACTIVE)
 		return 0.0f;
 
+	if (!candPos)
+	{
+		if (row.flags & eROW_POINT_LOCK)
+		{
+			PxVec3 anchorA = jnt.pointLocalA;
+			PxVec3 anchorB = jnt.pointLocalB;
+			if (jnt.bodyA < mBodies.size())
+				anchorA = mBodies[jnt.bodyA].p + mBodies[jnt.bodyA].q.rotate(jnt.pointLocalA);
+			if (jnt.bodyB < mBodies.size())
+				anchorB = mBodies[jnt.bodyB].p + mBodies[jnt.bodyB].q.rotate(jnt.pointLocalB);
+			return row.jLinA.dot(anchorA - anchorB);
+		}
+		PxReal posC = row.CLin;
+		if (jnt.bodyA < mBodies.size())
+		{
+			const EmbedBody& a = mBodies[jnt.bodyA];
+			posC += row.jLinA.dot(a.dpLin) + row.jAngA.dot(a.dAngLin);
+		}
+		if (jnt.bodyB < mBodies.size())
+		{
+			const EmbedBody& b = mBodies[jnt.bodyB];
+			posC += row.jLinB.dot(b.dpLin) + row.jAngB.dot(b.dAngLin);
+		}
+		if (row.flags & eROW_DRIVE)
+		{
+			const PxReal total = row.driveStiffness + row.driveDampingOverDt;
+			if (!(total > 0.0f))
+				return 0.0f;
+			if (row.flags & eROW_FINITE_SPRING)
+				return avbdFiniteSpringResidual(row.driveStiffness, row.driveDampingOverDt,
+					posC, row.startC0, row.driveVelocityTarget);
+			PxReal velC = -row.driveVelocityTarget;
+			if (jnt.bodyA < mBodies.size())
+			{
+				const EmbedBody& a = mBodies[jnt.bodyA];
+				velC += row.jLinA.dot(a.dpStart) + row.jAngA.dot(a.dAngStart);
+			}
+			if (jnt.bodyB < mBodies.size())
+			{
+				const EmbedBody& b = mBodies[jnt.bodyB];
+				velC += row.jLinB.dot(b.dpStart) + row.jAngB.dot(b.dAngStart);
+			}
+			return (row.driveStiffness * posC + row.driveDampingOverDt * velC) / total;
+		}
+		return posC;
+	}
+
 	const auto posOf = [&](PxU32 b) -> const PxVec3& {
-		return (candPos && b == candBody) ? *candPos : mBodies[b].p;
+		return (b == candBody) ? *candPos : mBodies[b].p;
 	};
 	const auto quatOf = [&](PxU32 b) -> const PxQuat& {
-		return (candQuat && b == candBody) ? *candQuat : mBodies[b].q;
+		return (b == candBody) ? *candQuat : mBodies[b].q;
 	};
 
 	if (row.flags & eROW_POINT_LOCK)
@@ -594,14 +711,16 @@ PxReal AvbdEmbeddedIslandBlock::evalRowC(
 	if (jnt.bodyA < mBodies.size())
 	{
 		const EmbedBody& a = mBodies[jnt.bodyA];
-		posC += row.jLinA.dot(posOf(jnt.bodyA) - a.pLin);
-		posC += row.jAngA.dot(avbdQuatDeltaApply(a.qLin, quatOf(jnt.bodyA)));
+		posC += (jnt.bodyA == candBody)
+			? (row.jLinA.dot(*candPos - a.pLin) + row.jAngA.dot(avbdQuatDeltaApply(a.qLin, *candQuat)))
+			: (row.jLinA.dot(a.dpLin) + row.jAngA.dot(a.dAngLin));
 	}
 	if (jnt.bodyB < mBodies.size())
 	{
 		const EmbedBody& b = mBodies[jnt.bodyB];
-		posC += row.jLinB.dot(posOf(jnt.bodyB) - b.pLin);
-		posC += row.jAngB.dot(avbdQuatDeltaApply(b.qLin, quatOf(jnt.bodyB)));
+		posC += (jnt.bodyB == candBody)
+			? (row.jLinB.dot(*candPos - b.pLin) + row.jAngB.dot(avbdQuatDeltaApply(b.qLin, *candQuat)))
+			: (row.jLinB.dot(b.dpLin) + row.jAngB.dot(b.dAngLin));
 	}
 
 	if (row.flags & eROW_DRIVE)
@@ -618,18 +737,82 @@ PxReal AvbdEmbeddedIslandBlock::evalRowC(
 		if (jnt.bodyA < mBodies.size())
 		{
 			const EmbedBody& a = mBodies[jnt.bodyA];
-			velC += row.jLinA.dot(posOf(jnt.bodyA) - a.pStart);
-			velC += row.jAngA.dot(avbdQuatDeltaApply(a.qStart, quatOf(jnt.bodyA)));
+			velC += (jnt.bodyA == candBody)
+				? (row.jLinA.dot(*candPos - a.pStart) + row.jAngA.dot(avbdQuatDeltaApply(a.qStart, *candQuat)))
+				: (row.jLinA.dot(a.dpStart) + row.jAngA.dot(a.dAngStart));
 		}
 		if (jnt.bodyB < mBodies.size())
 		{
 			const EmbedBody& b = mBodies[jnt.bodyB];
-			velC += row.jLinB.dot(posOf(jnt.bodyB) - b.pStart);
-			velC += row.jAngB.dot(avbdQuatDeltaApply(b.qStart, quatOf(jnt.bodyB)));
+			velC += (jnt.bodyB == candBody)
+				? (row.jLinB.dot(*candPos - b.pStart) + row.jAngB.dot(avbdQuatDeltaApply(b.qStart, *candQuat)))
+				: (row.jLinB.dot(b.dpStart) + row.jAngB.dot(b.dAngStart));
 		}
 		return (row.driveStiffness * posC + row.driveDampingOverDt * velC) / total;
 	}
 
+	return posC;
+}
+
+PxReal AvbdEmbeddedIslandBlock::evalRowCFastCand(
+	const EmbedJoint& jnt, PxU32 r, PxU32 candBody,
+	const PxVec3& candP, const PxQuat& candQ,
+	const PxVec3& candDpLin, const PxVec3& candDAngLin,
+	const PxVec3& candDpStart, const PxVec3& candDAngStart) const
+{
+	const EmbedRow& row = jnt.rows[r];
+	if (row.flags & eROW_INACTIVE)
+		return 0.0f;
+	if (row.flags & eROW_POINT_LOCK)
+	{
+		PxVec3 anchorA = jnt.pointLocalA;
+		PxVec3 anchorB = jnt.pointLocalB;
+		if (jnt.bodyA < mBodies.size())
+			anchorA = (jnt.bodyA == candBody) ? (candP + candQ.rotate(jnt.pointLocalA)) : (mBodies[jnt.bodyA].p + mBodies[jnt.bodyA].q.rotate(jnt.pointLocalA));
+		if (jnt.bodyB < mBodies.size())
+			anchorB = (jnt.bodyB == candBody) ? (candP + candQ.rotate(jnt.pointLocalB)) : (mBodies[jnt.bodyB].p + mBodies[jnt.bodyB].q.rotate(jnt.pointLocalB));
+		return row.jLinA.dot(anchorA - anchorB);
+	}
+	PxReal posC = row.CLin;
+	if (jnt.bodyA < mBodies.size())
+	{
+		const EmbedBody& a = mBodies[jnt.bodyA];
+		posC += (jnt.bodyA == candBody)
+			? (row.jLinA.dot(candDpLin) + row.jAngA.dot(candDAngLin))
+			: (row.jLinA.dot(a.dpLin) + row.jAngA.dot(a.dAngLin));
+	}
+	if (jnt.bodyB < mBodies.size())
+	{
+		const EmbedBody& b = mBodies[jnt.bodyB];
+		posC += (jnt.bodyB == candBody)
+			? (row.jLinB.dot(candDpLin) + row.jAngB.dot(candDAngLin))
+			: (row.jLinB.dot(b.dpLin) + row.jAngB.dot(b.dAngLin));
+	}
+	if (row.flags & eROW_DRIVE)
+	{
+		const PxReal total = row.driveStiffness + row.driveDampingOverDt;
+		if (!(total > 0.0f))
+			return 0.0f;
+		if (row.flags & eROW_FINITE_SPRING)
+			return avbdFiniteSpringResidual(row.driveStiffness, row.driveDampingOverDt,
+				posC, row.startC0, row.driveVelocityTarget);
+		PxReal velC = -row.driveVelocityTarget;
+		if (jnt.bodyA < mBodies.size())
+		{
+			const EmbedBody& a = mBodies[jnt.bodyA];
+			velC += (jnt.bodyA == candBody)
+				? (row.jLinA.dot(candDpStart) + row.jAngA.dot(candDAngStart))
+				: (row.jLinA.dot(a.dpStart) + row.jAngA.dot(a.dAngStart));
+		}
+		if (jnt.bodyB < mBodies.size())
+		{
+			const EmbedBody& b = mBodies[jnt.bodyB];
+			velC += (jnt.bodyB == candBody)
+				? (row.jLinB.dot(candDpStart) + row.jAngB.dot(candDAngStart))
+				: (row.jLinB.dot(b.dpStart) + row.jAngB.dot(b.dAngStart));
+		}
+		return (row.driveStiffness * posC + row.driveDampingOverDt * velC) / total;
+	}
 	return posC;
 }
 
@@ -697,6 +880,11 @@ double AvbdEmbeddedIslandBlock::evalBodyEnergy(PxU32 bi, const PxVec3& candP, co
 		ry * (i01 * rx + i11 * ry + i12 * rz) +
 		rz * (i02 * rx + i12 * ry + i22 * rz));
 
+	const PxVec3 candDpLin = candP - b.pLin;
+	const PxVec3 candDAngLin = (candQ == b.qLin || candQ == -b.qLin) ? PxVec3(0.0f) : avbdQuatDeltaApply(b.qLin, candQ);
+	const PxVec3 candDpStart = candP - b.pStart;
+	const PxVec3 candDAngStart = (candQ == b.qStart || candQ == -b.qStart) ? PxVec3(0.0f) : avbdQuatDeltaApply(b.qStart, candQ);
+
 	const PxU32 jStart = mBodyJointOffsets[bi];
 	const PxU32 jEnd = mBodyJointOffsets[bi + 1u];
 	for (PxU32 slot = jStart; slot < jEnd; ++slot)
@@ -709,7 +897,8 @@ double AvbdEmbeddedIslandBlock::evalBodyEnergy(PxU32 bi, const PxVec3& candP, co
 			const EmbedRow& row = jnt.rows[r];
 			if (row.flags & eROW_INACTIVE)
 				continue;
-			const double C = double(evalRowC(jnt, r, &candP, &candQ, bi));
+			const double C = double(evalRowCFastCand(jnt, r, bi, candP, candQ,
+				candDpLin, candDAngLin, candDpStart, candDAngStart));
 			if (row.flags & eROW_DRIVE)
 			{
 				const double pen = double(computeDriveRowPenalty(jnt, r));
@@ -732,31 +921,44 @@ void AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2)
 	if (!b.isDynamic)
 		return;
 
-	double H[6][6] = {};
-	double g[6] = {};
+	double H[6][6];
+	H[0][0] = double(b.massInvH2); H[0][1] = 0.0; H[0][2] = 0.0; H[0][3] = 0.0; H[0][4] = 0.0; H[0][5] = 0.0;
+	H[1][1] = double(b.massInvH2); H[1][2] = 0.0; H[1][3] = 0.0; H[1][4] = 0.0; H[1][5] = 0.0;
+	H[2][2] = double(b.massInvH2); H[2][3] = 0.0; H[2][4] = 0.0; H[2][5] = 0.0;
 
-	H[0][0] = H[1][1] = H[2][2] = double(b.massInvH2);
 	const PxVec3 dpHat = b.p - b.pHat;
+	double g[6];
 	g[0] = double(b.massInvH2) * double(dpHat.x);
 	g[1] = double(b.massInvH2) * double(dpHat.y);
 	g[2] = double(b.massInvH2) * double(dpHat.z);
 
 	const PxQuatd qHatD(b.qHat.x, b.qHat.y, b.qHat.z, b.qHat.w);
 	const PxQuatd qCurD(b.q.x, b.q.y, b.q.z, b.q.w);
+	const double rotErrW = std::abs(qHatD.dot(qCurD));
 	const PxMat33d inertiaD(
 		PxVec3d(b.inertiaWorldInvH2.column0.x, b.inertiaWorldInvH2.column0.y, b.inertiaWorldInvH2.column0.z),
 		PxVec3d(b.inertiaWorldInvH2.column1.x, b.inertiaWorldInvH2.column1.y, b.inertiaWorldInvH2.column1.z),
 		PxVec3d(b.inertiaWorldInvH2.column2.x, b.inertiaWorldInvH2.column2.y, b.inertiaWorldInvH2.column2.z));
 	const AvbdRotationPotentialT<double> rotPot = avbdRotationInertialPotential<double>(qHatD, qCurD, inertiaD);
-	double e0 = 0.5 * double(b.massInvH2) * double(dpHat.magnitudeSquared()) + rotPot.energy;
-	for (PxU32 rr = 0; rr < 3; ++rr)
-	{
-		for (PxU32 cc = 0; cc < 3; ++cc)
-			H[rr + 3][cc + 3] = rotPot.gaussNewton[rr][cc];
-	}
+	H[3][3] = rotPot.gaussNewton[0][0]; H[3][4] = rotPot.gaussNewton[0][1]; H[3][5] = rotPot.gaussNewton[0][2];
+	H[4][4] = rotPot.gaussNewton[1][1]; H[4][5] = rotPot.gaussNewton[1][2];
+	H[5][5] = rotPot.gaussNewton[2][2];
 	g[3] = rotPot.gradient.x;
 	g[4] = rotPot.gradient.y;
 	g[5] = rotPot.gradient.z;
+
+	const bool linId = (b.linIdentical != 0u);
+	const PxReal qw = b.qErrLin.w;
+	const PxVec3 qv(b.qErrLin.x, b.qErrLin.y, b.qErrLin.z);
+	bool hasPointLock = false;
+	struct BoundedRowCheck
+	{
+		double fRaw, pen, lo, hi;
+		PxVec3 jLin, jAng;
+	};
+	BoundedRowCheck boundedChecks[16];
+	PxU32 nbBoundedChecks = 0u;
+	bool boundedOverflow = false;
 
 	const PxU32 jStart = mBodyJointOffsets[bi];
 	const PxU32 jEnd = mBodyJointOffsets[bi + 1u];
@@ -769,6 +971,30 @@ void AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2)
 		const double linScale = double(isA ? jnt.invMassScale[0] : jnt.invMassScale[2]);
 		const double angScale = double(isA ? jnt.invMassScale[1] : jnt.invMassScale[3]);
 
+		// Hoist point-lock world anchor rotation once per joint instead of per row.
+		PxVec3 pointArmWorld(0.0f);
+		PxVec3 pointDiff(0.0f);
+		const bool isPointLock = (jnt.pointLock != 0u);
+		if (isPointLock)
+		{
+			hasPointLock = true;
+			PxVec3 rWA(0.0f), rWB(0.0f);
+			PxVec3 anchorA = jnt.pointLocalA;
+			PxVec3 anchorB = jnt.pointLocalB;
+			if (jnt.bodyA < mBodies.size())
+			{
+				rWA = mBodies[jnt.bodyA].q.rotate(jnt.pointLocalA);
+				anchorA = mBodies[jnt.bodyA].p + rWA;
+			}
+			if (jnt.bodyB < mBodies.size())
+			{
+				rWB = mBodies[jnt.bodyB].q.rotate(jnt.pointLocalB);
+				anchorB = mBodies[jnt.bodyB].p + rWB;
+			}
+			pointArmWorld = isA ? rWA : rWB;
+			pointDiff = anchorA - anchorB;
+		}
+
 		for (PxU32 r = 0; r < jnt.nbRows; ++r)
 		{
 			const EmbedRow& row = jnt.rows[r];
@@ -777,35 +1003,43 @@ void AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2)
 
 			PxVec3 jLin;
 			PxVec3 jAng;
+			double C;
 			if (row.flags & eROW_POINT_LOCK)
 			{
+				hasPointLock = true;
 				jLin = isA ? row.jLinA : row.jLinB;
-				const PxVec3 localArm = isA ? jnt.pointLocalA : jnt.pointLocalB;
-				jAng = b.q.rotate(localArm).cross(jLin);
+				jAng = pointArmWorld.cross(jLin);
+				C = double(row.jLinA.dot(pointDiff));
 			}
 			else
 			{
 				jLin = isA ? row.jLinA : row.jLinB;
 				const PxVec3 rawJAng = isA ? row.jAngA : row.jAngB;
-				jAng = avbdRotationChartGradient(b.qLin, b.q, rawJAng);
+				jAng = linId ? rawJAng : (rawJAng * qw + qv.cross(rawJAng));
+				C = double(evalRowC(jnt, r, NULL, NULL, PX_MAX_U32));
 			}
 
-			const double C = double(evalRowC(jnt, r, NULL, NULL, PX_MAX_U32));
 			double fRaw = 0.0;
 			double pen = 0.0;
 			const double lo = double(row.minLambda);
 			const double hi = double(row.maxLambda);
+			const bool isBounded = (row.flags & (eROW_DRIVE | eROW_UNILATERAL)) != 0 || lo > -1.0e20 || hi < 1.0e20;
 			if (row.flags & eROW_DRIVE)
 			{
 				pen = double(computeDriveRowPenalty(jnt, r));
 				fRaw = pen * C;
-				e0 += boundedRowEnergyDouble(C, pen, 0.0, lo, hi) - double(row.driveBaseForce) * C;
 			}
 			else
 			{
 				pen = double(computeHardRowPenalty(jnt, r, invH2, NULL));
 				fRaw = double(row.lambda) + pen * C;
-				e0 += boundedRowEnergyDouble(C, pen, double(row.lambda), lo, hi);
+			}
+			if (isBounded)
+			{
+				if (nbBoundedChecks < 16u)
+					boundedChecks[nbBoundedChecks++] = { fRaw, pen, lo, hi, jLin, jAng };
+				else
+					boundedOverflow = true;
 			}
 
 			double f = 0.0, kEff = 0.0;
@@ -813,56 +1047,91 @@ void AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2)
 			if (row.flags & eROW_DRIVE)
 				f -= double(row.driveBaseForce);
 
-			const double J[6] = {
-				double(jLin.x), double(jLin.y), double(jLin.z),
-				double(jAng.x), double(jAng.y), double(jAng.z)
-			};
-			const double Jw[6] = {
-				double(jLin.x) * linScale, double(jLin.y) * linScale, double(jLin.z) * linScale,
-				double(jAng.x) * angScale, double(jAng.y) * angScale, double(jAng.z) * angScale
-			};
+			const double j0 = double(jLin.x), j1 = double(jLin.y), j2 = double(jLin.z);
+			const double j3 = double(jAng.x), j4 = double(jAng.y), j5 = double(jAng.z);
+			const double jw0 = j0 * linScale, jw1 = j1 * linScale, jw2 = j2 * linScale;
+			const double jw3 = j3 * angScale, jw4 = j4 * angScale, jw5 = j5 * angScale;
 
-			for (PxU32 rr = 0; rr < 6; ++rr)
-				g[rr] += f * Jw[rr];
+			g[0] += f * jw0; g[1] += f * jw1; g[2] += f * jw2;
+			g[3] += f * jw3; g[4] += f * jw4; g[5] += f * jw5;
+
 			if (kEff > 0.0)
 			{
-				for (PxU32 rr = 0; rr < 6; ++rr)
-				{
-					const double kJr = kEff * Jw[rr];
-					for (PxU32 cc = rr; cc < 6; ++cc)
-					{
-						const double add = kJr * J[cc];
-						H[rr][cc] += add;
-						if (cc != rr)
-							H[cc][rr] += add;
-					}
-				}
+				const double s0 = kEff * jw0;
+				H[0][0] += s0 * j0; H[0][1] += s0 * j1; H[0][2] += s0 * j2; H[0][3] += s0 * j3; H[0][4] += s0 * j4; H[0][5] += s0 * j5;
+				const double s1 = kEff * jw1;
+				H[1][1] += s1 * j1; H[1][2] += s1 * j2; H[1][3] += s1 * j3; H[1][4] += s1 * j4; H[1][5] += s1 * j5;
+				const double s2 = kEff * jw2;
+				H[2][2] += s2 * j2; H[2][3] += s2 * j3; H[2][4] += s2 * j4; H[2][5] += s2 * j5;
+				const double s3 = kEff * jw3;
+				H[3][3] += s3 * j3; H[3][4] += s3 * j4; H[3][5] += s3 * j5;
+				const double s4 = kEff * jw4;
+				H[4][4] += s4 * j4; H[4][5] += s4 * j5;
+				H[5][5] += (kEff * jw5) * j5;
 			}
 		}
 	}
 
-	double rhs[6];
-	for (PxU32 i = 0; i < 6; ++i)
-		rhs[i] = -g[i];
-
+	const double rhs[6] = { -g[0], -g[1], -g[2], -g[3], -g[4], -g[5] };
 	double dx[6] = {};
 	if (!solveCholesky6Double(H, rhs, b.lockFlags, dx))
 		return;
 
 	PxVec3 dp(static_cast<PxReal>(dx[0]), static_cast<PxReal>(dx[1]), static_cast<PxReal>(dx[2]));
 	PxVec3 dth(static_cast<PxReal>(dx[3]), static_cast<PxReal>(dx[4]), static_cast<PxReal>(dx[5]));
-	if (dp.magnitudeSquared() + dth.magnitudeSquared() <= 1.0e-18f)
+	const PxReal stepSq = dp.magnitudeSquared() + dth.magnitudeSquared();
+	if (stepSq <= 1.0e-18f)
 		return;
-	const PxReal rotMag = dth.magnitude();
-	if (rotMag > AVBD_EMBED_MAX_ROT_STEP)
+	const PxReal rotMagSq = dth.magnitudeSquared();
+	PxReal rotMag = 0.0f;
+	if (rotMagSq > AVBD_EMBED_MAX_ROT_STEP * AVBD_EMBED_MAX_ROT_STEP)
 	{
+		rotMag = PxSqrt(rotMagSq);
 		const PxReal s = AVBD_EMBED_MAX_ROT_STEP / rotMag;
 		dp *= s;
 		dth *= s;
+		rotMag = AVBD_EMBED_MAX_ROT_STEP;
+	}
+	else if (rotMagSq > 4.0e-4f)
+	{
+		rotMag = PxSqrt(rotMagSq);
 	}
 
 	const PxVec3 origP = b.p;
 	const PxQuat origQ = b.q;
+
+	// Fast direct accept for linear quadratic subproblems with small rotation step
+	// and unchanged active-set regime on any bounded/drive rows.
+	if (!hasPointLock && !boundedOverflow && rotMagSq <= 4.0e-4f && rotErrW > 0.995)
+	{
+		bool regimeUnchanged = true;
+		for (PxU32 k = 0; k < nbBoundedChecks; ++k)
+		{
+			const BoundedRowCheck& bc = boundedChecks[k];
+			const double fPred = bc.fRaw + bc.pen * double(bc.jLin.dot(dp) + bc.jAng.dot(dth));
+			const bool oldLo = (bc.fRaw <= bc.lo), newLo = (fPred <= bc.lo);
+			const bool oldHi = (bc.fRaw >= bc.hi), newHi = (fPred >= bc.hi);
+			if (oldLo != newLo || oldHi != newHi)
+			{
+				regimeUnchanged = false;
+				break;
+			}
+		}
+		if (regimeUnchanged)
+		{
+			PxTransform cand(origP, origQ);
+			avbdApplyDelta(cand, dp, dth);
+			if (cand.p.isFinite() && cand.q.isFinite())
+			{
+				b.p = cand.p;
+				b.q = cand.q;
+				syncBodyCachedDeltas(b);
+				return;
+			}
+		}
+	}
+
+	const double e0 = evalBodyEnergy(bi, origP, origQ, invH2);
 	const PxVec3 gradLin(static_cast<PxReal>(g[0]), static_cast<PxReal>(g[1]), static_cast<PxReal>(g[2]));
 	const PxVec3 gradAng(static_cast<PxReal>(g[3]), static_cast<PxReal>(g[4]), static_cast<PxReal>(g[5]));
 
@@ -879,21 +1148,35 @@ void AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2)
 		{
 			b.p = cand.p;
 			b.q = cand.q;
+			syncBodyCachedDeltas(b);
 			return;
 		}
 		alpha *= 0.5f;
 	}
 }
 
-void AvbdEmbeddedIslandBlock::updateDuals(PxReal h, PxReal totalDt, PxReal lengthScale)
+PxReal AvbdEmbeddedIslandBlock::updateDuals(PxReal h, PxReal totalDt, PxReal lengthScale)
 {
 	const PxReal invH2 = (h > 0.0f) ? (1.0f / (h * h)) : 0.0f;
 	const PxReal stepScale = (h > 0.0f && totalDt > h) ? (totalDt / h) : 1.0f;
 	const PxReal beta = (AVBD_EMBED_BETA / PxMax(lengthScale, 1.0e-6f)) * stepScale;
+	PxReal maxErr = 0.0f;
 
 	for (PxU32 j = 0; j < mJoints.size(); ++j)
 	{
 		EmbedJoint& jnt = mJoints[j];
+		PxVec3 pointDiff(0.0f);
+		const bool isPointLock = (jnt.pointLock != 0u);
+		if (isPointLock)
+		{
+			PxVec3 anchorA = jnt.pointLocalA;
+			PxVec3 anchorB = jnt.pointLocalB;
+			if (jnt.bodyA < mBodies.size())
+				anchorA = mBodies[jnt.bodyA].p + mBodies[jnt.bodyA].q.rotate(jnt.pointLocalA);
+			if (jnt.bodyB < mBodies.size())
+				anchorB = mBodies[jnt.bodyB].p + mBodies[jnt.bodyB].q.rotate(jnt.pointLocalB);
+			pointDiff = anchorA - anchorB;
+		}
 		for (PxU32 r = 0; r < jnt.nbRows; ++r)
 		{
 			EmbedRow& row = jnt.rows[r];
@@ -905,7 +1188,16 @@ void AvbdEmbeddedIslandBlock::updateDuals(PxReal h, PxReal totalDt, PxReal lengt
 				continue;
 			}
 
-			const PxReal C = evalRowC(jnt, r, NULL, NULL, PX_MAX_U32);
+			const PxReal C = (row.flags & eROW_POINT_LOCK) ? row.jLinA.dot(pointDiff) : evalRowC(jnt, r, NULL, NULL, PX_MAX_U32);
+			if (row.flags & eROW_UNILATERAL)
+			{
+				if (C < 0.0f)
+					maxErr = PxMax(maxErr, -C);
+			}
+			else
+			{
+				maxErr = PxMax(maxErr, PxAbs(C));
+			}
 			PxReal dualStep = row.rho;
 			(void)computeHardRowPenalty(jnt, r, invH2, &dualStep);
 
@@ -914,6 +1206,7 @@ void AvbdEmbeddedIslandBlock::updateDuals(PxReal h, PxReal totalDt, PxReal lengt
 			avbdUpdateHardRowDual(C, dualStep, row.minLambda, row.maxLambda, rowBeta, AVBD_EMBED_RHO_MAX, row.lambda, row.rho);
 		}
 	}
+	return maxErr;
 }
 
 void AvbdEmbeddedIslandBlock::prepareFrameTGS(
@@ -1038,27 +1331,40 @@ void AvbdEmbeddedIslandBlock::solveSubstepTGS(
 	const PxReal invH2 = invH * invH;
 	const PxReal tStart = PxReal(substepIdx) * stepDt;
 	const PxReal tEnd = PxReal(substepIdx + 1u) * stepDt;
+	const PxU32 nbBodies = mBodies.size();
+	const PxReal safeScale = PxMax(lengthScale, 1.0e-3f);
+	const PxReal tol = 1.0e-4f * safeScale;
+	const PxReal relLinRefThreshSq = (5.0e-3f * safeScale) * (5.0e-3f * safeScale);
+	const PxReal rotRefThreshSq = 0.015f * 0.015f;
 
 	// 1) Pull current TGS substep pose & TGS velocity (which already includes all contacts & RC impulses!).
-	for (PxU32 i = 0; i < mBodies.size(); ++i)
+	//    Keep pLin/qLin from the last joint linearization so we skip redundant D6JointSolverPrep calls
+	//    when the substep drift stays well within the linear chart regime.
+	bool entryNeedRefresh = false;
+	for (PxU32 i = 0; i < nbBodies; ++i)
 	{
 		EmbedBody& b = mBodies[i];
 		if (b.isDynamic)
 		{
 			const PxTGSSolverBodyVel& sv = solverVels[b.solverIdx];
 			const PxTGSSolverBodyTxInertia& txI = solverTxInertias[b.solverIdx];
+			const PxQuat newQStart = (txI.deltaBody2WorldQ * b.frameStartPose.q).getNormalized();
+			if (!(newQStart == b.qStart))
+			{
+				b.qStart = newQStart;
+				b.worldInertia0 = computeWorldInertiaFromInv(b.invInertia, b.qStart);
+				b.inertiaWorldInvH2 = b.worldInertia0 * invH2;
+			}
 			b.pStart = txI.body2WorldP;
-			b.qStart = (txI.deltaBody2WorldQ * b.frameStartPose.q).getNormalized();
 			const PxVec3 vTgs = sv.linearVelocity;
 			const PxVec3 wTgs = txI.sqrtInvInertia * sv.angularVelocity;
 			b.pHat = b.pStart + vTgs * stepDt;
 			b.qHat = integrateQuatExact(b.qStart, wTgs, stepDt);
 			b.p = b.pHat;
 			b.q = b.qHat;
-			b.pLin = b.p;
-			b.qLin = b.q;
-			b.worldInertia0 = computeWorldInertiaFromInv(b.invInertia, b.qStart);
-			b.inertiaWorldInvH2 = b.worldInertia0 * invH2;
+			syncBodyCachedDeltas(b);
+			if (!entryNeedRefresh && b.dAngLin.magnitudeSquared() > rotRefThreshSq)
+				entryNeedRefresh = true;
 		}
 		else if (b.isKinematic)
 		{
@@ -1068,8 +1374,25 @@ void AvbdEmbeddedIslandBlock::solveSubstepTGS(
 			b.qHat = integrateQuatExact(b.frameStartPose.q, b.kinAngVel, tEnd);
 			b.p = b.pHat;
 			b.q = b.qHat;
-			b.pLin = b.p;
-			b.qLin = b.q;
+			syncBodyCachedDeltas(b);
+			if (!entryNeedRefresh && b.dAngLin.magnitudeSquared() > rotRefThreshSq)
+				entryNeedRefresh = true;
+		}
+	}
+	if (!entryNeedRefresh)
+	{
+		for (PxU32 j = 0; j < mJoints.size(); ++j)
+		{
+			const EmbedJoint& jnt = mJoints[j];
+			if (jnt.pointLock)
+				continue;
+			const PxVec3 dpA = (jnt.bodyA < nbBodies) ? mBodies[jnt.bodyA].dpLin : PxVec3(0.0f);
+			const PxVec3 dpB = (jnt.bodyB < nbBodies) ? mBodies[jnt.bodyB].dpLin : PxVec3(0.0f);
+			if ((dpA - dpB).magnitudeSquared() > relLinRefThreshSq)
+			{
+				entryNeedRefresh = true;
+				break;
+			}
 		}
 	}
 
@@ -1099,40 +1422,48 @@ void AvbdEmbeddedIslandBlock::solveSubstepTGS(
 
 	if (substepIdx > 0u && anyFiniteSpring)
 	{
-		for (PxU32 i = 0; i < mBodies.size(); ++i)
+		for (PxU32 i = 0; i < nbBodies; ++i)
 		{
 			mBodies[i].p = mBodies[i].pStart;
 			mBodies[i].q = mBodies[i].qStart;
 			mBodies[i].pLin = mBodies[i].pStart;
 			mBodies[i].qLin = mBodies[i].qStart;
+			syncBodyCachedDeltas(mBodies[i]);
 		}
 		for (PxU32 j = 0; j < mJoints.size(); ++j)
 			refreshJoint(j, stepDt, totalDt, true);
+		for (PxU32 i = 0; i < nbBodies; ++i)
+		{
+			if (mBodies[i].isDynamic || mBodies[i].isKinematic)
+			{
+				mBodies[i].p = mBodies[i].pHat;
+				mBodies[i].q = mBodies[i].qHat;
+				mBodies[i].pLin = mBodies[i].p;
+				mBodies[i].qLin = mBodies[i].q;
+				syncBodyCachedDeltas(mBodies[i]);
+			}
+		}
+		entryNeedRefresh = true;
 	}
 
-	// Advance dynamic & kinematic bodies to inertial prediction (pHat, qHat) so constraint-consistent
-	// momentum in ker(J) is preserved from sweep 0 instead of diffusing from rest.
-	for (PxU32 i = 0; i < mBodies.size(); ++i)
+	if (entryNeedRefresh)
 	{
-		if (mBodies[i].isDynamic || mBodies[i].isKinematic)
+		for (PxU32 i = 0; i < nbBodies; ++i)
 		{
-			mBodies[i].p = mBodies[i].pHat;
-			mBodies[i].q = mBodies[i].qHat;
-			mBodies[i].pLin = mBodies[i].p;
-			mBodies[i].qLin = mBodies[i].q;
+			if (mBodies[i].isDynamic || mBodies[i].isKinematic)
+			{
+				mBodies[i].pLin = mBodies[i].p;
+				mBodies[i].qLin = mBodies[i].q;
+				syncBodyCachedDeltas(mBodies[i]);
+			}
 		}
+		for (PxU32 j = 0; j < mJoints.size(); ++j)
+			refreshJoint(j, stepDt, totalDt, false);
 	}
-	for (PxU32 j = 0; j < mJoints.size(); ++j)
-		refreshJoint(j, stepDt, totalDt, false);
 
 	// 3) Run adaptive AVBD primal-dual Gauss-Seidel sweeps for this substep (early exit only when
 	//    BOTH constraint residuals and primal steps are within tolerance).
-	const PxU32 nbBodies = mBodies.size();
 	const PxU32 nbSweeps = (substepIdx == 0u) ? mSweepsSubstep0 : mSweepsPerSubstep;
-	const PxReal safeScale = PxMax(lengthScale, 1.0e-3f);
-	const PxReal tol = 1.0e-4f * safeScale;
-	const PxReal linRefThreshSq = (1.0e-3f * safeScale) * (1.0e-3f * safeScale);
-	const PxReal rotRefThreshSq = 2.0e-3f * 2.0e-3f;
 	for (PxU32 sweep = 0; sweep < nbSweeps; ++sweep)
 	{
 		PxReal maxStep = 0.0f;
@@ -1145,13 +1476,25 @@ void AvbdEmbeddedIslandBlock::solveSubstepTGS(
 				const PxQuat prevQ = mBodies[bi].q;
 				solveBodyPrimal(bi, invH2);
 				maxStep = PxMax(maxStep, (mBodies[bi].p - prevP).magnitude());
-				maxStep = PxMax(maxStep, avbdAcceptedRotationDisplacement(prevQ, mBodies[bi].q).magnitude() * lengthScale);
-				if (!needRefresh)
+				if (!(prevQ == mBodies[bi].q || prevQ == -mBodies[bi].q))
+					maxStep = PxMax(maxStep, avbdQuatDeltaApply(prevQ, mBodies[bi].q).magnitude() * lengthScale);
+				if (!needRefresh && mBodies[bi].dAngLin.magnitudeSquared() > rotRefThreshSq)
+					needRefresh = true;
+			}
+		}
+		if (!needRefresh)
+		{
+			for (PxU32 j = 0; j < mJoints.size(); ++j)
+			{
+				const EmbedJoint& jnt = mJoints[j];
+				if (jnt.pointLock)
+					continue;
+				const PxVec3 dpA = (jnt.bodyA < nbBodies) ? mBodies[jnt.bodyA].dpLin : PxVec3(0.0f);
+				const PxVec3 dpB = (jnt.bodyB < nbBodies) ? mBodies[jnt.bodyB].dpLin : PxVec3(0.0f);
+				if ((dpA - dpB).magnitudeSquared() > relLinRefThreshSq)
 				{
-					const PxReal linDriftSq = (mBodies[bi].p - mBodies[bi].pLin).magnitudeSquared();
-					const PxReal rotDriftSq = avbdAcceptedRotationDisplacement(mBodies[bi].qLin, mBodies[bi].q).magnitudeSquared();
-					if (linDriftSq > linRefThreshSq || rotDriftSq > rotRefThreshSq)
-						needRefresh = true;
+					needRefresh = true;
+					break;
 				}
 			}
 		}
@@ -1161,12 +1504,13 @@ void AvbdEmbeddedIslandBlock::solveSubstepTGS(
 			{
 				mBodies[bi].pLin = mBodies[bi].p;
 				mBodies[bi].qLin = mBodies[bi].q;
+				syncBodyCachedDeltas(mBodies[bi]);
 			}
 			for (PxU32 j = 0; j < mJoints.size(); ++j)
 				refreshJoint(j, stepDt, totalDt, false);
 		}
-		updateDuals(stepDt, totalDt, lengthScale);
-		if (sweep >= 1u && maxJointResidual() <= tol && maxStep <= tol)
+		const PxReal maxErr = updateDuals(stepDt, totalDt, lengthScale);
+		if ((sweep >= 1u || substepIdx > 0u) && maxErr <= tol && maxStep <= tol)
 			break;
 	}
 
@@ -1232,23 +1576,23 @@ void AvbdEmbeddedIslandBlock::runVelProjectionSweeps(PxReal h, PxU32 nbSweeps)
 	const PxReal invH2 = 1.0f / (h * h);
 	const PxU32 nbBodies = mBodies.size();
 
-	// Save position-step row state (C0, CLin, lambda, rho, bounds, driveStiffness, flags) and project
-	// velocities around zero geometric error using inertial-conditioned effective-mass penalties so
-	// constraint-consistent motion in ker(J) is an exact fixed point with zero artificial damping.
-	struct SavedRowState
-	{
-		PxReal C0, CLin, lambda, rho, minLambda, maxLambda, driveK, driveBaseForce, cachedInvMobility;
-		PxU8 flags;
-	};
-	PxArray<SavedRowState> saved(mJoints.size() * AVBD_EMBED_MAX_ROWS);
+	// Save position-step row state compactly (only active nbRows per joint) and check if
+	// velocities are already constraint-consistent before running projection sweeps.
+	PxU32 totalRows = 0u;
+	for (PxU32 j = 0; j < mJoints.size(); ++j)
+		totalRows += mJoints[j].nbRows;
+	mSavedRowsScratch.resizeUninitialized(totalRows);
+	SavedRowState* saved = mSavedRowsScratch.begin();
 
+	PxU32 rowCursor = 0u;
+	PxReal initMaxVelC = 0.0f;
 	for (PxU32 j = 0; j < mJoints.size(); ++j)
 	{
 		EmbedJoint& jnt = mJoints[j];
 		for (PxU32 r = 0; r < jnt.nbRows; ++r)
 		{
 			EmbedRow& row = jnt.rows[r];
-			SavedRowState& sv = saved[j * AVBD_EMBED_MAX_ROWS + r];
+			SavedRowState& sv = saved[rowCursor++];
 			sv.C0 = row.C0;
 			sv.CLin = row.CLin;
 			sv.lambda = row.lambda;
@@ -1263,23 +1607,6 @@ void AvbdEmbeddedIslandBlock::runVelProjectionSweeps(PxReal h, PxU32 nbSweeps)
 			if (row.flags & eROW_INACTIVE)
 				continue;
 
-			PxReal mobility = 0.0f;
-			if (jnt.bodyA < mBodies.size() && mBodies[jnt.bodyA].isDynamic)
-			{
-				const EmbedBody& b = mBodies[jnt.bodyA];
-				const PxVec3 ja = b.qStart.rotateInv(row.jAngA);
-				mobility += (b.invMass * jnt.invMassScale[0]) * row.jLinA.magnitudeSquared() +
-					jnt.invMassScale[1] * (ja.x * ja.x * b.invInertia.x + ja.y * ja.y * b.invInertia.y + ja.z * ja.z * b.invInertia.z);
-			}
-			if (jnt.bodyB < mBodies.size() && mBodies[jnt.bodyB].isDynamic)
-			{
-				const EmbedBody& b = mBodies[jnt.bodyB];
-				const PxVec3 jb = b.qStart.rotateInv(row.jAngB);
-				mobility += (b.invMass * jnt.invMassScale[2]) * row.jLinB.magnitudeSquared() +
-					jnt.invMassScale[3] * (jb.x * jb.x * b.invInertia.x + jb.y * jb.y * b.invInertia.y + jb.z * jb.z * b.invInertia.z);
-			}
-			row.cachedInvMobility = (PxIsFinite(mobility) && mobility > 1.0e-12f) ? (1.0f / mobility) : 0.0f;
-
 			if (row.flags & eROW_DRIVE)
 			{
 				// Keep only damping/velocity target during velocity projection;
@@ -1289,6 +1616,8 @@ void AvbdEmbeddedIslandBlock::runVelProjectionSweeps(PxReal h, PxU32 nbSweeps)
 				row.flags &= ~PxU8(eROW_FINITE_SPRING);
 				if (!(row.driveDampingOverDt > 0.0f))
 					row.flags |= eROW_INACTIVE;
+				else
+					initMaxVelC = PxMax(initMaxVelC, PxAbs(evalRowC(jnt, r, NULL, NULL, PX_MAX_U32)));
 			}
 			else if (row.flags & eROW_UNILATERAL)
 			{
@@ -1302,6 +1631,8 @@ void AvbdEmbeddedIslandBlock::runVelProjectionSweeps(PxReal h, PxU32 nbSweeps)
 				row.rho = 0.0f;
 				row.minLambda = row.origMinLambda;
 				row.maxLambda = row.origMaxLambda;
+				if (!(row.flags & eROW_INACTIVE))
+					initMaxVelC = PxMax(initMaxVelC, PxMax(0.0f, -evalRowC(jnt, r, NULL, NULL, PX_MAX_U32)));
 			}
 			else
 			{
@@ -1313,41 +1644,58 @@ void AvbdEmbeddedIslandBlock::runVelProjectionSweeps(PxReal h, PxU32 nbSweeps)
 				row.rho = 0.0f;
 				row.minLambda = row.origMinLambda;
 				row.maxLambda = row.origMaxLambda;
+				initMaxVelC = PxMax(initMaxVelC, PxAbs(evalRowC(jnt, r, NULL, NULL, PX_MAX_U32)));
 			}
 		}
 	}
 
-	for (PxU32 sweep = 0; sweep < nbSweeps; ++sweep)
+	if (initMaxVelC > 1.0e-5f)
 	{
-		for (PxU32 bi = 0; bi < nbBodies; ++bi)
+		for (PxU32 sweep = 0; sweep < nbSweeps; ++sweep)
 		{
-			if (mBodies[bi].isDynamic)
-				solveBodyPrimal(bi, invH2);
-		}
-		for (PxU32 j = 0; j < mJoints.size(); ++j)
-		{
-			EmbedJoint& jnt = mJoints[j];
-			for (PxU32 r = 0; r < jnt.nbRows; ++r)
+			PxReal maxStep = 0.0f;
+			for (PxU32 bi = 0; bi < nbBodies; ++bi)
 			{
-				EmbedRow& row = jnt.rows[r];
-				if (row.flags & (eROW_INACTIVE | eROW_DRIVE))
-					continue;
-				const PxReal C = evalRowC(jnt, r, NULL, NULL, PX_MAX_U32);
-				PxReal dualStep = row.rho;
-				(void)computeHardRowPenalty(jnt, r, invH2, &dualStep);
-				row.lambda = PxClamp(row.lambda + dualStep * C, row.minLambda, row.maxLambda);
+				if (mBodies[bi].isDynamic)
+				{
+					const PxVec3 prevP = mBodies[bi].p;
+					const PxQuat prevQ = mBodies[bi].q;
+					solveBodyPrimal(bi, invH2);
+					maxStep = PxMax(maxStep, (mBodies[bi].p - prevP).magnitude());
+					if (!(prevQ == mBodies[bi].q || prevQ == -mBodies[bi].q))
+						maxStep = PxMax(maxStep, avbdQuatDeltaApply(prevQ, mBodies[bi].q).magnitude());
+				}
 			}
+			PxReal maxVelC = 0.0f;
+			for (PxU32 j = 0; j < mJoints.size(); ++j)
+			{
+				EmbedJoint& jnt = mJoints[j];
+				for (PxU32 r = 0; r < jnt.nbRows; ++r)
+				{
+					EmbedRow& row = jnt.rows[r];
+					if (row.flags & (eROW_INACTIVE | eROW_DRIVE))
+						continue;
+					const PxReal C = evalRowC(jnt, r, NULL, NULL, PX_MAX_U32);
+					maxVelC = PxMax(maxVelC, (row.flags & eROW_UNILATERAL) ? PxMax(0.0f, -C) : PxAbs(C));
+					PxReal dualStep = row.rho;
+					(void)computeHardRowPenalty(jnt, r, invH2, &dualStep);
+					row.lambda = PxClamp(row.lambda + dualStep * C, row.minLambda, row.maxLambda);
+				}
+			}
+			if (maxVelC <= 1.0e-5f && maxStep <= 1.0e-5f)
+				break;
 		}
 	}
 
 	// Restore saved position-step row state.
+	rowCursor = 0u;
 	for (PxU32 j = 0; j < mJoints.size(); ++j)
 	{
 		EmbedJoint& jnt = mJoints[j];
 		for (PxU32 r = 0; r < jnt.nbRows; ++r)
 		{
 			EmbedRow& row = jnt.rows[r];
-			const SavedRowState& sv = saved[j * AVBD_EMBED_MAX_ROWS + r];
+			const SavedRowState& sv = saved[rowCursor++];
 			row.C0 = sv.C0;
 			row.CLin = sv.CLin;
 			row.lambda = sv.lambda;
@@ -1391,6 +1739,7 @@ void AvbdEmbeddedIslandBlock::solveVelIterTGS(
 			b.qHat = integrateQuatExact(b.qStart, wTgs, stepDt);
 			b.p = b.pHat;
 			b.q = b.qHat;
+			syncBodyCachedDeltas(b);
 			b.worldInertia0 = computeWorldInertiaFromInv(b.invInertia, b.qStart);
 			b.inertiaWorldInvH2 = b.worldInertia0 * invH2;
 		}
@@ -1404,6 +1753,7 @@ void AvbdEmbeddedIslandBlock::solveVelIterTGS(
 			b.qHat = integrateQuatExact(b.q, b.kinAngVel, stepDt);
 			b.p = b.pHat;
 			b.q = b.qHat;
+			syncBodyCachedDeltas(b);
 		}
 	}
 
@@ -1424,11 +1774,13 @@ void AvbdEmbeddedIslandBlock::solveVelIterTGS(
 			}
 			b.p = b.pStart;
 			b.q = b.qStart;
+			syncBodyCachedDeltas(b);
 		}
 		else if (b.isKinematic)
 		{
 			b.p = b.pStart;
 			b.q = b.qStart;
+			syncBodyCachedDeltas(b);
 		}
 	}
 }
@@ -1533,6 +1885,7 @@ void AvbdEmbeddedIslandBlock::prepareFramePGS(
 			mBodies[i].q = mBodies[i].qHat;
 			mBodies[i].pLin = mBodies[i].p;
 			mBodies[i].qLin = mBodies[i].q;
+			syncBodyCachedDeltas(mBodies[i]);
 		}
 	}
 }
@@ -1554,8 +1907,8 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGS(
 
 	const PxReal safeScale = PxMax(lengthScale, 1.0e-3f);
 	const PxReal tol = 1.0e-4f * safeScale;
-	const PxReal linRefThreshSq = (1.0e-3f * safeScale) * (1.0e-3f * safeScale);
-	const PxReal rotRefThreshSq = 2.0e-3f * 2.0e-3f;
+	const PxReal relLinRefThreshSq = (5.0e-3f * safeScale) * (5.0e-3f * safeScale);
+	const PxReal rotRefThreshSq = 0.015f * 0.015f;
 	const PxReal idleDispThreshSq = (1.0e-6f * safeScale) * (1.0e-6f * safeScale);
 	const PxReal idleRotThreshSq = 1.0e-6f * 1.0e-6f;
 
@@ -1588,12 +1941,24 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGS(
 		b.qHat = integrateQuatExact(b.qStart, wPgs, dt);
 		b.p = b.pHat;
 		b.q = b.qHat;
-		if (!entryNeedRefresh)
+		syncBodyCachedDeltas(b);
+		if (!entryNeedRefresh && b.dAngLin.magnitudeSquared() > rotRefThreshSq)
+			entryNeedRefresh = true;
+	}
+	if (!entryNeedRefresh)
+	{
+		for (PxU32 j = 0; j < mJoints.size(); ++j)
 		{
-			const PxReal linDriftSq = (b.p - b.pLin).magnitudeSquared();
-			const PxReal rotDriftSq = avbdAcceptedRotationDisplacement(b.qLin, b.q).magnitudeSquared();
-			if (linDriftSq > linRefThreshSq || rotDriftSq > rotRefThreshSq)
+			const EmbedJoint& jnt = mJoints[j];
+			if (jnt.pointLock)
+				continue;
+			const PxVec3 dpA = (jnt.bodyA < nbBodies) ? mBodies[jnt.bodyA].dpLin : PxVec3(0.0f);
+			const PxVec3 dpB = (jnt.bodyB < nbBodies) ? mBodies[jnt.bodyB].dpLin : PxVec3(0.0f);
+			if ((dpA - dpB).magnitudeSquared() > relLinRefThreshSq)
+			{
 				entryNeedRefresh = true;
+				break;
+			}
 		}
 	}
 
@@ -1639,6 +2004,7 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGS(
 			{
 				mBodies[i].pLin = mBodies[i].p;
 				mBodies[i].qLin = mBodies[i].q;
+				syncBodyCachedDeltas(mBodies[i]);
 			}
 		}
 	}
@@ -1686,13 +2052,25 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGS(
 				const PxQuat prevQ = mBodies[bi].q;
 				solveBodyPrimal(bi, invH2);
 				maxStep = PxMax(maxStep, (mBodies[bi].p - prevP).magnitude());
-				maxStep = PxMax(maxStep, avbdAcceptedRotationDisplacement(prevQ, mBodies[bi].q).magnitude() * lengthScale);
-				if (!needRefresh)
+				if (!(prevQ == mBodies[bi].q || prevQ == -mBodies[bi].q))
+					maxStep = PxMax(maxStep, avbdQuatDeltaApply(prevQ, mBodies[bi].q).magnitude() * lengthScale);
+				if (!needRefresh && mBodies[bi].dAngLin.magnitudeSquared() > rotRefThreshSq)
+					needRefresh = true;
+			}
+		}
+		if (!needRefresh)
+		{
+			for (PxU32 j = 0; j < mJoints.size(); ++j)
+			{
+				const EmbedJoint& jnt = mJoints[j];
+				if (jnt.pointLock)
+					continue;
+				const PxVec3 dpA = (jnt.bodyA < nbBodies) ? mBodies[jnt.bodyA].dpLin : PxVec3(0.0f);
+				const PxVec3 dpB = (jnt.bodyB < nbBodies) ? mBodies[jnt.bodyB].dpLin : PxVec3(0.0f);
+				if ((dpA - dpB).magnitudeSquared() > relLinRefThreshSq)
 				{
-					const PxReal linDriftSq = (mBodies[bi].p - mBodies[bi].pLin).magnitudeSquared();
-					const PxReal rotDriftSq = avbdAcceptedRotationDisplacement(mBodies[bi].qLin, mBodies[bi].q).magnitudeSquared();
-					if (linDriftSq > linRefThreshSq || rotDriftSq > rotRefThreshSq)
-						needRefresh = true;
+					needRefresh = true;
+					break;
 				}
 			}
 		}
@@ -1702,12 +2080,13 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGS(
 			{
 				mBodies[bi].pLin = mBodies[bi].p;
 				mBodies[bi].qLin = mBodies[bi].q;
+				syncBodyCachedDeltas(mBodies[bi]);
 			}
 			for (PxU32 j = 0; j < mJoints.size(); ++j)
 				refreshJoint(j, dt, dt, false);
 		}
-		updateDuals(dt, dt, lengthScale);
-		if (sweep >= 1u && maxJointResidual() <= tol && maxStep <= tol)
+		const PxReal maxErr = updateDuals(dt, dt, lengthScale);
+		if ((sweep >= 1u || iterIdx > 0u) && maxErr <= tol && maxStep <= tol)
 			break;
 	}
 
@@ -1814,8 +2193,10 @@ void AvbdEmbeddedIslandBlock::solveVelIterPGS(
 	const PxU32 nbBodies = mBodies.size();
 
 	// Save full-step poses, project current PGS velocities around the converged pose with C0 = 0.
-	PxArray<PxVec3> savedP(nbBodies);
-	PxArray<PxQuat> savedQ(nbBodies);
+	mSavedPScratch.resizeUninitialized(nbBodies);
+	mSavedQScratch.resizeUninitialized(nbBodies);
+	PxVec3* savedP = mSavedPScratch.begin();
+	PxQuat* savedQ = mSavedQScratch.begin();
 	for (PxU32 i = 0; i < nbBodies; ++i)
 	{
 		EmbedBody& b = mBodies[i];
@@ -1835,6 +2216,7 @@ void AvbdEmbeddedIslandBlock::solveVelIterPGS(
 			b.qHat = integrateQuatExact(b.qStart, wPgs, dt);
 			b.p = b.pHat;
 			b.q = b.qHat;
+			syncBodyCachedDeltas(b);
 			b.worldInertia0 = computeWorldInertiaFromInv(b.invInertia, b.qStart);
 			b.inertiaWorldInvH2 = b.worldInertia0 * invH2;
 		}
@@ -1848,6 +2230,7 @@ void AvbdEmbeddedIslandBlock::solveVelIterPGS(
 			b.qHat = integrateQuatExact(b.qStart, b.kinAngVel, dt);
 			b.p = b.pHat;
 			b.q = b.qHat;
+			syncBodyCachedDeltas(b);
 		}
 	}
 
@@ -1873,6 +2256,7 @@ void AvbdEmbeddedIslandBlock::solveVelIterPGS(
 		b.q = savedQ[i];
 		b.pLin = savedP[i];
 		b.qLin = savedQ[i];
+		syncBodyCachedDeltas(b);
 	}
 }
 

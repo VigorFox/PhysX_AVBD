@@ -204,6 +204,13 @@ private:
 		PxQuat q;
 		PxVec3 pLin;
 		PxQuat qLin;
+		// Cached deltas updated whenever (p,q) or (pLin,qLin)/(pStart,qStart) change.
+		PxVec3 dpLin;
+		PxVec3 dAngLin;
+		PxVec3 dpStart;
+		PxVec3 dAngStart;
+		PxQuat qErrLin;
+		PxU8 linIdentical;
 		PxReal massInvH2;
 		PxMat33 inertiaWorldInvH2;
 		// PGS incremental tracking
@@ -264,6 +271,14 @@ private:
 		bool isPgsMode;
 	};
 
+	struct SavedRowState
+	{
+		PxReal C0, CLin, lambda, rho, minLambda, maxLambda, driveK, driveBaseForce, cachedInvMobility;
+		PxU8 flags;
+	};
+
+	static void syncBodyCachedDeltas(EmbedBody& b);
+
 	PxU32 findOrAddBody(PxU32 solverIdx, const PxsBodyCore* core, const PxTransform& frameStartPose,
 		PxReal invMass, const PxVec3& invInertia, PxU16 lockFlags, bool isDynamic, bool isKinematic,
 		const PxVec3& kinLinVel, const PxVec3& kinAngVel);
@@ -272,11 +287,15 @@ private:
 	PxTransform getJointBodyPose(PxU32 bodyIdx, const PxTransform& staticPose) const;
 	void refreshJoint(PxU32 jointIdx, PxReal h, PxReal totalDt, bool beginSubstep);
 	PxReal evalRowC(const EmbedJoint& jnt, PxU32 r, const PxVec3* candPos, const PxQuat* candQuat, PxU32 candBody) const;
+	PxReal evalRowCFastCand(const EmbedJoint& jnt, PxU32 r, PxU32 candBody,
+		const PxVec3& candP, const PxQuat& candQ,
+		const PxVec3& candDpLin, const PxVec3& candDAngLin,
+		const PxVec3& candDpStart, const PxVec3& candDAngStart) const;
 	PxReal computeHardRowPenalty(const EmbedJoint& jnt, PxU32 r, PxReal invH2, PxReal* dualStepOut) const;
 	PxReal computeDriveRowPenalty(const EmbedJoint& jnt, PxU32 r) const;
 	double evalBodyEnergy(PxU32 bi, const PxVec3& candP, const PxQuat& candQ, PxReal invH2) const;
 	void solveBodyPrimal(PxU32 bi, PxReal invH2);
-	void updateDuals(PxReal h, PxReal totalDt, PxReal lengthScale);
+	PxReal updateDuals(PxReal h, PxReal totalDt, PxReal lengthScale);
 	void runVelProjectionSweeps(PxReal h, PxU32 nbSweeps);
 
 	PxReal maxJointResidual() const;
@@ -286,6 +305,10 @@ private:
 	PxArray<EmbedJoint> mJoints;
 	PxArray<PxU32> mBodyJointOffsets;
 	PxArray<PxU32> mBodyJointIndices;
+	PxArray<PxU32> mIncidenceCursor;
+	PxArray<SavedRowState> mSavedRowsScratch;
+	PxArray<PxVec3> mSavedPScratch;
+	PxArray<PxQuat> mSavedQScratch;
 	PxHashMap<PxU32, PxU32> mSolverIdxToLocal;
 	PxU32 mSweepsPerSubstep;
 	PxU32 mSweepsSubstep0;
