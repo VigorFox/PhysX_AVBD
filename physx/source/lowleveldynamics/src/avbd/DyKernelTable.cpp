@@ -318,6 +318,16 @@ KernelTable KernelTable::makeAvbdCpu()
     return t;
 }
 
+bool Dy::avbdCpuSupportsAvx2Fma()
+{
+#if defined(PX_AVBD_AVX256) && defined(PX_AVBD_AVX2_FMA)
+    static const bool supported = avbdUseAvx2Fma();
+    return supported;
+#else
+    return false;
+#endif
+}
+
 bool Dy::avbdKernelLdltSelfCheck()
 {
 	PxReal A[6][6];

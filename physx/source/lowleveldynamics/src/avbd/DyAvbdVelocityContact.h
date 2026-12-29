@@ -34,12 +34,7 @@ static constexpr PxU32 AVBD_MATERIAL_MAX_ITERS = 32;
 static constexpr PxReal AVBD_BOUNCE_SOR = 0.5f;
 struct AvbdMaterialRow
 {
-	PxU32 rowIndex;
-	// One common finalized-pose application point, expressed as a world arm
-	// from each endpoint COM.  Equal/opposite material impulses at distinct
-	// persistent AL anchors would manufacture an internal couple.
-	PxVec3 armA;
-	PxVec3 armB;
+	// First 56 bytes: hot solve-loop state (fits in a single 64-byte cache line).
 	// Normal load already supplied by the accepted OGC pose objective. It
 	// contributes Coulomb capacity and the public maxImpulse budget, but is not
 	// scattered a second time by the velocity complementarity solve.
@@ -52,13 +47,20 @@ struct AvbdMaterialRow
 	PxReal normalEffectiveMass;
 	PxReal maxNormalImpulse;
 	PxReal tangentStep;
-    // Inverse of the 2D tangential mobility in the frozen contact frame.
-    PxVec3 tangentInverse;
+	// Inverse of the 2D tangential mobility in the frozen contact frame.
+	PxVec3 tangentInverse;
 	PxU8 solveNormal;
 	PxU8 solveTangent;
 	// Joint-coupled fallback normal uses the COM projection until the generic
 	// hard-joint Schur mobility is available; tangents retain spatial response.
 	PxU8 normalLinearOnly;
+	// Cold setup / writeback metadata (unused during velocity sweep iterations).
+	PxU32 rowIndex;
+	// One common finalized-pose application point, expressed as a world arm
+	// from each endpoint COM.  Equal/opposite material impulses at distinct
+	// persistent AL anchors would manufacture an internal couple.
+	PxVec3 armA;
+	PxVec3 armB;
 };
 
 struct AvbdMaterialAxis

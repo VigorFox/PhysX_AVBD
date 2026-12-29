@@ -107,6 +107,7 @@ struct AvbdSolverBody
 	// primal reuses it on every GS sweep.
 	PxReal massInvH2;
 	PxMat33 inertiaWorldInvH2;
+	PxMat33 invInertiaWorld;
 	PxU8 disableGravity;
 	PxU8 isKinematic;
 	PxU8 hasStaticTouch;
@@ -663,7 +664,7 @@ private:
     struct AvbdSmallIsland;
     void buildSmallIslands(const PxArray<PxU32>& comp, const PxArray<PxU32>& compSize, PxArray<PxU8>& writable, const PxArray<PxU8>& jointPrograms);
     PxReal runSmallIslandPrimalSweep(const AvbdSmallIsland& isl);
-    void runSmallIslandDualSweep(const AvbdSmallIsland& isl);
+    void runSmallIslandDualSweep(const AvbdSmallIsland& isl, bool writeWarm);
     bool checkSmallIslandConvergence(const AvbdSmallIsland& isl, PxReal primalStep, PxReal feasibilityTolerance, PxU32& convergedSweeps) const;
     void solveSmallIsland(PxU32 islandIdx);
     void finishFallbackSmallIslands();
@@ -717,7 +718,7 @@ private:
     PxArray<PxU32> mIncidenceFacePacketRows;
     PxU32 mIncidenceDirtySupportStart=0;
     void solveIncidenceContact(PxU32 row);
-    enum { NodalMatchStage=4, NodalLoadStage=5, IncidenceHistoryStage=6, NodalImpactStage=7, WarmCheckStage=8, SurfacePackStage=9, MaterialSolveStage=10, MaterialResidualStage=11, MaterialIslandStage=12, PointInterfaceStage=13, NpContactPackStage=14, HostCollectStage=15, MaterialCompileStage=16, SheetRangeStage=17, JointRefreshStage=18, DualJointStage=19, DualContactStage=20, FinishJointsStage=21, FinalizeBodiesStage=22, IslandSolveStage=23, ContactConditionStage=24, FeatherstoneStepStage=25, LocalStageCount=26 };
+    enum { NodalMatchStage=4, NodalLoadStage=5, IncidenceHistoryStage=6, NodalImpactStage=7, WarmCheckStage=8, SurfacePackStage=9, MaterialSolveStage=10, MaterialResidualStage=11, MaterialIslandStage=12, PointInterfaceStage=13, NpContactPackStage=14, HostCollectStage=15, MaterialCompileStage=16, SheetRangeStage=17, JointRefreshStage=18, DualJointStage=19, DualContactStage=20, FinishJointsStage=21, FinalizeBodiesStage=22, IslandSolveStage=23, ContactConditionStage=24, FeatherstoneStepStage=25, MaterialColoredSpinStage=26, RigidColorSpinStage=27, LocalStageCount=28 };
     AvbdNodalShellSampleT<AvbdNodalReal> sampleNodalRow(PxU32 row,PxU32 block,const PxVec3* candidate=NULL,
         PxU32 peer=PX_MAX_U32,const PxVec3* peerCandidate=NULL,AvbdNodalWorkT<AvbdNodalReal>* work=NULL,
         AvbdNodalPlaneRange* plane=NULL,AvbdNodalTrialVertices* vertices=NULL,PxReal* rowOpenRadius=NULL,
@@ -754,6 +755,10 @@ private:
 	PxReal solvePrimalRigidBlock(PxU32 i, PxReal invH2);
 	void applyDual();
     void applyDualRange(PxU32 begin,PxU32 end,bool skipSmallIslands=false);
+    void applyDualRangeFastRigid(PxU32 begin,PxU32 end,bool skipSmallIslands,bool writeWarm);
+    void applyDualRangeFastRigidIndexed(const PxU32* rowIndices,PxU32 count,bool writeWarm);
+    void runMaterialColoredSpinWorker();
+    void runRigidColorSpinWorker();
 	void prepareImpactMaterial(PxReal dt,const PxArray<PxU8>& materialBody,PxU32 materialEnd);
 	void compileImpactMaterialRange(PxU32 begin,PxU32 end);
 	template<bool InlineSeal> void compileImpactMaterialRangeImpl(PxU32 begin,PxU32 end);
@@ -993,6 +998,7 @@ private:
 	PxArray<AvbdMaterialRow> mMaterialRowsScratch;
 	PxArray<AvbdSealedMaterialDelta> mMaterialDeltaScratch;
     AvbdContactMaterial mContactMaterial;
+    PxArray<AvbdMaterialCoopSlot> mRigidSpinSlots;
     bool advanceContactMaterial();
     void publishContactMaterial();
     void publishNpContactImpulses();
@@ -1095,7 +1101,7 @@ private:
         PxU32 sheetIndex = 0, sheetIteration = 0;
         bool sheetOnly = false, sheetSweepPrepared = false;
         PxU32 smallIslandCursor = 0, largeBodyCount = 0, largeJointCount = 0;
-        bool smallIslandsPending = false, smallIslandsActive = false, largeHasArtics = false, topologyCacheHit = false;
+        bool smallIslandsPending = false, smallIslandsActive = false, largeHasArtics = false, topologyCacheHit = false, rigidSpinPending = false;
         PxU32 localBudget=0,localCursor=0,dualCursor=0,queryCursor=0;
         PxU64 localBlocks=0,localRows=0,localColorWork=0;
         AvbdRigidGroup retiredGroupStats={};

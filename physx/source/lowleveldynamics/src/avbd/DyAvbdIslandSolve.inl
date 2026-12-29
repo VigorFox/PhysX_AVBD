@@ -680,16 +680,27 @@ PxReal AvbdDynamicsContext::runSmallIslandPrimalSweep(const AvbdSmallIsland& isl
     return primalStep;
 }
 
-void AvbdDynamicsContext::runSmallIslandDualSweep(const AvbdSmallIsland& isl)
+void AvbdDynamicsContext::runSmallIslandDualSweep(const AvbdSmallIsland& isl, bool writeWarm)
 {
     const PxU32 cStart = isl.contactStart, cEnd = cStart + isl.contactCount;
     const PxU32 jStart = isl.jointStart, jEnd = jStart + isl.jointCount;
     const PxU32 aStart = isl.articStart, aEnd = aStart + isl.articCount;
 
-    for (PxU32 idx = cStart; idx < cEnd; ++idx)
+    if (cStart < cEnd)
     {
-        const PxU32 r = mIslandContacts[idx];
-        applyDualRange(r, r + 1);
+        if (!mStep.localBudget && !mStep.hasParticleBlocks && !mStep.pointNetworkRetired &&
+            !mStep.particlesRetired && !mStep.hasPointNetwork && mContactRowCount <= mNpContactRowCount)
+        {
+            applyDualRangeFastRigidIndexed(mIslandContacts.begin() + cStart, cEnd - cStart, writeWarm);
+        }
+        else
+        {
+            for (PxU32 idx = cStart; idx < cEnd; ++idx)
+            {
+                const PxU32 r = mIslandContacts[idx];
+                applyDualRange(r, r + 1);
+            }
+        }
     }
     for (PxU32 idx = jStart; idx < jEnd; ++idx)
     {
@@ -800,7 +811,8 @@ void AvbdDynamicsContext::solveSmallIsland(PxU32 islandIdx)
         for (PxU32 idx = aStart; idx < aEnd; ++idx)
             refreshSingleArticJointInPlace(mIslandArtics[idx]);
 
-        runSmallIslandDualSweep(isl);
+        const bool writeWarm = (iter + 1u >= isl.iterationLimit) || isl.contactJointClosure;
+        runSmallIslandDualSweep(isl, writeWarm);
         ++isl.completedSweeps;
 
         if (isl.rcArticCount > 0)
@@ -881,7 +893,8 @@ void AvbdDynamicsContext::finishFallbackSmallIslands()
                     mStep.rowProgramValid = true;
                 }
             }
-            runSmallIslandDualSweep(isl);
+            const bool writeWarm = (iter + 1u >= isl.iterationLimit) || isl.contactJointClosure;
+        runSmallIslandDualSweep(isl, writeWarm);
             ++isl.completedSweeps;
             if (isl.rcArticCount > 0)
             {

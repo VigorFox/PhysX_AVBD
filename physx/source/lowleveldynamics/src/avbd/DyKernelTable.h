@@ -186,6 +186,7 @@ struct KernelTable
 };
 
 bool avbdKernelLdltSelfCheck();
+bool avbdCpuSupportsAvx2Fma();
 
 } // namespace Dy
 } // namespace physx

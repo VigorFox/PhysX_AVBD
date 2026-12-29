@@ -74,22 +74,79 @@ struct PatchVel2BodyAvx2Fma
         c2 = _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(va->coordinate[2])), _mm_loadu_pd(vb->coordinate[2]), 1);
     }
 
-    PX_FORCE_INLINE PxReal speed(const AvbdMaterialAxis& axis) const
+    PX_FORCE_INLINE double speedDouble(const AvbdMaterialAxis& axis) const
     {
         __m256d acc = _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(axis.jacobian[0])), c0);
         acc = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(axis.jacobian[1])), c1, acc);
         acc = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(axis.jacobian[2])), c2, acc);
         const __m128d pair = _mm_add_pd(_mm256_castpd256_pd128(acc), _mm256_extractf128_pd(acc, 1));
-        return PxReal(axis.baseSpeed + _mm_cvtsd_f64(_mm_add_sd(pair, _mm_unpackhi_pd(pair, pair))));
+        return axis.baseSpeed + _mm_cvtsd_f64(_mm_add_sd(pair, _mm_unpackhi_pd(pair, pair)));
+    }
+
+    PX_FORCE_INLINE PxReal speed(const AvbdMaterialAxis& axis) const
+    {
+        return PxReal(speedDouble(axis));
+    }
+
+    PX_FORCE_INLINE void speedPairDouble(const AvbdMaterialAxis& a0, const AvbdMaterialAxis& a1,
+        double& out0, double& out1) const
+    {
+        __m256d acc0 = _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(a0.jacobian[0])), c0);
+        __m256d acc1 = _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(a1.jacobian[0])), c0);
+        acc0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a0.jacobian[1])), c1, acc0);
+        acc1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a1.jacobian[1])), c1, acc1);
+        acc0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a0.jacobian[2])), c2, acc0);
+        acc1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a1.jacobian[2])), c2, acc1);
+        const __m128d p0 = _mm_add_pd(_mm256_castpd256_pd128(acc0), _mm256_extractf128_pd(acc0, 1));
+        const __m128d p1 = _mm_add_pd(_mm256_castpd256_pd128(acc1), _mm256_extractf128_pd(acc1, 1));
+        const __m128d sums = _mm_add_pd(_mm_unpacklo_pd(p0, p1), _mm_unpackhi_pd(p0, p1));
+        out0 = a0.baseSpeed + _mm_cvtsd_f64(sums);
+        out1 = a1.baseSpeed + _mm_cvtsd_f64(_mm_unpackhi_pd(sums, sums));
+    }
+
+    PX_FORCE_INLINE void speedPair(const AvbdMaterialAxis& a0, const AvbdMaterialAxis& a1,
+        PxReal& out0, PxReal& out1) const
+    {
+        double d0, d1;
+        speedPairDouble(a0, a1, d0, d1);
+        out0 = PxReal(d0);
+        out1 = PxReal(d1);
+    }
+
+    PX_FORCE_INLINE void scatterDouble(const AvbdMaterialAxis& axis, double impulse)
+    {
+        const __m256d f = _mm256_set1_pd(impulse);
+        c0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(axis.response[0])), f, c0);
+        c1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(axis.response[1])), f, c1);
+        c2 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(axis.response[2])), f, c2);
     }
 
     PX_FORCE_INLINE void scatter(const AvbdMaterialAxis& axis, PxReal impulse)
     {
         if(!PxIsFinite(impulse) || PxAbs(impulse) < 1e-12f) return;
-        const __m256d f = _mm256_set1_pd(double(impulse));
-        c0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(axis.response[0])), f, c0);
-        c1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(axis.response[1])), f, c1);
-        c2 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(axis.response[2])), f, c2);
+        scatterDouble(axis, double(impulse));
+    }
+
+    PX_FORCE_INLINE void scatterPair(const AvbdMaterialAxis& a0, PxReal i0,
+        const AvbdMaterialAxis& a1, PxReal i1)
+    {
+        const bool ok0 = PxIsFinite(i0) && PxAbs(i0) >= 1e-12f;
+        const bool ok1 = PxIsFinite(i1) && PxAbs(i1) >= 1e-12f;
+        if(ok0 && ok1)
+        {
+            const __m256d f0 = _mm256_set1_pd(double(i0));
+            const __m256d f1 = _mm256_set1_pd(double(i1));
+            c0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a1.response[0])), f1,
+                _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a0.response[0])), f0, c0));
+            c1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a1.response[1])), f1,
+                _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a0.response[1])), f0, c1));
+            c2 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a1.response[2])), f1,
+                _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_loadu_ps(a0.response[2])), f0, c2));
+        }
+        else if(ok0)
+            scatterDouble(a0, double(i0));
+        else if(ok1)
+            scatterDouble(a1, double(i1));
     }
 
     PX_FORCE_INLINE void store() const
@@ -122,21 +179,73 @@ struct PatchVel1BodyAvx2Fma
         return _mm_cvtps_pd(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(f + 2u * Side))));
     }
 
-    PX_FORCE_INLINE PxReal speed(const AvbdMaterialAxis& axis) const
+    PX_FORCE_INLINE double speedDouble(const AvbdMaterialAxis& axis) const
     {
         __m128d acc = _mm_mul_pd(load2(axis.jacobian[0]), c0);
         acc = _mm_fmadd_pd(load2(axis.jacobian[1]), c1, acc);
         acc = _mm_fmadd_pd(load2(axis.jacobian[2]), c2, acc);
-        return PxReal(axis.baseSpeed + _mm_cvtsd_f64(_mm_add_sd(acc, _mm_unpackhi_pd(acc, acc))));
+        return axis.baseSpeed + _mm_cvtsd_f64(_mm_add_sd(acc, _mm_unpackhi_pd(acc, acc)));
+    }
+
+    PX_FORCE_INLINE PxReal speed(const AvbdMaterialAxis& axis) const
+    {
+        return PxReal(speedDouble(axis));
+    }
+
+    PX_FORCE_INLINE void speedPairDouble(const AvbdMaterialAxis& a0, const AvbdMaterialAxis& a1,
+        double& out0, double& out1) const
+    {
+        __m128d acc0 = _mm_mul_pd(load2(a0.jacobian[0]), c0);
+        __m128d acc1 = _mm_mul_pd(load2(a1.jacobian[0]), c0);
+        acc0 = _mm_fmadd_pd(load2(a0.jacobian[1]), c1, acc0);
+        acc1 = _mm_fmadd_pd(load2(a1.jacobian[1]), c1, acc1);
+        acc0 = _mm_fmadd_pd(load2(a0.jacobian[2]), c2, acc0);
+        acc1 = _mm_fmadd_pd(load2(a1.jacobian[2]), c2, acc1);
+        const __m128d sums = _mm_add_pd(_mm_unpacklo_pd(acc0, acc1), _mm_unpackhi_pd(acc0, acc1));
+        out0 = a0.baseSpeed + _mm_cvtsd_f64(sums);
+        out1 = a1.baseSpeed + _mm_cvtsd_f64(_mm_unpackhi_pd(sums, sums));
+    }
+
+    PX_FORCE_INLINE void speedPair(const AvbdMaterialAxis& a0, const AvbdMaterialAxis& a1,
+        PxReal& out0, PxReal& out1) const
+    {
+        double d0, d1;
+        speedPairDouble(a0, a1, d0, d1);
+        out0 = PxReal(d0);
+        out1 = PxReal(d1);
+    }
+
+    PX_FORCE_INLINE void scatterDouble(const AvbdMaterialAxis& axis, double impulse)
+    {
+        const __m128d f = _mm_set1_pd(impulse);
+        c0 = _mm_fmadd_pd(load2(axis.response[0]), f, c0);
+        c1 = _mm_fmadd_pd(load2(axis.response[1]), f, c1);
+        c2 = _mm_fmadd_pd(load2(axis.response[2]), f, c2);
     }
 
     PX_FORCE_INLINE void scatter(const AvbdMaterialAxis& axis, PxReal impulse)
     {
         if(!PxIsFinite(impulse) || PxAbs(impulse) < 1e-12f) return;
-        const __m128d f = _mm_set1_pd(double(impulse));
-        c0 = _mm_fmadd_pd(load2(axis.response[0]), f, c0);
-        c1 = _mm_fmadd_pd(load2(axis.response[1]), f, c1);
-        c2 = _mm_fmadd_pd(load2(axis.response[2]), f, c2);
+        scatterDouble(axis, double(impulse));
+    }
+
+    PX_FORCE_INLINE void scatterPair(const AvbdMaterialAxis& a0, PxReal i0,
+        const AvbdMaterialAxis& a1, PxReal i1)
+    {
+        const bool ok0 = PxIsFinite(i0) && PxAbs(i0) >= 1e-12f;
+        const bool ok1 = PxIsFinite(i1) && PxAbs(i1) >= 1e-12f;
+        if(ok0 && ok1)
+        {
+            const __m128d f0 = _mm_set1_pd(double(i0));
+            const __m128d f1 = _mm_set1_pd(double(i1));
+            c0 = _mm_fmadd_pd(load2(a1.response[0]), f1, _mm_fmadd_pd(load2(a0.response[0]), f0, c0));
+            c1 = _mm_fmadd_pd(load2(a1.response[1]), f1, _mm_fmadd_pd(load2(a0.response[1]), f0, c1));
+            c2 = _mm_fmadd_pd(load2(a1.response[2]), f1, _mm_fmadd_pd(load2(a0.response[2]), f0, c2));
+        }
+        else if(ok0)
+            scatterDouble(a0, double(i0));
+        else if(ok1)
+            scatterDouble(a1, double(i1));
     }
 
     PX_FORCE_INLINE void store() const
@@ -147,9 +256,547 @@ struct PatchVel1BodyAvx2Fma
     }
 };
 
+PX_FORCE_INLINE void applyNormalUpdateAvx2Fma(
+    AvbdMaterialRow& state, double gapD,
+    PxReal& outDn, bool& anyChanged, bool& largeStep)
+{
+    const PxReal old = state.normalImpulse;
+    const PxReal gap = PxReal(gapD);
+    const PxReal next = PxClamp(old - gap * state.normalEffectiveMass, 0.f, state.maxNormalImpulse);
+    const PxReal dN = next - old;
+    const PxReal absDn = PxAbs(dN);
+    if(absDn >= 1e-12f && PxIsFinite(dN))
+    {
+        state.normalImpulse = next;
+        state.normalCapacity = state.positionNormalImpulse + next;
+        outDn = dN;
+        anyChanged = true;
+        if(!largeStep)
+        {
+            const PxReal scale = PxMax(1.0f, PxMax(PxAbs(gap), PxAbs(state.normalTarget)));
+            if(absDn > 1.0e-3f * scale * state.normalEffectiveMass)
+                largeStep = true;
+        }
+    }
+    else
+        outDn = 0.0f;
+}
+
+PX_FORCE_INLINE void applyTangentUpdateAvx2Fma(
+    AvbdMaterialRow& state, PxReal friction, double vt0D, double vt1D,
+    PxReal& outD0, PxReal& outD1, bool& anyChanged, bool& largeStep)
+{
+    const PxReal vt0 = PxReal(vt0D), vt1 = PxReal(vt1D);
+    PxReal j0 = 0.0f, j1 = 0.0f;
+    bool stick = false;
+    if(state.tangentInverse.x > 0.f)
+    {
+        const PxVec3& inv = state.tangentInverse;
+        const PxReal a = state.tangentImpulse0 - inv.x * vt0 - inv.y * vt1;
+        const PxReal b = state.tangentImpulse1 - inv.y * vt0 - inv.z * vt1;
+        const double radius = double(state.normalCapacity) * double(friction);
+        stick = PxIsFinite(a) && PxIsFinite(b) && double(a) * a + double(b) * b <= radius * radius;
+        if(stick) { j0 = a; j1 = b; }
+    }
+    if(!stick)
+    {
+        j0 = state.tangentImpulse0 - state.tangentStep * vt0;
+        j1 = state.tangentImpulse1 - state.tangentStep * vt1;
+        avbdProjectCoulomb(state.normalCapacity, friction, j0, j1);
+    }
+    const PxReal d0 = j0 - state.tangentImpulse0;
+    const PxReal d1 = j1 - state.tangentImpulse1;
+    if(PxAbs(d0) >= 1e-12f || PxAbs(d1) >= 1e-12f)
+    {
+        state.tangentImpulse0 = j0;
+        state.tangentImpulse1 = j1;
+        outD0 = d0;
+        outD1 = d1;
+        anyChanged = true;
+        if(!largeStep)
+        {
+            const PxReal thresh = 1.0e-3f * state.tangentStep;
+            const PxReal vScaleSq = PxMax(1.0f, vt0 * vt0 + vt1 * vt1);
+            if(d0 * d0 + d1 * d1 > (thresh * thresh) * vScaleSq)
+                largeStep = true;
+        }
+    }
+    else
+    {
+        outD0 = 0.0f;
+        outD1 = 0.0f;
+    }
+}
+
+template<bool Measure, bool Friction, class Vel>
+PX_FORCE_INLINE void visitPointFusedAvx2Fma(Vel& v, AvbdMaterialRow& state,
+    const AvbdMaterialPoint& point, AvbdMaterialResidual& residual, bool& anyChanged, bool& largeStep)
+{
+    if(state.solveNormal)
+    {
+        const double gapD = v.speedDouble(point.axes[0]) - double(state.normalTarget);
+        if(Measure)
+        {
+            const PxReal gap = PxReal(gapD);
+            PxReal e = state.normalImpulse > 1e-8f ? PxAbs(gap) : PxMax(0.f, -gap);
+            if(state.normalImpulse >= state.maxNormalImpulse)
+                e = state.maxNormalImpulse == 0 ? 0.f : PxMax(0.f, gap);
+            residual.include(e, PxMax(PxAbs(gap), PxAbs(state.normalTarget)));
+        }
+        else
+        {
+            PxReal dN;
+            applyNormalUpdateAvx2Fma(state, gapD, dN, anyChanged, largeStep);
+            if(dN != 0.0f)
+                v.scatterDouble(point.axes[0], double(dN));
+        }
+    }
+    if(Friction && state.solveTangent)
+    {
+        if(!Measure)
+        {
+            if(state.normalCapacity <= 0.0f)
+            {
+                const PxReal d0 = -state.tangentImpulse0;
+                const PxReal d1 = -state.tangentImpulse1;
+                if(PxAbs(d0) >= 1e-12f || PxAbs(d1) >= 1e-12f)
+                {
+                    state.tangentImpulse0 = 0.0f;
+                    state.tangentImpulse1 = 0.0f;
+                    v.scatterPair(point.axes[1], d0, point.axes[2], d1);
+                    anyChanged = true;
+                    largeStep = true;
+                }
+                return;
+            }
+            double vt0D, vt1D;
+            v.speedPairDouble(point.axes[1], point.axes[2], vt0D, vt1D);
+            PxReal d0, d1;
+            applyTangentUpdateAvx2Fma(state, point.friction, vt0D, vt1D, d0, d1, anyChanged, largeStep);
+            if(d0 != 0.0f || d1 != 0.0f)
+                v.scatterPair(point.axes[1], d0, point.axes[2], d1);
+        }
+        else
+        {
+            PxReal vt0, vt1;
+            v.speedPair(point.axes[1], point.axes[2], vt0, vt1);
+            PxReal j0 = state.tangentImpulse0 - state.tangentStep * vt0;
+            PxReal j1 = state.tangentImpulse1 - state.tangentStep * vt1;
+            avbdProjectCoulomb(state.normalCapacity, point.friction, j0, j1);
+            const PxReal d0 = j0 - state.tangentImpulse0, d1 = j1 - state.tangentImpulse1;
+            const PxReal dSq = d0 * d0 + d1 * d1;
+            const PxReal vSq = vt0 * vt0 + vt1 * vt1;
+            const PxReal e = dSq > 0.f ? (PxSqrt(dSq) / state.tangentStep) : 0.f;
+            const PxReal s = vSq > 0.f ? PxSqrt(vSq) : 0.f;
+            residual.include(e, s);
+        }
+    }
+}
+
+// 2-way point-interleaved solver for two guaranteed-disjoint 2-body patches.
+// Runs two independent FP64 FMA velocity-delta dependency chains concurrently
+// on the core's dual FMA ports while preserving exact per-patch GS order.
+template<bool Friction>
+PX_FORCE_INLINE void visitPatchPair2BodyAvx2Fma(AvbdContactMaterial& p,
+    const AvbdMaterialPatch& pa, const AvbdMaterialPatch& pb,
+    AvbdMaterialRow* states, bool& anyChangedA, bool& largeStepA, bool& anyChangedB, bool& largeStepB)
+{
+    PatchVel2BodyAvx2Fma va(&p.delta[pa.body[0]], &p.delta[pa.body[1]]);
+    PatchVel2BodyAvx2Fma vb(&p.delta[pb.body[0]], &p.delta[pb.body[1]]);
+    bool chA = false, chB = false;
+    const PxU32 minCnt = PxMin(pa.count, pb.count);
+    const AvbdMaterialPoint* ptsA = p.points.begin() + pa.begin;
+    const AvbdMaterialPoint* ptsB = p.points.begin() + pb.begin;
+
+    for(PxU32 k = 0; k < minCnt; ++k)
+    {
+        const AvbdMaterialPoint& ptA = ptsA[k];
+        const AvbdMaterialPoint& ptB = ptsB[k];
+        AvbdMaterialRow& stA = states[ptA.state];
+        AvbdMaterialRow& stB = states[ptB.state];
+
+        // Normal speed (both chains in flight simultaneously)
+        const double gapA = stA.solveNormal ? (va.speedDouble(ptA.axes[0]) - double(stA.normalTarget)) : 0.0;
+        const double gapB = stB.solveNormal ? (vb.speedDouble(ptB.axes[0]) - double(stB.normalTarget)) : 0.0;
+
+        if(stA.solveNormal)
+        {
+            PxReal dNA;
+            applyNormalUpdateAvx2Fma(stA, gapA, dNA, chA, largeStepA);
+            if(dNA != 0.0f) va.scatterDouble(ptA.axes[0], double(dNA));
+        }
+        if(stB.solveNormal)
+        {
+            PxReal dNB;
+            applyNormalUpdateAvx2Fma(stB, gapB, dNB, chB, largeStepB);
+            if(dNB != 0.0f) vb.scatterDouble(ptB.axes[0], double(dNB));
+        }
+
+        if(Friction)
+        {
+            const bool tanA = (stA.solveTangent != 0 && stA.normalCapacity > 0.0f);
+            const bool tanB = (stB.solveTangent != 0 && stB.normalCapacity > 0.0f);
+            double vt0A = 0.0, vt1A = 0.0, vt0B = 0.0, vt1B = 0.0;
+            if(tanA) va.speedPairDouble(ptA.axes[1], ptA.axes[2], vt0A, vt1A);
+            if(tanB) vb.speedPairDouble(ptB.axes[1], ptB.axes[2], vt0B, vt1B);
+
+            if(tanA)
+            {
+                PxReal d0A, d1A;
+                applyTangentUpdateAvx2Fma(stA, ptA.friction, vt0A, vt1A, d0A, d1A, chA, largeStepA);
+                if(d0A != 0.0f || d1A != 0.0f) va.scatterPair(ptA.axes[1], d0A, ptA.axes[2], d1A);
+            }
+            else if(stA.solveTangent && (PxAbs(stA.tangentImpulse0) >= 1e-12f || PxAbs(stA.tangentImpulse1) >= 1e-12f))
+            {
+                const PxReal d0A = -stA.tangentImpulse0, d1A = -stA.tangentImpulse1;
+                stA.tangentImpulse0 = 0.0f; stA.tangentImpulse1 = 0.0f;
+                va.scatterPair(ptA.axes[1], d0A, ptA.axes[2], d1A);
+                chA = true; largeStepA = true;
+            }
+
+            if(tanB)
+            {
+                PxReal d0B, d1B;
+                applyTangentUpdateAvx2Fma(stB, ptB.friction, vt0B, vt1B, d0B, d1B, chB, largeStepB);
+                if(d0B != 0.0f || d1B != 0.0f) vb.scatterPair(ptB.axes[1], d0B, ptB.axes[2], d1B);
+            }
+            else if(stB.solveTangent && (PxAbs(stB.tangentImpulse0) >= 1e-12f || PxAbs(stB.tangentImpulse1) >= 1e-12f))
+            {
+                const PxReal d0B = -stB.tangentImpulse0, d1B = -stB.tangentImpulse1;
+                stB.tangentImpulse0 = 0.0f; stB.tangentImpulse1 = 0.0f;
+                vb.scatterPair(ptB.axes[1], d0B, ptB.axes[2], d1B);
+                chB = true; largeStepB = true;
+            }
+        }
+    }
+
+    AvbdMaterialResidual dummy;
+    for(PxU32 k = minCnt; k < pa.count; ++k)
+        visitPointFusedAvx2Fma<false, Friction>(va, states[ptsA[k].state], ptsA[k], dummy, chA, largeStepA);
+    for(PxU32 k = minCnt; k < pb.count; ++k)
+        visitPointFusedAvx2Fma<false, Friction>(vb, states[ptsB[k].state], ptsB[k], dummy, chB, largeStepB);
+
+    if(chA) { va.store(); anyChangedA = true; }
+    if(chB) { vb.store(); anyChangedB = true; }
+}
+
+// 3-way point-interleaved solver for three guaranteed-disjoint 2-body patches
+// (uses 9 live YMM velocity registers + 7 scratch YMM registers, zero spills).
+template<bool Friction>
+PX_FORCE_INLINE void visitPatchTriple2BodyAvx2Fma(AvbdContactMaterial& p,
+    const AvbdMaterialPatch& p0, const AvbdMaterialPatch& p1, const AvbdMaterialPatch& p2,
+    AvbdMaterialRow* states,
+    bool& anyChanged0, bool& largeStep0,
+    bool& anyChanged1, bool& largeStep1,
+    bool& anyChanged2, bool& largeStep2)
+{
+    PatchVel2BodyAvx2Fma v0(&p.delta[p0.body[0]], &p.delta[p0.body[1]]);
+    PatchVel2BodyAvx2Fma v1(&p.delta[p1.body[0]], &p.delta[p1.body[1]]);
+    PatchVel2BodyAvx2Fma v2(&p.delta[p2.body[0]], &p.delta[p2.body[1]]);
+    bool ch0 = false, ch1 = false, ch2 = false;
+    const PxU32 minCnt = PxMin(p0.count, PxMin(p1.count, p2.count));
+    const AvbdMaterialPoint* pts0 = p.points.begin() + p0.begin;
+    const AvbdMaterialPoint* pts1 = p.points.begin() + p1.begin;
+    const AvbdMaterialPoint* pts2 = p.points.begin() + p2.begin;
+
+    for(PxU32 k = 0; k < minCnt; ++k)
+    {
+        const AvbdMaterialPoint& pt0 = pts0[k];
+        const AvbdMaterialPoint& pt1 = pts1[k];
+        const AvbdMaterialPoint& pt2 = pts2[k];
+        AvbdMaterialRow& st0 = states[pt0.state];
+        AvbdMaterialRow& st1 = states[pt1.state];
+        AvbdMaterialRow& st2 = states[pt2.state];
+
+        const double g0 = st0.solveNormal ? (v0.speedDouble(pt0.axes[0]) - double(st0.normalTarget)) : 0.0;
+        const double g1 = st1.solveNormal ? (v1.speedDouble(pt1.axes[0]) - double(st1.normalTarget)) : 0.0;
+        const double g2 = st2.solveNormal ? (v2.speedDouble(pt2.axes[0]) - double(st2.normalTarget)) : 0.0;
+
+        if(st0.solveNormal)
+        {
+            PxReal dN;
+            applyNormalUpdateAvx2Fma(st0, g0, dN, ch0, largeStep0);
+            if(dN != 0.0f) v0.scatterDouble(pt0.axes[0], double(dN));
+        }
+        if(st1.solveNormal)
+        {
+            PxReal dN;
+            applyNormalUpdateAvx2Fma(st1, g1, dN, ch1, largeStep1);
+            if(dN != 0.0f) v1.scatterDouble(pt1.axes[0], double(dN));
+        }
+        if(st2.solveNormal)
+        {
+            PxReal dN;
+            applyNormalUpdateAvx2Fma(st2, g2, dN, ch2, largeStep2);
+            if(dN != 0.0f) v2.scatterDouble(pt2.axes[0], double(dN));
+        }
+
+        if(Friction)
+        {
+            const bool t0 = (st0.solveTangent != 0 && st0.normalCapacity > 0.0f);
+            const bool t1 = (st1.solveTangent != 0 && st1.normalCapacity > 0.0f);
+            const bool t2 = (st2.solveTangent != 0 && st2.normalCapacity > 0.0f);
+            double u0 = 0.0, w0 = 0.0, u1 = 0.0, w1 = 0.0, u2 = 0.0, w2 = 0.0;
+            if(t0) v0.speedPairDouble(pt0.axes[1], pt0.axes[2], u0, w0);
+            if(t1) v1.speedPairDouble(pt1.axes[1], pt1.axes[2], u1, w1);
+            if(t2) v2.speedPairDouble(pt2.axes[1], pt2.axes[2], u2, w2);
+
+            if(t0)
+            {
+                PxReal d0, d1;
+                applyTangentUpdateAvx2Fma(st0, pt0.friction, u0, w0, d0, d1, ch0, largeStep0);
+                if(d0 != 0.0f || d1 != 0.0f) v0.scatterPair(pt0.axes[1], d0, pt0.axes[2], d1);
+            }
+            else if(st0.solveTangent && (PxAbs(st0.tangentImpulse0) >= 1e-12f || PxAbs(st0.tangentImpulse1) >= 1e-12f))
+            {
+                const PxReal d0 = -st0.tangentImpulse0, d1 = -st0.tangentImpulse1;
+                st0.tangentImpulse0 = 0.0f; st0.tangentImpulse1 = 0.0f;
+                v0.scatterPair(pt0.axes[1], d0, pt0.axes[2], d1);
+                ch0 = true; largeStep0 = true;
+            }
+
+            if(t1)
+            {
+                PxReal d0, d1;
+                applyTangentUpdateAvx2Fma(st1, pt1.friction, u1, w1, d0, d1, ch1, largeStep1);
+                if(d0 != 0.0f || d1 != 0.0f) v1.scatterPair(pt1.axes[1], d0, pt1.axes[2], d1);
+            }
+            else if(st1.solveTangent && (PxAbs(st1.tangentImpulse0) >= 1e-12f || PxAbs(st1.tangentImpulse1) >= 1e-12f))
+            {
+                const PxReal d0 = -st1.tangentImpulse0, d1 = -st1.tangentImpulse1;
+                st1.tangentImpulse0 = 0.0f; st1.tangentImpulse1 = 0.0f;
+                v1.scatterPair(pt1.axes[1], d0, pt1.axes[2], d1);
+                ch1 = true; largeStep1 = true;
+            }
+
+            if(t2)
+            {
+                PxReal d0, d1;
+                applyTangentUpdateAvx2Fma(st2, pt2.friction, u2, w2, d0, d1, ch2, largeStep2);
+                if(d0 != 0.0f || d1 != 0.0f) v2.scatterPair(pt2.axes[1], d0, pt2.axes[2], d1);
+            }
+            else if(st2.solveTangent && (PxAbs(st2.tangentImpulse0) >= 1e-12f || PxAbs(st2.tangentImpulse1) >= 1e-12f))
+            {
+                const PxReal d0 = -st2.tangentImpulse0, d1 = -st2.tangentImpulse1;
+                st2.tangentImpulse0 = 0.0f; st2.tangentImpulse1 = 0.0f;
+                v2.scatterPair(pt2.axes[1], d0, pt2.axes[2], d1);
+                ch2 = true; largeStep2 = true;
+            }
+        }
+    }
+
+    AvbdMaterialResidual dummy;
+    for(PxU32 k = minCnt; k < p0.count; ++k)
+        visitPointFusedAvx2Fma<false, Friction>(v0, states[pts0[k].state], pts0[k], dummy, ch0, largeStep0);
+    for(PxU32 k = minCnt; k < p1.count; ++k)
+        visitPointFusedAvx2Fma<false, Friction>(v1, states[pts1[k].state], pts1[k], dummy, ch1, largeStep1);
+    for(PxU32 k = minCnt; k < p2.count; ++k)
+        visitPointFusedAvx2Fma<false, Friction>(v2, states[pts2[k].state], pts2[k], dummy, ch2, largeStep2);
+
+    if(ch0) { v0.store(); anyChanged0 = true; }
+    if(ch1) { v1.store(); anyChanged1 = true; }
+    if(ch2) { v2.store(); anyChanged2 = true; }
+}
+
+template<PxU32 Side, bool Friction>
+PX_FORCE_INLINE void visitPatchPair1BodyAvx2Fma(AvbdContactMaterial& p,
+    const AvbdMaterialPatch& pa, const AvbdMaterialPatch& pb,
+    AvbdMaterialRow* states, bool& anyChangedA, bool& largeStepA, bool& anyChangedB, bool& largeStepB)
+{
+    PatchVel1BodyAvx2Fma<Side> va(&p.delta[pa.body[Side]]);
+    PatchVel1BodyAvx2Fma<Side> vb(&p.delta[pb.body[Side]]);
+    bool chA = false, chB = false;
+    const PxU32 minCnt = PxMin(pa.count, pb.count);
+    const AvbdMaterialPoint* ptsA = p.points.begin() + pa.begin;
+    const AvbdMaterialPoint* ptsB = p.points.begin() + pb.begin;
+
+    for(PxU32 k = 0; k < minCnt; ++k)
+    {
+        const AvbdMaterialPoint& ptA = ptsA[k];
+        const AvbdMaterialPoint& ptB = ptsB[k];
+        AvbdMaterialRow& stA = states[ptA.state];
+        AvbdMaterialRow& stB = states[ptB.state];
+
+        const double gapA = stA.solveNormal ? (va.speedDouble(ptA.axes[0]) - double(stA.normalTarget)) : 0.0;
+        const double gapB = stB.solveNormal ? (vb.speedDouble(ptB.axes[0]) - double(stB.normalTarget)) : 0.0;
+
+        if(stA.solveNormal)
+        {
+            PxReal dNA;
+            applyNormalUpdateAvx2Fma(stA, gapA, dNA, chA, largeStepA);
+            if(dNA != 0.0f) va.scatterDouble(ptA.axes[0], double(dNA));
+        }
+        if(stB.solveNormal)
+        {
+            PxReal dNB;
+            applyNormalUpdateAvx2Fma(stB, gapB, dNB, chB, largeStepB);
+            if(dNB != 0.0f) vb.scatterDouble(ptB.axes[0], double(dNB));
+        }
+
+        if(Friction)
+        {
+            const bool tanA = (stA.solveTangent != 0 && stA.normalCapacity > 0.0f);
+            const bool tanB = (stB.solveTangent != 0 && stB.normalCapacity > 0.0f);
+            double vt0A = 0.0, vt1A = 0.0, vt0B = 0.0, vt1B = 0.0;
+            if(tanA) va.speedPairDouble(ptA.axes[1], ptA.axes[2], vt0A, vt1A);
+            if(tanB) vb.speedPairDouble(ptB.axes[1], ptB.axes[2], vt0B, vt1B);
+
+            if(tanA)
+            {
+                PxReal d0A, d1A;
+                applyTangentUpdateAvx2Fma(stA, ptA.friction, vt0A, vt1A, d0A, d1A, chA, largeStepA);
+                if(d0A != 0.0f || d1A != 0.0f) va.scatterPair(ptA.axes[1], d0A, ptA.axes[2], d1A);
+            }
+            else if(stA.solveTangent && (PxAbs(stA.tangentImpulse0) >= 1e-12f || PxAbs(stA.tangentImpulse1) >= 1e-12f))
+            {
+                const PxReal d0A = -stA.tangentImpulse0, d1A = -stA.tangentImpulse1;
+                stA.tangentImpulse0 = 0.0f; stA.tangentImpulse1 = 0.0f;
+                va.scatterPair(ptA.axes[1], d0A, ptA.axes[2], d1A);
+                chA = true; largeStepA = true;
+            }
+            if(tanB)
+            {
+                PxReal d0B, d1B;
+                applyTangentUpdateAvx2Fma(stB, ptB.friction, vt0B, vt1B, d0B, d1B, chB, largeStepB);
+                if(d0B != 0.0f || d1B != 0.0f) vb.scatterPair(ptB.axes[1], d0B, ptB.axes[2], d1B);
+            }
+            else if(stB.solveTangent && (PxAbs(stB.tangentImpulse0) >= 1e-12f || PxAbs(stB.tangentImpulse1) >= 1e-12f))
+            {
+                const PxReal d0B = -stB.tangentImpulse0, d1B = -stB.tangentImpulse1;
+                stB.tangentImpulse0 = 0.0f; stB.tangentImpulse1 = 0.0f;
+                vb.scatterPair(ptB.axes[1], d0B, ptB.axes[2], d1B);
+                chB = true; largeStepB = true;
+            }
+        }
+    }
+
+    AvbdMaterialResidual dummy;
+    for(PxU32 k = minCnt; k < pa.count; ++k)
+        visitPointFusedAvx2Fma<false, Friction>(va, states[ptsA[k].state], ptsA[k], dummy, chA, largeStepA);
+    for(PxU32 k = minCnt; k < pb.count; ++k)
+        visitPointFusedAvx2Fma<false, Friction>(vb, states[ptsB[k].state], ptsB[k], dummy, chB, largeStepB);
+
+    if(chA) { va.store(); anyChangedA = true; }
+    if(chB) { vb.store(); anyChangedB = true; }
+}
+
+template<PxU32 Side, bool Friction>
+PX_FORCE_INLINE void visitPatchTriple1BodyAvx2Fma(AvbdContactMaterial& p,
+    const AvbdMaterialPatch& p0, const AvbdMaterialPatch& p1, const AvbdMaterialPatch& p2,
+    AvbdMaterialRow* states,
+    bool& anyChanged0, bool& largeStep0,
+    bool& anyChanged1, bool& largeStep1,
+    bool& anyChanged2, bool& largeStep2)
+{
+    PatchVel1BodyAvx2Fma<Side> v0(&p.delta[p0.body[Side]]);
+    PatchVel1BodyAvx2Fma<Side> v1(&p.delta[p1.body[Side]]);
+    PatchVel1BodyAvx2Fma<Side> v2(&p.delta[p2.body[Side]]);
+    bool ch0 = false, ch1 = false, ch2 = false;
+    const PxU32 minCnt = PxMin(p0.count, PxMin(p1.count, p2.count));
+    const AvbdMaterialPoint* pts0 = p.points.begin() + p0.begin;
+    const AvbdMaterialPoint* pts1 = p.points.begin() + p1.begin;
+    const AvbdMaterialPoint* pts2 = p.points.begin() + p2.begin;
+
+    for(PxU32 k = 0; k < minCnt; ++k)
+    {
+        const AvbdMaterialPoint& pt0 = pts0[k];
+        const AvbdMaterialPoint& pt1 = pts1[k];
+        const AvbdMaterialPoint& pt2 = pts2[k];
+        AvbdMaterialRow& st0 = states[pt0.state];
+        AvbdMaterialRow& st1 = states[pt1.state];
+        AvbdMaterialRow& st2 = states[pt2.state];
+
+        const double g0 = st0.solveNormal ? (v0.speedDouble(pt0.axes[0]) - double(st0.normalTarget)) : 0.0;
+        const double g1 = st1.solveNormal ? (v1.speedDouble(pt1.axes[0]) - double(st1.normalTarget)) : 0.0;
+        const double g2 = st2.solveNormal ? (v2.speedDouble(pt2.axes[0]) - double(st2.normalTarget)) : 0.0;
+
+        if(st0.solveNormal)
+        {
+            PxReal dN;
+            applyNormalUpdateAvx2Fma(st0, g0, dN, ch0, largeStep0);
+            if(dN != 0.0f) v0.scatterDouble(pt0.axes[0], double(dN));
+        }
+        if(st1.solveNormal)
+        {
+            PxReal dN;
+            applyNormalUpdateAvx2Fma(st1, g1, dN, ch1, largeStep1);
+            if(dN != 0.0f) v1.scatterDouble(pt1.axes[0], double(dN));
+        }
+        if(st2.solveNormal)
+        {
+            PxReal dN;
+            applyNormalUpdateAvx2Fma(st2, g2, dN, ch2, largeStep2);
+            if(dN != 0.0f) v2.scatterDouble(pt2.axes[0], double(dN));
+        }
+
+        if(Friction)
+        {
+            const bool t0 = (st0.solveTangent != 0 && st0.normalCapacity > 0.0f);
+            const bool t1 = (st1.solveTangent != 0 && st1.normalCapacity > 0.0f);
+            const bool t2 = (st2.solveTangent != 0 && st2.normalCapacity > 0.0f);
+            double u0 = 0.0, w0 = 0.0, u1 = 0.0, w1 = 0.0, u2 = 0.0, w2 = 0.0;
+            if(t0) v0.speedPairDouble(pt0.axes[1], pt0.axes[2], u0, w0);
+            if(t1) v1.speedPairDouble(pt1.axes[1], pt1.axes[2], u1, w1);
+            if(t2) v2.speedPairDouble(pt2.axes[1], pt2.axes[2], u2, w2);
+
+            if(t0)
+            {
+                PxReal d0, d1;
+                applyTangentUpdateAvx2Fma(st0, pt0.friction, u0, w0, d0, d1, ch0, largeStep0);
+                if(d0 != 0.0f || d1 != 0.0f) v0.scatterPair(pt0.axes[1], d0, pt0.axes[2], d1);
+            }
+            else if(st0.solveTangent && (PxAbs(st0.tangentImpulse0) >= 1e-12f || PxAbs(st0.tangentImpulse1) >= 1e-12f))
+            {
+                const PxReal d0 = -st0.tangentImpulse0, d1 = -st0.tangentImpulse1;
+                st0.tangentImpulse0 = 0.0f; st0.tangentImpulse1 = 0.0f;
+                v0.scatterPair(pt0.axes[1], d0, pt0.axes[2], d1);
+                ch0 = true; largeStep0 = true;
+            }
+            if(t1)
+            {
+                PxReal d0, d1;
+                applyTangentUpdateAvx2Fma(st1, pt1.friction, u1, w1, d0, d1, ch1, largeStep1);
+                if(d0 != 0.0f || d1 != 0.0f) v1.scatterPair(pt1.axes[1], d0, pt1.axes[2], d1);
+            }
+            else if(st1.solveTangent && (PxAbs(st1.tangentImpulse0) >= 1e-12f || PxAbs(st1.tangentImpulse1) >= 1e-12f))
+            {
+                const PxReal d0 = -st1.tangentImpulse0, d1 = -st1.tangentImpulse1;
+                st1.tangentImpulse0 = 0.0f; st1.tangentImpulse1 = 0.0f;
+                v1.scatterPair(pt1.axes[1], d0, pt1.axes[2], d1);
+                ch1 = true; largeStep1 = true;
+            }
+            if(t2)
+            {
+                PxReal d0, d1;
+                applyTangentUpdateAvx2Fma(st2, pt2.friction, u2, w2, d0, d1, ch2, largeStep2);
+                if(d0 != 0.0f || d1 != 0.0f) v2.scatterPair(pt2.axes[1], d0, pt2.axes[2], d1);
+            }
+            else if(st2.solveTangent && (PxAbs(st2.tangentImpulse0) >= 1e-12f || PxAbs(st2.tangentImpulse1) >= 1e-12f))
+            {
+                const PxReal d0 = -st2.tangentImpulse0, d1 = -st2.tangentImpulse1;
+                st2.tangentImpulse0 = 0.0f; st2.tangentImpulse1 = 0.0f;
+                v2.scatterPair(pt2.axes[1], d0, pt2.axes[2], d1);
+                ch2 = true; largeStep2 = true;
+            }
+        }
+    }
+
+    AvbdMaterialResidual dummy;
+    for(PxU32 k = minCnt; k < p0.count; ++k)
+        visitPointFusedAvx2Fma<false, Friction>(v0, states[pts0[k].state], pts0[k], dummy, ch0, largeStep0);
+    for(PxU32 k = minCnt; k < p1.count; ++k)
+        visitPointFusedAvx2Fma<false, Friction>(v1, states[pts1[k].state], pts1[k], dummy, ch1, largeStep1);
+    for(PxU32 k = minCnt; k < p2.count; ++k)
+        visitPointFusedAvx2Fma<false, Friction>(v2, states[pts2[k].state], pts2[k], dummy, ch2, largeStep2);
+
+    if(ch0) { v0.store(); anyChanged0 = true; }
+    if(ch1) { v1.store(); anyChanged1 = true; }
+    if(ch2) { v2.store(); anyChanged2 = true; }
+}
+
 template<bool Measure, bool Friction>
 PX_FORCE_INLINE void visitPatchAvx2Fma(AvbdContactMaterial& p, const AvbdMaterialPatch& patch,
-    AvbdMaterialRow* states, AvbdMaterialResidual& residual)
+    AvbdMaterialRow* states, AvbdMaterialResidual& residual, bool& anyChanged, bool& largeStep)
 {
     const bool dynA = patch.invMass[0] > 0.0f;
     const bool dynB = patch.invMass[1] > 0.0f && patch.body[1] != patch.body[0];
@@ -157,36 +804,52 @@ PX_FORCE_INLINE void visitPatchAvx2Fma(AvbdContactMaterial& p, const AvbdMateria
     if(dynA && dynB)
     {
         PatchVel2BodyAvx2Fma v(&p.delta[patch.body[0]], &p.delta[patch.body[1]]);
+        bool localChanged = false;
         for(PxU32 i = patch.begin; i < end; ++i)
         {
             const AvbdMaterialPoint& point = p.points[i];
-            contactMaterial::visitPoint<Measure, Friction>(v, states[point.state], point, residual);
+            visitPointFusedAvx2Fma<Measure, Friction>(v, states[point.state], point, residual, localChanged, largeStep);
         }
-        if(!Measure) v.store();
+        if(!Measure && localChanged)
+        {
+            v.store();
+            anyChanged = true;
+        }
     }
     else if(dynA)
     {
         PatchVel1BodyAvx2Fma<0> v(&p.delta[patch.body[0]]);
+        bool localChanged = false;
         for(PxU32 i = patch.begin; i < end; ++i)
         {
             const AvbdMaterialPoint& point = p.points[i];
-            contactMaterial::visitPoint<Measure, Friction>(v, states[point.state], point, residual);
+            visitPointFusedAvx2Fma<Measure, Friction>(v, states[point.state], point, residual, localChanged, largeStep);
         }
-        if(!Measure) v.store();
+        if(!Measure && localChanged)
+        {
+            v.store();
+            anyChanged = true;
+        }
     }
     else if(dynB)
     {
         PatchVel1BodyAvx2Fma<1> v(&p.delta[patch.body[1]]);
+        bool localChanged = false;
         for(PxU32 i = patch.begin; i < end; ++i)
         {
             const AvbdMaterialPoint& point = p.points[i];
-            contactMaterial::visitPoint<Measure, Friction>(v, states[point.state], point, residual);
+            visitPointFusedAvx2Fma<Measure, Friction>(v, states[point.state], point, residual, localChanged, largeStep);
         }
-        if(!Measure) v.store();
+        if(!Measure && localChanged)
+        {
+            v.store();
+            anyChanged = true;
+        }
     }
     else
     {
         contactMaterial::visit<Measure, Friction, Avx2FmaSpatial>(p, patch, states, residual);
+        anyChanged = true;
     }
 }
 
@@ -205,7 +868,8 @@ inline void solveIndependentIslandPhaseAvx2Fma(
         {
             iter = 1u;
             AvbdMaterialResidual measured;
-            visitPatchAvx2Fma<true, PhaseFriction>(p, patch, states, measured);
+            bool unusedChanged = false, unusedLarge = false;
+            visitPatchAvx2Fma<true, PhaseFriction>(p, patch, states, measured, unusedChanged, unusedLarge);
             local.residual = measured;
             if(measured.converged())
                 return;
@@ -215,14 +879,38 @@ inline void solveIndependentIslandPhaseAvx2Fma(
     while(iter < AVBD_MATERIAL_MAX_ITERS)
     {
         const PxU32 target = PxMin(AVBD_MATERIAL_MAX_ITERS, nextCheck);
+        bool lastSweepChanged = true;
+        bool lastSweepLarge = false;
         for(; iter < target; ++iter)
+        {
+            bool sweepChanged = false;
+            bool sweepLarge = false;
             for(PxU32 j = local.begin; j < local.end; ++j)
-                visitPatchAvx2Fma<false, PhaseFriction>(p, p.patches[p.islandPatches[j]], states, dummy);
+                visitPatchAvx2Fma<false, PhaseFriction>(p, p.patches[p.islandPatches[j]], states, dummy, sweepChanged, sweepLarge);
+            lastSweepChanged = sweepChanged;
+            lastSweepLarge = sweepLarge;
+            if(!sweepChanged)
+            {
+                ++iter;
+                break;
+            }
+        }
+        if(!lastSweepChanged)
+        {
+            local.residual = AvbdMaterialResidual();
+            break;
+        }
         if(iter >= AVBD_MATERIAL_MAX_ITERS && !p.measureFinal)
             break;
+        if(lastSweepLarge && iter < AVBD_MATERIAL_MAX_ITERS)
+        {
+            nextCheck = PxMin(AVBD_MATERIAL_MAX_ITERS, PxMax(1u, 2u * iter));
+            continue;
+        }
         AvbdMaterialResidual measured;
+        bool unusedChanged = false, unusedLarge = false;
         for(PxU32 j = local.begin; j < local.end; ++j)
-            visitPatchAvx2Fma<true, PhaseFriction>(p, p.patches[p.islandPatches[j]], states, measured);
+            visitPatchAvx2Fma<true, PhaseFriction>(p, p.patches[p.islandPatches[j]], states, measured, unusedChanged, unusedLarge);
         local.residual = measured;
         if(measured.converged())
             break;
@@ -230,16 +918,223 @@ inline void solveIndependentIslandPhaseAvx2Fma(
     }
 }
 
+// Solves 2 or 3 independent contact-material islands concurrently in lockstep so
+// disjoint FP64 FMA chains saturate the CPU's out-of-order execution units
+// while preserving exact per-island GS traversal order and convergence semantics.
+inline void solveIndependentIslandGroupFrictionAvx2Fma(
+    AvbdContactMaterial& p, AvbdMaterialComponent* locs[3], PxU32 groupCount, AvbdMaterialRow* states)
+{
+    AvbdMaterialResidual dummy;
+    PxU32 iter[3] = { 0u, 0u, 0u };
+    PxU32 nextCheck[3] = { 1u, 1u, 1u };
+    bool done[3] = { false, groupCount < 2u, groupCount < 3u };
+    const PxU32 len[3] = {
+        locs[0]->end - locs[0]->begin,
+        groupCount > 1u ? (locs[1]->end - locs[1]->begin) : 0u,
+        groupCount > 2u ? (locs[2]->end - locs[2]->begin) : 0u
+    };
+
+    for(;;)
+    {
+        PxU32 activeCnt = 0u;
+        PxU32 maxLen = 0u;
+        PxU32 stepEnd = AVBD_MATERIAL_MAX_ITERS;
+        for(PxU32 k = 0; k < 3u; ++k)
+        {
+            if(!done[k])
+            {
+                ++activeCnt;
+                maxLen = PxMax(maxLen, len[k]);
+                stepEnd = PxMin(stepEnd, PxMin(AVBD_MATERIAL_MAX_ITERS, nextCheck[k]));
+            }
+        }
+        if(!activeCnt)
+            break;
+        if(activeCnt == 1u)
+        {
+            for(PxU32 k = 0; k < 3u; ++k)
+            {
+                if(done[k]) continue;
+                while(iter[k] < AVBD_MATERIAL_MAX_ITERS)
+                {
+                    const PxU32 target = PxMin(AVBD_MATERIAL_MAX_ITERS, nextCheck[k]);
+                    bool lastCh = true, lastLg = false;
+                    for(; iter[k] < target; ++iter[k])
+                    {
+                        bool ch = false, lg = false;
+                        for(PxU32 j = locs[k]->begin; j < locs[k]->end; ++j)
+                            visitPatchAvx2Fma<false, true>(p, p.patches[p.islandPatches[j]], states, dummy, ch, lg);
+                        lastCh = ch; lastLg = lg;
+                        if(!ch) { ++iter[k]; break; }
+                    }
+                    if(!lastCh) { locs[k]->residual = AvbdMaterialResidual(); break; }
+                    if(iter[k] >= AVBD_MATERIAL_MAX_ITERS && !p.measureFinal) break;
+                    if(lastLg && iter[k] < AVBD_MATERIAL_MAX_ITERS)
+                    {
+                        nextCheck[k] = PxMin(AVBD_MATERIAL_MAX_ITERS, PxMax(1u, 2u * iter[k]));
+                        continue;
+                    }
+                    AvbdMaterialResidual measured;
+                    bool uc = false, ul = false;
+                    for(PxU32 j = locs[k]->begin; j < locs[k]->end; ++j)
+                        visitPatchAvx2Fma<true, true>(p, p.patches[p.islandPatches[j]], states, measured, uc, ul);
+                    locs[k]->residual = measured;
+                    if(measured.converged()) break;
+                    nextCheck[k] = PxMin(AVBD_MATERIAL_MAX_ITERS, PxMax(1u, 2u * iter[k]));
+                }
+                done[k] = true;
+            }
+            break;
+        }
+
+        // Advance active islands one sweep at a time until any hits stepEnd or stops changing.
+        bool lastCh[3] = { true, true, true };
+        bool lastLg[3] = { false, false, false };
+        PxU32 sweep = iter[done[0] ? (done[1] ? 2u : 1u) : 0u];
+        for(; sweep < stepEnd; ++sweep)
+        {
+            bool ch[3] = { false, false, false };
+            bool lg[3] = { false, false, false };
+            for(PxU32 j = 0; j < maxLen; ++j)
+            {
+                const AvbdMaterialPatch* pt[3] = { NULL, NULL, NULL };
+                PxU8 kind[3] = { 0u, 0u, 0u }; // 1 = 1-body side0, 2 = 2-body, 3 = other
+                PxU32 twoIdx[3], one0Idx[3];
+                PxU32 twoCnt = 0u, one0Cnt = 0u;
+                for(PxU32 k = 0; k < 3u; ++k)
+                {
+                    if(!done[k] && j < len[k])
+                    {
+                        pt[k] = &p.patches[p.islandPatches[locs[k]->begin + j]];
+                        const bool dA = pt[k]->invMass[0] > 0.0f;
+                        const bool dB = pt[k]->invMass[1] > 0.0f && pt[k]->body[1] != pt[k]->body[0];
+                        if(dA && dB) { kind[k] = 2u; twoIdx[twoCnt++] = k; }
+                        else if(dA)  { kind[k] = 1u; one0Idx[one0Cnt++] = k; }
+                        else         { kind[k] = 3u; }
+                    }
+                }
+                if(twoCnt == 3u)
+                {
+                    visitPatchTriple2BodyAvx2Fma<true>(p, *pt[0], *pt[1], *pt[2], states,
+                        ch[0], lg[0], ch[1], lg[1], ch[2], lg[2]);
+                }
+                else if(one0Cnt == 3u)
+                {
+                    visitPatchTriple1BodyAvx2Fma<0, true>(p, *pt[0], *pt[1], *pt[2], states,
+                        ch[0], lg[0], ch[1], lg[1], ch[2], lg[2]);
+                }
+                else if(twoCnt == 2u)
+                {
+                    const PxU32 a = twoIdx[0], b = twoIdx[1];
+                    visitPatchPair2BodyAvx2Fma<true>(p, *pt[a], *pt[b], states,
+                        ch[a], lg[a], ch[b], lg[b]);
+                    for(PxU32 k = 0; k < 3u; ++k)
+                        if(pt[k] && kind[k] != 2u)
+                            visitPatchAvx2Fma<false, true>(p, *pt[k], states, dummy, ch[k], lg[k]);
+                }
+                else if(one0Cnt == 2u)
+                {
+                    const PxU32 a = one0Idx[0], b = one0Idx[1];
+                    visitPatchPair1BodyAvx2Fma<0, true>(p, *pt[a], *pt[b], states,
+                        ch[a], lg[a], ch[b], lg[b]);
+                    for(PxU32 k = 0; k < 3u; ++k)
+                        if(pt[k] && kind[k] != 1u)
+                            visitPatchAvx2Fma<false, true>(p, *pt[k], states, dummy, ch[k], lg[k]);
+                }
+                else
+                {
+                    for(PxU32 k = 0; k < 3u; ++k)
+                        if(pt[k])
+                            visitPatchAvx2Fma<false, true>(p, *pt[k], states, dummy, ch[k], lg[k]);
+                }
+            }
+            bool anyStopped = false;
+            for(PxU32 k = 0; k < 3u; ++k)
+            {
+                if(done[k]) continue;
+                ++iter[k];
+                lastCh[k] = ch[k];
+                lastLg[k] = lg[k];
+                if(!ch[k])
+                {
+                    locs[k]->residual = AvbdMaterialResidual();
+                    done[k] = true;
+                    anyStopped = true;
+                }
+            }
+            if(anyStopped)
+                break;
+        }
+
+        for(PxU32 k = 0; k < 3u; ++k)
+        {
+            if(done[k] || iter[k] < PxMin(AVBD_MATERIAL_MAX_ITERS, nextCheck[k]))
+                continue;
+            if(!lastCh[k])
+            {
+                locs[k]->residual = AvbdMaterialResidual();
+                done[k] = true;
+                continue;
+            }
+            if(iter[k] >= AVBD_MATERIAL_MAX_ITERS && !p.measureFinal)
+            {
+                done[k] = true;
+                continue;
+            }
+            if(lastLg[k] && iter[k] < AVBD_MATERIAL_MAX_ITERS)
+            {
+                nextCheck[k] = PxMin(AVBD_MATERIAL_MAX_ITERS, PxMax(1u, 2u * iter[k]));
+                continue;
+            }
+            AvbdMaterialResidual measured;
+            bool uc = false, ul = false;
+            for(PxU32 j = locs[k]->begin; j < locs[k]->end; ++j)
+                visitPatchAvx2Fma<true, true>(p, p.patches[p.islandPatches[j]], states, measured, uc, ul);
+            locs[k]->residual = measured;
+            if(measured.converged() || iter[k] >= AVBD_MATERIAL_MAX_ITERS)
+                done[k] = true;
+            else
+                nextCheck[k] = PxMin(AVBD_MATERIAL_MAX_ITERS, PxMax(1u, 2u * iter[k]));
+        }
+    }
+}
+
 template<bool Friction>
 void runContactMaterialBatchAvx2Fma(AvbdMaterialBatch& args)
 {
     auto& p = args.program;
+    bool batchChanged = false;
+    bool batchLarge = false;
     for(PxU32 i = args.begin; i < args.end; ++i)
     {
         AvbdMaterialResidual result;
         if(args.operation == AvbdMaterialBatch::IndependentIslands)
         {
             auto& job = p.jobs[p.coloredJobs() + i];
+            AvbdMaterialComponent* group[3];
+            PxU32 groupCount = 0u;
+            const auto flushGroup = [&]()
+            {
+                if(groupCount >= 2u)
+                {
+                    solveIndependentIslandGroupFrictionAvx2Fma(p, group, groupCount, args.states);
+                    for(PxU32 g = 0; g < groupCount; ++g)
+                    {
+                        group[g]->certified = group[g]->residual.converged();
+                        group[g]->friction = true;
+                        result.include(group[g]->residual.error, group[g]->residual.scale);
+                    }
+                    groupCount = 0u;
+                }
+                else if(groupCount == 1u)
+                {
+                    solveIndependentIslandPhaseAvx2Fma<true>(p, *group[0], args.states);
+                    group[0]->certified = group[0]->residual.converged();
+                    group[0]->friction = true;
+                    result.include(group[0]->residual.error, group[0]->residual.scale);
+                    groupCount = 0u;
+                }
+            };
             for(PxU32 id = job.begin; id < job.end; ++id)
             {
                 AvbdMaterialComponent& local = p.islands[id];
@@ -253,26 +1148,76 @@ void runContactMaterialBatchAvx2Fma(AvbdMaterialBatch& args)
                 }
                 if(hasBounce)
                     solveIndependentIslandPhaseAvx2Fma<false>(p, local, args.states);
-                solveIndependentIslandPhaseAvx2Fma<true>(p, local, args.states);
-                local.certified = local.residual.converged();
-                local.friction = true;
-                result.include(local.residual.error, local.residual.scale);
+                if(local.end - local.begin > 1u)
+                {
+                    group[groupCount++] = &local;
+                    if(groupCount == 3u)
+                        flushGroup();
+                }
+                else
+                {
+                    solveIndependentIslandPhaseAvx2Fma<true>(p, local, args.states);
+                    local.certified = local.residual.converged();
+                    local.friction = true;
+                    result.include(local.residual.error, local.residual.scale);
+                }
             }
+            if(groupCount > 0u)
+                flushGroup();
             job.residual = result;
         }
         else if(args.operation == AvbdMaterialBatch::Residual)
         {
             auto& job = p.jobs[i];
+            bool unusedChanged = false, unusedLarge = false;
             for(PxU32 j = job.begin; j < job.end; ++j)
-                visitPatchAvx2Fma<true, Friction>(p, p.patches[p.order[j]], args.states, result);
+                visitPatchAvx2Fma<true, Friction>(p, p.patches[p.order[j]], args.states, result, unusedChanged, unusedLarge);
             job.residual = result;
         }
         else
         {
-            for(PxU32 j = p.jobs[i].begin; j < p.jobs[i].end; ++j)
-                visitPatchAvx2Fma<false, Friction>(p, p.patches[p.order[j]], args.states, result);
+            const PxU32 jEnd = p.jobs[i].end;
+            PxU32 j = p.jobs[i].begin;
+            const auto isTwoBody = [](const AvbdMaterialPatch& pt) {
+                return pt.invMass[0] > 0.0f && pt.invMass[1] > 0.0f && pt.body[0] != pt.body[1];
+            };
+            const auto disjoint2 = [](const AvbdMaterialPatch& x, const AvbdMaterialPatch& y) {
+                return x.body[0] != y.body[0] && x.body[0] != y.body[1] &&
+                       x.body[1] != y.body[0] && x.body[1] != y.body[1];
+            };
+            while(j + 1u < jEnd)
+            {
+                const AvbdMaterialPatch& pa = p.patches[p.order[j]];
+                const AvbdMaterialPatch& pb = p.patches[p.order[j + 1u]];
+                if(isTwoBody(pa) && isTwoBody(pb) && disjoint2(pa, pb))
+                {
+                    if(j + 2u < jEnd)
+                    {
+                        const AvbdMaterialPatch& pc = p.patches[p.order[j + 2u]];
+                        if(isTwoBody(pc) && disjoint2(pa, pc) && disjoint2(pb, pc))
+                        {
+                            if(j + 3u < jEnd)
+                                _mm_prefetch(reinterpret_cast<const char*>(&p.points[p.patches[p.order[j + 3u]].begin]), _MM_HINT_T0);
+                            visitPatchTriple2BodyAvx2Fma<Friction>(p, pa, pb, pc, args.states,
+                                batchChanged, batchLarge, batchChanged, batchLarge, batchChanged, batchLarge);
+                            j += 3u;
+                            continue;
+                        }
+                        _mm_prefetch(reinterpret_cast<const char*>(&p.points[pc.begin]), _MM_HINT_T0);
+                    }
+                    visitPatchPair2BodyAvx2Fma<Friction>(p, pa, pb, args.states, batchChanged, batchLarge, batchChanged, batchLarge);
+                    j += 2u;
+                    continue;
+                }
+                visitPatchAvx2Fma<false, Friction>(p, pa, args.states, result, batchChanged, batchLarge);
+                ++j;
+            }
+            if(j < jEnd)
+                visitPatchAvx2Fma<false, Friction>(p, p.patches[p.order[j]], args.states, result, batchChanged, batchLarge);
         }
     }
+    args.anyChanged = batchChanged;
+    args.largeStep = batchLarge;
 }
 
 struct Fma8Vec3 { __m256 x, y, z; };
@@ -785,7 +1730,7 @@ template<class T> void avbdVolumeBatch8FmaImpl(AvbdVolumeBatch8Args& a, T)
 void avbdContactMaterialAvx2Fma(void* data)
 {
     AvbdMaterialBatch& args = *static_cast<AvbdMaterialBatch*>(data);
-    if(args.program.friction) runContactMaterialBatchAvx2Fma<true>(args);
+    if(args.friction) runContactMaterialBatchAvx2Fma<true>(args);
     else runContactMaterialBatchAvx2Fma<false>(args);
 }
 
@@ -818,6 +1763,114 @@ void avbdHingeBatch8Avx2Fma(void* data)
 void avbdVolumeBatch8Avx2Fma(void* data)
 {
     avbdVolumeBatch8FmaImpl(*static_cast<AvbdVolumeBatch8Args*>(data), AvbdNodalReal(0));
+}
+
+// FP64 AVX2+FMA bilateral joint row accumulator for ForceAVBD Embedded Block.
+// Reads only the hot 64-byte prefix of EmbedRow:
+//   [0..3]: jLinA.xyz, CLin
+//   [4..7]: jAngA.xyz, lambda
+//   [8..11]: jLinB.xyz, rho
+//   [12..15]: jAngB.xyz, cachedInvMobility
+// Keeps the upper-triangle 6x6 Hessian and 6-element gradient in 9 YMM/XMM registers
+// across all rows of the joint (9 FMA instructions per row).
+void avbdEmbedBilateralRowsAvx2Fma(
+    const void* rowsBase,
+    PxU32 rowStrideBytes,
+    PxU32 nbRows,
+    bool isA,
+    bool hasA,
+    bool hasB,
+    bool linId,
+    PxReal qw,
+    const PxVec3& qv,
+    const PxVec3& dpLinA,
+    const PxVec3& dAngLinA,
+    const PxVec3& dpLinB,
+    const PxVec3& dAngLinB,
+    PxReal invH2,
+    double H[6][6],
+    double g[6])
+{
+    const PxU8* ptr = static_cast<const PxU8*>(rowsBase);
+    __m256d g03 = _mm256_loadu_pd(g);
+    __m128d g45 = _mm_loadu_pd(g + 4);
+    __m256d h0a = _mm256_loadu_pd(&H[0][0]);
+    __m128d h0b = _mm_loadu_pd(&H[0][4]);
+    __m256d h1a = _mm256_setr_pd(0.0, H[1][1], H[1][2], H[1][3]);
+    __m128d h1b = _mm_loadu_pd(&H[1][4]);
+    __m256d h2a = _mm256_loadu_pd(&H[2][2]);
+    __m256d h3a = _mm256_setr_pd(0.0, H[3][3], H[3][4], H[3][5]);
+    __m128d h4b = _mm_loadu_pd(&H[4][4]);
+    double h55 = H[5][5];
+
+    for(PxU32 r = 0; r < nbRows; ++r, ptr += rowStrideBytes)
+    {
+        const PxReal* f = reinterpret_cast<const PxReal*>(ptr);
+        const PxReal jLinAx = f[0], jLinAy = f[1], jLinAz = f[2], cLin = f[3];
+        const PxReal jAngAx = f[4], jAngAy = f[5], jAngAz = f[6], lam = f[7];
+        const PxReal jLinBx = f[8], jLinBy = f[9], jLinBz = f[10], rho = f[11];
+        const PxReal jAngBx = f[12], jAngBy = f[13], jAngBz = f[14], invMob = f[15];
+
+        PxReal posC = cLin;
+        if(hasA)
+            posC += (jLinAx * dpLinA.x + jLinAy * dpLinA.y + jLinAz * dpLinA.z) +
+                    (jAngAx * dAngLinA.x + jAngAy * dAngLinA.y + jAngAz * dAngLinA.z);
+        if(hasB)
+            posC += (jLinBx * dpLinB.x + jLinBy * dpLinB.y + jLinBz * dpLinB.z) +
+                    (jAngBx * dAngLinB.x + jAngBy * dAngLinB.y + jAngBz * dAngLinB.z);
+
+        const PxReal lx = isA ? jLinAx : jLinBx;
+        const PxReal ly = isA ? jLinAy : jLinBy;
+        const PxReal lz = isA ? jLinAz : jLinBz;
+        const PxReal rax = isA ? jAngAx : jAngBx;
+        const PxReal ray = isA ? jAngAy : jAngBy;
+        const PxReal raz = isA ? jAngAz : jAngBz;
+        PxReal ax = rax, ay = ray, az = raz;
+        if(!linId)
+        {
+            ax = rax * qw + (qv.y * raz - qv.z * ray);
+            ay = ray * qw + (qv.z * rax - qv.x * raz);
+            az = raz * qw + (qv.x * ray - qv.y * rax);
+        }
+
+        const PxReal massH2 = invH2 * invMob;
+        const double pen = double((massH2 > rho) ? massH2 : rho);
+        const double force = double(lam) + pen * double(posC);
+
+        const double j0 = double(lx), j1 = double(ly), j2 = double(lz);
+        const double j3 = double(ax), j4 = double(ay), j5 = double(az);
+        const __m256d j0123 = _mm256_setr_pd(j0, j1, j2, j3);
+        const __m256d j2345 = _mm256_setr_pd(j2, j3, j4, j5);
+        const __m128d j45 = _mm_setr_pd(j4, j5);
+
+        const __m256d fv4 = _mm256_set1_pd(force);
+        g03 = _mm256_fmadd_pd(fv4, j0123, g03);
+        g45 = _mm_fmadd_pd(_mm256_castpd256_pd128(fv4), j45, g45);
+
+        const __m256d s0 = _mm256_set1_pd(pen * j0);
+        h0a = _mm256_fmadd_pd(s0, j0123, h0a);
+        h0b = _mm_fmadd_pd(_mm256_castpd256_pd128(s0), j45, h0b);
+
+        const __m256d s1 = _mm256_set1_pd(pen * j1);
+        h1a = _mm256_fmadd_pd(s1, j0123, h1a);
+        h1b = _mm_fmadd_pd(_mm256_castpd256_pd128(s1), j45, h1b);
+
+        h2a = _mm256_fmadd_pd(_mm256_set1_pd(pen * j2), j2345, h2a);
+        h3a = _mm256_fmadd_pd(_mm256_set1_pd(pen * j3), j2345, h3a);
+        h4b = _mm_fmadd_pd(_mm_set1_pd(pen * j4), j45, h4b);
+        h55 += (pen * j5) * j5;
+    }
+
+    _mm256_storeu_pd(g, g03);
+    _mm_storeu_pd(g + 4, g45);
+    _mm256_storeu_pd(&H[0][0], h0a);
+    _mm_storeu_pd(&H[0][4], h0b);
+    _mm256_storeu_pd(&H[1][0], h1a);
+    _mm_storeu_pd(&H[1][4], h1b);
+    _mm256_storeu_pd(&H[2][2], h2a);
+    _mm256_storeu_pd(&H[3][2], h3a);
+    _mm_storeu_pd(&H[4][4], h4b);
+    H[5][5] = h55;
 }
 
 } }

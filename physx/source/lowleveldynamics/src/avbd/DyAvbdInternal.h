@@ -67,6 +67,7 @@ inline void avbdApplyPrediction(AvbdSolverBody& b, const AvbdPredictionResult& r
 	avbdApplyInertialMotion(b, r.motion);
 	b.massInvH2 = r.metric.massInvH2;
 	b.inertiaWorldInvH2 = r.metric.inertiaWorldInvH2;
+	b.invInertiaWorld = r.metric.invInertiaWorld;
 }
 
 inline void avbdRestoreHostContactDual(AvbdScalarRowPayload& s, const AvbdContactWarm& old)
@@ -550,10 +551,7 @@ PX_FORCE_INLINE PxReal avbdContactVn(const AvbdRowConstRef& row, const PxArray<A
 PX_FORCE_INLINE PxVec3 avbdWorldInvInertiaMul(const AvbdSolverBody& b,
 	const PxVec3& torqueWorld)
 {
-	const PxVec3 tLocal = b.qStart.rotateInv(torqueWorld);
-	const PxVec3 aLocal(tLocal.x * b.invInertia.x,
-		tLocal.y * b.invInertia.y, tLocal.z * b.invInertia.z);
-	return b.qStart.rotate(aLocal);
+	return b.invInertiaWorld.transform(torqueWorld);
 }
 
 PX_FORCE_INLINE PxReal avbdEndpointAxisResponse(const AvbdSolverBody& b,

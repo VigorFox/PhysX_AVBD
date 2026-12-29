@@ -855,6 +855,7 @@ void AvbdDynamicsContext::seedAnchoredJointReactions()
                 // Keep its Host mass and inertial target for force recovery.
                 body.invMass = 0;
                 body.invInertia = PxVec3(0);
+                body.invInertiaWorld = PxMat33(PxZero);
                 body.outputLinVel = body.outputAngVel = PxVec3(0);
                 body.linVel = body.angVel = PxVec3(0);
             }

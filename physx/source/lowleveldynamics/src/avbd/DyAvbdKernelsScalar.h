@@ -151,25 +151,32 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdKernelRestrictUpper6(PxReal H[6][6], P
 
 PX_CUDA_CALLABLE PX_FORCE_INLINE bool avbdKernelLdlt6Upper(const PxReal A[6][6], const PxReal b[6], PxReal x[6])
 {
+	// Zero-sqrt LDL^T factorization on the upper triangle of symmetric SPD A.
 	PxReal L[6][6];
+	PxReal d[6];
 	PxReal invD[6];
+	PxReal ld[6];
 	for(PxU32 i = 0; i < 6; ++i)
 	{
 		PxReal diag = A[i][i];
 		for(PxU32 k = 0; k < i; ++k)
-			diag -= L[i][k] * L[i][k];
+		{
+			const PxReal lik = L[i][k];
+			const PxReal ldk = lik * d[k];
+			ld[k] = ldk;
+			diag -= lik * ldk;
+		}
 		if(diag <= AVBD_KERNEL_LDLT_REG)
 			diag = AVBD_KERNEL_LDLT_REG;
-		const PxReal lii = PxSqrt(diag);
-		const PxReal invLii = 1.0f / lii;
-		L[i][i] = lii;
-		invD[i] = invLii;
+		d[i] = diag;
+		const PxReal invDi = 1.0f / diag;
+		invD[i] = invDi;
 		for(PxU32 j = i + 1; j < 6; ++j)
 		{
 			PxReal sum = A[i][j];
 			for(PxU32 k = 0; k < i; ++k)
-				sum -= L[i][k] * L[j][k];
-			L[j][i] = sum * invLii;
+				sum -= L[j][k] * ld[k];
+			L[j][i] = sum * invDi;
 		}
 	}
 	PxReal y[6];
@@ -178,14 +185,14 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE bool avbdKernelLdlt6Upper(const PxReal A[6][6],
 		PxReal sum = b[i];
 		for(PxU32 k = 0; k < i; ++k)
 			sum -= L[i][k] * y[k];
-		y[i] = sum * invD[i];
+		y[i] = sum;
 	}
 	for(PxI32 i = 5; i >= 0; --i)
 	{
-		PxReal sum = y[PxU32(i)];
+		PxReal sum = y[PxU32(i)] * invD[PxU32(i)];
 		for(PxU32 k = PxU32(i) + 1; k < 6; ++k)
 			sum -= L[k][PxU32(i)] * x[k];
-		x[PxU32(i)] = sum * invD[PxU32(i)];
+		x[PxU32(i)] = sum;
 	}
 	return PxIsFinite(x[0]) && PxIsFinite(x[1]) && PxIsFinite(x[2]) &&
 		PxIsFinite(x[3]) && PxIsFinite(x[4]) && PxIsFinite(x[5]);

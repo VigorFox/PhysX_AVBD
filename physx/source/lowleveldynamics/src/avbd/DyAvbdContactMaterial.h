@@ -79,6 +79,14 @@ struct AvbdMaterialJob
     AvbdMaterialResidual residual;
 };
 
+struct AvbdMaterialCoopSlot
+{
+    PxI32 cursor;
+    PxI32 done;
+    PxI32 flag;
+    PxI32 pad[13];
+};
+
 struct AvbdContactMaterial
 {
     enum { PointsPerPatch=4, PatchesPerTask=32, IslandPatchLimit=192, MaxSweepsPerCheck=4, MaxColorsPerWave=4 };
@@ -94,6 +102,7 @@ struct AvbdContactMaterial
     // Colored jobs index order; independent jobs index contiguous components.
     PxArray<AvbdMaterialJob> jobs;
     PxArray<AvbdMaterialComponent> islands;
+    PxArray<AvbdMaterialCoopSlot> coopSlots;
     PxArray<BodyColors> scratchUsed;
     PxArray<PxU32> scratchColors, scratchCounts, scratchStarts, scratchColorStarts, scratchColored;
     PxArray<PxU32> scratchIslandOffsets, scratchParent, scratchSize, scratchNext;
@@ -108,6 +117,7 @@ struct AvbdContactMaterial
     bool friction=false;
     bool islandsDone=false;
     bool coloredHasBounce=false;
+    bool coloredSpinPending=false;
     bool measureFinal=false;
 
     void clearSchedule()
@@ -121,7 +131,7 @@ struct AvbdContactMaterial
         if(bodies) PxMemZero(delta.begin(), size_t(bodies)*sizeof(AvbdMaterialVelocityDelta));
         points.clear(); patches.clear();
         color=cursor=iteration=islandCursor=coloredSweeps=0;
-        sweepsPerCheck=1; nextCheck=1; friction=false; islandsDone=false; coloredHasBounce=false;
+        sweepsPerCheck=1; nextCheck=1; friction=false; islandsDone=false; coloredHasBounce=false; coloredSpinPending=false;
     }
     void schedule(const PxArray<PxU32>& components, PxU32 workers);
     void packColorWaves(const PxArray<PxU32>& colored);
@@ -267,7 +277,7 @@ inline void AvbdContactMaterial::schedule(const PxArray<PxU32>& components,PxU32
     }
     PxU32 total=0;
     for(PxU32 n:counts) if(n<=IslandPatchLimit) total+=n;
-    const PxU32 target=PxClamp(total/(2*PxClamp(workers,1u,32u)),8u,PxU32(IslandPatchLimit));
+    const PxU32 target=PxClamp(total/(4*PxClamp(workers,1u,32u)),8u,PxU32(IslandPatchLimit));
     scratchIslandOffsets.clear();
     auto& islandOffsets=scratchIslandOffsets;
     islandPatches.resize(total);
@@ -331,6 +341,9 @@ struct AvbdMaterialBatch
     AvbdMaterialRow* states;
     PxU32 begin, end;
     enum Operation { Update, Residual, IndependentIslands } operation;
+    bool friction;
+    bool anyChanged;
+    bool largeStep;
 };
 
 namespace contactMaterial {
@@ -539,7 +552,10 @@ template<class V,bool Friction> inline void avbdRunContactMaterialBatch(void* da
 
 template<class V> inline void avbdContactMaterialBatchImpl(void* data)
 {
-    if(static_cast<AvbdMaterialBatch*>(data)->program.friction) avbdRunContactMaterialBatch<V,true>(data);
+    AvbdMaterialBatch& args = *static_cast<AvbdMaterialBatch*>(data);
+    args.anyChanged = true;
+    args.largeStep = false;
+    if(args.friction) avbdRunContactMaterialBatch<V,true>(data);
     else avbdRunContactMaterialBatch<V,false>(data);
 }
 

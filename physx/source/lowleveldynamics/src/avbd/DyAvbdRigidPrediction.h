@@ -52,6 +52,7 @@ struct AvbdInertialMetric
 {
 	PxReal massInvH2;
 	PxMat33 inertiaWorldInvH2;
+	PxMat33 invInertiaWorld;
 };
 
 struct AvbdPredictionResult
@@ -68,6 +69,7 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdPredictionResult avbdRigidPrediction(
 	AvbdPredictionResult result;
 	result.metric.massInvH2 = 0;
 	result.metric.inertiaWorldInvH2 = PxMat33(PxZero);
+	result.metric.invInertiaWorld = PxMat33(PxZero);
 	if(b.inverseMass > 0 && dt > 0)
 	{
 		const PxReal invH2 = 1 / (dt * dt);
@@ -77,7 +79,9 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdPredictionResult avbdRigidPrediction(
 			if(b.inverseInertia[i] > 0)
 				diagonal[i] = 1 / b.inverseInertia[i];
 		const PxMat33 rotation(b.rotation);
-		result.metric.inertiaWorldInvH2 = (rotation * PxMat33::createDiagonal(diagonal) * rotation.getTranspose()) * invH2;
+		const PxMat33 rotT = rotation.getTranspose();
+		result.metric.inertiaWorldInvH2 = (rotation * PxMat33::createDiagonal(diagonal) * rotT) * invH2;
+		result.metric.invInertiaWorld = rotation * PxMat33::createDiagonal(b.inverseInertia) * rotT;
 	}
 	result.motion.velocity = b.velocity + gravity * dt * b.accelerationScale;
 	result.motion.angularVelocity = b.angularVelocity;

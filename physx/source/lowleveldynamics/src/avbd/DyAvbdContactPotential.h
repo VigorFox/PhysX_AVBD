@@ -105,7 +105,11 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal avbdPositionTangents(PxReal fn, PxReal m
 {
 	f0 = rho0 * c0 + lambda0;
 	f1 = rho1 * c1 + lambda1;
-	if(stick) *stick = PxSqrt(f0 * f0 + f1 * f1) <= PxAbs(fn) * mu;
+	if(stick)
+	{
+		const PxReal bound = PxAbs(fn) * mu;
+		*stick = (f0 * f0 + f1 * f1) <= bound * bound;
+	}
 	return avbdProjectCoulomb(fn, mu, f0, f1);
 }
 

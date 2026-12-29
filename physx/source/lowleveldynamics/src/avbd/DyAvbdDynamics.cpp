@@ -3239,6 +3239,16 @@ void AvbdDynamicsContext::solveLocalBatch(PxU32 begin,PxU32 end,PxU32 stage,PxU3
         }
         return;
     }
+    if(stage==MaterialColoredSpinStage)
+    {
+        runMaterialColoredSpinWorker();
+        return;
+    }
+    if(stage==RigidColorSpinStage)
+    {
+        runRigidColorSpinWorker();
+        return;
+    }
     if(stage==MaterialSolveStage || stage==MaterialResidualStage || stage==MaterialIslandStage)
     {
         const auto op=stage==MaterialIslandStage ? AvbdMaterialBatch::IndependentIslands :
@@ -3246,7 +3256,7 @@ void AvbdDynamicsContext::solveLocalBatch(PxU32 begin,PxU32 end,PxU32 stage,PxU3
         if(begin<end)
         {
             PX_ASSERT(end-begin<=AvbdContactMaterial::PatchesPerTask);
-            AvbdMaterialBatch args={mContactMaterial,mMaterialRowsScratch.begin(),begin,end,op};
+            AvbdMaterialBatch args={mContactMaterial,mMaterialRowsScratch.begin(),begin,end,op,mContactMaterial.friction,false,false};
             mKernels.launch(AVBD_CONTACT_MATERIAL_BATCH,&args);
             return;
         }
@@ -3257,7 +3267,7 @@ void AvbdDynamicsContext::solveLocalBatch(PxU32 begin,PxU32 end,PxU32 stage,PxU3
             if(lo>=mMaterialEnd)break;
             const PxU32 hi=PxMin(next,mMaterialEnd);
             PX_ASSERT(hi-lo<=AvbdContactMaterial::PatchesPerTask);
-            AvbdMaterialBatch args={mContactMaterial,mMaterialRowsScratch.begin(),lo,hi,op};
+            AvbdMaterialBatch args={mContactMaterial,mMaterialRowsScratch.begin(),lo,hi,op,mContactMaterial.friction,false,false};
             mKernels.launch(AVBD_CONTACT_MATERIAL_BATCH,&args);
         }
         return;
@@ -3997,7 +4007,7 @@ bool AvbdDynamicsContext::dispatchRowRanges(PxU32 stage,PxU32& cursor,PxU32 end,
                 patchCount+=mContactMaterial.jobs[j].end-mContactMaterial.jobs[j].begin;
         }
         const PxU32 jobsPerCallback=AvbdContactMaterial::PatchesPerTask;
-        const PxU32 minPatchesPerLane=(stage==MaterialSolveStage) ? 96u : 320u;
+        const PxU32 minPatchesPerLane=(stage==MaterialIslandStage) ? 64u : ((stage==MaterialSolveStage) ? 96u : 256u);
         const PxU32 maxLanes=PxMax(1u,PxMin(workers,patchCount/minPatchesPerLane));
         const PxU32 ready=PxMin(end-cursor,limit*jobsPerCallback);
         count=PxMax(PxMin(ready,maxLanes),(ready+jobsPerCallback-1)/jobsPerCallback);
@@ -6064,6 +6074,7 @@ void AvbdDynamicsContext::initSolverBody(AvbdSolverBody& b, PxsBodyCore& core,
 	{
 		b.invMass = 0.0f;
 		b.isKinematic = 1;
+		b.invInertiaWorld = PxMat33(PxZero);
 		b.pHat = b.p;
 		b.qHat = b.q;
 		return;
@@ -6074,6 +6085,7 @@ void AvbdDynamicsContext::initSolverBody(AvbdSolverBody& b, PxsBodyCore& core,
 		// and C0; the unified primal consumes its end pose after row prep.
 		b.invMass = 0.0f;
 		b.invInertia = PxVec3(0.0f);
+		b.invInertiaWorld = PxMat33(PxZero);
 		b.pHat = b.p + b.linVel * dt;
 		const PxReal angle = b.angVel.magnitude() * dt;
 		b.qHat = angle > 0.0f ? PxQuat(angle, b.angVel.getNormalized()) * b.q : b.q;
@@ -7242,6 +7254,180 @@ AvbdDynamicsContext::StepStageStatus AvbdDynamicsContext::advancePostPrimalItera
     return eSTAGE_CONTINUE;
 }
 
+static PX_FORCE_INLINE void waitForAvbdCoopDone(volatile PxI32* donePtr, PxI32 target)
+{
+    if(*donePtr >= target)
+        return;
+    PxU32 count = 30000u;
+    for(;;)
+    {
+        while(*donePtr < target)
+        {
+            if(--count == 0u)
+                break;
+#if PX_X64
+            _mm_pause();
+#elif PX_A64 && (PX_GCC_FAMILY || PX_CLANG)
+            __asm__ __volatile__("yield");
+#endif
+        }
+        if(*donePtr >= target)
+            return;
+        PxThread::yield();
+        count = 10000u;
+    }
+}
+
+void AvbdDynamicsContext::runMaterialColoredSpinWorker()
+{
+    auto& p = mContactMaterial;
+    AvbdMaterialRow* states = mMaterialRowsScratch.begin();
+    const PxU32 nbWaves = p.offsets.size() - 1u;
+    const PxU32 totalColoredJobs = p.coloredJobs();
+    const PxU32 slotsPerIter = nbWaves + 1u;
+    const PxU32 firstPhase = p.coloredHasBounce ? 0u : 1u;
+
+    for(PxU32 phase = firstPhase; phase < 2u; ++phase)
+    {
+        const bool phaseFriction = (phase != 0u);
+        const PxU32 phaseBase = phase * AVBD_MATERIAL_MAX_ITERS * slotsPerIter;
+        PxU32 nextCheck = 1u;
+
+        for(PxU32 iter = 0; iter < AVBD_MATERIAL_MAX_ITERS; ++iter)
+        {
+            const PxU32 iterBase = phaseBase + iter * slotsPerIter;
+            AvbdMaterialCoopSlot& resSlot = p.coopSlots[iterBase + nbWaves];
+            for(PxU32 w = 0; w < nbWaves; ++w)
+            {
+                const PxU32 waveBegin = p.offsets[w];
+                const PxU32 waveEnd = p.offsets[w + 1u];
+                const PxU32 nJobs = waveEnd - waveBegin;
+                if(!nJobs)
+                    continue;
+                AvbdMaterialCoopSlot& s = p.coopSlots[iterBase + w];
+                for(;;)
+                {
+                    const PxI32 idx = PxAtomicAdd(&s.cursor, 1) - 1;
+                    if(idx >= PxI32(nJobs))
+                        break;
+                    const PxU32 jobIdx = waveBegin + PxU32(idx);
+                    AvbdMaterialBatch args = { p, states, jobIdx, jobIdx + 1u, AvbdMaterialBatch::Update, phaseFriction, false, false };
+                    mKernels.launch(AVBD_CONTACT_MATERIAL_BATCH, &args);
+                    const PxI32 bits = (args.anyChanged ? 1 : 0) | (args.largeStep ? 2 : 0);
+                    if(bits && (resSlot.flag & bits) != bits)
+                        PxAtomicOr(&resSlot.flag, bits);
+                    PxMemoryBarrier();
+                    PxAtomicAdd(&s.done, 1);
+                }
+                waitForAvbdCoopDone(&s.done, PxI32(nJobs));
+            }
+
+            // Exact zero-change certification: if no impulse changed across all waves
+            // in this sweep, the phase is already at an exact KKT fixed point.
+            const PxI32 sweepFlags = resSlot.flag;
+            if((sweepFlags & 1) == 0)
+                break;
+
+            const PxU32 completed = iter + 1u;
+            if(completed == nextCheck)
+            {
+                if(completed == AVBD_MATERIAL_MAX_ITERS && !p.measureFinal)
+                    break;
+                if((sweepFlags & 2) != 0 && completed < AVBD_MATERIAL_MAX_ITERS)
+                {
+                    nextCheck = PxMin(AVBD_MATERIAL_MAX_ITERS, PxMax(1u, 2u * completed));
+                    continue;
+                }
+                for(;;)
+                {
+                    const PxI32 idx = PxAtomicAdd(&resSlot.cursor, 1) - 1;
+                    if(idx >= PxI32(totalColoredJobs))
+                        break;
+                    const PxU32 jobIdx = PxU32(idx);
+                    AvbdMaterialBatch args = { p, states, jobIdx, jobIdx + 1u, AvbdMaterialBatch::Residual, phaseFriction, false, false };
+                    mKernels.launch(AVBD_CONTACT_MATERIAL_BATCH, &args);
+                    PxMemoryBarrier();
+                    PxAtomicAdd(&resSlot.done, 1);
+                }
+                waitForAvbdCoopDone(&resSlot.done, PxI32(totalColoredJobs));
+                AvbdMaterialResidual residual;
+                for(PxU32 j = 0; j < totalColoredJobs; ++j)
+                    residual.include(p.jobs[j].residual.error, p.jobs[j].residual.scale);
+                if(completed == AVBD_MATERIAL_MAX_ITERS || residual.converged())
+                    break;
+                nextCheck = PxMin(AVBD_MATERIAL_MAX_ITERS, PxMax(1u, 2u * completed));
+            }
+        }
+    }
+}
+
+void AvbdDynamicsContext::runRigidColorSpinWorker()
+{
+    const PxReal invH2 = mDt > 0.0f ? 1.0f / (mDt * mDt) : 3600.0f;
+    const PxU32 iterLimit = mStep.iterationLimit;
+    const PxU32 nbColors = mColorOffsets.size() - 1u;
+    const PxU32 slotsPerIter = nbColors + 1u;
+    const PxU32 nbContacts = mContactRowCount;
+    const bool skipSmall = mStep.smallIslandsActive;
+    const PxU32* colorOffsets = mColorOffsets.begin();
+    const PxU32* colorBlocks = mColorBlocks.begin();
+    AvbdMaterialCoopSlot* slots = mRigidSpinSlots.begin();
+
+    for(PxU32 iter = 0; iter < iterLimit; ++iter)
+    {
+        const PxU32 iterBase = iter * slotsPerIter;
+        for(PxU32 c = 0; c < nbColors; ++c)
+        {
+            const PxU32 cBegin = colorOffsets[c];
+            const PxU32 cCount = colorOffsets[c + 1u] - cBegin;
+            if(!cCount)
+                continue;
+            AvbdMaterialCoopSlot& s = slots[iterBase + c];
+            const PxU32 chunk = 4u;
+            for(;;)
+            {
+                const PxI32 start = PxAtomicAdd(&s.cursor, PxI32(chunk)) - PxI32(chunk);
+                if(start >= PxI32(cCount))
+                    break;
+                const PxU32 lo = PxU32(start);
+                const PxU32 hi = PxMin(lo + chunk, cCount);
+                for(PxU32 k = lo; k < hi; ++k)
+                {
+                    const PxU32 blockIdx = colorBlocks[cBegin + k];
+                    const PxU32 bi = mBlocks[blockIdx].objectIndex;
+                    const PxVec3 before = mBodies[bi].p;
+                    const PxQuat rotation = mBodies[bi].q;
+                    mPrimalSteps[blockIdx] = solvePrimalRigidBlock(bi, invH2);
+                    if(mBodies[bi].p != before || !(mBodies[bi].q == rotation))
+                        mPrimalChangedIteration[blockIdx] = iter + 1u;
+                }
+                PxMemoryBarrier();
+                PxAtomicAdd(&s.done, PxI32(hi - lo));
+            }
+            waitForAvbdCoopDone(&s.done, PxI32(cCount));
+        }
+
+        if(nbContacts > 0u)
+        {
+            const bool writeWarm = (iter + 1u >= iterLimit);
+            AvbdMaterialCoopSlot& ds = slots[iterBase + nbColors];
+            const PxU32 chunk = 128u;
+            for(;;)
+            {
+                const PxI32 start = PxAtomicAdd(&ds.cursor, PxI32(chunk)) - PxI32(chunk);
+                if(start >= PxI32(nbContacts))
+                    break;
+                const PxU32 lo = PxU32(start);
+                const PxU32 hi = PxMin(lo + chunk, nbContacts);
+                applyDualRangeFastRigid(lo, hi, skipSmall, writeWarm);
+                PxMemoryBarrier();
+                PxAtomicAdd(&ds.done, PxI32(hi - lo));
+            }
+            waitForAvbdCoopDone(&ds.done, PxI32(nbContacts));
+        }
+    }
+}
+
 void AvbdDynamicsContext::advancePrimal()
 {
     finishLocalProfileWave();
@@ -7252,6 +7438,20 @@ void AvbdDynamicsContext::advancePrimal()
     {
         finishStep();
         return;
+    }
+
+    if(mStep.rigidSpinPending)
+    {
+        mStep.rigidSpinPending = false;
+        mStep.iteration = mStep.iterationLimit;
+        mStep.rigidDualSweeps += mStep.iterationLimit;
+        mStep.sweepPrepared = false;
+        mStep.nextColor = mColorOffsets.empty() ? 0u : (mColorOffsets.size() - 1u);
+        if(mStep.stepProfile && mStep.stepPrimalStart)
+        {
+            mStep.stepPrimalTicks += PxTime::getCurrentCounterValue() - mStep.stepPrimalStart;
+            mStep.stepPrimalStart = 0;
+        }
     }
 
     while ((mStep.iteration < mStep.iterationLimit ||
@@ -7369,6 +7569,48 @@ void AvbdDynamicsContext::advancePrimal()
         }
         if (mStep.stepProfile && !mStep.stepPrimalStart && mStep.nextColor + 1 < mColorOffsets.size())
             mStep.stepPrimalStart = PxTime::getCurrentCounterValue();
+
+        // Cooperative single-dispatch rigid primal+dual spin wave: collapses
+        // nbIters * (nbColors + 1) OS dispatcher barriers into 1 single task wave
+        // for pure rigid contact islands (e.g. dense_pile_512).
+        if (!mStep.hasParticleBlocks && mJoints.empty() && mArticJoints.empty() &&
+            !mStep.featherstoneCoupling && mLoopColors.empty() && mRigidGroups.empty() &&
+            !mStep.useJointChebyshev && !mStep.pointNetworkRetired &&
+            !mStep.contactJointClosure && !mStep.requiresDomainClosure &&
+            mStep.continuation && mStep.workers > 1 && mStep.iteration == 0 &&
+            mStep.iterationLimit > 0 && mColorOffsets.size() >= 2 &&
+            mColorBlocks.size() >= 64u && mContactRowCount <= mNpContactRowCount)
+        {
+            const PxU32 nbColors = mColorOffsets.size() - 1u;
+            PxU32 maxColorWidth = 0u;
+            for (PxU32 c = 0; c < nbColors; ++c)
+                maxColorWidth = PxMax(maxColorWidth, mColorOffsets[c + 1u] - mColorOffsets[c]);
+            const PxU32 idealLanes = PxMax(maxColorWidth / 8u, mContactRowCount / 256u);
+            const PxU32 nbLanes = PxMin(mStep.workers, PxClamp(idealLanes, 1u, 64u));
+            if (nbLanes >= 2u)
+            {
+                const PxU32 totalSlots = mStep.iterationLimit * (nbColors + 1u) + 4u;
+                mRigidSpinSlots.resizeUninitialized(totalSlots);
+                PxMemZero(mRigidSpinSlots.begin(), size_t(totalSlots) * sizeof(AvbdMaterialCoopSlot));
+                mStep.rigidSpinPending = true;
+                PxU32 starts[64], stops[64];
+                for (PxU32 l = 0; l < nbLanes; ++l) { starts[l] = l; stops[l] = l + 1u; }
+                if (!submitLocalWave(RigidColorSpinStage, nbLanes, starts, stops))
+                    return;
+                mStep.rigidSpinPending = false;
+                mStep.iteration = mStep.iterationLimit;
+                mStep.rigidDualSweeps += mStep.iterationLimit;
+                mStep.sweepPrepared = false;
+                mStep.nextColor = nbColors;
+                if (mStep.stepProfile && mStep.stepPrimalStart)
+                {
+                    mStep.stepPrimalTicks += PxTime::getCurrentCounterValue() - mStep.stepPrimalStart;
+                    mStep.stepPrimalStart = 0;
+                }
+                break;
+            }
+        }
+
         while (mStep.nextColor + 1 < mColorOffsets.size())
         {
             const PxU32 begin = mColorOffsets[mStep.nextColor], end = mColorOffsets[mStep.nextColor + 1];
