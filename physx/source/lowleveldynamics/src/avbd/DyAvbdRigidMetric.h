@@ -141,27 +141,35 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE PxVec3 avbdRotationChartGradient(const PxQuat& 
 template<class T> PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdRotationPotentialT<T> avbdRotationInertialPotential(
 	const PxQuatT<T>& target, const PxQuatT<T>& candidate, const PxMat33T<T>& inertia)
 {
+	AvbdRotationPotentialT<T> result;
+	PxMat33T<T> symmetricInertia = inertia;
+	symmetricInertia[0][1] = symmetricInertia[1][0] = T(0.5) * (inertia[0][1] + inertia[1][0]);
+	symmetricInertia[0][2] = symmetricInertia[2][0] = T(0.5) * (inertia[0][2] + inertia[2][0]);
+	symmetricInertia[1][2] = symmetricInertia[2][1] = T(0.5) * (inertia[1][2] + inertia[2][1]);
+	if(candidate == target || candidate == -target)
+	{
+		result.energy = T(0);
+		result.gradient = PxVec3T<T>(T(0));
+		result.coordinate = PxVec3T<T>(T(0));
+		result.conjugate = PxVec3T<T>(T(0));
+		result.gaussNewton = symmetricInertia;
+		return result;
+	}
 	PxQuatT<T> error = candidate * target.getConjugate();
-	if(error.w < 0.0f) error = -error;
+	if(error.w < T(0)) error = -error;
 	const PxVec3T<T> v(error.x, error.y, error.z);
 	const PxVec3T<T> residual = v * T(2);
 	const PxMat33T<T> jacobian(PxVec3T<T>(error.w, -v.z, v.y),
 		PxVec3T<T>(v.z, error.w, -v.x), PxVec3T<T>(-v.y, v.x, error.w));
-	AvbdRotationPotentialT<T> result;
-	// A quadratic depends on the symmetric part of I. World-frame products
-	// may round its two triangles differently; the gradient and metric must
-	// still differentiate the same energy. Evaluate each GN entry once so the
-	// assembled full operator and triangular local solve see the same metric.
-	PxMat33T<T> symmetricInertia=inertia;
-	for(PxU32 r=0;r<3;++r)for(PxU32 c=0;c<r;++c)
-		symmetricInertia[r][c]=symmetricInertia[c][r]=T(.5)*(inertia[r][c]+inertia[c][r]);
-	const PxVec3T<T> weightedResidual=symmetricInertia*residual;
-	result.coordinate=residual;result.conjugate=weightedResidual;
-	result.energy = T(.5)*residual.dot(weightedResidual);
-	result.gradient = jacobian.getTranspose()*weightedResidual;
-	const PxMat33T<T> weightedJacobian=symmetricInertia*jacobian;
-	for(PxU32 r=0;r<3;++r)for(PxU32 c=0;c<=r;++c)
-		result.gaussNewton[r][c]=result.gaussNewton[c][r]=jacobian[r].dot(weightedJacobian[c]);
+	const PxVec3T<T> weightedResidual = symmetricInertia * residual;
+	result.coordinate = residual;
+	result.conjugate = weightedResidual;
+	result.energy = T(0.5) * residual.dot(weightedResidual);
+	result.gradient = jacobian.getTranspose() * weightedResidual;
+	const PxMat33T<T> weightedJacobian = symmetricInertia * jacobian;
+	for(PxU32 r = 0; r < 3; ++r)
+		for(PxU32 c = 0; c <= r; ++c)
+			result.gaussNewton[r][c] = result.gaussNewton[c][r] = jacobian[r].dot(weightedJacobian[c]);
 	return result;
 }
 

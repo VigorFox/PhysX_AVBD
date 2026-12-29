@@ -269,6 +269,11 @@ PX_FORCE_INLINE void AvbdDynamicsContext::writeContactPoint(const NpPoint& in, c
 	const PxVec3 initialDelta = initialA - initialB;
 	scalar.tangentC0 = initialDelta.dot(scalar.t0);
 	scalar.tangentC1 = initialDelta.dot(scalar.t1);
+	const PxVec3 dynStartA = (ia != PX_MAX_U32) ? initialA : PxVec3(0.0f);
+	const PxVec3 dynStartB = (ib != PX_MAX_U32) ? initialB : PxVec3(0.0f);
+	scalar.startRelAnchor = dynStartA - dynStartB;
+	const bool sameAnchors = (scalar.rA == scalar.ogcRA) && (scalar.rB == scalar.ogcRB);
+	scalar.startRelAnchorValid = PxU8(1u | (sameAnchors ? 2u : 0u));
 	auto& warm = mContactWarm[slot];
 	warm.proofAxis = PxVec3d(0);
 	warm.cm = in.manager;

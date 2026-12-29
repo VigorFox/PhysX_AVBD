@@ -157,6 +157,14 @@ struct AvbdScalarRowPayload
 	// Rigid NP prefix publishes a point impulse (N s). An attachment
     // suffix binds its own persistent force coordinate (N).
     PxReal* reactionOutput;
+	// Step-invariant cached quantities to avoid redundant quaternion rotations
+	// and mobility inversions inside primal/dual/energy hot loops.
+	PxVec3 startRelAnchor;
+	PxReal cachedInvMobility;
+	PxReal cachedPointMinMass;
+	PxReal cachedPointMaxMass;
+	PxU8 startRelAnchorValid; // bit 0: startRelAnchor valid; bit 1: rA==ogcRA && rB==ogcRB
+	PxU8 cachedMobilityValid; // 1: cachedInvMobility/pointMass valid
 };
 
 // Short-lived views never escape a synchronous solve/preparation operation.

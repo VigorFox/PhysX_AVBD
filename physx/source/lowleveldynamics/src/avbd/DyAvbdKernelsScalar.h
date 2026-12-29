@@ -102,11 +102,98 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE bool avbdKernelBacksolve6(const PxReal L[6][6],
 	return true;
 }
 
-PX_CUDA_CALLABLE PX_FORCE_INLINE bool avbdKernelLdlt6(PxReal A[6][6], const PxReal b[6], PxReal x[6])
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdAddOuterUpper6(
+	PxReal H[6][6], const PxVec3& lin, const PxVec3& ang, PxReal scale)
+{
+	if(scale == 0.0f)
+		return;
+	const PxReal j0 = lin.x, j1 = lin.y, j2 = lin.z;
+	const PxReal j3 = ang.x, j4 = ang.y, j5 = ang.z;
+	const PxReal s0 = scale * j0;
+	H[0][0] += s0 * j0; H[0][1] += s0 * j1; H[0][2] += s0 * j2;
+	H[0][3] += s0 * j3; H[0][4] += s0 * j4; H[0][5] += s0 * j5;
+	const PxReal s1 = scale * j1;
+	H[1][1] += s1 * j1; H[1][2] += s1 * j2;
+	H[1][3] += s1 * j3; H[1][4] += s1 * j4; H[1][5] += s1 * j5;
+	const PxReal s2 = scale * j2;
+	H[2][2] += s2 * j2; H[2][3] += s2 * j3; H[2][4] += s2 * j4; H[2][5] += s2 * j5;
+	const PxReal s3 = scale * j3;
+	H[3][3] += s3 * j3; H[3][4] += s3 * j4; H[3][5] += s3 * j5;
+	const PxReal s4 = scale * j4;
+	H[4][4] += s4 * j4; H[4][5] += s4 * j5;
+	H[5][5] += (scale * j5) * j5;
+}
+
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdSymmetrizeUpper6(PxReal H[6][6])
+{
+	H[1][0] = H[0][1];
+	H[2][0] = H[0][2]; H[2][1] = H[1][2];
+	H[3][0] = H[0][3]; H[3][1] = H[1][3]; H[3][2] = H[2][3];
+	H[4][0] = H[0][4]; H[4][1] = H[1][4]; H[4][2] = H[2][4]; H[4][3] = H[3][4];
+	H[5][0] = H[0][5]; H[5][1] = H[1][5]; H[5][2] = H[2][5]; H[5][3] = H[3][5]; H[5][4] = H[4][5];
+}
+
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdKernelRestrictUpper6(PxReal H[6][6], PxReal g[6], PxU32 locked)
+{
+	if(!locked)
+		return;
+	for(PxU32 d = 0; d < 6; ++d)
+	{
+		if(locked & (1u << d))
+		{
+			for(PxU32 j = 0; j < d; ++j) H[j][d] = 0.0f;
+			for(PxU32 j = d + 1; j < 6; ++j) H[d][j] = 0.0f;
+			H[d][d] = 1.0f;
+			g[d] = 0.0f;
+		}
+	}
+}
+
+PX_CUDA_CALLABLE PX_FORCE_INLINE bool avbdKernelLdlt6Upper(const PxReal A[6][6], const PxReal b[6], PxReal x[6])
 {
 	PxReal L[6][6];
-	avbdKernelFactor6(A,L);
-	return avbdKernelBacksolve6(L,b,x);
+	PxReal invD[6];
+	for(PxU32 i = 0; i < 6; ++i)
+	{
+		PxReal diag = A[i][i];
+		for(PxU32 k = 0; k < i; ++k)
+			diag -= L[i][k] * L[i][k];
+		if(diag <= AVBD_KERNEL_LDLT_REG)
+			diag = AVBD_KERNEL_LDLT_REG;
+		const PxReal lii = PxSqrt(diag);
+		const PxReal invLii = 1.0f / lii;
+		L[i][i] = lii;
+		invD[i] = invLii;
+		for(PxU32 j = i + 1; j < 6; ++j)
+		{
+			PxReal sum = A[i][j];
+			for(PxU32 k = 0; k < i; ++k)
+				sum -= L[i][k] * L[j][k];
+			L[j][i] = sum * invLii;
+		}
+	}
+	PxReal y[6];
+	for(PxU32 i = 0; i < 6; ++i)
+	{
+		PxReal sum = b[i];
+		for(PxU32 k = 0; k < i; ++k)
+			sum -= L[i][k] * y[k];
+		y[i] = sum * invD[i];
+	}
+	for(PxI32 i = 5; i >= 0; --i)
+	{
+		PxReal sum = y[PxU32(i)];
+		for(PxU32 k = PxU32(i) + 1; k < 6; ++k)
+			sum -= L[k][PxU32(i)] * x[k];
+		x[PxU32(i)] = sum * invD[PxU32(i)];
+	}
+	return PxIsFinite(x[0]) && PxIsFinite(x[1]) && PxIsFinite(x[2]) &&
+		PxIsFinite(x[3]) && PxIsFinite(x[4]) && PxIsFinite(x[5]);
+}
+
+PX_CUDA_CALLABLE PX_FORCE_INLINE bool avbdKernelLdlt6(PxReal A[6][6], const PxReal b[6], PxReal x[6])
+{
+	return avbdKernelLdlt6Upper(A, b, x);
 }
 
 PX_FORCE_INLINE bool avbdKernelLdlt3(const PxMat33& Ain, const PxVec3& bin, PxVec3& x,

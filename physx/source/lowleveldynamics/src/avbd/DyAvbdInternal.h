@@ -638,6 +638,71 @@ PX_FORCE_INLINE void avbdFloorLoadedContactTangentRho(AvbdRowRef row,
 	avbdApplyContactPenaltyFloor(row.scalar().rhoT1, floor1);
 }
 
+PX_FORCE_INLINE void avbdFloorContactRowFused(AvbdRowRef row,
+	const PxArray<AvbdSolverBody>& bodies, PxReal invH2)
+{
+	const AvbdRow& hdr = row.header();
+	if((hdr.flags & eAVBD_ROW_CONTACT) == 0 ||
+		(hdr.flags & (eAVBD_ROW_INACTIVE | eAVBD_ROW_SOFT_PAIR)) || invH2 <= 0.0f)
+		return;
+	AvbdScalarRowPayload& s = row.scalar();
+	const PxU32 bodyA = hdr.bodyA, bodyB = hdr.bodyB;
+	const bool respA = bodyA != PX_MAX_U32 && bodyA < bodies.size() && avbdBodyResponds(bodies[bodyA]);
+	const bool respB = bodyB != PX_MAX_U32 && bodyB < bodies.size() && avbdBodyResponds(bodies[bodyB]);
+	if(!respA && !respB)
+		return;
+
+	PxVec3 rWorldA(0.0f), rWorldB(0.0f);
+	PxReal wN = 0.0f;
+	if(respA)
+	{
+		const AvbdSolverBody& a = bodies[bodyA];
+		rWorldA = a.q.rotate(s.ogcRA);
+		const PxVec3 jLocal = a.qStart.rotateInv(rWorldA.cross(s.n));
+		wN += a.invMass + jLocal.x * jLocal.x * a.invInertia.x +
+			jLocal.y * jLocal.y * a.invInertia.y + jLocal.z * jLocal.z * a.invInertia.z;
+	}
+	if(respB)
+	{
+		const AvbdSolverBody& b = bodies[bodyB];
+		rWorldB = b.q.rotate(s.ogcRB);
+		const PxVec3 jLocal = b.qStart.rotateInv(rWorldB.cross(s.n));
+		wN += b.invMass + jLocal.x * jLocal.x * b.invInertia.x +
+			jLocal.y * jLocal.y * b.invInertia.y + jLocal.z * jLocal.z * b.invInertia.z;
+	}
+	if(PxIsFinite(wN) && wN > 1.0e-12f)
+		avbdApplyContactPenaltyFloor(s.rho, AVBD_CONTACT_CONDITIONING * invH2 / wN);
+
+	if(s.lambda < 0.0f && s.mu > 0.0f)
+	{
+		const bool sameAnchors = (s.startRelAnchorValid & 2u) != 0u;
+		PxReal w0 = 0.0f, w1 = 0.0f;
+		if(respA)
+		{
+			const AvbdSolverBody& a = bodies[bodyA];
+			const PxVec3 rTA = sameAnchors ? rWorldA : a.q.rotate(s.rA);
+			const PxVec3 j0 = a.qStart.rotateInv(rTA.cross(s.t0));
+			const PxVec3 j1 = a.qStart.rotateInv(rTA.cross(s.t1));
+			w0 += a.invMass + j0.x * j0.x * a.invInertia.x + j0.y * j0.y * a.invInertia.y + j0.z * j0.z * a.invInertia.z;
+			w1 += a.invMass + j1.x * j1.x * a.invInertia.x + j1.y * j1.y * a.invInertia.y + j1.z * j1.z * a.invInertia.z;
+		}
+		if(respB)
+		{
+			const AvbdSolverBody& b = bodies[bodyB];
+			const PxVec3 rTB = sameAnchors ? rWorldB : b.q.rotate(s.rB);
+			const PxVec3 j0 = b.qStart.rotateInv(rTB.cross(s.t0));
+			const PxVec3 j1 = b.qStart.rotateInv(rTB.cross(s.t1));
+			w0 += b.invMass + j0.x * j0.x * b.invInertia.x + j0.y * j0.y * b.invInertia.y + j0.z * j0.z * b.invInertia.z;
+			w1 += b.invMass + j1.x * j1.x * b.invInertia.x + j1.y * j1.y * b.invInertia.y + j1.z * j1.z * b.invInertia.z;
+		}
+		if(PxIsFinite(w0) && w0 > 1.0e-12f && PxIsFinite(w1) && w1 > 1.0e-12f)
+		{
+			avbdApplyContactPenaltyFloor(s.rhoT0, AVBD_CONTACT_CONDITIONING * invH2 / w0);
+			avbdApplyContactPenaltyFloor(s.rhoT1, AVBD_CONTACT_CONDITIONING * invH2 / w1);
+		}
+	}
+}
+
 PX_FORCE_INLINE void avbdApplyAxisImpulse(AvbdSolverBody& b, const PxVec3& axis,
 	const PxVec3& rLocal, PxReal j)
 {
@@ -716,17 +781,29 @@ template<class BodyView>
 PX_FORCE_INLINE PxVec3 avbdContactRelDisp(const AvbdRowConstRef& row,
 	const BodyView& bodies)
 {
+	const AvbdScalarRowPayload& s = row.scalar();
+	const PxU32 bodyA = row.header().bodyA;
+	const PxU32 bodyB = row.header().bodyB;
+	if(s.startRelAnchorValid & 1u)
+	{
+		PxVec3 curA(0.0f), curB(0.0f);
+		if(bodyA != PX_MAX_U32)
+			curA = avbdWorldPoint(bodies[bodyA], s.rA);
+		if(bodyB != PX_MAX_U32)
+			curB = avbdWorldPoint(bodies[bodyB], s.rB);
+		return (curA - curB) - s.startRelAnchor;
+	}
 	PxVec3 dA(0.0f);
 	PxVec3 dB(0.0f);
-	if(row.header().bodyA != PX_MAX_U32)
+	if(bodyA != PX_MAX_U32)
 	{
-		const auto& a = bodies[row.header().bodyA];
-		dA = avbdWorldPoint(a, row.scalar().rA) - (a.pStart + a.qStart.rotate(row.scalar().rA));
+		const auto& a = bodies[bodyA];
+		dA = avbdWorldPoint(a, s.rA) - (a.pStart + a.qStart.rotate(s.rA));
 	}
-	if(row.header().bodyB != PX_MAX_U32)
+	if(bodyB != PX_MAX_U32)
 	{
-		const auto& b = bodies[row.header().bodyB];
-		dB = avbdWorldPoint(b, row.scalar().rB) - (b.pStart + b.qStart.rotate(row.scalar().rB));
+		const auto& b = bodies[bodyB];
+		dB = avbdWorldPoint(b, s.rB) - (b.pStart + b.qStart.rotate(s.rB));
 	}
 	return dA - dB;
 }

@@ -255,7 +255,7 @@ void AvbdDynamicsContext::buildArticJointSources()
 	}
 }
 
-static void avbdPushArticRow(AvbdRows& rows, AvbdArticJointSrc& src,
+static void avbdPushArticRow(AvbdRows& rows, const PxArray<AvbdSolverBody>& bodies, AvbdArticJointSrc& src,
 	PxU32 parentBody, PxU32 childBody, const PxVec3& jLinA, const PxVec3& jAngA,
 	const PxVec3& jLinB, const PxVec3& jAngB, PxReal C, PxReal rho,
 	PxReal minL, PxReal maxL, PxU8 flags,
@@ -284,16 +284,17 @@ static void avbdPushArticRow(AvbdRows& rows, AvbdArticJointSrc& src,
 	row.scalar().articFlip = flip;
 	row.scalar().articTarget = target;
 	row.scalar().reactionOutput = NULL;
+	avbdCacheJointRowMobility(row.header(), row.scalar(), bodies.begin(), bodies.size());
 	rows.pushBack(row);
 	src.nbRows++;
 }
 
-static void avbdPushInactiveArticRow(AvbdRows& rows, AvbdArticJointSrc& src,
+static void avbdPushInactiveArticRow(AvbdRows& rows, const PxArray<AvbdSolverBody>& bodies, AvbdArticJointSrc& src,
 	PxU32 parentBody, PxU32 childBody)
 {
 	src.lambda[src.nbRows] = 0.0f;
 	const PxReal rho = src.rho[src.nbRows];
-	avbdPushArticRow(rows, src, parentBody, childBody,
+	avbdPushArticRow(rows, bodies, src, parentBody, childBody,
 		PxVec3(0.0f), PxVec3(0.0f), PxVec3(0.0f), PxVec3(0.0f),
 		0.0f, rho, 0.0f, 0.0f, eAVBD_ROW_INACTIVE);
 }
@@ -322,10 +323,10 @@ void AvbdDynamicsContext::refreshArticJointRows()
 				jLinA, jAngA, jLinB, jAngB, C);
 			const PxU8 motion = joint.motion[axis];
 			if(!ok)
-				avbdPushInactiveArticRow(mRows, src, src.parentBody, src.childBody);
+				avbdPushInactiveArticRow(mRows, mBodies, src, src.parentBody, src.childBody);
 			else if(motion == PxArticulationMotion::eLOCKED)
 			{
-				avbdPushArticRow(mRows, src, src.parentBody, src.childBody,
+				avbdPushArticRow(mRows, mBodies, src, src.parentBody, src.childBody,
 					jLinA, jAngA, jLinB, jAngB, C, src.rho[axis],
 					-PX_MAX_REAL, PX_MAX_REAL, 0, src.joint, axis, 0.0f, 0);
 			}
@@ -334,20 +335,20 @@ void AvbdDynamicsContext::refreshArticJointRows()
 				const PxReal low = joint.limits[axis].low;
 				const PxReal high = joint.limits[axis].high;
 				if(C < low)
-					avbdPushArticRow(mRows, src, src.parentBody, src.childBody,
+					avbdPushArticRow(mRows, mBodies, src, src.parentBody, src.childBody,
 						jLinA, jAngA, jLinB, jAngB, C - low, src.rho[axis],
 						-PX_MAX_REAL, 0.0f, eAVBD_ROW_UNILATERAL,
 						src.joint, axis, low, 0);
 				else if(C > high)
-					avbdPushArticRow(mRows, src, src.parentBody, src.childBody,
+					avbdPushArticRow(mRows, mBodies, src, src.parentBody, src.childBody,
 						-jLinA, -jAngA, -jLinB, -jAngB, high - C, src.rho[axis],
 						-PX_MAX_REAL, 0.0f, eAVBD_ROW_UNILATERAL,
 						src.joint, axis, high, 1);
 				else
-					avbdPushInactiveArticRow(mRows, src, src.parentBody, src.childBody);
+					avbdPushInactiveArticRow(mRows, mBodies, src, src.parentBody, src.childBody);
 			}
 			else
-				avbdPushInactiveArticRow(mRows, src, src.parentBody, src.childBody);
+				avbdPushInactiveArticRow(mRows, mBodies, src, src.parentBody, src.childBody);
 			AvbdRowRef compiled = mRows.back();
             if (!(compiled.header().flags & eAVBD_ROW_INACTIVE) && (src.validStartAxes & (1u << axis)))
             {
@@ -367,13 +368,13 @@ void AvbdDynamicsContext::refreshArticJointRows()
 				avbdArticFrameAxis(frameA, frameB, parent.p, child.p, joint, axis, jLinA, jAngA, jLinB, jAngB, C))
 			{
 				const PxReal err = C - joint.targetP[axis];
-				avbdPushArticRow(mRows, src, src.parentBody, src.childBody,
+				avbdPushArticRow(mRows, mBodies, src, src.parentBody, src.childBody,
 					jLinA, jAngA, jLinB, jAngB, err, src.rho[slot],
 					-PX_MAX_REAL, PX_MAX_REAL, eAVBD_ROW_DRIVE,
 					src.joint, axis, joint.targetP[axis], 0);
 			}
 			else
-				avbdPushInactiveArticRow(mRows, src, src.parentBody, src.childBody);
+				avbdPushInactiveArticRow(mRows, mBodies, src, src.parentBody, src.childBody);
 		}
 	}
 }
@@ -440,7 +441,9 @@ bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
 bool AvbdDynamicsContext::beginParallelJointRefresh(bool beginStep, bool fuseDual)
 {
 	const PxU32 startJoint = (mStep.pointNetworkRetired && !beginStep) ? mStep.retiredJointCount : 0;
-	if(!mStep.continuation || mStep.workers <= 1 || mStep.hasParticleBlocks || mJoints.size() < startJoint + 128u)
+	const PxU32 activeJoints = (!beginStep && mStep.smallIslandsActive) ? mStep.largeJointCount :
+		(mJoints.size() > startJoint ? mJoints.size() - startJoint : 0u);
+	if(!mStep.continuation || mStep.workers <= 1 || mStep.hasParticleBlocks || activeJoints < 128u)
 		return false;
 	const PxU32 rowBase = (mStep.pointNetworkRetired && !beginStep) ? mStep.retiredRowEnd : PxMax(mContactRowCount, mNativeMaterialEnd);
 	const bool hasActiveArtics = !mStep.smallIslandsActive ? !mArticJoints.empty() : mStep.largeHasArtics;

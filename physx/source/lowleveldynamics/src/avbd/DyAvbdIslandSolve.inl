@@ -39,15 +39,18 @@ void AvbdDynamicsContext::buildSmallIslands(
     mIslandContacts.clear();
     mIslandJoints.clear();
     mIslandArtics.clear();
+    mIslandRcArtics.clear();
     mIslandPointIfs.clear();
     mSmallIslandBodyMask.clear();
     mSmallIslandJointMask.clear();
     mSmallIslandContactMask.clear();
     mSmallIslandArticMask.clear();
+    mSmallIslandRcArticMask.clear();
     mStep.smallIslandsPending = false;
     mStep.smallIslandsActive = false;
     mStep.smallIslandCursor = 0;
     mStep.largeBodyCount = mBodies.size();
+    mStep.largeJointCount = mJoints.size();
     mStep.largeHasArtics = !mArticJoints.empty();
     mIslandTopologyFallback = 0;
 
@@ -76,6 +79,20 @@ void AvbdDynamicsContext::buildSmallIslands(
     }
     if (totalActiveComps < 2u)
         return;
+
+    // Allow self-contained Featherstone RC articulations (no self-loops/self-contacts)
+    // to solve inside their own small island alongside coupled MC joints and contacts.
+    const bool allowIslandRc = mStep.featherstoneCoupling &&
+        mFeatherstoneSelfLoopRows.empty() && mFeatherstoneSelfContactRows.empty() &&
+        mFeatherstoneScratch.articBodyOffsets.size() == mArticulationArray.size() + 1u;
+    if (mStep.featherstoneCoupling && !allowIslandRc)
+    {
+        for (PxU32 i = 0; i < bodyCount; ++i)
+        {
+            if (mBodies[i].artic && responds(i))
+                compDisqualified[comp[i]] = 1;
+        }
+    }
 
     // Disqualify any small component containing unsupported joint prep types or uninitialized row counts.
     for (PxU32 j = 0; j < mJoints.size(); ++j)
@@ -111,6 +128,7 @@ void AvbdDynamicsContext::buildSmallIslands(
     PxArray<PxU32> contactCounts(smallIslandCount, 0);
     PxArray<PxU32> jointCounts(smallIslandCount, 0);
     PxArray<PxU32> articCounts(smallIslandCount, 0);
+    PxArray<PxU32> rcArticCounts(smallIslandCount, 0);
     PxArray<PxU32> pointIfCounts(smallIslandCount, 0);
 
     const auto rootOf = [&](PxU32 b) { return b < mRigidGroupRoots.size() ? mRigidGroupRoots[b] : b; };
@@ -120,6 +138,7 @@ void AvbdDynamicsContext::buildSmallIslands(
     };
 
     PxU32 largeBodies = 0;
+    PxU32 largeJoints = 0;
     PxU32 largeRigidBudget = 1;
     bool largeHasJoint = false;
     bool largeHasArtic = false;
@@ -218,6 +237,7 @@ void AvbdDynamicsContext::buildSmallIslands(
         else if (responds(src.bodyA) || responds(src.bodyB))
         {
             largeHasJoint = true;
+            ++largeJoints;
         }
     }
 
@@ -242,6 +262,25 @@ void AvbdDynamicsContext::buildSmallIslands(
         }
     }
 
+    if (allowIslandRc)
+    {
+        const PxU32 nbRc = mArticulationArray.size();
+        mSmallIslandRcArticMask.resize(nbRc, 0);
+        const PxU32* aOff = mFeatherstoneScratch.articBodyOffsets.begin();
+        const PxU32* aIdx = mFeatherstoneScratch.articBodyIndices.begin();
+        for (PxU32 a = 0; a < nbRc; ++a)
+        {
+            if (aOff[a] >= aOff[a + 1u])
+                continue;
+            const PxU32 isl = islandOfBody(aIdx[aOff[a]]);
+            if (isl != PX_MAX_U32)
+            {
+                ++rcArticCounts[isl];
+                mSmallIslandRcArticMask[a] = 1;
+            }
+        }
+    }
+
     // Partition mPointInterfaceRows between small islands and large components.
     PxArray<PxU32> largePointIfs;
     largePointIfs.reserve(mPointInterfaceRows.size());
@@ -259,7 +298,7 @@ void AvbdDynamicsContext::buildSmallIslands(
     }
 
     mSmallIslands.resize(smallIslandCount);
-    PxU32 bodyOff = 0, orderOff = 0, contactOff = 0, jointOff = 0, articOff = 0, pointIfOff = 0;
+    PxU32 bodyOff = 0, orderOff = 0, contactOff = 0, jointOff = 0, articOff = 0, rcArticOff = 0, pointIfOff = 0;
     for (PxU32 isl = 0; isl < smallIslandCount; ++isl)
     {
         AvbdSmallIsland& s = mSmallIslands[isl];
@@ -269,6 +308,7 @@ void AvbdDynamicsContext::buildSmallIslands(
         s.contactStart = contactOff; s.contactCount = contactCounts[isl]; contactOff += contactCounts[isl];
         s.jointStart = jointOff; s.jointCount = jointCounts[isl]; jointOff += jointCounts[isl];
         s.articStart = articOff; s.articCount = articCounts[isl]; articOff += articCounts[isl];
+        s.rcArticStart = rcArticOff; s.rcArticCount = rcArticCounts[isl]; rcArticOff += rcArticCounts[isl];
         s.pointIfStart = pointIfOff; s.pointIfCount = pointIfCounts[isl]; pointIfOff += pointIfCounts[isl];
         s.topologyFailIter = PX_MAX_U32;
     }
@@ -278,10 +318,11 @@ void AvbdDynamicsContext::buildSmallIslands(
     mIslandContacts.resizeUninitialized(contactOff);
     mIslandJoints.resizeUninitialized(jointOff);
     mIslandArtics.resizeUninitialized(articOff);
+    mIslandRcArtics.resizeUninitialized(rcArticOff);
     mIslandPointIfs.resizeUninitialized(pointIfOff);
 
     PxArray<PxU32> bCur(smallIslandCount), oCur(smallIslandCount), cCur(smallIslandCount);
-    PxArray<PxU32> jCur(smallIslandCount), aCur(smallIslandCount), pCur(smallIslandCount);
+    PxArray<PxU32> jCur(smallIslandCount), aCur(smallIslandCount), rCur(smallIslandCount), pCur(smallIslandCount);
     for (PxU32 isl = 0; isl < smallIslandCount; ++isl)
     {
         bCur[isl] = mSmallIslands[isl].bodyStart;
@@ -289,6 +330,7 @@ void AvbdDynamicsContext::buildSmallIslands(
         cCur[isl] = mSmallIslands[isl].contactStart;
         jCur[isl] = mSmallIslands[isl].jointStart;
         aCur[isl] = mSmallIslands[isl].articStart;
+        rCur[isl] = mSmallIslands[isl].rcArticStart;
         pCur[isl] = mSmallIslands[isl].pointIfStart;
     }
 
@@ -334,6 +376,17 @@ void AvbdDynamicsContext::buildSmallIslands(
         const PxU32 isl = islA != PX_MAX_U32 ? islA : compToIsland[comp[src.childBody]];
         mIslandArtics[aCur[isl]++] = a;
     }
+    if (allowIslandRc)
+    {
+        const PxU32* aOff = mFeatherstoneScratch.articBodyOffsets.begin();
+        const PxU32* aIdx = mFeatherstoneScratch.articBodyIndices.begin();
+        for (PxU32 a = 0; a < mArticulationArray.size(); ++a)
+        {
+            if (!mSmallIslandRcArticMask[a]) continue;
+            const PxU32 isl = compToIsland[comp[aIdx[aOff[a]]]];
+            mIslandRcArtics[rCur[isl]++] = a;
+        }
+    }
     for (PxU32 idx = 0; idx < mPointInterfaceRows.size(); ++idx)
     {
         const PxU32 r = mPointInterfaceRows[idx];
@@ -355,7 +408,16 @@ void AvbdDynamicsContext::buildSmallIslands(
         const PxU32 root = comp[mIslandBodies[s.bodyStart]];
         const PxU32 rBudget = compRigidBudget[root];
         s.hasSpring = compHasSpring[root] != 0;
-        if (compAllLoop[root] && (s.jointCount > 0 || s.articCount > 0))
+        if (s.rcArticCount > 0)
+        {
+            const PxU32 reqJointIters = s.jointCount > 0
+                ? ((rBudget > 4u) ? PxClamp(rBudget * 4u, PxU32(AVBD_ITERS_JOINT), PxU32(AVBD_ITERS_ARTIC_MAX)) : AVBD_ITERS_JOINT)
+                : PxMax(rBudget, PxU32(16));
+            s.minIterations = s.iterationLimit = PxMax(reqJointIters, PxU32(16));
+            s.contactJointClosure = false;
+            s.useChebyshev = false;
+        }
+        else if (compAllLoop[root] && (s.jointCount > 0 || s.articCount > 0))
         {
             s.minIterations = s.iterationLimit = 4u;
             s.contactJointClosure = false;
@@ -395,8 +457,8 @@ void AvbdDynamicsContext::buildSmallIslands(
     // LPT order: schedule heaviest islands first so workers drain evenly.
     PxSort(mSmallIslands.begin(), mSmallIslands.size(), [](const AvbdSmallIsland& a, const AvbdSmallIsland& b)
     {
-        const PxU64 wa = PxU64(a.iterationLimit) * (a.bodyCount + a.jointCount + a.articCount * 4u + a.contactCount + 1u);
-        const PxU64 wb = PxU64(b.iterationLimit) * (b.bodyCount + b.jointCount + b.articCount * 4u + b.contactCount + 1u);
+        const PxU64 wa = PxU64(a.iterationLimit) * (a.bodyCount + a.jointCount + (a.articCount + a.rcArticCount) * 4u + a.contactCount + 1u);
+        const PxU64 wb = PxU64(b.iterationLimit) * (b.bodyCount + b.jointCount + (b.articCount + b.rcArticCount) * 4u + b.contactCount + 1u);
         return wa > wb;
     });
 
@@ -404,6 +466,7 @@ void AvbdDynamicsContext::buildSmallIslands(
     mStep.smallIslandsActive = true;
     mStep.smallIslandCursor = 0;
     mStep.largeBodyCount = largeBodies;
+    mStep.largeJointCount = largeJoints;
     mStep.largeHasArtics = largeHasArtic;
 
     // Update global loop budget to cover ONLY the remaining large components.
@@ -492,6 +555,7 @@ void AvbdDynamicsContext::refreshSingleArticJointInPlace(PxU32 a)
         dst.scalar().articFlip = flip;
         dst.scalar().articTarget = target;
         dst.scalar().reactionOutput = NULL;
+        avbdCacheJointRowMobility(dst.header(), dst.scalar(), mBodies.begin(), mBodies.size());
     };
 
     const auto writeInactive = [&](PxU32 slot)
@@ -739,6 +803,31 @@ void AvbdDynamicsContext::solveSmallIsland(PxU32 islandIdx)
         runSmallIslandDualSweep(isl);
         ++isl.completedSweeps;
 
+        if (isl.rcArticCount > 0)
+        {
+            const bool allowSnap = (iter + 1u < isl.iterationLimit);
+            bool anyApplied = false, anyPoseMoved = false, anyScaleBoosted = false;
+            for (PxU32 k = isl.rcArticStart; k < isl.rcArticStart + isl.rcArticCount; ++k)
+                stepSingleFeatherstoneArticulation(mIslandRcArtics[k], allowSnap, anyApplied, anyPoseMoved, anyScaleBoosted);
+            if (anyScaleBoosted && isl.contactCount > 0)
+            {
+                for (PxU32 idx = isl.contactStart; idx < isl.contactStart + isl.contactCount; ++idx)
+                {
+                    const PxU32 rowIdx = mIslandContacts[idx];
+                    const auto& hdr = mRows[rowIdx].header();
+                    const bool hasArtic =
+                        (hdr.bodyA < mBodies.size() && mBodies[hdr.bodyA].hasArticEffMass) ||
+                        (hdr.bodyB < mBodies.size() && mBodies[hdr.bodyB].hasArticEffMass);
+                    if (hasArtic)
+                    {
+                        avbdFloorContactRho(mRows[rowIdx], mBodies, mDt);
+                        if (mRows[rowIdx].scalar().lambda < 0.0f)
+                            avbdFloorLoadedContactTangentRho(mRows[rowIdx], mBodies, mDt);
+                    }
+                }
+            }
+        }
+
         if (isl.useChebyshev && isl.bodyCount <= 64u && iter >= 2u)
         {
             chebyOmega = avbdNextChebyshevOmega(iter, chebyOmega);
@@ -794,6 +883,30 @@ void AvbdDynamicsContext::finishFallbackSmallIslands()
             }
             runSmallIslandDualSweep(isl);
             ++isl.completedSweeps;
+            if (isl.rcArticCount > 0)
+            {
+                const bool allowSnap = (iter + 1u < isl.iterationLimit);
+                bool anyApplied = false, anyPoseMoved = false, anyScaleBoosted = false;
+                for (PxU32 k = isl.rcArticStart; k < isl.rcArticStart + isl.rcArticCount; ++k)
+                    stepSingleFeatherstoneArticulation(mIslandRcArtics[k], allowSnap, anyApplied, anyPoseMoved, anyScaleBoosted);
+                if (anyScaleBoosted && isl.contactCount > 0)
+                {
+                    for (PxU32 idx = isl.contactStart; idx < isl.contactStart + isl.contactCount; ++idx)
+                    {
+                        const PxU32 rowIdx = mIslandContacts[idx];
+                        const auto& hdr = mRows[rowIdx].header();
+                        const bool hasArtic =
+                            (hdr.bodyA < mBodies.size() && mBodies[hdr.bodyA].hasArticEffMass) ||
+                            (hdr.bodyB < mBodies.size() && mBodies[hdr.bodyB].hasArticEffMass);
+                        if (hasArtic)
+                        {
+                            avbdFloorContactRho(mRows[rowIdx], mBodies, mDt);
+                            if (mRows[rowIdx].scalar().lambda < 0.0f)
+                                avbdFloorLoadedContactTangentRho(mRows[rowIdx], mBodies, mDt);
+                        }
+                    }
+                }
+            }
             if (isl.contactJointClosure && iter + 1u >= isl.minIterations &&
                 checkSmallIslandConvergence(isl, primalStep, feasibilityTolerance, convergedSweeps))
                 break;
@@ -897,6 +1010,7 @@ bool AvbdDynamicsContext::tryReuseCompiledTopology()
     mStep.pointInterfaceCursor = 0;
     mStep.pointInterfaceEnd = mPointInterfaceRows.size();
     mStep.largeBodyCount = c.largeBodyCount;
+    mStep.largeJointCount = c.largeJointCount;
     mStep.largeHasArtics = c.largeHasArtics;
     mStep.smallIslandsPending = !mSmallIslands.empty();
     mStep.smallIslandsActive = !mSmallIslands.empty();
@@ -950,6 +1064,7 @@ void AvbdDynamicsContext::saveCompiledTopology()
     c.hasPointChebyshev = mStep.hasPointChebyshev;
     c.pointIterationLimit = mStep.pointIterationLimit;
     c.largeBodyCount = mStep.largeBodyCount;
+    c.largeJointCount = mStep.largeJointCount;
     c.largeHasArtics = mStep.largeHasArtics;
 
     c.bodySig.resizeUninitialized(mBodies.size());

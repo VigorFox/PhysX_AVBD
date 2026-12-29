@@ -75,10 +75,10 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal avbdProjectCoulomb(PxReal Fn, PxReal mu,
 		return 0.f;
 	}
 	const PxReal bound = PxAbs(Fn) * mu;
-	const PxReal len = PxSqrt(Ft0 * Ft0 + Ft1 * Ft1);
-	if(len > bound && len > 1.0e-20f)
+	const PxReal lenSq = Ft0 * Ft0 + Ft1 * Ft1;
+	if(lenSq > bound * bound && lenSq > 1.0e-40f)
 	{
-		const PxReal s = bound / len;
+		const PxReal s = bound / PxSqrt(lenSq);
 		Ft0 *= s;
 		Ft1 *= s;
 		return s;

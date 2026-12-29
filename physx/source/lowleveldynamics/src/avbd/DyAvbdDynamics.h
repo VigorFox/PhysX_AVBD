@@ -716,7 +716,7 @@ private:
     PxArray<PxU32> mIncidenceFacePacketRows;
     PxU32 mIncidenceDirtySupportStart=0;
     void solveIncidenceContact(PxU32 row);
-    enum { NodalMatchStage=4, NodalLoadStage=5, IncidenceHistoryStage=6, NodalImpactStage=7, WarmCheckStage=8, SurfacePackStage=9, MaterialSolveStage=10, MaterialResidualStage=11, MaterialIslandStage=12, PointInterfaceStage=13, NpContactPackStage=14, HostCollectStage=15, MaterialCompileStage=16, SheetRangeStage=17, JointRefreshStage=18, DualJointStage=19, DualContactStage=20, FinishJointsStage=21, FinalizeBodiesStage=22, IslandSolveStage=23, LocalStageCount=24 };
+    enum { NodalMatchStage=4, NodalLoadStage=5, IncidenceHistoryStage=6, NodalImpactStage=7, WarmCheckStage=8, SurfacePackStage=9, MaterialSolveStage=10, MaterialResidualStage=11, MaterialIslandStage=12, PointInterfaceStage=13, NpContactPackStage=14, HostCollectStage=15, MaterialCompileStage=16, SheetRangeStage=17, JointRefreshStage=18, DualJointStage=19, DualContactStage=20, FinishJointsStage=21, FinalizeBodiesStage=22, IslandSolveStage=23, ContactConditionStage=24, FeatherstoneStepStage=25, LocalStageCount=26 };
     AvbdNodalShellSampleT<AvbdNodalReal> sampleNodalRow(PxU32 row,PxU32 block,const PxVec3* candidate=NULL,
         PxU32 peer=PX_MAX_U32,const PxVec3* peerCandidate=NULL,AvbdNodalWorkT<AvbdNodalReal>* work=NULL,
         AvbdNodalPlaneRange* plane=NULL,AvbdNodalTrialVertices* vertices=NULL,PxReal* rowOpenRadius=NULL,
@@ -735,11 +735,13 @@ private:
 	void warmstartBlocks();
 	void traceLocalMomentum(const char* stage,bool output=false) const;
 	bool admitWarmstartCandidate();
-    template<class Assembly> void accumulateRigidConstraintRow(PxU32 i,PxU32 ri,PxReal invH2,Assembly& assembly);
+    template<class Assembly, bool UpperOnly = false> void accumulateRigidConstraintRow(PxU32 i,PxU32 ri,PxReal invH2,Assembly& assembly,
+        bool* trackScalar=NULL, double* energyAccum=NULL);
     bool linearizeRigidRow(const AvbdRowConstRef& row,PxU32 i,PxReal& C,PxVec3& jLin,PxVec3& jAng,const AvbdRigidPoseView* candidate=NULL) const;
 	void solvePrimalBody(PxU32 i, PxReal invH2,
 		PxVec3& outDp, PxVec3& outDth, PxVec3& gradientLinear,
-		PxVec3& gradientAngular, PxReal (*metric)[6]=NULL);
+		PxVec3& gradientAngular, PxReal (*metric)[6]=NULL,
+		bool* outScalarObjective=NULL, double* outInitialEnergy=NULL);
 	double rigidBlockEnergy(PxU32 i, const PxTransform& candidate,
 		PxReal invH2) const;
     template<class PoseView>
@@ -765,6 +767,10 @@ private:
 	void extractFeatherstoneSelfContacts(PxReal dt);
 	void solveFeatherstoneSelfLoops(PxReal dt, PxReal invDt, bool velocityIter);
 	bool stepFeatherstoneCoupling(bool allowPoseSnap);
+	void stepSingleFeatherstoneArticulation(PxU32 articIdx, bool allowPoseSnap,
+		bool& outApplied, bool& outPoseMoved, bool& outScaleBoosted);
+	void stepFeatherstoneArticulationRange(PxU32 begin, PxU32 end, bool allowPoseSnap);
+	bool finishFeatherstoneCouplingStep();
 	void finalizeFeatherstoneCoupling();
 	PxU32 findFeatherstoneArticIndex(const FeatherstoneArticulation* artic) const;
 	bool gatherAndApplyFeatherstoneLinkImpulses(PxReal invDt, PxU32 nbArtics, bool& outAnyApplied);
@@ -845,14 +851,15 @@ private:
 		PxU32 contactStart, contactCount;
 		PxU32 jointStart, jointCount;
 		PxU32 articStart, articCount;
+		PxU32 rcArticStart, rcArticCount;
 		PxU32 pointIfStart, pointIfCount;
 		PxU32 minIterations, iterationLimit, topologyFailIter, completedSweeps, convergedSweeps;
 		PxReal topologyFailPrimalStep;
 		bool contactJointClosure, useChebyshev, hasPointNetwork, hasSpring;
 	};
 	PxArray<AvbdSmallIsland> mSmallIslands;
-	PxArray<PxU32> mIslandBodies, mIslandOrder, mIslandContacts, mIslandJoints, mIslandArtics, mIslandPointIfs;
-	PxArray<PxU8> mSmallIslandBodyMask, mSmallIslandJointMask, mSmallIslandContactMask, mSmallIslandArticMask;
+	PxArray<PxU32> mIslandBodies, mIslandOrder, mIslandContacts, mIslandJoints, mIslandArtics, mIslandRcArtics, mIslandPointIfs;
+	PxArray<PxU8> mSmallIslandBodyMask, mSmallIslandJointMask, mSmallIslandContactMask, mSmallIslandArticMask, mSmallIslandRcArticMask;
 	PxArray<AvbdSurfaceProgram*> mSheetPrograms;
 	struct AvbdTopologyCache
 	{
@@ -860,7 +867,7 @@ private:
 		PxU32 bodyCount = 0, blockCount = 0, rowCount = 0, contactRowCount = 0, npContactRowCount = 0;
 		PxU32 jointCount = 0, articCount = 0, workers = 0;
 		PxU32 iterationLimit = 0, minimumIterations = 0, minimumJointIterations = 0;
-		PxU32 pointIterationLimit = 0, largeBodyCount = 0;
+		PxU32 pointIterationLimit = 0, largeBodyCount = 0, largeJointCount = 0;
 		bool contactJointClosure = false, useJointChebyshev = false;
 		bool hasPointNetwork = false, allPointNetwork = false, hasPointChebyshev = false;
 		bool largeHasArtics = false;
@@ -955,6 +962,8 @@ private:
 	struct AvbdFeatherstoneCouplingScratch
 	{
 		PxHashMap<const FeatherstoneArticulation*, PxU32> articMap;
+		PxArray<PxU32> articBodyOffsets;
+		PxArray<PxU32> articBodyIndices;
 		PxArray<AvbdFeatherstoneLinkRecord> records;
 		PxArray<AvbdFeatherstoneTreeStats> treeStats;
 		PxArray<PxU8> articApplied;
@@ -962,6 +971,9 @@ private:
 		PxArray<PxU8> articResync;
 		PxArray<PxVec3> writebackLinImpulses;
 		PxArray<PxVec3> writebackAngImpulses;
+		volatile PxI32 stepAnyApplied = 0;
+		volatile PxI32 stepAnyPoseMoved = 0;
+		volatile PxI32 stepAnyScaleBoosted = 0;
 	};
 	AvbdFeatherstoneCouplingScratch mFeatherstoneScratch;
 	PxArray<AvbdContactWarm> mContactWarm, mPreviousContactWarm;
@@ -1034,6 +1046,8 @@ private:
         PxBaseTask* lostTouchLifetime = NULL;
         PxU32 surfaceCursor=0;
         bool warmStarted=false;
+        bool contactCondPending=false, contactCondDone=false;
+        PxU32 contactCondCursor=0;
         PxU64 warmStartTicks=0;
         PxU32 warmCheckedRows=0,warmFailedRows=0;
         PxU64 prepareCheckpoint=0;
@@ -1078,7 +1092,7 @@ private:
         AvbdSurfaceProgram* sheet = NULL;
         PxU32 sheetIndex = 0, sheetIteration = 0;
         bool sheetOnly = false, sheetSweepPrepared = false;
-        PxU32 smallIslandCursor = 0, largeBodyCount = 0;
+        PxU32 smallIslandCursor = 0, largeBodyCount = 0, largeJointCount = 0;
         bool smallIslandsPending = false, smallIslandsActive = false, largeHasArtics = false, topologyCacheHit = false;
         PxU32 localBudget=0,localCursor=0,dualCursor=0,queryCursor=0;
         PxU64 localBlocks=0,localRows=0,localColorWork=0;
@@ -1127,7 +1141,8 @@ private:
             eITER_PARALLEL_DUAL_JOIN = 2,
             eITER_FUSED_CONTACT_DUAL = 10,
             eITER_FUSED_REFRESH_DUAL = 11,
-            eITER_POST_DUAL = 12
+            eITER_POST_DUAL = 12,
+            eITER_FEATHERSTONE_STEP = 13
         };
         enum FinishPhase : PxU8
         {
@@ -1143,6 +1158,8 @@ private:
         PxU32 jointRefreshCursor=0,jointRefreshRowBase=0,jointRowTotal=0;
         PxU32 dualJointCursor=0,dualContactCursor=0;
         PxU32 finishJointCursor=0,finishBodyCursor=0;
+        PxU32 featherstoneCursor=0;
+        bool featherstoneAllowSnap=false;
         PxReal iterPrimalStep=0.0f;
         bool jointRefreshPending=false,jointRefreshBeginStep=false,jointRefreshFuseDual=false,fusedDualDirty=false;
         bool dualPending=false,dualContactPending=false,iterJointTopologyChanged=false;

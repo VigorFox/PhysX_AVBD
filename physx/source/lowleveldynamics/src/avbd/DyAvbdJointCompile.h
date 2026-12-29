@@ -136,6 +136,56 @@ PX_FORCE_INLINE void avbdSyncJointDualState(
 	}
 }
 
+// Pre-cache step-invariant joint row mobility (1 / (J M^-1 J^T)) and point-lock
+// endpoint mass bounds so primal/dual/energy hot loops avoid repeated qStart.rotateInv + div.
+PX_FORCE_INLINE void avbdCacheJointRowMobility(
+	const AvbdRow& hdr, AvbdScalarRowPayload& scl,
+	const AvbdSolverBody* bodies, PxU32 bodyCount)
+{
+	if(hdr.flags & (eAVBD_ROW_INACTIVE | eAVBD_ROW_CONTACT | eAVBD_ROW_SOFT_PAIR))
+	{
+		scl.cachedMobilityValid = 0u;
+		return;
+	}
+	if((hdr.flags & eAVBD_ROW_DRIVE) && !scl.accelerationDrive)
+	{
+		scl.cachedInvMobility = 0.0f;
+		scl.cachedPointMinMass = 0.0f;
+		scl.cachedPointMaxMass = 0.0f;
+		scl.cachedMobilityValid = 1u;
+		return;
+	}
+	PxReal mobility = 0.0f;
+	PxReal minMass = PX_MAX_F32;
+	PxReal maxMass = 0.0f;
+	if(hdr.bodyA < bodyCount && avbdBodyResponds(bodies[hdr.bodyA]))
+	{
+		const AvbdSolverBody& bA = bodies[hdr.bodyA];
+		mobility += avbdEndpointRowMobility(bA.invMass, bA.invInertia, bA.qStart, scl.jLinA, scl.jAngA);
+		if(hdr.flags & eAVBD_ROW_POINT_LOCK)
+		{
+			const PxReal mA = 1.0f / bA.invMass;
+			minMass = PxMin(minMass, mA);
+			maxMass = PxMax(maxMass, mA);
+		}
+	}
+	if(hdr.bodyB < bodyCount && avbdBodyResponds(bodies[hdr.bodyB]))
+	{
+		const AvbdSolverBody& bB = bodies[hdr.bodyB];
+		mobility += avbdEndpointRowMobility(bB.invMass, bB.invInertia, bB.qStart, scl.jLinB, scl.jAngB);
+		if(hdr.flags & eAVBD_ROW_POINT_LOCK)
+		{
+			const PxReal mB = 1.0f / bB.invMass;
+			minMass = PxMin(minMass, mB);
+			maxMass = PxMax(maxMass, mB);
+		}
+	}
+	scl.cachedInvMobility = (PxIsFinite(mobility) && mobility > 1.0e-12f) ? (1.0f / mobility) : 0.0f;
+	scl.cachedPointMinMass = (maxMass > 0.0f) ? minMass : 0.0f;
+	scl.cachedPointMaxMass = maxMass;
+	scl.cachedMobilityValid = 1u;
+}
+
 // Single authoritative per-joint row compiler shared across serial rebuild
 // (refreshJointRows), parallel range refresh (refreshJointRange), and
 // small-island in-place refresh (refreshSingleJointInPlace).
@@ -199,6 +249,7 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 			scl->minLambda = state.pointMinLambda[r];
 			scl->maxLambda = state.pointMaxLambda[r];
 			scl->rho = policy.featherstoneCoupling ? state.rho[r] : AVBD_POINT_LOCK_PENALTY;
+			avbdCacheJointRowMobility(*hdr, *scl, bodies, bodyCount);
 			writer.endRow(r);
 		}
 		result.status = AvbdJointCompileStatus::Ok;
@@ -394,6 +445,7 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 		}
 		scl->rho = (pointLock && !policy.featherstoneCoupling) ? AVBD_POINT_LOCK_PENALTY : state.rho[r];
 		scl->reactionOutput = NULL;
+		avbdCacheJointRowMobility(*hdr, *scl, bodies, bodyCount);
 		writer.endRow(r);
 	}
 
