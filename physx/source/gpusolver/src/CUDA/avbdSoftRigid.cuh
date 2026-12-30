@@ -239,12 +239,16 @@ extern "C" __global__ __launch_bounds__(256, 1) void avbdGpuBuildSoftCouplingCsr
 	}
 	__syncthreads();
 
-	// Normalize buried dynamic-rigid volume contacts by per-body contact multiplicity so
-	// dozens of internal tet witnesses cannot overpower static ground contacts or create
-	// discontinuous torque spikes while exiting a softbody.
+	// Multiplicity-aware per-body conditioning for dynamic soft-rigid contacts:
+	// (a) For buried volume contacts, normalize by multiplicity so internal tet witnesses
+	//     cannot overpower static ground contacts or create discontinuous exit torque spikes.
+	// (b) For regular dynamic contacts (cloth or volume), scale the rigid body's per-contact
+	//     effective mobility by its simultaneous contact count so initial normal and tangential
+	//     AL metrics stay invariant to FEM mesh resolution (avoiding N-fold over-stiff friction).
 	const PxReal dt = sharedDesc->dt;
 	const PxReal invDt2 = (dt > 0.0f) ? (1.0f / (dt * dt)) : 0.0f;
-	const PxU32 volContactMask = eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT | eAVBD_COUPLE_IS_VOLUME | eAVBD_COUPLE_DYNAMIC_RB;
+	const PxU32 dynContactMask = eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT | eAVBD_COUPLE_DYNAMIC_RB;
+	const PxU32 volContactMask = dynContactMask | eAVBD_COUPLE_IS_VOLUME;
 	for (PxU32 b = threadIdx.x; b < n; b += 256u)
 	{
 		const PxU32 beg = iter.softCouplingOffsets[b];
@@ -253,40 +257,86 @@ extern "C" __global__ __launch_bounds__(256, 1) void avbdGpuBuildSoftCouplingCsr
 			continue;
 		bool hasBuried = false;
 		PxU32 buriedCnt = 0u;
+		PxU32 contactCnt = 0u;
+		PxU32 closingCnt = 0u;
 		for (PxU32 slot = beg; slot < end; ++slot)
 		{
 			const AvbdGpuCouplingRow& r = iter.softCouplingRows[iter.softCouplingRowIds[slot]];
-			if ((r.flags & volContactMask) == volContactMask && (r.flags & eAVBD_COUPLE_BURIED))
+			if ((r.flags & dynContactMask) == dynContactMask)
 			{
-				hasBuried = true;
-				++buriedCnt;
+				++contactCnt;
+				if (r.flags & eAVBD_COUPLE_CLOSING)
+					++closingCnt;
+				if ((r.flags & volContactMask) == volContactMask && (r.flags & eAVBD_COUPLE_BURIED))
+				{
+					hasBuried = true;
+					++buriedCnt;
+				}
 			}
 		}
-		if (!hasBuried)
+		if (contactCnt == 0u)
 			continue;
 		const AvbdGpuBodyCold& bcBody = iter.bodiesCold[b];
 		if (!(bcBody.invMass > 1.0e-12f))
 			continue;
-		PxReal bodyCap = 1.5f;
-		if (b < iter.numRigidBodies && bcBody.maxPenBias < 0.0f && PxIsFinite(bcBody.maxPenBias))
-			bodyCap = PxMin(bodyCap, -bcBody.maxPenBias);
-		const PxReal maxNegGap = -bodyCap * dt;
-		const PxU32 effCnt = PxMax(buriedCnt, end - beg);
-		const PxReal buriedRhoCap = (0.35f * invDt2 / bcBody.invMass) / PxReal(PxMax(1u, effCnt));
-		for (PxU32 slot = beg; slot < end; ++slot)
+		if (hasBuried)
 		{
-			AvbdGpuCouplingRow& r = iter.softCouplingRows[iter.softCouplingRowIds[slot]];
-			if ((r.flags & volContactMask) != volContactMask)
-				continue;
-			if ((r.flags & eAVBD_COUPLE_BURIED) || r.gap < -0.004f)
+			PxReal bodyCap = 1.5f;
+			if (b < iter.numRigidBodies && bcBody.maxPenBias < 0.0f && PxIsFinite(bcBody.maxPenBias))
+				bodyCap = PxMin(bodyCap, -bcBody.maxPenBias);
+			const PxReal maxNegGap = -bodyCap * dt;
+			const PxU32 effCnt = PxMax(buriedCnt, end - beg);
+			const PxReal buriedRhoCap = (0.35f * invDt2 / bcBody.invMass) / PxReal(PxMax(1u, effCnt));
+			for (PxU32 slot = beg; slot < end; ++slot)
 			{
-				r.flags |= eAVBD_COUPLE_BURIED;
-				r.localAnchor = PxVec3(0.0f);
-				r.startAnchor = bcBody.startPose.p;
-				r.rigidMobility = bcBody.invMass;
-				r.friction = 0.0f;
-				r.gap = PxMax(r.gap, maxNegGap);
-				r.rho = PxMin(r.rho, buriedRhoCap);
+				AvbdGpuCouplingRow& r = iter.softCouplingRows[iter.softCouplingRowIds[slot]];
+				if ((r.flags & volContactMask) != volContactMask)
+					continue;
+				if ((r.flags & eAVBD_COUPLE_BURIED) || r.gap < -0.004f)
+				{
+					r.flags |= eAVBD_COUPLE_BURIED;
+					r.localAnchor = PxVec3(0.0f);
+					r.startAnchor = bcBody.startPose.p;
+					r.rigidMobility = bcBody.invMass;
+					r.friction = 0.0f;
+					r.gap = PxMax(r.gap, maxNegGap);
+					r.rho = PxMin(r.rho, buriedRhoCap);
+					r.rhoT = 0.0f;
+				}
+			}
+			continue;
+		}
+		if (invDt2 > 0.0f)
+		{
+			// Condition by predicted closing (load-bearing) contact multiplicity rather than
+			// total speculative contactOffset count, so separated bystander rows cannot dilute
+			// active normal or tangential stiffness on fine meshes.
+			const PxReal mult = PxReal(PxMax(1u, closingCnt));
+			for (PxU32 slot = beg; slot < end; ++slot)
+			{
+				AvbdGpuCouplingRow& r = iter.softCouplingRows[iter.softCouplingRowIds[slot]];
+				if ((r.flags & dynContactMask) != dynContactMask)
+					continue;
+				const PxReal effRigidMob = r.rigidMobility * mult;
+				const PxReal effTransMob = bcBody.invMass * mult;
+				const bool isVol = (r.flags & eAVBD_COUPLE_IS_VOLUME) != 0u;
+				// Collective normal support and tangential sliding across a multi-contact
+				// sheet patch act through the rigid body's translational mobility
+				// (bcBody.invMass * mult) rather than single-point corner rocking mobility
+				// (r.rigidMobility). Bounding normal stiffness at 4 * M and tangential
+				// stiffness at 2 * M keeps normal convergence crisp (rho >= 2 * rhoT) and
+				// invariant across mesh resolution and corner-vs-center contact placement,
+				// while naturally reducing to invDt2 / r.femMobility on deformable cloth.
+				const PxReal effTangRigidMob = isVol ? effRigidMob : (0.5f * effTransMob);
+				const PxReal effW = r.femMobility + effTangRigidMob;
+				if (effW > 1.0e-12f)
+					r.rhoT = PxMin(invDt2 / effW, AVBD_CONTACT_PENALTY_MAX);
+				const PxReal effNormMob = isVol ? effRigidMob : effTransMob;
+				if (effNormMob > 1.0e-12f)
+				{
+					const PxReal normBudget = 4.0f * invDt2 / effNormMob;
+					r.rho = PxMin(r.rho, normBudget);
+				}
 			}
 		}
 	}
@@ -383,12 +433,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuUpdateCouplingDualLa
 					rigidDisp = (lp.p + lp.q.rotate(row.localAnchor)) - row.startAnchor;
 				}
 				const PxVec3 delta = (pFem - row.femStartPoint) - rigidDisp;
-				PxVec3 f(0.0f);
-				PxReal sn = 0.0f, st = 0.0f;
-				softCoupling::evalContactForce(row, n, delta, f, sn, st);
-				row.dual = f;
-				if (sn > 0.0f && !(row.flags & eAVBD_COUPLE_BURIED))
+				const softCoupling::ContactEval ev = softCoupling::evalContactForce(row, n, delta);
+				row.dual = ev.force;
+				if (ev.sn > 0.0f && !(row.flags & eAVBD_COUPLE_BURIED))
 					row.rho = PxMin(row.rho * contactGrow, AVBD_CONTACT_PENALTY_MAX);
+				if (ev.stick && !(row.flags & eAVBD_COUPLE_BURIED))
+					row.rhoT = PxMin(softCoupling::contactTangentMetric(row.rho, row.rhoT) * contactGrow, AVBD_CONTACT_PENALTY_MAX);
 			}
 			else
 			{
@@ -428,12 +478,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuUpdateCouplingDualLa
 			if (row.flags & eAVBD_FEM_ATT_CONTACT)
 			{
 				const PxVec3 delta = (p0 - row.p0Start) - (p1 - row.p1Start);
-				PxVec3 f(0.0f);
-				PxReal sn = 0.0f, st = 0.0f;
-				softCoupling::evalFemContactForce(row, delta, f, sn, st);
-				row.dual = f;
-				if (sn > 0.0f)
+				const softCoupling::ContactEval ev = softCoupling::evalFemContactForce(row, delta);
+				row.dual = ev.force;
+				if (ev.sn > 0.0f)
 					row.rho = PxMin(row.rho * contactGrow, AVBD_CONTACT_PENALTY_MAX);
+				if (ev.stick)
+					row.rhoT = PxMin(softCoupling::contactTangentMetric(row.rho, row.rhoT) * contactGrow, AVBD_CONTACT_PENALTY_MAX);
 			}
 			else
 			{

@@ -185,12 +185,10 @@ __device__ __noinline__ void solveVertex3x3(
 						rigidDisp = (lp.p + lp.q.rotate(row.localAnchor)) - row.startAnchor;
 					}
 					const PxVec3 delta = (pFem - row.femStartPoint) - rigidDisp;
-					PxVec3 f(0.0f);
-					PxReal sn = 0.0f, st = 0.0f;
-					softCoupling::evalContactForce(row, n, delta, f, sn, st);
-					support.include(row, delta, sn);
-					g += f * w;
-					H += (Dy::avbdNodalOuter(n, n) * (sn - st) + PxMat33(PxIdentity) * st) * (w * w);
+					const softCoupling::ContactEval ev = softCoupling::evalContactForce(row, n, delta);
+					support.include(row, delta, ev.sn);
+					g += ev.force * w;
+					H += softCoupling::contactHessian3(n, ev) * (w * w);
 					if (hasVisc)
 					{
 						hasContact = true;
@@ -199,7 +197,7 @@ __device__ __noinline__ void solveVertex3x3(
 						E0Contact += Dy::avbdBoundedRowEnergyT<PxReal>(cn, row.rho, row.dual.dot(n), -PX_MAX_F32, 0.0f);
 						if (row.friction > 0.0f && fn < 0.0f)
 						{
-							const PxReal tMet = row.rho / Dy::AVBD_CONTACT_CONDITIONING;
+							const PxReal tMet = softCoupling::contactTangentMetric(row.rho, row.rhoT);
 							const PxVec3 slip = delta - n * delta.dot(n);
 							const PxVec3 tang = (row.dual - n * row.dual.dot(n)) + slip * tMet;
 							const PxReal len = tang.magnitude();
@@ -263,12 +261,9 @@ __device__ __noinline__ void solveVertex3x3(
 					const PxVec3 delta = (side == 0u)
 						? ((pSelf - fRow.p0Start) - (pOther - fRow.p1Start))
 						: ((pOther - fRow.p0Start) - (pSelf - fRow.p1Start));
-					PxVec3 f(0.0f);
-					PxReal sn = 0.0f, st = 0.0f;
-					softCoupling::evalFemContactForce(fRow, delta, f, sn, st);
-					const PxVec3 gw = f * (sign * w);
-					const PxMat33 kMat = (Dy::avbdNodalOuter<PxReal>(fRow.normal, fRow.normal) * (sn - st) +
-						PxMat33(PxIdentity) * st) * (w * w);
+					const softCoupling::ContactEval ev = softCoupling::evalFemContactForce(fRow, delta);
+					const PxVec3 gw = ev.force * (sign * w);
+					const PxMat33 kMat = softCoupling::contactHessian3(fRow.normal, ev) * (w * w);
 					g += gw;
 					H += kMat * mmScale;
 					if (hasVisc)
@@ -402,7 +397,7 @@ __device__ __noinline__ void solveVertex3x3(
 						EcContact += Dy::avbdBoundedRowEnergyT<PxReal>(cnCand, row.rho, row.dual.dot(n), -PX_MAX_F32, 0.0f);
 						if (row.friction > 0.0f && fnFrozen < 0.0f)
 						{
-							const PxReal tMet = row.rho / Dy::AVBD_CONTACT_CONDITIONING;
+							const PxReal tMet = softCoupling::contactTangentMetric(row.rho, row.rhoT);
 							const PxVec3 slip = delta - n * delta.dot(n);
 							const PxVec3 tang = (row.dual - n * row.dual.dot(n)) + slip * tMet;
 							const PxReal len = tang.magnitude();
@@ -588,12 +583,10 @@ __device__ __forceinline__ void solveVertex3x3SubWarp8(
 							rigidDisp = (lp.p + lp.q.rotate(row.localAnchor)) - row.startAnchor;
 						}
 						const PxVec3 delta = (pFem - row.femStartPoint) - rigidDisp;
-						PxVec3 f(0.0f);
-						PxReal sn = 0.0f, st = 0.0f;
-						softCoupling::evalContactForce(row, n, delta, f, sn, st);
-						support.include(row, delta, sn);
-						g += f * w;
-						H += (Dy::avbdNodalOuter(n, n) * (sn - st) + PxMat33(PxIdentity) * st) * (w * w);
+						const softCoupling::ContactEval ev = softCoupling::evalContactForce(row, n, delta);
+						support.include(row, delta, ev.sn);
+						g += ev.force * w;
+						H += softCoupling::contactHessian3(n, ev) * (w * w);
 						if (hasVisc)
 						{
 							hasContact = true;
@@ -602,7 +595,7 @@ __device__ __forceinline__ void solveVertex3x3SubWarp8(
 							E0Contact += Dy::avbdBoundedRowEnergyT<PxReal>(cn, row.rho, row.dual.dot(n), -PX_MAX_F32, 0.0f);
 							if (row.friction > 0.0f && fn < 0.0f)
 							{
-								const PxReal tMet = row.rho / Dy::AVBD_CONTACT_CONDITIONING;
+								const PxReal tMet = softCoupling::contactTangentMetric(row.rho, row.rhoT);
 								const PxVec3 slip = delta - n * delta.dot(n);
 								const PxVec3 tang = (row.dual - n * row.dual.dot(n)) + slip * tMet;
 								const PxReal len = tang.magnitude();
@@ -665,12 +658,9 @@ __device__ __forceinline__ void solveVertex3x3SubWarp8(
 						const PxVec3 delta = (side == 0u)
 							? ((pSelf - fRow.p0Start) - (pOther - fRow.p1Start))
 							: ((pOther - fRow.p0Start) - (pSelf - fRow.p1Start));
-						PxVec3 f(0.0f);
-						PxReal sn = 0.0f, st = 0.0f;
-						softCoupling::evalFemContactForce(fRow, delta, f, sn, st);
-						const PxVec3 gw = f * (sign * w);
-						const PxMat33 kMat = (Dy::avbdNodalOuter<PxReal>(fRow.normal, fRow.normal) * (sn - st) +
-							PxMat33(PxIdentity) * st) * (w * w);
+						const softCoupling::ContactEval ev = softCoupling::evalFemContactForce(fRow, delta);
+						const PxVec3 gw = ev.force * (sign * w);
+						const PxMat33 kMat = softCoupling::contactHessian3(fRow.normal, ev) * (w * w);
 						g += gw;
 						H += kMat * mmScale;
 						if (hasVisc)
@@ -828,7 +818,7 @@ __device__ __forceinline__ void solveVertex3x3SubWarp8(
 							EcContact += Dy::avbdBoundedRowEnergyT<PxReal>(cnCand, row.rho, row.dual.dot(n), -PX_MAX_F32, 0.0f);
 							if (row.friction > 0.0f && fnFrozen < 0.0f)
 							{
-								const PxReal tMet = row.rho / Dy::AVBD_CONTACT_CONDITIONING;
+								const PxReal tMet = softCoupling::contactTangentMetric(row.rho, row.rhoT);
 								const PxVec3 slip = delta - n * delta.dot(n);
 								const PxVec3 tang = (row.dual - n * row.dual.dot(n)) + slip * tMet;
 								const PxReal len = tang.magnitude();
@@ -1227,6 +1217,14 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuVolumeCompileContact
 			continue;
 		}
 
+		bool isClosing = true;
+		if (isDyn)
+		{
+			const AvbdGpuLivePose lp = iter.livePoses[rb];
+			const PxVec3 rigidDisp = (lp.p + lp.q.rotate(localAnchor)) - startAnchor;
+			isClosing = (gapEff + (femVel * dt - rigidDisp).dot(worldN)) <= 0.0f;
+		}
+
 		AvbdGpuCouplingRow cRow = {};
 		cRow.normal = worldN;
 		cRow.gap = gapEff;
@@ -1238,7 +1236,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuVolumeCompileContact
 		cRow.body = rb;
 		cRow.dual = PxVec3(0.0f);
 		cRow.flags = eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT | eAVBD_COUPLE_IS_VOLUME |
-			(isDyn ? eAVBD_COUPLE_DYNAMIC_RB : 0u) | (isBuried ? eAVBD_COUPLE_BURIED : 0u);
+			(isDyn ? eAVBD_COUPLE_DYNAMIC_RB : 0u) | (isBuried ? eAVBD_COUPLE_BURIED : 0u) |
+			(isClosing ? eAVBD_COUPLE_CLOSING : 0u);
 		cRow.femPoint = femStart;
 		cRow.actorSlot = slot;
 		cRow.femStartPoint = femStart;
@@ -1252,6 +1251,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuVolumeCompileContact
 		cRow.rigidMobility = rigidMob;
 		cRow.femMobility = femMob;
 		cRow.srcRowIdx = i;
+		cRow.rhoT = PxMin(invDt2 / wTot, Dy::AVBD_CONTACT_PENALTY_MAX);
 
 		iter.softCouplingRows[rIdx] = cRow;
 		for (PxU32 k = 0u; k < arity; ++k)
@@ -1497,26 +1497,21 @@ __device__ __forceinline__ void accumCouplingRowMacro(
 			rigidDisp = (rbP + rR) - row.startAnchor;
 		}
 		const PxVec3 delta = (pFem - row.femStartPoint) - rigidDisp;
-		PxVec3 f(0.0f);
-		PxReal sn = 0.0f, st = 0.0f;
-		softCoupling::evalContactForce(row, n, delta, f, sn, st);
-		const PxVec3 tauS = rS.cross(f);
-		rhs[0] -= double(f.x); rhs[1] -= double(f.y); rhs[2] -= double(f.z);
+		const softCoupling::ContactEval ev = softCoupling::evalContactForce(row, n, delta);
+		const PxVec3 tauS = rS.cross(ev.force);
+		rhs[0] -= double(ev.force.x); rhs[1] -= double(ev.force.y); rhs[2] -= double(ev.force.z);
 		rhs[3] -= double(tauS.x); rhs[4] -= double(tauS.y); rhs[5] -= double(tauS.z);
 		if (isTarget)
 		{
-			const PxVec3 tauR = rR.cross(f);
-			rhs[6] += double(f.x); rhs[7] += double(f.y); rhs[8] += double(f.z);
+			const PxVec3 tauR = rR.cross(ev.force);
+			rhs[6] += double(ev.force.x); rhs[7] += double(ev.force.y); rhs[8] += double(ev.force.z);
 			rhs[9] += double(tauR.x); rhs[10] += double(tauR.y); rhs[11] += double(tauR.z);
 		}
-		accumMacroAxis<N>(H, n, rS, rR, sn, isTarget);
-		if (st > 0.0f)
-		{
-			PxVec3 t0, t1;
-			Dy::avbdOrthonormalBasis(n, t0, t1);
-			accumMacroAxis<N>(H, t0, rS, rR, st, isTarget);
-			accumMacroAxis<N>(H, t1, rS, rR, st, isTarget);
-		}
+		accumMacroAxis<N>(H, n, rS, rR, ev.sn, isTarget);
+		if (ev.st0 > 0.0f)
+			accumMacroAxis<N>(H, ev.tAxis0, rS, rR, ev.st0, isTarget);
+		if (ev.st1 > 0.0f)
+			accumMacroAxis<N>(H, ev.tAxis1, rS, rR, ev.st1, isTarget);
 	}
 	else
 	{
@@ -1602,10 +1597,8 @@ __device__ __forceinline__ void accumFemAttachRowMacro(
 		const PxVec3 delta = isSide0
 			? ((pSelf - fRow.p0Start) - (pOther - fRow.p1Start))
 			: ((pOther - fRow.p0Start) - (pSelf - fRow.p1Start));
-		PxVec3 f(0.0f);
-		PxReal sn = 0.0f, st = 0.0f;
-		softCoupling::evalFemContactForce(fRow, delta, f, sn, st);
-		const PxVec3 fAct = f * (isSide0 ? 1.0f : -1.0f);
+		const softCoupling::ContactEval ev = softCoupling::evalFemContactForce(fRow, delta);
+		const PxVec3 fAct = ev.force * (isSide0 ? 1.0f : -1.0f);
 		const PxVec3 tauS = rS.cross(fAct);
 		rhs[0] -= double(fAct.x); rhs[1] -= double(fAct.y); rhs[2] -= double(fAct.z);
 		rhs[3] -= double(tauS.x); rhs[4] -= double(tauS.y); rhs[5] -= double(tauS.z);
@@ -1615,15 +1608,12 @@ __device__ __forceinline__ void accumFemAttachRowMacro(
 			rhs[6] += double(fAct.x); rhs[7] += double(fAct.y); rhs[8] += double(fAct.z);
 			rhs[9] += double(tauO.x); rhs[10] += double(tauO.y); rhs[11] += double(tauO.z);
 		}
-		if (sn > 0.0f)
-			accumMacroAxis<N>(H, fRow.normal, rS, rO, sn, isCoupledOther);
-		if (st > 0.0f)
-		{
-			PxVec3 t0, t1;
-			Dy::avbdOrthonormalBasis(fRow.normal, t0, t1);
-			accumMacroAxis<N>(H, t0, rS, rO, st, isCoupledOther);
-			accumMacroAxis<N>(H, t1, rS, rO, st, isCoupledOther);
-		}
+		if (ev.sn > 0.0f)
+			accumMacroAxis<N>(H, fRow.normal, rS, rO, ev.sn, isCoupledOther);
+		if (ev.st0 > 0.0f)
+			accumMacroAxis<N>(H, ev.tAxis0, rS, rO, ev.st0, isCoupledOther);
+		if (ev.st1 > 0.0f)
+			accumMacroAxis<N>(H, ev.tAxis1, rS, rO, ev.st1, isCoupledOther);
 		return;
 	}
 	const PxVec3 err = isSide0 ? (pSelf - pOther) : (pOther - pSelf);
@@ -2459,20 +2449,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuVolumeMacroBalanceLa
 							{
 								const PxVec3 n = oRow.normal;
 								const PxVec3 delta = (oRow.femPoint - oRow.femStartPoint) - ((poseR.p + rArm) - oRow.startAnchor);
-								PxVec3 f(0.0f);
-								PxReal sn = 0.0f, st = 0.0f;
-								softCoupling::evalContactForce(oRow, n, delta, f, sn, st);
-								const PxVec3 tau = rArm.cross(f);
-								rhsOther[0] += f.x; rhsOther[1] += f.y; rhsOther[2] += f.z;
+								const softCoupling::ContactEval ev = softCoupling::evalContactForce(oRow, n, delta);
+								const PxVec3 tau = rArm.cross(ev.force);
+								rhsOther[0] += ev.force.x; rhsOther[1] += ev.force.y; rhsOther[2] += ev.force.z;
 								rhsOther[3] += tau.x; rhsOther[4] += tau.y; rhsOther[5] += tau.z;
-								if (sn > 0.0f) softCoupling::accumAxisHessian6(hOther, n, rArm, sn);
-								if (st > 0.0f)
-								{
-									PxVec3 t0, t1;
-									Dy::avbdOrthonormalBasis(n, t0, t1);
-									softCoupling::accumAxisHessian6(hOther, t0, rArm, st);
-									softCoupling::accumAxisHessian6(hOther, t1, rArm, st);
-								}
+								if (ev.sn > 0.0f) softCoupling::accumAxisHessian6(hOther, n, rArm, ev.sn);
+								if (ev.st0 > 0.0f) softCoupling::accumAxisHessian6(hOther, ev.tAxis0, rArm, ev.st0);
+								if (ev.st1 > 0.0f) softCoupling::accumAxisHessian6(hOther, ev.tAxis1, rArm, ev.st1);
 							}
 							else
 							{

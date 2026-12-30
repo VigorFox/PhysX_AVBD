@@ -753,7 +753,8 @@ __device__ __forceinline__ PxReal evalGeneralRowC(const GeneralJointRows& jr, co
 __device__ __noinline__ PxReal evalGeneralBodyScalarEnergy(const Program& p, const IterativeSolveDataAvbd& iter,
 	PxU32 b, PxU32 cBegin, PxU32 cEnd, PxU32 jBegin, PxU32 jEnd,
 	const AvbdGpuBodyPrimal& bp, const PxMat33& inertiaF, const PxQuat& qTargetF,
-	const PxTransform& cand, const AvbdGpuLivePose* PX_RESTRICT poses, PxReal invH2)
+	const PxTransform& refPose, const PxTransform& cand, const AvbdGpuLivePose* PX_RESTRICT poses, PxReal invH2,
+	bool parallelRows)
 {
 	PxReal energy = 0.0f;
 	if (iter.useFeatherstoneCoupling != 0u && b >= iter.numRigidBodies &&
@@ -850,7 +851,7 @@ __device__ __noinline__ PxReal evalGeneralBodyScalarEnergy(const Program& p, con
 		}
 	}
 	if (iter.softCouplingRows && iter.softCouplingCounts && iter.softCouplingCounts[b] != 0u)
-		energy += softCoupling::evalScalarEnergyOnRigid(iter, b, cand);
+		energy += softCoupling::evalScalarEnergyOnRigid(iter, b, refPose, cand, parallelRows);
 	return energy;
 }
 
@@ -1468,11 +1469,12 @@ __device__ __noinline__ bool refreshGeneralJoint(const Program& p, const Iterati
 	return true;
 }
 
-__device__ __noinline__ void runGeneralBodyLineSearch(
+__device__ __noinline__ bool runGeneralBodyLineSearch(
 	const Program& p, const IterativeSolveDataAvbd& iter,
 	PxU32 b, PxU32 cBegin, PxU32 cEnd, PxU32 jBegin, PxU32 jEnd,
-	const PxTransform& pose, PxVec3 dp, PxVec3 dth, PxVec3 gradLin, PxVec3 gradAng,
-	PxReal initialEnergy, AvbdGpuLivePose* PX_RESTRICT poses, PxReal invH2)
+	PxTransform& pose, PxVec3 dp, PxVec3 dth, PxVec3 gradLin, PxVec3 gradAng,
+	PxReal initialEnergy, AvbdGpuLivePose* PX_RESTRICT poses, PxReal invH2,
+	PxU32 maxSearches = 4u, bool parallelRows = false)
 {
 	const AvbdGpuBodyPrimal& bp = iter.bodiesPrimal[b];
 	const PxMat33 inertiaF(
@@ -1481,7 +1483,7 @@ __device__ __noinline__ void runGeneralBodyLineSearch(
 		PxVec3(bp.i02, bp.i12, bp.i22));
 	const PxQuat qTargetF = bp.rotationTarget;
 	PxReal fraction = 1.0f;
-	for (PxU32 search = 0u; search < 4u; ++search)
+	for (PxU32 search = 0u; search < maxSearches; ++search)
 	{
 		PxTransform cand = pose;
 		avbdApplyDelta(cand, dp * fraction, dth * fraction);
@@ -1491,16 +1493,21 @@ __device__ __noinline__ void runGeneralBodyLineSearch(
 			const PxVec3 accDth = avbdGenAcceptedRotDisp(pose.q, cand.q);
 			const PxReal slope = gradLin.dot(accDp) + gradAng.dot(accDth);
 			const PxReal trialEnergy = evalGeneralBodyScalarEnergy(p, iter, b, cBegin, cEnd, jBegin, jEnd,
-				bp, inertiaF, qTargetF, cand, poses, invH2);
+				bp, inertiaF, qTargetF, pose, cand, poses, invH2, parallelRows);
 			if (PxIsFinite(trialEnergy) && (trialEnergy <= initialEnergy + 1.0e-4f * slope || trialEnergy <= initialEnergy))
 			{
-				poses[b].p = cand.p;
-				poses[b].q = cand.q;
-				return;
+				pose = cand;
+				if (!parallelRows || (threadIdx.x & 31u) == 0u)
+				{
+					poses[b].p = cand.p;
+					poses[b].q = cand.q;
+				}
+				return true;
 			}
 		}
 		fraction *= 0.5f;
 	}
+	return false;
 }
 
 // Lean zero-spill primal solver for rigid bodies whose incident joints are all active fast-lock / point-lock joints.
@@ -1523,6 +1530,8 @@ __device__ __noinline__ bool solveFastLockPrimalBody(const Program& p, const Ite
 	const AvbdGpuBodyPrimal& bp = iter.bodiesPrimal[b];
 	PxTransform pose(lp.p, lp.q);
 
+	for (PxU32 sub = 0u; sub < 3u; ++sub)
+	{
 	PxReal h[21];
 	PxReal rhs[6];
 	PxReal initialEnergy;
@@ -1557,8 +1566,6 @@ __device__ __noinline__ bool solveFastLockPrimalBody(const Program& p, const Ite
 
 	bool scalarObjective = true;
 	const bool anyNonlinearOrBound = (WithContacts && (cBegin != cEnd)) || (sCnt != 0u);
-	if (sCnt != 0u)
-		softCoupling::gatherOnRigid<true>(iter, b, pose, h, rhs, scalarObjective, initialEnergy);
 
 	if (WithContacts && cBegin != cEnd)
 	{
@@ -1822,6 +1829,10 @@ __device__ __noinline__ bool solveFastLockPrimalBody(const Program& p, const Ite
 		}
 	}
 
+	bool hasSoftFriction = false;
+	if (sCnt != 0u)
+		hasSoftFriction = softCoupling::gatherOnRigid<true>(iter, b, pose, h, rhs, scalarObjective, initialEnergy);
+
 	const PxVec3 gradLin(-rhs[0], -rhs[1], -rhs[2]);
 	const PxVec3 gradAng(-rhs[3], -rhs[4], -rhs[5]);
 	PxReal x[6];
@@ -1838,12 +1849,21 @@ __device__ __noinline__ bool solveFastLockPrimalBody(const Program& p, const Ite
 		dth *= sc;
 	}
 
+	const PxReal lsTol2 = 1.0e-14f * iter.lengthScale * iter.lengthScale;
 	const bool fastQuadraticAccept = !anyNonlinearOrBound && angMag <= 0.04f &&
 		dp.magnitudeSquared() <= (4.0e-4f * iter.lengthScale * iter.lengthScale);
 	if (scalarObjective && !fastQuadraticAccept)
 	{
-		runGeneralBodyLineSearch(p, iter, b, cBegin, cEnd, jBegin, jEnd, pose, dp, dth, gradLin, gradAng, initialEnergy, poses, invH2);
-		return true;
+		const PxTransform prevPose = pose;
+		const bool accepted = runGeneralBodyLineSearch(p, iter, b, cBegin, cEnd, jBegin, jEnd,
+			pose, dp, dth, gradLin, gradAng, initialEnergy, poses, invH2, hasSoftFriction ? 6u : 4u);
+		if (!hasSoftFriction || !accepted)
+			return true;
+		const PxReal accDisp2 = (pose.p - prevPose.p).magnitudeSquared();
+		const PxReal accAng = avbdGenAcceptedRotDisp(prevPose.q, pose.q).magnitude();
+		if (accDisp2 <= lsTol2 && accAng <= 1.0e-7f)
+			return true;
+		continue;
 	}
 
 	avbdApplyDelta(pose, dp, dth);
@@ -1852,11 +1872,13 @@ __device__ __noinline__ bool solveFastLockPrimalBody(const Program& p, const Ite
 	poses[b].p = pose.p;
 	poses[b].q = pose.q;
 	return true;
+	}
+	return true;
 }
 
 template<bool WithFeatherstone = true, bool WithContacts = true>
 __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const IterativeSolveDataAvbd& iter,
-	PxU32 b, AvbdGpuLivePose* PX_RESTRICT poses, PxReal invH2)
+	PxU32 b, AvbdGpuLivePose* PX_RESTRICT poses, PxReal invH2, bool parallelRows = false)
 {
 	const AvbdGpuLivePose lp = poses[b];
 	if (!lp.isDynamic)
@@ -1874,6 +1896,8 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 	const AvbdGpuBodyPrimal& bp = iter.bodiesPrimal[b];
 	PxTransform pose(lp.p, lp.q);
 
+	for (PxU32 sub = 0u; sub < 3u; ++sub)
+	{
 	PxReal h[21];
 	PxReal rhs[6];
 	PxReal initialEnergy = 0.0f;
@@ -1934,8 +1958,6 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 
 	bool scalarObjective = true;
 	bool anyNonlinearOrBound = (WithContacts && (cBegin != cEnd)) || (sCnt != 0u);
-	if (sCnt != 0u)
-		softCoupling::gatherOnRigid<true>(iter, b, pose, h, rhs, scalarObjective, initialEnergy);
 
 	// 1) Incident contact rows (single-pose-load, single-arm-rotate, unrolled 3/6-DOF accumulator).
 	if (WithContacts && cBegin != cEnd)
@@ -2350,6 +2372,10 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 		}
 	}
 
+	bool hasSoftFriction = false;
+	if (sCnt != 0u)
+		hasSoftFriction = softCoupling::gatherOnRigid<true>(iter, b, pose, h, rhs, scalarObjective, initialEnergy, parallelRows);
+
 	const PxVec3 gradLin(-rhs[0], -rhs[1], -rhs[2]);
 	const PxVec3 gradAng(-rhs[3], -rhs[4], -rhs[5]);
 	PxReal x[6];
@@ -2366,19 +2392,33 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 		dth *= sc;
 	}
 
+	const PxReal lsTol2 = 1.0e-14f * iter.lengthScale * iter.lengthScale;
 	const bool fastQuadraticAccept = !anyNonlinearOrBound && angMag <= 0.04f &&
 		dp.magnitudeSquared() <= (4.0e-4f * iter.lengthScale * iter.lengthScale);
 	if (scalarObjective && !fastQuadraticAccept)
 	{
-		runGeneralBodyLineSearch(p, iter, b, cBegin, cEnd, jBegin, jEnd, pose, dp, dth, gradLin, gradAng, initialEnergy, poses, invH2);
-		return true;
+		const PxTransform prevPose = pose;
+		const bool accepted = runGeneralBodyLineSearch(p, iter, b, cBegin, cEnd, jBegin, jEnd,
+			pose, dp, dth, gradLin, gradAng, initialEnergy, poses, invH2, hasSoftFriction ? 6u : 4u, parallelRows);
+		if (!hasSoftFriction || !accepted)
+			return true;
+		const PxReal accDisp2 = (pose.p - prevPose.p).magnitudeSquared();
+		const PxReal accAng = avbdGenAcceptedRotDisp(prevPose.q, pose.q).magnitude();
+		if (accDisp2 <= lsTol2 && accAng <= 1.0e-7f)
+			return true;
+		continue;
 	}
 
 	avbdApplyDelta(pose, dp, dth);
 	if (!pose.isFinite())
 		return false;
-	poses[b].p = pose.p;
-	poses[b].q = pose.q;
+	if (!parallelRows || (threadIdx.x & 31u) == 0u)
+	{
+		poses[b].p = pose.p;
+		poses[b].q = pose.q;
+	}
+	return true;
+	}
 	return true;
 }
 

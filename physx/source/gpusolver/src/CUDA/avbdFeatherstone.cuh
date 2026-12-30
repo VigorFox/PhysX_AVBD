@@ -1894,6 +1894,39 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepRefl
 		*iter.artiAnyScaleBoosted = 0u;
 }
 
+// Same color, same local solve. Distribute a long soft CSR segment across
+// a warp without launching another kernel or allocating a second work list.
+__device__ inline void avbdSolvePrimalColor(const nativeJoint::Program& jobs, const IterativeSolveDataAvbd& iter,
+	PxU32 begin, PxU32 end, PxU32 tid, PxU32 stride, AvbdGpuLivePose* poses, PxReal invH2)
+{
+	const PxU32 dense = 8u;
+	if (!iter.softCouplingCounts || !iter.softCouplingCounters || iter.softCouplingCounters->numDynamicRows < dense)
+	{
+		for (PxU32 k = begin + tid; k < end; k += stride)
+			if (!nativeJoint::solveGeneralPrimalBody(jobs, iter, jobs.genColorBodies[k], poses, invH2))
+				atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+		return;
+	}
+	// Stripe consecutive bodies across warps even for a short color. Each
+	// body is read once, then handled by its lane or by the entire warp.
+	const PxU32 lane = tid & 31u;
+	for (PxU32 tile = begin + tid / 32u; tile < end; tile += stride)
+	{
+		const PxU32 k = tile + lane * (stride / 32u);
+		const PxU32 b = k < end ? jobs.genColorBodies[k] : 0u;
+		const bool useWarp = k < end && iter.softCouplingCounts[b] >= dense;
+		PxU32 mask = __ballot_sync(0xffffffffu, useWarp);
+		if (k < end && !useWarp && !nativeJoint::solveGeneralPrimalBody(jobs, iter, b, poses, invH2))
+			atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+		for (; mask; mask &= mask - 1u)
+		{
+			const PxU32 body = __shfl_sync(0xffffffffu, b, __ffs(mask) - 1);
+			if (!nativeJoint::solveGeneralPrimalBody(jobs, iter, body, poses, invH2, true) && lane == 0u)
+				atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
+		}
+	}
+}
+
 extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepPrimalColorLaunch(
 	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT sharedDesc,
 	nativeJoint::Program jobs,
@@ -1901,7 +1934,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepPrim
 {
 	IterativeSolveDataAvbd& iter = sharedDesc->iterativeData;
 	if (loadVolatile(&jobs.state->mode) != nativeJoint::eMODE_GENERAL_COLORED ||
-		loadVolatile(&iter.counters->invalid) != 0u)
+		__any_sync(0xffffffffu, loadVolatile(&iter.counters->invalid) != 0u))
 		return;
 	if (colorIdx >= loadVolatile(&jobs.state->numGenColors))
 		return;
@@ -1914,11 +1947,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepPrim
 	const PxU32 cEnd = jobs.genColorOffsets[colorIdx + 1u];
 	AvbdGpuLivePose* PX_RESTRICT poses = iter.livePoses;
 
-	for (PxU32 k = cBegin + tid; k < cEnd; k += stride)
-	{
-		if (!nativeJoint::solveGeneralPrimalBody(jobs, iter, jobs.genColorBodies[k], poses, invH2))
-			atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
-	}
+	avbdSolvePrimalColor(jobs, iter, cBegin, cEnd, tid, stride, poses, invH2);
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepPrimalTailLaunch(
@@ -1927,8 +1956,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepPrim
 	const PxU32 startColor)
 {
 	IterativeSolveDataAvbd& iter = sharedDesc->iterativeData;
-	if (loadVolatile(&jobs.state->mode) != nativeJoint::eMODE_GENERAL_COLORED ||
-		loadVolatile(&iter.counters->invalid) != 0u)
+	if (__syncthreads_or(loadVolatile(&jobs.state->mode) != nativeJoint::eMODE_GENERAL_COLORED ||
+		loadVolatile(&iter.counters->invalid) != 0u))
 		return;
 
 	const PxU32 numColors = loadVolatile(&jobs.state->numGenColors);
@@ -1944,11 +1973,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStepPrim
 	{
 		const PxU32 cBegin = jobs.genColorOffsets[c];
 		const PxU32 cEnd = jobs.genColorOffsets[c + 1u];
-		for (PxU32 k = cBegin + threadIdx.x; k < cEnd; k += blockDim.x)
-		{
-			if (!nativeJoint::solveGeneralPrimalBody(jobs, iter, jobs.genColorBodies[k], poses, invH2))
-				atomicOr(&iter.counters->invalid, PxU32(nativeJoint::numerical));
-		}
+		avbdSolvePrimalColor(jobs, iter, cBegin, cEnd, threadIdx.x, blockDim.x, poses, invH2);
 		__syncthreads();
 	}
 	if (overflowCount > 0u && threadIdx.x == 0u)

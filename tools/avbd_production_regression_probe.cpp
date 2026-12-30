@@ -37,6 +37,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 using namespace physx;
@@ -1164,7 +1165,205 @@ bool testGpuNonIsoSupport(PxPhysics& physics, PxCudaContextManager* cm)
 }
 
 // =========================================================================
-// 11: GPU Mixed-Scene Island Split Throughput (Release Benchmark Gate)
+// 11: GPU Soft-Rigid Variational Coulomb Friction Ramp (Stick vs Slide)
+// =========================================================================
+bool testGpuSoftRigidCoulombRamp(PxPhysics& physics, PxCudaContextManager* cm)
+{
+	gErr.reset();
+	const PxReal theta = 0.24f; // 13.75 deg, tan(theta) = 0.2447
+	const PxQuat tilt(theta, PxVec3(0.0f, 0.0f, -1.0f));
+	const PxTransform xform(PxVec3(0.0f, 3.0f, 0.0f), tilt);
+	const PxVec3 downDir = tilt.rotate(PxVec3(1.0f, 0.0f, 0.0f));
+	const PxVec3 nrmDir = tilt.rotate(PxVec3(0.0f, 1.0f, 0.0f));
+	const PxReal dt = 1.0f / 60.0f;
+	auto runCase = [&](PxReal mu, PxU32 n, bool pinAll) {
+		bool allFin = true;
+		const PxU32 nx = n, nz = n;
+		const bool hold = pinAll && mu * PxCos(theta) >= PxSin(theta);
+		const int frames = hold ? 600 : 80;
+		PxDefaultCpuDispatcher* disp = NULL;
+		PxScene* sc = makeScene(physics, cm, PxSolverType::eAVBD, true, PxVec3(0.0f, -9.81f, 0.0f), &disp);
+		PxMaterial* rMat = physics.createMaterial(mu, mu, 0.0f);
+		const PxReal sizeX = 6.0f, sizeZ = 4.0f, thickness = 0.02f;
+		PxArray<PxVec3> verts;
+		PxArray<PxU32> tris;
+		for (PxU32 i = 0; i < nx; ++i)
+			for (PxU32 j = 0; j < nz; ++j)
+				verts.pushBack(PxVec3((PxReal(i) / PxReal(nx - 1) - 0.5f) * sizeX, 0.0f,
+					(PxReal(j) / PxReal(nz - 1) - 0.5f) * sizeZ));
+		for (PxU32 i = 1; i < nx; ++i)
+			for (PxU32 j = 1; j < nz; ++j)
+			{
+				const PxU32 v00 = (i - 1u) * nz + (j - 1u), v10 = i * nz + (j - 1u);
+				const PxU32 v01 = (i - 1u) * nz + j, v11 = i * nz + j;
+				tris.pushBack(v00); tris.pushBack(v10); tris.pushBack(v01);
+				tris.pushBack(v01); tris.pushBack(v10); tris.pushBack(v11);
+			}
+		PxTriangleMeshDesc md;
+		md.points.count = verts.size(); md.points.stride = sizeof(PxVec3); md.points.data = verts.begin();
+		md.triangles.count = tris.size() / 3u; md.triangles.stride = 3u * sizeof(PxU32); md.triangles.data = tris.begin();
+		PxCookingParams cp(physics.getTolerancesScale());
+		cp.meshWeldTolerance = 0.001f;
+		cp.meshPreprocessParams = PxMeshPreprocessingFlag::eWELD_VERTICES;
+		cp.meshPreprocessParams |= PxMeshPreprocessingFlag::eENABLE_VERT_MAPPING;
+		cp.midphaseDesc = PxMeshMidPhase::eBVH34;
+		cp.buildGPUData = true;
+		PxTriangleMesh* mesh = PxCreateTriangleMesh(cp, md, physics.getPhysicsInsertionCallback());
+
+		PxDeformableSurfaceMaterial* sMat = physics.createDeformableSurfaceMaterial(8.0e6f, 0.3f, mu, thickness, 1.0e-3f, 0.0f, 0.0f);
+		PxDeformableSurface* surf = physics.createDeformableSurface(*cm);
+		PxShape* sShape = physics.createShape(PxTriangleMeshGeometry(mesh), &sMat, 1, true, PxShapeFlag::eSIMULATION_SHAPE);
+		sShape->setContactOffset(2.5f * thickness);
+		sShape->setRestOffset(thickness);
+		surf->attachShape(*sShape);
+		sShape->release();
+
+		const PxU32 nbVerts = mesh->getNbVertices();
+		PxVec4* pos = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, *cm, nbVerts * 3u);
+		PxVec4* vel = pos + nbVerts;
+		PxVec4* rest = pos + 2u * nbVerts;
+		const PxVec3* cv = mesh->getVertices();
+		for (PxU32 k = 0; k < nbVerts; ++k)
+		{
+			pos[k] = PxVec4(xform.transform(cv[k]), 1.0f);
+			vel[k] = PxVec4(0.0f);
+			rest[k] = PxVec4(cv[k], 0.0f);
+		}
+		PxDeformableSurfaceExt::distributeDensityToVertices(*surf, 600.0f, thickness, pos);
+		const PxReal halfX = 0.5f * sizeX - 1.0e-3f, halfZ = 0.5f * sizeZ - 1.0e-3f;
+		for (PxU32 k = 0; k < nbVerts; ++k)
+			if (pinAll || PxAbs(cv[k].x) >= halfX || PxAbs(cv[k].z) >= halfZ)
+				pos[k].w = 0.0f;
+
+		surf->setSelfCollisionFilterDistance(thickness * 2.5f);
+		surf->setSolverIterationCounts(4, 1);
+		surf->setLinearDamping(0.0f);
+		surf->setDeformableBodyFlag(PxDeformableBodyFlag::eDISABLE_SELF_COLLISION, false);
+		surf->setMaxLinearVelocity(1000.0f);
+		surf->setNbCollisionPairUpdatesPerTimestep(1);
+		surf->setNbCollisionSubsteps(1);
+		sc->addActor(*surf);
+		PxDeformableSurfaceExt::copyToDevice(*surf, PxDeformableSurfaceDataFlag::eALL, nbVerts, pos, vel, rest);
+
+		auto addBox = [&](const PxVec3& start, const PxVec3& half) {
+			PxRigidDynamic* actor = PxCreateDynamic(physics, PxTransform(start, tilt), PxBoxGeometry(half), *rMat, 1.0f);
+			actor->setSolverIterationCounts(4, 1);
+			actor->setSleepThreshold(0.0f);
+			actor->setLinearDamping(0.0f);
+			actor->setAngularDamping(0.0f);
+			PxRigidBodyExt::setMassAndUpdateInertia(*actor, 1.5f);
+			PxShape* shape = NULL;
+			actor->getShapes(&shape, 1);
+			if (shape) shape->setContactOffset(0.08f);
+			sc->addActor(*actor);
+			return actor;
+		};
+		const PxVec3 half(0.35f, 0.25f, 0.35f);
+		const PxVec3 boxStart = xform.p - downDir * 1.6f + nrmDir * (thickness + half.y + 0.005f);
+		PxRigidDynamic* box = addBox(boxStart, half);
+		// Exercise short and long rigid CSR segments in the same color.
+		// Every frictionless box must follow the same downhill trajectory.
+		PxArray<PxRigidDynamic*> small;
+		const PxVec3 smallHalf(0.045f, 0.04f, 0.045f);
+		const PxVec3 smallStart = boxStart + nrmDir * (smallHalf.y - half.y);
+		if (pinAll && n == 65u && mu == 0.0f)
+			for (PxReal z : {-1.5f, -0.75f, 0.75f, 1.5f})
+				small.pushBack(addBox(smallStart + PxVec3(0.f, 0.f, z), smallHalf));
+
+		PxReal v20 = 0.0f, v50 = 0.0f, endS = 0.0f, minY = PX_MAX_F32;
+		PxReal maxDist = 0.0f, tailStart = 0.0f, tailDrift = 0.0f, maxPen = 0.0f, maxSpread = 0.0f;
+		for (int f = 1; f <= frames; ++f)
+		{
+			sc->simulate(dt);
+			PxU32 errorState = 0u;
+			if (!sc->fetchResults(true, &errorState) || errorState)
+			{
+				allFin = false;
+				break;
+			}
+			const PxTransform bp = box->getGlobalPose();
+			const PxVec3 bv = box->getLinearVelocity();
+			if (!bp.isValid() || !bv.isFinite() || !box->getAngularVelocity().isFinite())
+			{
+				allFin = false;
+				break;
+			}
+			minY = PxMin(minY, bp.p.y);
+			endS = (bp.p - boxStart).dot(downDir);
+			if (pinAll)
+			{
+				const PxVec3 localN = bp.q.rotateInv(nrmDir).abs();
+				const PxReal radius = half.dot(localN);
+				maxPen = PxMax(maxPen, thickness + radius - (bp.p - xform.p).dot(nrmDir));
+				for (const auto* actor : small)
+				{
+					const PxTransform p = actor->getGlobalPose();
+					const PxReal s = (p.p - smallStart).dot(downDir);
+					allFin &= p.isValid() && actor->getLinearVelocity().isFinite() && actor->getAngularVelocity().isFinite();
+					maxSpread = PxMax(maxSpread, PxAbs(s - endS));
+					const PxReal r = smallHalf.dot(p.q.rotateInv(nrmDir).abs());
+					maxPen = PxMax(maxPen, thickness + r - (p.p - xform.p).dot(nrmDir));
+				}
+				maxDist = PxMax(maxDist, PxAbs(endS));
+				if (f == 360) tailStart = endS;
+				if (f > 360) tailDrift = PxMax(tailDrift, PxAbs(endS - tailStart));
+			}
+			const PxReal vs = bv.dot(downDir);
+			if (f == 20) v20 = vs;
+			if (f == 50) v50 = vs;
+		}
+		const PxReal accel = (v50 - v20) / (30.0f * dt);
+		const PxReal expected = PxMax(0.0f, 9.81f * (PxSin(theta) - mu * PxCos(theta)));
+		bool ok = allFin;
+		if (pinAll)
+		{
+			// Near the stick/slide transition a stalled box can be within
+			// 0.05 m/s^2 of the analytic acceleration. Require actual sliding.
+			ok &= maxPen < 0.001f && maxSpread < 0.005f;
+			if (hold)
+				ok &= PxAbs(accel) < 0.02f && maxDist < 0.005f && tailDrift < 0.001f;
+			else
+				ok &= PxAbs(accel - expected) < PxMin(0.05f, 0.25f * expected);
+			std::printf("[COULOMB_RAMP] n=%u fixed=1 mu=%.2f frames=%d a=%.5f expected=%.5f end=%.6f "
+				"peakMm=%.3f tailMm=%.3f penMm=%.3f spreadMm=%.3f pass=%d\n", n, mu, frames,
+				accel, expected, endS, maxDist * 1000.0f, tailDrift * 1000.0f, maxPen * 1000.0f, maxSpread * 1000.0f, int(ok));
+		}
+		else
+		{
+			ok &= endS > 0.15f && minY > 2.0f;
+			std::printf("[COULOMB_RAMP] n=%u fixed=0 mu=%.2f frames=%d end=%.6f minY=%.6f pass=%d\n",
+				n, mu, frames, endS, minY, int(ok));
+		}
+
+		for (auto* actor : small)
+		{
+			sc->removeActor(*actor);
+			actor->release();
+		}
+		sc->removeActor(*box); box->release();
+		sc->removeActor(*surf); surf->release();
+		sMat->release(); mesh->release();
+		PX_EXT_PINNED_MEMORY_FREE(*cm, pos);
+		rMat->release();
+		sc->release();
+		disp->release();
+		return ok;
+	};
+
+	// The fixed ramp has an analytic solution independent of the triangulation.
+	// In particular, frictionless travel must not hit artificial vertex barriers.
+	bool pass = true;
+	for (PxU32 n : {3u, 21u, 65u})
+		for (PxReal mu : {0.0f, 0.10f, 0.20f, 0.24f, 0.35f})
+			pass &= runCase(mu, n, true);
+	pass &= runCase(0.35f, 21u, false);
+	pass &= gErr.count.load() == 0;
+	std::printf("[AVBD_PROD_REG] case=gpu_soft_rigid_coulomb_ramp pass=%d err=%d\n", int(pass), gErr.count.load());
+	return pass;
+}
+
+// =========================================================================
+// 12: GPU Mixed-Scene Island Split Throughput (Release Benchmark Gate)
 // =========================================================================
 double runMixedSceneTiming(PxPhysics& physics, PxCudaContextManager* cm, int mode)
 {
@@ -1294,6 +1493,7 @@ int main(int argc, char** argv)
 	run(testGpuBuriedRigid(*physics, cm));
 	run(testGpuGripperDeterministic(*physics, cm));
 	run(testGpuNonIsoSupport(*physics, cm));
+	run(testGpuSoftRigidCoulombRamp(*physics, cm));
 	if (runBench)
 		run(testGpuIslandSplitPerf(*physics, cm));
 

@@ -38,7 +38,8 @@ enum AvbdCouplingRowFlag
 	eAVBD_COUPLE_CONTACT = 1u << 1,
 	eAVBD_COUPLE_IS_VOLUME = 1u << 2,
 	eAVBD_COUPLE_DYNAMIC_RB = 1u << 3,
-	eAVBD_COUPLE_BURIED = 1u << 4
+	eAVBD_COUPLE_BURIED = 1u << 4,
+	eAVBD_COUPLE_CLOSING = 1u << 5
 };
 
 // Unified GPU soft-rigid coupling row (unilateral Coulomb contact or 3D bilateral attachment)
@@ -66,7 +67,7 @@ struct AvbdGpuCouplingRow
 	PxReal rigidMobility;   // Rigid inverse effective mass
 	PxReal femMobility;     // FEM inverse effective mass sum_k w_k^2 * invMass_k
 	PxU32 srcRowIdx;        // Optional source row index (e.g. SurfaceRigidRow / SurfaceAttachRow)
-	PxU32 pad;
+	PxReal rhoT;            // Independent tangential AL penalty (grows only when sticking)
 }
 PX_ALIGN_SUFFIX(16);
 
@@ -97,7 +98,7 @@ struct AvbdGpuFemAttachRow
 	PxVec3 p0Start;
 	PxReal friction;
 	PxVec3 p1Start;
-	PxU32 pad2;
+	PxReal rhoT;            // Independent tangential AL penalty (grows only when sticking)
 	PxU32 nodes0[4];
 	PxReal weights0[4];
 	PxU32 nodes1[4];

@@ -37,56 +37,134 @@ __device__ __forceinline__ constexpr int symIdx6(int i, int j)
 	return ((i == 0) ? 0 : (i == 1) ? 6 : (i == 2) ? 11 : (i == 3) ? 15 : (i == 4) ? 18 : 20) + (j - i);
 }
 
-// Unified unilateral Coulomb contact law matching SurfacePrimal and CPU AVBD.
-// Returns f = dE/d(delta) where delta = (p_fem - p_fem0) - (p_rb - p_rb0) and
-// normal points from rigid into FEM (gap + delta.dot(n) < 0 is penetration).
-__device__ __forceinline__ void evalContactForce(
+struct ContactEval
+{
+	PxVec3 force;
+	PxVec3 tAxis0;  // unit sliding direction u (when sliding) or tangent basis t0 (when sticking)
+	PxVec3 tAxis1;  // orthogonal unit tangent direction n x u
+	PxReal sn;      // normal Hessian slope
+	PxReal st0;     // tangent Hessian slope along tAxis0 (0 when sliding, rhoT when sticking)
+	PxReal st1;     // tangent Hessian slope along tAxis1 (rhoT * cap / len when sliding, rhoT when sticking)
+	PxReal cap;     // Coulomb tangential cone radius mu * max(-fn, 0)
+	bool stick;     // true iff compressive contact is inside the Coulomb cone
+};
+
+__device__ __forceinline__ PxReal contactTangentMetric(PxReal rho, PxReal rhoT)
+{
+	return (rhoT > 0.0f) ? rhoT : (rho / Dy::AVBD_CONTACT_CONDITIONING);
+}
+
+// Exact convex scalar energy of unilateral normal + Huber-Coulomb tangential potential
+// with frozen Coulomb cone radius capFrozen (matching evalContactLaw gradient at capFrozen = ev.cap).
+__device__ __forceinline__ PxReal contactHuberEnergy(
 	const AvbdGpuCouplingRow& row,
 	const PxVec3& n,
 	const PxVec3& delta,
-	PxVec3& force,
-	PxReal& normalSlope,
-	PxReal& tangentSlope)
+	PxReal capFrozen)
 {
 	const PxReal motion = delta.dot(n);
-	const auto normal = Dy::avbdUnilateralContactPotential(
-		row.gap + motion, row.rho, row.dual.dot(n), -PX_MAX_F32);
-	const PxReal fn = normal.gradient;
-	normalSlope = (fn < 0.0f) ? row.rho : 0.0f;
-	const PxVec3 slip = delta - n * motion;
-	const PxReal tangentMetric = row.rho / Dy::AVBD_CONTACT_CONDITIONING;
-	const PxVec3 tang = (row.dual - n * row.dual.dot(n)) + slip * tangentMetric;
-	const PxReal len = tang.magnitude();
-	const PxReal cap = row.friction * PxMax(-fn, 0.0f);
-	const PxReal scale = (len > cap && len > 0.0f) ? (cap / len) : 1.0f;
-	tangentSlope = (cap > 0.0f) ? (tangentMetric * scale) : 0.0f;
-	force = n * fn + tang * scale;
+	const PxReal cn = row.gap + motion;
+	PxReal e = Dy::avbdBoundedRowEnergyT<PxReal>(cn, row.rho, row.dual.dot(n), -PX_MAX_F32, 0.0f);
+	const PxReal rhoT = contactTangentMetric(row.rho, row.rhoT);
+	if (capFrozen > 0.0f && rhoT > 0.0f)
+	{
+		const PxVec3 slip = delta - n * motion;
+		const PxVec3 tang = (row.dual - n * row.dual.dot(n)) + slip * rhoT;
+		const PxReal len = tang.magnitude();
+		e += (len <= capFrozen)
+			? (0.5f * len * len / rhoT)
+			: (capFrozen * (len - 0.5f * capFrozen) / rhoT);
+	}
+	return e;
 }
 
-// Unified unilateral Coulomb contact law for FEM-FEM rows (volume-volume & cloth-volume).
-// Returns f = dE/d(delta) where delta = (p0 - p0Start) - (p1 - p1Start) and
-// normal points from endpoint 1 into endpoint 0 (gap + delta.dot(n) < 0 is penetration).
-__device__ __forceinline__ void evalFemContactForce(
-	const AvbdGpuFemAttachRow& row,
-	const PxVec3& delta,
-	PxVec3& force,
-	PxReal& normalSlope,
-	PxReal& tangentSlope)
+// Exact variational unilateral Huber-Coulomb contact law.
+// Returns force f = dE/d(delta) and exact SPSD second variation:
+//   normal: sn * (n n^T)
+//   sticking (|tang| <= cap): rhoT * (I - n n^T)
+//   sliding  (|tang| >  cap): (rhoT * cap / |tang|) * (v v^T), zero curvature along sliding direction u.
+__device__ __forceinline__ ContactEval evalContactLaw(
+	const PxVec3& n,
+	PxReal gap,
+	PxReal rho,
+	PxReal rhoTIn,
+	PxReal friction,
+	const PxVec3& dual,
+	const PxVec3& delta)
 {
-	const PxVec3 n = row.normal;
+	ContactEval ev;
 	const PxReal motion = delta.dot(n);
 	const auto normal = Dy::avbdUnilateralContactPotential(
-		row.gap + motion, row.rho, row.dual.dot(n), -PX_MAX_F32);
+		gap + motion, rho, dual.dot(n), -PX_MAX_F32);
 	const PxReal fn = normal.gradient;
-	normalSlope = (fn < 0.0f) ? row.rho : 0.0f;
+	ev.sn = (fn < 0.0f) ? rho : 0.0f;
+	const PxReal cap = friction * PxMax(-fn, 0.0f);
+	ev.cap = cap;
+	const PxReal rhoT = contactTangentMetric(rho, rhoTIn);
+	if (!(cap > 0.0f) || !(rhoT > 0.0f))
+	{
+		ev.force = n * fn;
+		ev.tAxis0 = PxVec3(0.0f);
+		ev.tAxis1 = PxVec3(0.0f);
+		ev.st0 = 0.0f;
+		ev.st1 = 0.0f;
+		ev.cap = 0.0f;
+		ev.stick = false;
+		return ev;
+	}
 	const PxVec3 slip = delta - n * motion;
-	const PxReal tangentMetric = row.rho / Dy::AVBD_CONTACT_CONDITIONING;
-	const PxVec3 tang = (row.dual - n * row.dual.dot(n)) + slip * tangentMetric;
+	const PxVec3 tang = (dual - n * dual.dot(n)) + slip * rhoT;
 	const PxReal len = tang.magnitude();
-	const PxReal cap = row.friction * PxMax(-fn, 0.0f);
-	const PxReal scale = (len > cap && len > 0.0f) ? (cap / len) : 1.0f;
-	tangentSlope = (cap > 0.0f) ? (tangentMetric * scale) : 0.0f;
-	force = n * fn + tang * scale;
+	if (len > cap && len > 1.0e-12f)
+	{
+		const PxVec3 u = tang * (1.0f / len);
+		ev.force = n * fn + u * cap;
+		ev.tAxis0 = u;
+		ev.tAxis1 = n.cross(u);
+		ev.st0 = 0.0f;
+		ev.st1 = rhoT * (cap / len);
+		ev.stick = false;
+	}
+	else
+	{
+		ev.force = n * fn + tang;
+		Dy::avbdOrthonormalBasis(n, ev.tAxis0, ev.tAxis1);
+		ev.st0 = rhoT;
+		ev.st1 = rhoT;
+		ev.stick = true;
+	}
+	return ev;
+}
+
+__device__ __forceinline__ ContactEval evalContactForce(
+	const AvbdGpuCouplingRow& row,
+	const PxVec3& n,
+	const PxVec3& delta)
+{
+	return evalContactLaw(n, row.gap, row.rho, row.rhoT, row.friction, row.dual, delta);
+}
+
+__device__ __forceinline__ ContactEval evalFemContactForce(
+	const AvbdGpuFemAttachRow& row,
+	const PxVec3& delta)
+{
+	return evalContactLaw(row.normal, row.gap, row.rho, row.rhoT, row.friction, row.dual, delta);
+}
+
+__device__ __forceinline__ PxMat33 outer3Scaled(const PxVec3& u, PxReal k)
+{
+	return PxMat33(u * (u.x * k), u * (u.y * k), u * (u.z * k));
+}
+
+// Exact 3x3 SPSD Hessian for nodal primal updates (cloth & volume vertices).
+__device__ __forceinline__ PxMat33 contactHessian3(const PxVec3& n, const ContactEval& ev)
+{
+	if (ev.stick)
+		return outer3Scaled(n, ev.sn - ev.st1) + PxMat33(PxIdentity) * ev.st1;
+	PxMat33 H = outer3Scaled(n, ev.sn);
+	if (ev.st1 > 0.0f)
+		H += outer3Scaled(ev.tAxis1, ev.st1);
+	return H;
 }
 
 __device__ __forceinline__ void accumAxisHessian6(PxReal h[21], const PxVec3& u, const PxVec3& rArm, PxReal k)
@@ -103,26 +181,50 @@ __device__ __forceinline__ void accumAxisHessian6(PxReal h[21], const PxVec3& u,
 	}
 }
 
+// All lanes need the same result for the subsequent LDLT and Armijo decisions.
+__device__ __forceinline__ PxReal sumCouplingWarp(PxReal x)
+{
+	#pragma unroll
+	for (int offset = 16; offset; offset >>= 1)
+		x += __shfl_down_sync(0xffffffffu, x, offset);
+	return __shfl_sync(0xffffffffu, x, 0);
+}
+
 // Per-rigid-body CSR gather for all incident soft-rigid contacts and 3D bilateral attachments.
 // Zero FP64 atomicAdd, zero host-side sync, zero overhead when softCouplingRows == NULL.
+// Returns true if any active soft-rigid contact carries nonzero Coulomb friction.
 template<bool UpdateEnergy>
-__device__ __noinline__ void gatherOnRigid(
+__device__ __noinline__ bool gatherOnRigid(
 	const IterativeSolveDataAvbd& iter,
 	PxU32 b,
 	const PxTransform& pose,
 	PxReal h[21],
 	PxReal rhs[6],
-	bool& scalarObjective,
-	PxReal& initialEnergy)
+	bool scalarObjective,
+	PxReal& initialEnergy,
+	bool parallelRows = false)
 {
 	if (!iter.softCouplingRows || !iter.softCouplingCounts)
-		return;
+		return false;
 	const PxU32 sCnt = iter.softCouplingCounts[b];
 	if (sCnt == 0u)
-		return;
+		return false;
 	const PxU32 sBegin = iter.softCouplingOffsets[b];
 	const PxU32 sEnd = sBegin + sCnt;
-	for (PxU32 slot = sBegin; slot < sEnd; ++slot)
+	const PxU32 lane = parallelRows ? (threadIdx.x & 31u) : 0u;
+	// Count inertia, rigid contacts and joints exactly once.
+	if (lane != 0u)
+	{
+		#pragma unroll
+		for (int i = 0; i < 21; ++i)
+			h[i] = 0.f;
+		#pragma unroll
+		for (int i = 0; i < 6; ++i)
+			rhs[i] = 0.f;
+		initialEnergy = 0.f;
+	}
+	bool hasSoftFriction = false;
+	for (PxU32 slot = sBegin + lane; slot < sEnd; slot += parallelRows ? 32u : 1u)
 	{
 		const PxU32 rIdx = iter.softCouplingRowIds[slot];
 		const AvbdGpuCouplingRow& row = iter.softCouplingRows[rIdx];
@@ -134,32 +236,27 @@ __device__ __noinline__ void gatherOnRigid(
 			const PxVec3 n = row.normal;
 			const PxVec3 rigidDisp = (pose.p + rArm) - row.startAnchor;
 			const PxVec3 delta = (row.femPoint - row.femStartPoint) - rigidDisp;
-			PxVec3 f(0.0f);
-			PxReal sn = 0.0f, st = 0.0f;
-			evalContactForce(row, n, delta, f, sn, st);
+			const ContactEval ev = evalContactForce(row, n, delta);
 			if (row.friction > 0.0f)
-				scalarObjective = false;
-			else if (UpdateEnergy && scalarObjective)
-			{
-				const PxReal cn = row.gap + delta.dot(n);
-				initialEnergy += Dy::avbdBoundedRowEnergyT<PxReal>(cn, row.rho, row.dual.dot(n), -PX_MAX_F32, 0.0f);
-			}
-			const PxVec3 tau = rArm.cross(f);
-			rhs[0] += f.x;
-			rhs[1] += f.y;
-			rhs[2] += f.z;
+				hasSoftFriction = true;
+			if (UpdateEnergy && scalarObjective)
+				initialEnergy += contactHuberEnergy(row, n, delta, ev.cap);
+			const PxVec3 tau = rArm.cross(ev.force);
+			rhs[0] += ev.force.x;
+			rhs[1] += ev.force.y;
+			rhs[2] += ev.force.z;
 			rhs[3] += tau.x;
 			rhs[4] += tau.y;
 			rhs[5] += tau.z;
-			if (sn > 0.0f)
-				accumAxisHessian6(h, n, rArm, sn);
-			if (st > 0.0f)
-			{
-				PxVec3 t0, t1;
-				Dy::avbdOrthonormalBasis(n, t0, t1);
-				accumAxisHessian6(h, t0, rArm, st);
-				accumAxisHessian6(h, t1, rArm, st);
-			}
+			if (ev.sn > 0.0f)
+				accumAxisHessian6(h, n, rArm, ev.sn);
+			// Use exact Huber second variation (st0 = 0 when sliding) whenever backed by
+			// exact Huber Armijo line search; fall back to convex MM majorizer (st1) otherwise.
+			const PxReal k0 = (UpdateEnergy && scalarObjective) ? ev.st0 : (ev.stick ? ev.st0 : ev.st1);
+			if (k0 > 0.0f)
+				accumAxisHessian6(h, ev.tAxis0, rArm, k0);
+			if (ev.st1 > 0.0f)
+				accumAxisHessian6(h, ev.tAxis1, rArm, ev.st1);
 		}
 		else
 		{
@@ -193,12 +290,26 @@ __device__ __noinline__ void gatherOnRigid(
 			h[symIdx6(5, 5)] += k * (rx * rx + ry * ry);
 		}
 	}
+	if (parallelRows)
+	{
+		#pragma unroll
+		for (int i = 0; i < 21; ++i)
+			h[i] = sumCouplingWarp(h[i]);
+		#pragma unroll
+		for (int i = 0; i < 6; ++i)
+			rhs[i] = sumCouplingWarp(rhs[i]);
+		initialEnergy = sumCouplingWarp(initialEnergy);
+		hasSoftFriction = __any_sync(0xffffffffu, hasSoftFriction);
+	}
+	return hasSoftFriction;
 }
 
 __device__ __noinline__ PxReal evalScalarEnergyOnRigid(
 	const IterativeSolveDataAvbd& iter,
 	PxU32 b,
-	const PxTransform& cand)
+	const PxTransform& refPose,
+	const PxTransform& cand,
+	bool parallelRows)
 {
 	if (!iter.softCouplingRows || !iter.softCouplingCounts)
 		return 0.0f;
@@ -208,7 +319,8 @@ __device__ __noinline__ PxReal evalScalarEnergyOnRigid(
 	const PxU32 sBegin = iter.softCouplingOffsets[b];
 	const PxU32 sEnd = sBegin + sCnt;
 	PxReal energy = 0.0f;
-	for (PxU32 slot = sBegin; slot < sEnd; ++slot)
+	const PxU32 lane = parallelRows ? (threadIdx.x & 31u) : 0u;
+	for (PxU32 slot = sBegin + lane; slot < sEnd; slot += parallelRows ? 32u : 1u)
 	{
 		const PxU32 rIdx = iter.softCouplingRowIds[slot];
 		const AvbdGpuCouplingRow& row = iter.softCouplingRows[rIdx];
@@ -218,10 +330,19 @@ __device__ __noinline__ PxReal evalScalarEnergyOnRigid(
 		if (row.flags & eAVBD_COUPLE_CONTACT)
 		{
 			const PxVec3 n = row.normal;
+			PxReal cap0 = 0.0f;
+			if (row.friction > 0.0f)
+			{
+				const PxVec3 rArm0 = refPose.q.rotate(row.localAnchor);
+				const PxVec3 rigidDisp0 = (refPose.p + rArm0) - row.startAnchor;
+				const PxVec3 delta0 = (row.femPoint - row.femStartPoint) - rigidDisp0;
+				const PxReal fn0 = Dy::avbdUnilateralContactPotential(
+					row.gap + delta0.dot(n), row.rho, row.dual.dot(n), -PX_MAX_F32).gradient;
+				cap0 = row.friction * PxMax(-fn0, 0.0f);
+			}
 			const PxVec3 rigidDisp = (cand.p + rArm) - row.startAnchor;
 			const PxVec3 delta = (row.femPoint - row.femStartPoint) - rigidDisp;
-			const PxReal cn = row.gap + delta.dot(n);
-			energy += Dy::avbdBoundedRowEnergyT<PxReal>(cn, row.rho, row.dual.dot(n), -PX_MAX_F32, 0.0f);
+			energy += contactHuberEnergy(row, n, delta, cap0);
 		}
 		else
 		{
@@ -230,7 +351,7 @@ __device__ __noinline__ PxReal evalScalarEnergyOnRigid(
 			energy += 0.5f * f.magnitudeSquared() / row.rho;
 		}
 	}
-	return energy;
+	return parallelRows ? sumCouplingWarp(energy) : energy;
 }
 
 } // namespace softCoupling

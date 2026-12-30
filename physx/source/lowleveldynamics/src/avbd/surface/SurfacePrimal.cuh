@@ -438,12 +438,10 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
                     PxVec3 delta=-rigidDisp;
                     for(PxU32 m=0u;m<row.arity;++m)
                         delta+=(xyz(fc.mPosition_InvMass[row.nodes[m]])-t.state[row.nodes[m]].start)*row.weights[m];
-                    PxVec3 f(0.f);
-                    float sn=0.f,st=0.f;
-                    softCoupling::evalContactForce(row,n,delta,f,sn,st);
-                    g+=f*w;
-                    if(residualOnly) extraStiff+=st*(w*w);
-                    if(needMetric) H+=(avbdNodalOuter(n,n)*(sn-st)+PxMat33(PxIdentity)*st)*(w*w);
+                    const softCoupling::ContactEval ev=softCoupling::evalContactForce(row,n,delta);
+                    g+=ev.force*w;
+                    if(residualOnly) extraStiff+=ev.st1*(w*w);
+                    if(needMetric) H+=softCoupling::contactHessian3(n,ev)*(w*w);
                 }
                 else
                 {
@@ -490,12 +488,10 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
                     const PxVec3 delta=(side==0u)
                         ? ((pSelf-fRow.p0Start)-(pOther-fRow.p1Start))
                         : ((pOther-fRow.p0Start)-(pSelf-fRow.p1Start));
-                    PxVec3 f(0.f);
-                    float sn=0.f, st=0.f;
-                    softCoupling::evalFemContactForce(fRow,delta,f,sn,st);
-                    g+=f*(sign*w);
-                    if(residualOnly) extraStiff+=mmScale*st*(w*w);
-                    if(needMetric) H+=(avbdNodalOuter(fRow.normal,fRow.normal)*(sn-st)+PxMat33(PxIdentity)*st)*(mmScale*w*w);
+                    const softCoupling::ContactEval ev=softCoupling::evalFemContactForce(fRow,delta);
+                    g+=ev.force*(sign*w);
+                    if(residualOnly) extraStiff+=mmScale*ev.st1*(w*w);
+                    if(needMetric) H+=softCoupling::contactHessian3(fRow.normal,ev)*(mmScale*w*w);
                 }
                 else
                 {

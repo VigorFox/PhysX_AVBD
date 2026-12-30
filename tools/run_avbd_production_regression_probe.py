@@ -47,7 +47,7 @@ def main():
         if proc.returncode:
             return proc.returncode
 
-        expected = 10 if (args.no_bench or args.config == "checked") else 11
+        expected = 11 if (args.no_bench or args.config == "checked") else 12
         lines = proc.stdout.splitlines()
         tests = [line for line in lines if line.startswith("[AVBD_PROD_REG] ")]
         if len(tests) != expected or any("pass=1" not in line.split() for line in tests):

@@ -40,6 +40,50 @@
 
 using namespace physx;
 
+// A separated point near a rigid edge can have an oblique closest-point
+// normal. On the interior of a flat sheet it is not a supporting normal:
+// freezing it for the step turns tangential travel into normal compression.
+// Only discard the redundant vertex witness on a closed, coplanar fan.
+__device__ inline bool avbdRedundantSurfaceVertex(const SurfaceTable& table, PxU32 v, const PxVec3& n,
+	const PxVec3& rigidPoint, const PxVec3& relativeTravel)
+{
+	const PxU32 begin = table.offsets[v], end = table.offsets[v + 1u];
+	if (end - begin > 64u)
+		return false;
+	const PxVec3 x = table.state[v].start;
+	PxU32 faces = 0u, sharedEdges = 0u;
+	PxVec3 axis(0.f);
+	for (PxU32 j = begin; j < end; ++j)
+	{
+		const PxU32 ref = table.refs[j], id = ref / 4u, k = ref % 4u;
+		if (id >= table.faces)
+		{
+			// SurfaceCook stores the two edge endpoints in hinge slots 2,3.
+			sharedEdges += (k >= 2u);
+			continue;
+		}
+		const SurfaceElement& tri = table.elements[id];
+		const PxVec3 a = table.state[tri.node[(k + 1u) % 3u]].start - x;
+		const PxVec3 b = table.state[tri.node[(k + 2u) % 3u]].start - x;
+		const PxVec3 normal = a.cross(b);
+		const PxReal area2 = normal.magnitudeSquared();
+		if (!(area2 > 1.e-8f * a.magnitudeSquared() * b.magnitudeSquared()))
+			return false;
+		if (faces == 0u)
+		{
+			axis = normal * PxRecipSqrt(area2);
+			// Retain aligned normals and potential crossings of the sheet.
+			const PxReal side = axis.dot(x - rigidPoint);
+			if (PxAbs(axis.dot(n)) >= 0.9999f || side * (side + axis.dot(relativeTravel)) <= 0.f)
+				return false;
+		}
+		else if (axis.dot(normal) < 0.99999f * PxSqrt(area2))
+			return false;
+		++faces;
+	}
+	return faces >= 3u && faces == sharedEdges;
+}
+
 // Scene-wide single-pass cloth contact & rigid-cloth attachment compiler.
 // Static/kinematic contacts populate SurfaceRigidRow (for exact Schur static contact solve);
 // dynamic rigid/RC contacts and all rigid-cloth attachments emit directly into unified
@@ -178,9 +222,16 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuSurfaceCompileAllLau
 				continue;
 			}
 			const AvbdGpuLivePose lp = iter.livePoses[rb];
+			if (arity == 1u && gap > 0.f && n.w > 0.f)
+			{
+				const PxVec3 rigidTravel = (lp.p + lp.q.rotate(body.startPose.transformInv(worldP))) - worldP;
+				const PxVec3 relativeTravel = (table.state[element].hat - anchor) - rigidTravel;
+				if (avbdRedundantSurfaceVertex(table, element, worldN, worldP, relativeTravel))
+					continue;
+			}
 			const PxVec3 localA = body.startPose.transformInv(anchor);
 			const PxVec3 localN = body.startPose.q.rotateInv(worldN);
-			const PxVec3 rigidTravel = (lp.p + lp.q.rotate(localA)) - anchor;
+			const PxVec3 rigidAnchorDisp = (lp.p + lp.q.rotate(localA)) - anchor;
 			const PxVec3 rW = anchor - body.startPose.p;
 			const PxVec3 rn = body.startPose.q.rotateInv(rW.cross(worldN));
 			const PxReal rigidMob = body.invMass +
@@ -189,7 +240,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuSurfaceCompileAllLau
 				rn.z * rn.z * body.invInertia.z;
 			PxReal femMob = 0.f;
 			PxReal femComp = 0.f;
-			PxVec3 trial = -rigidTravel;
+			PxVec3 femDisp(0.f);
 			for (PxU32 k = 0u; k < arity; ++k)
 			{
 				const SurfaceState& st = table.state[verts[k]];
@@ -199,8 +250,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuSurfaceCompileAllLau
 				const PxReal denom = invDt2 + st.invMass * kEl;
 				if (st.invMass > 0.f && denom > 1.e-12f)
 					femComp += w2 * (st.invMass / denom);
-				trial += (st.hat - st.start) * wts[k];
+				femDisp += (st.hat - st.start) * wts[k];
 			}
+			const bool isClosing = (gap + (femDisp - rigidAnchorDisp).dot(worldN)) <= 0.f;
 			const PxReal wTot = femMob + rigidMob;
 			if (!(wTot > 1.e-12f))
 				continue;
@@ -224,8 +276,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuSurfaceCompileAllLau
 			cRow.startAnchor = anchor;
 			cRow.body = rb;
 			cRow.dual = PxVec3(0.f);
-			(void)trial;
-			cRow.flags = eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT | eAVBD_COUPLE_DYNAMIC_RB;
+			cRow.flags = eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT | eAVBD_COUPLE_DYNAMIC_RB |
+				(isClosing ? eAVBD_COUPLE_CLOSING : 0u);
 			cRow.femPoint = anchor;
 			cRow.actorSlot = slot;
 			cRow.femStartPoint = anchor;
@@ -239,6 +291,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuSurfaceCompileAllLau
 			cRow.rigidMobility = rigidMob;
 			cRow.femMobility = femMob;
 			cRow.srcRowIdx = i;
+			cRow.rhoT = PxMin(invDt2 / wTot, AVBD_CONTACT_PENALTY_MAX);
 
 			iter.softCouplingRows[rIdx] = cRow;
 			for (PxU32 k = 0u; k < arity; ++k)
@@ -686,6 +739,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuCompileFemFemAttachL
 		row.p0Start = p0Start;
 		row.friction = PxMax(0.f, friction);
 		row.p1Start = p1Start;
+		row.rhoT = PxMin(invDt2 / wTot, AVBD_CONTACT_PENALTY_MAX);
 		row.arity0 = ar0;
 		row.arity1 = ar1;
 		row.flags = eAVBD_FEM_ATT_ACTIVE | eAVBD_FEM_ATT_CONTACT |
