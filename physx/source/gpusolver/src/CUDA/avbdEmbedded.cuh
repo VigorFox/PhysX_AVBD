@@ -37,8 +37,10 @@ static constexpr PxReal AVBD_EMBED_GPU_RHO_INIT = 1.0e3f;
 static constexpr PxReal AVBD_EMBED_GPU_RHO_MAX = 1.0e10f;
 static constexpr PxReal AVBD_EMBED_GPU_GAMMA = 0.99f;
 static constexpr PxReal AVBD_EMBED_GPU_BETA = 10000.0f;
+static constexpr PxReal AVBD_EMBED_GPU_BETA_PGS = 3500.0f;
 static constexpr PxReal AVBD_EMBED_GPU_BETA_ANG_SCALE = 0.1f;
 static constexpr PxReal AVBD_EMBED_GPU_MAX_ROT_STEP = 0.5f;
+static constexpr PxReal AVBD_EMBED_GPU_MAX_LIN_STEP = 0.5f;
 
 __device__ __forceinline__ PxQuat embedIntegrateQuatExact(const PxQuat& q0, const PxVec3& omega, PxReal dt)
 {
@@ -417,9 +419,9 @@ __device__ __noinline__ bool embedRefreshJoint(
 				if (canWarm)
 				{
 					const History& hist = p.history[w.wb];
-					// Do not warm-start TGS hard-row lambda across frames without C0 stabilization
-					// (prevents integral-windup energy pumping under high mass ratios); keep rho warm.
-					lam = isPgsMode ? (hist.lambda[r] * 0.5f) : 0.0f;
+					// Do not warm-start hard-row lambda across frames without C0 stabilization
+					// (prevents integral-windup energy pumping under high mass ratios in TGS and PGS); keep rho warm.
+					lam = 0.0f;
 					rho = PxClamp(hist.rho[r] * AVBD_EMBED_GPU_GAMMA, AVBD_EMBED_GPU_RHO_INIT, AVBD_EMBED_GPU_RHO_MAX);
 				}
 				lam = PxClamp(lam, minL, maxL);
@@ -538,7 +540,7 @@ __device__ __noinline__ bool embedRefreshJoint(
 			jr.rowFlags[r] = eGEN_ROW_ACTIVE | eGEN_ROW_POINT_LOCK | eGEN_ROW_OUTPUT_FORCE;
 			if (initFromHistory)
 			{
-				jr.lambda[r] = (warm && isPgsMode) ? (p.history[w.wb].lambda[r] * 0.5f) : 0.0f;
+				jr.lambda[r] = 0.0f;
 				jr.rho[r] = warm
 					? PxClamp(p.history[w.wb].rho[r] * AVBD_EMBED_GPU_GAMMA, AVBD_EMBED_GPU_RHO_INIT, AVBD_EMBED_GPU_RHO_MAX)
 					: AVBD_EMBED_GPU_RHO_INIT;
@@ -659,7 +661,8 @@ __device__ __noinline__ bool embedRefreshJoint(
 		PxReal minL = -c1d.maxImpulse;
 		PxReal maxL = -c1d.minImpulse;
 		const bool isDrive = (c1d.flags & Px1DConstraintFlag::eSPRING) != 0;
-		bool isUnilateral = (c1d.minImpulse >= 0.0f && c1d.maxImpulse > 0.0f);
+		bool isUnilateral = (c1d.minImpulse >= 0.0f && c1d.maxImpulse > 0.0f) ||
+			(!isDrive && c1d.minImpulse < 0.0f && c1d.maxImpulse <= 0.0f);
 		if (isDrive && !(c1d.flags & Px1DConstraintFlag::eHAS_DRIVE_LIMIT))
 		{
 			maxL = PxMin(maxL, 0.0f);
@@ -772,14 +775,14 @@ __device__ __noinline__ bool embedRefreshJoint(
 				if (histExact)
 				{
 					const History& hist = p.history[w.wb];
-					lam = isPgsMode ? (hist.lambda[r] * 0.5f) : 0.0f;
+					lam = 0.0f;
 					rho = PxClamp(hist.rho[r] * AVBD_EMBED_GPU_GAMMA, AVBD_EMBED_GPU_RHO_INIT, AVBD_EMBED_GPU_RHO_MAX);
 				}
 				else if (histTail && r >= (nbRows - lockedCount))
 				{
 					const History& hist = p.history[w.wb];
 					const PxU32 oldIdx = (histCount - lockedCount) + (r - (nbRows - lockedCount));
-					lam = isPgsMode ? (hist.lambda[oldIdx] * 0.5f) : 0.0f;
+					lam = 0.0f;
 					rho = PxClamp(hist.rho[oldIdx] * AVBD_EMBED_GPU_GAMMA, AVBD_EMBED_GPU_RHO_INIT, AVBD_EMBED_GPU_RHO_MAX);
 				}
 				jr.minLambda[r] = minL;
@@ -1061,11 +1064,17 @@ __device__ __noinline__ bool embedSolveBodyPrimal(
 	PxVec3 dp(x[0], x[1], x[2]);
 	PxVec3 dth(x[3], x[4], x[5]);
 	const PxReal angMag = dth.magnitude();
+	const PxReal linMag = dp.magnitude();
+	PxReal stepSc = 1.0f;
 	if (angMag > AVBD_EMBED_GPU_MAX_ROT_STEP)
+		stepSc = PxMin(stepSc, AVBD_EMBED_GPU_MAX_ROT_STEP / angMag);
+	const PxReal maxLin = AVBD_EMBED_GPU_MAX_LIN_STEP * PxMax(iter.lengthScale, 1.0e-3f);
+	if (linMag > maxLin)
+		stepSc = PxMin(stepSc, maxLin / linMag);
+	if (stepSc < 1.0f)
 	{
-		const PxReal sc = AVBD_EMBED_GPU_MAX_ROT_STEP / angMag;
-		dp *= sc;
-		dth *= sc;
+		dp *= stepSc;
+		dth *= stepSc;
 	}
 
 	const bool fastQuadraticAccept = !anyNonlinearOrBound && angMag <= 0.005f &&
@@ -1120,7 +1129,7 @@ __device__ __noinline__ bool embedSolveBodyPrimal(
 }
 
 __device__ __noinline__ bool embedUpdateJointDual(
-	const Program& p, const IterativeSolveDataAvbd& iter, PxU32 jid, PxReal h, PxReal totalDt)
+	const Program& p, const IterativeSolveDataAvbd& iter, PxU32 jid, PxReal h, PxReal totalDt, bool isPgsMode)
 {
 	const Work& w = p.work[jid];
 	GeneralJointRows& jr = p.genRows[jid];
@@ -1130,7 +1139,8 @@ __device__ __noinline__ bool embedUpdateJointDual(
 
 	const PxReal invH2 = (h > 0.0f) ? (1.0f / (h * h)) : 0.0f;
 	const PxReal stepScale = (h > 0.0f && totalDt > h) ? (totalDt / h) : 1.0f;
-	const PxReal beta = (AVBD_EMBED_GPU_BETA / PxMax(iter.lengthScale, 1.0e-6f)) * stepScale;
+	const PxReal baseBeta = isPgsMode ? AVBD_EMBED_GPU_BETA_PGS : AVBD_EMBED_GPU_BETA;
+	const PxReal beta = (baseBeta / PxMax(iter.lengthScale, 1.0e-6f)) * stepScale;
 
 	JointEvalCache jc;
 	buildJointEvalCache(jr, w, iter.livePoses, iter.bodiesCold, PX_MAX_U32, NULL, false, false, jc);
@@ -2032,7 +2042,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuEmbeddedStepCoopLaun
 		avbdGridSync();
 
 		for (PxU32 jid = tid; jid < p.rigidJointCount; jid += stride)
-			nativeJoint::embedUpdateJointDual(p, iter, jid, h, totalDt);
+			nativeJoint::embedUpdateJointDual(p, iter, jid, h, totalDt, isTGS == 0u);
 		avbdGridSync();
 
 		if (sweep >= 1u)
@@ -2055,7 +2065,16 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuEmbeddedStepCoopLaun
 					if (!(rf & nativeJoint::eGEN_ROW_ACTIVE) || (rf & nativeJoint::eGEN_ROW_DRIVE))
 						continue;
 					const PxReal C = nativeJoint::embedEvalRowCCached(jr, ex, w, r, jc);
-					const PxReal err = (rf & nativeJoint::eGEN_ROW_UNILATERAL) ? ((C < 0.0f) ? -C : 0.0f) : PxAbs(C);
+					PxReal err;
+					if (rf & nativeJoint::eGEN_ROW_UNILATERAL)
+					{
+						const bool isUpper = (ex.origMinLambda[r] >= 0.0f && ex.origMaxLambda[r] > 0.0f);
+						err = isUpper ? ((C > 0.0f) ? C : 0.0f) : ((C < 0.0f) ? -C : 0.0f);
+					}
+					else
+					{
+						err = PxAbs(C);
+					}
 					if (err > tol)
 					{
 						exceeded = true;

@@ -2035,6 +2035,7 @@ void AvbdDynamicsContext::solveIncidencePrimal(PxU32 index)
                 const PxU32 rIdx = mRowProgram.blockRows[j];
                 const auto& sh = mRows[rIdx].header();
                 const auto& mat = mNodalShellMaterials[sh.geometryIndex - 1];
+                if (mat.viscosity > 0) { canStage = false; break; }
                 if (mat.rest->kind == AvbdNodalShellRest::Hinge)
                 {
                     if (hingeIncCount >= MaxHingeInc) { canStage = false; break; }
@@ -3020,6 +3021,250 @@ void AvbdDynamicsContext::preparePrimalSweep()
 	for (PxU32 i = 0; i < mBlocks.size(); ++i)
 	{
 		mPrimalSteps[i] = 0.0f;
+	}
+}
+
+void AvbdDynamicsContext::balanceLocalMomentum()
+{
+	const PxU32 nbBlocks = mBlocks.size();
+	const PxU32 nbBodies = mBodies.size();
+	if(!nbBlocks || !mStep.hasParticleBlocks || mStep.particlesRetired || mLocalDomainFailed)
+		return;
+
+	mBalanceParent.resizeUninitialized(nbBlocks);
+	mBalanceState.resizeUninitialized(nbBlocks);
+	mBalanceNormal.resizeUninitialized(nbBlocks);
+	for(PxU32 i = 0; i < nbBlocks; ++i)
+	{
+		mBalanceParent[i] = i;
+		mBalanceState[i] = 0u;
+		mBalanceNormal[i] = PxVec3(0.0f);
+	}
+
+	auto findRoot = [&](PxU32 x)
+	{
+		while(mBalanceParent[x] != x)
+		{
+			mBalanceParent[x] = mBalanceParent[mBalanceParent[x]];
+			x = mBalanceParent[x];
+		}
+		return x;
+	};
+	auto unite = [&](PxU32 a, PxU32 b)
+	{
+		if(a >= nbBlocks || b >= nbBlocks)
+			return;
+		PxU32 ra = findRoot(a), rb = findRoot(b);
+		if(ra != rb)
+			mBalanceParent[rb] = ra;
+	};
+
+	const PxU32 nbRows = mRows.size();
+	for(PxU32 r = 0; r < nbRows; ++r)
+	{
+		const AvbdRowConstRef row = mRows[r];
+		const auto& hdr = row.header();
+		if((hdr.flags & eAVBD_ROW_INACTIVE) && hdr.kernelId != eAVBD_ROW_KERNEL_NP_CONTACT)
+			continue;
+		if(hdr.supportCount)
+		{
+			PxU32 first = PX_MAX_U32;
+			for(PxU32 k = hdr.supportStart; k < hdr.supportStart + hdr.supportCount; ++k)
+			{
+				const PxU32 blk = mRowSupports[k].block;
+				if(blk >= nbBlocks) continue;
+				if(first == PX_MAX_U32) first = blk;
+				else unite(first, blk);
+			}
+		}
+		else if(hdr.bodyA < nbBlocks && hdr.bodyB < nbBlocks)
+		{
+			unite(hdr.bodyA, hdr.bodyB);
+		}
+	}
+
+	for(PxU32 i = 0; i < nbBodies; ++i)
+	{
+		const AvbdSolverBody& b = mBodies[i];
+		if(!avbdBodyResponds(b) || b.artic != NULL || (b.core && (PxU32(b.core->lockFlags) & 7u)))
+			mBalanceState[findRoot(i)] = 2u;
+	}
+	for(PxU32 i = nbBodies; i < nbBlocks; ++i)
+	{
+		if(mBlocks[i].type != eAVBD_BLOCK_PARTICLE3 || !mBlocks[i].particle || !(mBlocks[i].particle->invMass > 0.0f))
+			mBalanceState[findRoot(i)] = 2u;
+	}
+
+	for(PxU32 r = 0; r < nbRows; ++r)
+	{
+		const AvbdRowConstRef row = mRows[r];
+		const auto& hdr = row.header();
+		if((hdr.flags & eAVBD_ROW_INACTIVE) && hdr.kernelId != eAVBD_ROW_KERNEL_NP_CONTACT)
+			continue;
+		if(avbdIsNodalMaterial(hdr.kernelId))
+			continue;
+
+		PxU32 rep = PX_MAX_U32;
+		if(hdr.supportCount)
+		{
+			for(PxU32 k = hdr.supportStart; k < hdr.supportStart + hdr.supportCount; ++k)
+				if(mRowSupports[k].block < nbBlocks) { rep = mRowSupports[k].block; break; }
+		}
+		else
+		{
+			if(hdr.bodyA < nbBlocks) rep = hdr.bodyA;
+			else if(hdr.bodyB < nbBlocks) rep = hdr.bodyB;
+		}
+		if(rep == PX_MAX_U32)
+			continue;
+		const PxU32 root = findRoot(rep);
+		if(mBalanceState[root] == 2u)
+			continue;
+
+		if(hdr.kernelId == eAVBD_ROW_KERNEL_NODAL_CONTACT)
+		{
+			const AvbdNodalContact& nc = mNodalContacts[hdr.geometryIndex - 1];
+			if(nc.projection == AvbdNodalContact::SeparatedTets)
+			{
+				mBalanceState[root] = 2u;
+				continue;
+			}
+			for(PxU32 s = 0; s < 2u; ++s)
+			{
+				if(nc.geometry->deformable[s])
+					continue;
+				if(nc.first[s] == PX_MAX_U32)
+				{
+					if(nc.geometry->shapes[s].kind == PxsContactShapeGeometry::ePLANE && row.scalar().mu == 0.0f)
+					{
+						PxVec3 n = row.scalar().n;
+						if(n.normalize() > 0.0f)
+						{
+							if(mBalanceState[root] == 0u)
+							{
+								mBalanceState[root] = 1u;
+								mBalanceNormal[root] = n;
+							}
+							else if(PxAbs(mBalanceNormal[root].dot(n)) < 0.9999f)
+							{
+								mBalanceState[root] = 2u;
+							}
+						}
+						else
+							mBalanceState[root] = 2u;
+					}
+					else
+					{
+						mBalanceState[root] = 2u;
+					}
+				}
+				else if(nc.first[s] >= nbBodies || !avbdBodyResponds(mBodies[nc.first[s]]))
+				{
+					mBalanceState[root] = 2u;
+				}
+			}
+		}
+		else if(hdr.kernelId == eAVBD_ROW_KERNEL_ATTACHMENT)
+		{
+			if(hdr.bodyA >= nbBodies || !avbdBodyResponds(mBodies[hdr.bodyA]))
+				mBalanceState[root] = 2u;
+		}
+		else
+		{
+			if(hdr.bodyA >= nbBodies || hdr.bodyB >= nbBodies ||
+			   !avbdBodyResponds(mBodies[hdr.bodyA]) || !avbdBodyResponds(mBodies[hdr.bodyB]))
+				mBalanceState[root] = 2u;
+		}
+	}
+
+	mBalanceMass.resizeUninitialized(nbBlocks);
+	mBalanceDefect.resizeUninitialized(nbBlocks);
+	PxMemZero(mBalanceMass.begin(), size_t(nbBlocks) * sizeof(double));
+	PxMemZero(mBalanceDefect.begin(), size_t(nbBlocks) * sizeof(PxVec3d));
+
+	bool anyCandidate = false;
+	for(PxU32 i = nbBodies; i < nbBlocks; ++i)
+	{
+		if(mBlocks[i].type != eAVBD_BLOCK_PARTICLE3 || !mBlocks[i].particle)
+			continue;
+		const AvbdSoftParticle& p = *mBlocks[i].particle;
+		if(!(p.invMass > 0.0f))
+			continue;
+		const PxU32 root = findRoot(i);
+		if(mBalanceState[root] >= 2u)
+			continue;
+		const double m = 1.0 / double(p.invMass);
+		mBalanceMass[root] += m;
+		mBalanceDefect[root] += PxVec3d(double(p.p.x) - double(p.pHat.x),
+			double(p.p.y) - double(p.pHat.y), double(p.p.z) - double(p.pHat.z)) * m;
+		anyCandidate = true;
+	}
+	if(!anyCandidate)
+		return;
+
+	for(PxU32 i = 0; i < nbBodies; ++i)
+	{
+		const AvbdSolverBody& b = mBodies[i];
+		if(!avbdBodyResponds(b))
+			continue;
+		const PxU32 root = findRoot(i);
+		if(mBalanceState[root] >= 2u || !(mBalanceMass[root] > 0.0))
+			continue;
+		const double m = 1.0 / double(b.invMass);
+		mBalanceMass[root] += m;
+		mBalanceDefect[root] += PxVec3d(double(b.p.x) - double(b.pHat.x),
+			double(b.p.y) - double(b.pHat.y), double(b.p.z) - double(b.pHat.z)) * m;
+	}
+
+	bool anyShift = false;
+	for(PxU32 i = 0; i < nbBlocks; ++i)
+	{
+		if(mBalanceParent[i] != i || mBalanceState[i] >= 2u || !(mBalanceMass[i] > 0.0))
+			continue;
+		PxVec3d shift = -mBalanceDefect[i] / mBalanceMass[i];
+		if(mBalanceState[i] == 1u)
+		{
+			const PxVec3d n(double(mBalanceNormal[i].x), double(mBalanceNormal[i].y), double(mBalanceNormal[i].z));
+			shift -= n * n.dot(shift);
+		}
+		if(shift.isFinite() && shift.magnitudeSquared() > 1.0e-24)
+		{
+			mBalanceDefect[i] = shift;
+			anyShift = true;
+		}
+		else
+		{
+			mBalanceDefect[i] = PxVec3d(0.0);
+		}
+	}
+	if(!anyShift)
+		return;
+
+	for(PxU32 i = 0; i < nbBodies; ++i)
+	{
+		AvbdSolverBody& b = mBodies[i];
+		if(!avbdBodyResponds(b))
+			continue;
+		const PxU32 root = findRoot(i);
+		if(mBalanceState[root] >= 2u || !(mBalanceMass[root] > 0.0))
+			continue;
+		const PxVec3d& s = mBalanceDefect[root];
+		if(s.x != 0.0 || s.y != 0.0 || s.z != 0.0)
+			b.p += PxVec3(PxReal(s.x), PxReal(s.y), PxReal(s.z));
+	}
+	for(PxU32 i = nbBodies; i < nbBlocks; ++i)
+	{
+		if(mBlocks[i].type != eAVBD_BLOCK_PARTICLE3 || !mBlocks[i].particle)
+			continue;
+		AvbdSoftParticle& p = *mBlocks[i].particle;
+		if(!(p.invMass > 0.0f))
+			continue;
+		const PxU32 root = findRoot(i);
+		if(mBalanceState[root] >= 2u || !(mBalanceMass[root] > 0.0))
+			continue;
+		const PxVec3d& s = mBalanceDefect[root];
+		if(s.x != 0.0 || s.y != 0.0 || s.z != 0.0)
+			p.p += PxVec3(PxReal(s.x), PxReal(s.y), PxReal(s.z));
 	}
 }
 
@@ -4284,7 +4529,8 @@ void AvbdDynamicsContext::compileNodalSurfaceRows()
     for(auto& cache:mIslandSurfaceCache)if(cache.liveStamp==mIslandSurfaceLiveStamp && cache.surface && !cache.sheetAdmitted)
     {
         const auto& core=cache.surface->getCore();
-        if(core.cpuElasticityDamping!=0 || core.cpuBendingDamping!=0)
+        if(!(core.cpuElasticityDamping>=0 && PxIsFinite(core.cpuElasticityDamping) &&
+             core.cpuBendingDamping>=0 && PxIsFinite(core.cpuBendingDamping)))
         {
             std::fprintf(stderr,"[AVBD_PARTICLE3] status=UNSUPPORTED reason=host_np_or_damping_uncompiled\n");
             PxAtomicExchange(&mLocalDomainFailed,1);return;
@@ -4293,6 +4539,9 @@ void AvbdDynamicsContext::compileNodalSurfaceRows()
         if(!(E>0 && nu>-1 && nu<.5f && t>0) || cache.nbTriangles!=cache.restMesh->getNbTriangles())
         {PxAtomicExchange(&mLocalDomainFailed,1);return;}
         const AvbdNodalReal mu=E*t/(2*(1+nu)),lambda=E*t*nu/(1-nu*nu),bending=core.cpuBendingStiffness;
+        const AvbdNodalReal elasticVisc=(mDt>0.f && core.cpuElasticityDamping>0.f)?AvbdNodalReal(core.cpuElasticityDamping)/mDt:AvbdNodalReal(0);
+        const AvbdNodalReal bendVisc=(mDt>0.f && core.cpuBendingDamping>0.f && bending>0)?AvbdNodalReal(core.cpuBendingDamping)/mDt:AvbdNodalReal(0);
+        const bool hasDamping=(elasticVisc>0 || bendVisc>0);
         const bool flatten=core.surfaceFlags.isSet(PxDeformableSurfaceFlag::eENABLE_FLATTENING);
         const bool bakeBending=!cache.nodalRest || cache.bakedFlattening!=flatten;
         if(!cache.nodalRest)
@@ -4329,9 +4578,9 @@ void AvbdDynamicsContext::compileNodalSurfaceRows()
             cache.bakedFlattening=flatten;
         }
         const bool selfCollisionDisabled=core.bodyFlags.isSet(PxDeformableBodyFlag::eDISABLE_SELF_COLLISION);
-        if(!cache.membrane && (bending==0 || selfCollisionDisabled))cache.membrane=PX_NEW(AvbdMembraneCache)();
+        if(!hasDamping && !cache.membrane && (bending==0 || selfCollisionDisabled))cache.membrane=PX_NEW(AvbdMembraneCache)();
         bool warm=false;
-        if(cache.membrane)
+        if(cache.membrane && !hasDamping)
         {
             auto& history=*cache.membrane;
             history.response.resize(3*cache.nbTriangles,PxVec3(0));
@@ -4347,16 +4596,16 @@ void AvbdDynamicsContext::compileNodalSurfaceRows()
         const PxU32 cacheIndex=PxU32(&cache-mIslandSurfaceCache.begin());
         const bool continuous=cache.packedStamp && cache.packedStamp+1==cache.liveStamp && cache.packedRows==count;
         const bool reuseSupports=continuous && cache.packedSupport==supportCount && cache.packedBlock==cache.blockStart;
-        bool reuseMaterials=continuous && cache.packedMaterial==rowCount && rowCount+count<=mNodalShellMaterials.size();
+        bool reuseMaterials=!hasDamping && continuous && cache.packedMaterial==rowCount && rowCount+count<=mNodalShellMaterials.size();
         if(reuseMaterials)
         {
             const auto& first=mNodalShellMaterials[rowCount];
             reuseMaterials=first.rest==cache.nodalRest && first.mu==mu && first.lambda==lambda &&
-                first.bending==bending && first.warm==warm &&
+                first.bending==bending && first.warm==warm && first.viscosity==0 &&
                 first.previous==(cache.membrane?cache.membrane->response.begin():NULL);
         }
         mSurfaceBatches.pushBack({cacheIndex,mRows.size()+rowCount,supportCount,
-            rowCount,count,mu,lambda,bending,warm,reuseSupports,reuseMaterials});
+            rowCount,count,mu,lambda,bending,elasticVisc,bendVisc,warm,reuseSupports,reuseMaterials});
         if(!mNpContactRowCount)mSurfacePrefix.pushBack({cache.topologyRevision,cache.blockStart,count});
         rowCount+=count;
         supportCount+=3*cache.nbTriangles+4*bends;
@@ -4407,8 +4656,43 @@ void AvbdDynamicsContext::packSurfaceRows(PxU32 first,PxU32 end)
             }
             mRows[batch.firstRow+i].header()=row;
             if(!batch.reuseMaterials)
-                mNodalShellMaterials[first]={cache.nodalRest+i,batch.mu,batch.lambda,batch.bending,
-                    cache.membrane && triangle?cache.membrane->response.begin()+3*i:NULL,batch.warm};
+            {
+                const bool hasDamp=(batch.elasticViscosity>0 || batch.bendViscosity>0);
+                AvbdNodalShellMaterial mat={cache.nodalRest+i,batch.mu,batch.lambda,batch.bending,
+                    (!hasDamp && cache.membrane && triangle)?cache.membrane->response.begin()+3*i:NULL,batch.warm,
+                    AvbdNodalVec3(0),AvbdNodalReal(0)};
+                if(triangle && batch.elasticViscosity>0)
+                {
+                    const auto& tri=cache.triangles[i];
+                    const auto& rest=cache.nodalRest[i];
+                    const PxVec3 e0=cache.particles[tri.p1].pStart-cache.particles[tri.p0].pStart;
+                    const PxVec3 f0=cache.particles[tri.p2].pStart-cache.particles[tri.p0].pStart;
+                    const AvbdNodalVec3 ev(e0.x,e0.y,e0.z), fv(f0.x,f0.y,f0.z);
+                    const AvbdNodalVec3 F0=ev*rest.shape[1].x+fv*rest.shape[2].x;
+                    const AvbdNodalVec3 F1=ev*rest.shape[1].y+fv*rest.shape[2].y;
+                    mat.startMetric=AvbdNodalVec3(F0.magnitudeSquared(),F1.magnitudeSquared(),F0.dot(F1));
+                    mat.viscosity=batch.elasticViscosity;
+                }
+                else if(!triangle && batch.bendViscosity>0)
+                {
+                    const auto& bend=cache.bends[i-cache.nbTriangles];
+                    const PxVec3 p0=cache.particles[bend.opp0].pStart, p1=cache.particles[bend.opp1].pStart;
+                    const PxVec3 p2=cache.particles[bend.edgeStart].pStart, p3=cache.particles[bend.edgeEnd].pStart;
+                    const AvbdNodalVec3 e0(p0.x-p2.x,p0.y-p2.y,p0.z-p2.z);
+                    const AvbdNodalVec3 f0(p1.x-p2.x,p1.y-p2.y,p1.z-p2.z);
+                    const AvbdNodalVec3 h0(p3.x-p2.x,p3.y-p2.y,p3.z-p2.z);
+                    AvbdNodalVec3 n0=h0.cross(e0), n1=f0.cross(h0);
+                    const AvbdNodalReal r0=n0.magnitude(), r1=n1.magnitude(), len=h0.magnitude();
+                    if(r0>0 && r1>0 && len>0)
+                    {
+                        n0/=r0; n1/=r1;
+                        const AvbdNodalVec3 ax=h0/len;
+                        mat.startMetric=AvbdNodalVec3(n0.dot(n1), ax.dot(n0.cross(n1)), AvbdNodalReal(1));
+                        mat.viscosity=batch.bendViscosity;
+                    }
+                }
+                mNodalShellMaterials[first]=mat;
+            }
         }
     }
 }
@@ -4838,7 +5122,9 @@ AvbdNodalShellSampleT<AvbdNodalReal> AvbdDynamicsContext::sampleNodalRow(
         return result;
     }
     AvbdNodalShellArgs args={material.rest,x,material.mu,material.lambda,material.bending,
-        candidate?PX_MAX_U32:corner,&result,NULL,work};mKernels.launch(AVBD_NODAL_SHELL,&args);
+        candidate?PX_MAX_U32:corner,&result,NULL,work,
+        material.viscosity>0?&material.startMetric:NULL,material.viscosity};
+    mKernels.launch(AVBD_NODAL_SHELL,&args);
     return result;
 }
 
@@ -4903,7 +5189,7 @@ PxU32 AvbdDynamicsContext::gatherNodalMembranes8(PxU32 block,PxU32 begin,PxU32 e
         const auto& row=mRows[mRowProgram.blockRows[j]].header();
         if(row.kernelId!=eAVBD_ROW_KERNEL_NODAL_SHELL)break;
         const auto& material=mNodalShellMaterials[row.geometryIndex-1];
-        if(material.rest->kind==AvbdNodalShellRest::Hinge)break;
+        if(material.rest->kind==AvbdNodalShellRest::Hinge || material.viscosity>0)break;
         const PxU32 lane=args.count++;
         args.rest[lane]=material.rest;args.mu[lane]=PxReal(material.mu);args.lambda[lane]=PxReal(material.lambda);
         args.corner[lane]=PX_MAX_U32;
@@ -4940,7 +5226,7 @@ PxU32 AvbdDynamicsContext::gatherNodalHinges8(PxU32 block,PxU32 begin,PxU32 end,
         const auto& row=mRows[mRowProgram.blockRows[j]].header();
         if(row.kernelId!=eAVBD_ROW_KERNEL_NODAL_SHELL)break;
         const auto& material=mNodalShellMaterials[row.geometryIndex-1];
-        if(material.rest->kind!=AvbdNodalShellRest::Hinge)break;
+        if(material.rest->kind!=AvbdNodalShellRest::Hinge || material.viscosity>0)break;
         const PxU32 lane=args.count++;
         args.rest[lane]=material.rest;args.bending[lane]=PxReal(material.bending);
         args.corner[lane]=PX_MAX_U32;
@@ -5029,7 +5315,8 @@ PxU32 AvbdDynamicsContext::firstInvalidNodalRow(PxU32 block,PxU32 begin,PxU32 en
     vertices.extent=(candidate-oldPos).abs().maxElement();
     const auto checkShellRow=[&](PxU32& j,const auto& hdr)
     {
-        if(mNodalShellMaterials[hdr.geometryIndex-1].rest->kind==AvbdNodalShellRest::Hinge)
+        if(mNodalShellMaterials[hdr.geometryIndex-1].rest->kind==AvbdNodalShellRest::Hinge &&
+           mNodalShellMaterials[hdr.geometryIndex-1].viscosity==0)
         {
             AvbdHingeBatch8Args args;
             gatherNodalHinges8(block,j,end,&candidate,args);
@@ -5150,7 +5437,8 @@ void AvbdDynamicsContext::assembleNodalRows(PxU32 block,PxU32 begin,PxU32 end,Av
     for(PxU32 j=begin;j<end;++j)
     {
         const PxU32 ri=mRowProgram.blockRows[j];
-        if(mRows[ri].header().kernelId==eAVBD_ROW_KERNEL_NODAL_SHELL)
+        if(mRows[ri].header().kernelId==eAVBD_ROW_KERNEL_NODAL_SHELL &&
+           mNodalShellMaterials[mRows[ri].header().geometryIndex-1].viscosity==0)
         {
             if(isNodalHinge(ri))
             {
@@ -7531,6 +7819,8 @@ void AvbdDynamicsContext::advancePrimal()
                 mStep.localCursor=localColorStart(mStep.nextColor);
             }
             if(mLocalDomainFailed)break;
+            if(mStep.dualCursor==0 && mStep.hasParticleBlocks && !mStep.particlesRetired)
+                balanceLocalMomentum();
             if(mStep.particlesRetired)
             {
                 const PxU64 dt0 = mStep.stepProfile ? PxTime::getCurrentCounterValue() : 0;

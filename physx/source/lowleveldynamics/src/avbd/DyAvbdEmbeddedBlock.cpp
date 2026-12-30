@@ -57,8 +57,11 @@ static const PxReal AVBD_EMBED_RHO_INIT = 1.0e3f;
 static const PxReal AVBD_EMBED_RHO_MAX = 1.0e10f;
 static const PxReal AVBD_EMBED_GAMMA = 0.99f;
 static const PxReal AVBD_EMBED_BETA = 10000.0f;
+static const PxReal AVBD_EMBED_BETA_PGS = 3500.0f;
 static const PxReal AVBD_EMBED_BETA_ANG_SCALE = 0.1f;
+static const PxReal AVBD_EMBED_BETA_ANG_SCALE_PGS = 0.25f;
 static const PxReal AVBD_EMBED_MAX_ROT_STEP = 0.5f;
+static const PxReal AVBD_EMBED_MAX_LIN_STEP = 0.5f;
 static const double AVBD_EMBED_LDLT_REG = 1.0e-9;
 
 PX_FORCE_INLINE void embedCpuPause()
@@ -546,7 +549,7 @@ void AvbdEmbeddedIslandBlock::buildIncidenceAndColoring(PxU32 posIters, PxU32 ve
 				mParallelWorkerSuggestion = PxClamp(maxWidth / 4u, 2u, 8u);
 				// Pre-size monotonic cooperative work slots for the entire frame so
 				// parallel execution never resets slots or reallocates under concurrency.
-				const PxU32 maxSweeps = isPgs ? 20u : 24u;
+				const PxU32 maxSweeps = isPgs ? 48u : 24u;
 				const PxU32 perPos = 8u + maxSweeps * (2u * nbColors + 4u);
 				const PxU32 perVel = 6u + 4u * (nbColors + 2u);
 				const PxU32 totalSlots = PxMax(posIters, 1u) * perPos + PxMax(velIters, 1u) * perVel + 32u;
@@ -576,12 +579,12 @@ void AvbdEmbeddedIslandBlock::loadHistory(AvbdEmbeddedHistoryCache* historyCache
 		jnt.pointLock = hist.pointLock;
 		jnt.pointInitialized = hist.pointInitialized;
 		EmbedRow* rows = mRows.begin() + jnt.rowStart;
-		// Do not warm-start TGS hard-row lambda across frames without C0 stabilization
-		// (avoids integral-windup energy pumping under high mass ratios); keep rho warm.
-		const PxReal lamWarm = jnt.isPgsMode ? 0.5f : 0.0f;
+		// Do not warm-start hard-row lambda across frames without C0 stabilization
+		// (avoids integral-windup energy pumping under high mass ratios in both TGS and PGS);
+		// keep rho warm-started with gamma decay.
 		for (PxU32 r = 0; r < nb; ++r)
 		{
-			rows[r].lambda = hist.lambda[r] * lamWarm;
+			rows[r].lambda = 0.0f;
 			rows[r].rho = PxClamp(hist.rho[r] * AVBD_EMBED_GAMMA, AVBD_EMBED_RHO_INIT, AVBD_EMBED_RHO_MAX);
 		}
 	}
@@ -810,21 +813,28 @@ void AvbdEmbeddedIslandBlock::refreshJoint(PxU32 jointIdx, PxReal h, PxReal tota
 		dst.maxLambda = -row1d.minImpulse;
 		const bool isDrive = (row1d.flags & Px1DConstraintFlag::eSPRING) != 0;
 		bool isUnilateral = (row1d.minImpulse >= 0.0f && row1d.maxImpulse > 0.0f);
+		bool isUpperUnilateral = (!isDrive && !isUnilateral && row1d.minImpulse < 0.0f && row1d.maxImpulse <= 0.0f);
+		if (isUpperUnilateral)
+			isUnilateral = true;
 		if (isDrive && !(row1d.flags & Px1DConstraintFlag::eHAS_DRIVE_LIMIT))
 		{
 			dst.maxLambda = PxMin(dst.maxLambda, 0.0f);
 			isUnilateral = true;
+			isUpperUnilateral = false;
 		}
 		dst.origMinLambda = dst.minLambda;
 		dst.origMaxLambda = dst.maxLambda;
 		if (isUnilateral)
 			dst.flags |= eROW_UNILATERAL;
+		if (isUpperUnilateral)
+			dst.flags |= eROW_UNILATERAL_UPPER;
 		if (row1d.flags & Px1DConstraintFlag::eOUTPUT_FORCE)
 			dst.flags |= eROW_OUTPUT_FORCE;
 
 		PxU32 matchIdx = PX_MAX_U32;
-		const PxU8 kindMask = PxU8(eROW_DRIVE | eROW_UNILATERAL);
-		const PxU8 newKind = PxU8((isDrive ? eROW_DRIVE : 0u) | (isUnilateral ? eROW_UNILATERAL : 0u));
+		const PxU8 kindMask = PxU8(eROW_DRIVE | eROW_UNILATERAL | eROW_UNILATERAL_UPPER);
+		const PxU8 newKind = PxU8((isDrive ? eROW_DRIVE : 0u) | (isUnilateral ? eROW_UNILATERAL : 0u) |
+			(isUpperUnilateral ? eROW_UNILATERAL_UPPER : 0u));
 		if (exactCountMatch && !oldUsed[r] && ((oldRows[r].flags & kindMask) == newKind))
 		{
 			matchIdx = r;
@@ -973,8 +983,9 @@ PxReal AvbdEmbeddedIslandBlock::maxJointResidual() const
 			const PxReal C = evalRowC(jnt, r, NULL, NULL, PX_MAX_U32);
 			if (row.flags & eROW_UNILATERAL)
 			{
-				if (C < 0.0f)
-					maxErr = PxMax(maxErr, -C);
+				const PxReal uErr = (row.flags & eROW_UNILATERAL_UPPER) ? C : -C;
+				if (uErr > 0.0f)
+					maxErr = PxMax(maxErr, uErr);
 			}
 			else
 			{
@@ -1438,6 +1449,9 @@ PxReal AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2, PxReal l
 			pointDiff = anchorA - anchorB;
 		}
 
+		PxU32 activeLinRows = 0u;
+		PxVec3 rank1LinAxis(0.0f);
+		bool isRank1Linear = true;
 		for (PxU32 r = 0; r < nbRows; ++r)
 		{
 			const EmbedRow& row = rows[r];
@@ -1452,6 +1466,7 @@ PxReal AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2, PxReal l
 			if (flags & eROW_POINT_LOCK)
 			{
 				hasPointLock = true;
+				isRank1Linear = false;
 				jLin = isA ? row.jLinA : row.jLinB;
 				jAng = pointArmWorld.cross(jLin);
 				C = double(row.jLinA.dot(pointDiff));
@@ -1483,6 +1498,19 @@ PxReal AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2, PxReal l
 						if (bodyBPtr) velC += row.jLinB.dot(bodyBPtr->dpStart) + row.jAngB.dot(bodyBPtr->dAngStart);
 						C = double((row.driveStiffness * posC + row.driveDampingOverDt * velC) / total);
 					}
+				}
+				const PxReal jLinSq = jLin.magnitudeSquared();
+				if (jLinSq > 1.0e-6f)
+				{
+					if (activeLinRows == 0u)
+						rank1LinAxis = jLin * PxRecipSqrt(jLinSq);
+					else if (isRank1Linear)
+					{
+						const PxReal cosA = PxAbs(rank1LinAxis.dot(jLin)) * PxRecipSqrt(jLinSq);
+						if (cosA < 0.999f)
+							isRank1Linear = false;
+					}
+					++activeLinRows;
 				}
 			}
 
@@ -1547,6 +1575,31 @@ PxReal AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2, PxReal l
 			}
 		}
 
+		// Exact PSD transverse geometric stiffness (|f|/L_eff)*(I - n*n^T) for rank-1
+		// linear joints (e.g. PxDistanceJoint): prevents near-collinear hyperplane
+		// intersection singularity shooting a body laterally before re-linearization.
+		if (isRank1Linear && activeLinRows > 0u && linScale > 0.0)
+		{
+			const double df0 = g[0] - gPrev0;
+			const double df1 = g[1] - gPrev1;
+			const double df2 = g[2] - gPrev2;
+			const double fMag = sqrt(df0 * df0 + df1 * df1 + df2 * df2);
+			if (fMag > 1.0e-9)
+			{
+				const double nx = double(rank1LinAxis.x);
+				const double ny = double(rank1LinAxis.y);
+				const double nz = double(rank1LinAxis.z);
+				const double safeL = PxMax(sqrt(double(lengthScaleSq)) * 0.25, 0.1);
+				const double kPerp = fMag / safeL;
+				H[0][0] += kPerp * (1.0 - nx * nx);
+				H[0][1] -= kPerp * (nx * ny);
+				H[0][2] -= kPerp * (nx * nz);
+				H[1][1] += kPerp * (1.0 - ny * ny);
+				H[1][2] -= kPerp * (ny * nz);
+				H[2][2] += kPerp * (1.0 - nz * nz);
+			}
+		}
+
 		if (angScale > 0.0 && linScale > 0.0)
 		{
 			const double fScale = unitScale ? 1.0 : (angScale / linScale);
@@ -1571,11 +1624,16 @@ PxReal AvbdEmbeddedIslandBlock::solveBodyPrimal(PxU32 bi, PxReal invH2, PxReal l
 	const PxReal rotMagSq = dth.magnitudeSquared();
 	if (dpSq + rotMagSq <= 1.0e-18f)
 		return 0.0f;
+	PxReal stepScale = 1.0f;
 	if (rotMagSq > AVBD_EMBED_MAX_ROT_STEP * AVBD_EMBED_MAX_ROT_STEP)
+		stepScale = PxMin(stepScale, AVBD_EMBED_MAX_ROT_STEP / PxSqrt(rotMagSq));
+	const PxReal maxLin = AVBD_EMBED_MAX_LIN_STEP * PxMax(PxSqrt(lengthScaleSq), 1.0e-3f);
+	if (dpSq > maxLin * maxLin)
+		stepScale = PxMin(stepScale, maxLin / PxSqrt(dpSq));
+	if (stepScale < 1.0f)
 	{
-		const PxReal s = AVBD_EMBED_MAX_ROT_STEP / PxSqrt(rotMagSq);
-		dp *= s;
-		dth *= s;
+		dp *= stepScale;
+		dth *= stepScale;
 	}
 
 	const PxVec3 origP = b.p;
@@ -1674,7 +1732,8 @@ PxReal AvbdEmbeddedIslandBlock::updateJointDual(PxU32 jointIdx, PxReal invH2, Px
 			const PxReal dualStep = (massH2 > row.rho) ? massH2 : row.rho;
 			row.lambda += dualStep * C;
 			const bool angularRow = (row.jLinA.magnitudeSquared() < 1.0e-12f && row.jLinB.magnitudeSquared() < 1.0e-12f);
-			const PxReal rowBeta = angularRow ? (beta * AVBD_EMBED_BETA_ANG_SCALE) : beta;
+			const PxReal angScale = jnt.isPgsMode ? AVBD_EMBED_BETA_ANG_SCALE_PGS : AVBD_EMBED_BETA_ANG_SCALE;
+			const PxReal rowBeta = angularRow ? (beta * angScale) : beta;
 			row.rho = PxMin(row.rho + rowBeta * absC, AVBD_EMBED_RHO_MAX);
 		}
 		return maxErr;
@@ -1701,8 +1760,9 @@ PxReal AvbdEmbeddedIslandBlock::updateJointDual(PxU32 jointIdx, PxReal invH2, Px
 		}
 		if (flags & eROW_UNILATERAL)
 		{
-			if (C < 0.0f)
-				maxErr = PxMax(maxErr, -C);
+			const PxReal uErr = (flags & eROW_UNILATERAL_UPPER) ? C : -C;
+			if (uErr > 0.0f)
+				maxErr = PxMax(maxErr, uErr);
 		}
 		else
 		{
@@ -1712,7 +1772,8 @@ PxReal AvbdEmbeddedIslandBlock::updateJointDual(PxU32 jointIdx, PxReal invH2, Px
 		(void)computeHardRowPenalty(row, invH2, &dualStep);
 
 		const bool angularRow = (row.jLinA.magnitudeSquared() < 1.0e-12f && row.jLinB.magnitudeSquared() < 1.0e-12f);
-		const PxReal rowBeta = angularRow ? (beta * AVBD_EMBED_BETA_ANG_SCALE) : beta;
+		const PxReal angScale = jnt.isPgsMode ? AVBD_EMBED_BETA_ANG_SCALE_PGS : AVBD_EMBED_BETA_ANG_SCALE;
+		const PxReal rowBeta = angularRow ? (beta * angScale) : beta;
 		avbdUpdateHardRowDual(C, dualStep, row.minLambda, row.maxLambda, rowBeta, AVBD_EMBED_RHO_MAX, row.lambda, row.rho);
 	}
 	return maxErr;
@@ -2029,18 +2090,25 @@ void AvbdEmbeddedIslandBlock::solveSubstepTGS(
 	}
 
 	// 3) Run adaptive AVBD primal-dual Gauss-Seidel sweeps with per-body dirty refresh.
+	// Use graph-colored (or symmetric alternating) traversal so single-threaded execution
+	// matches the multi-threaded red-black sweep conditioning on long high-mass-ratio chains.
 	const PxReal stepScale = (stepDt > 0.0f && totalDt > stepDt) ? (totalDt / stepDt) : 1.0f;
 	const PxReal beta = (AVBD_EMBED_BETA / PxMax(lengthScale, 1.0e-6f)) * stepScale;
 	const PxU32 nbSweeps = (substepIdx == 0u) ? mSweepsSubstep0 : mSweepsPerSubstep;
+	const bool useColored = (mColorOffsets.size() > 1u && mColoredBodies.size() == mDynBodyCount);
+	const PxU32* coloredBodies = useColored ? mColoredBodies.begin() : NULL;
 	for (PxU32 sweep = 0; sweep < nbSweeps; ++sweep)
 	{
 		PxReal maxStep = 0.0f;
 		bool anyDirty = false;
-		for (PxU32 bi = 0; bi < nbBodies; ++bi)
+		if (useColored)
 		{
-			EmbedBody& b = mBodies[bi];
-			if (b.isDynamic)
+			PxMemZero(dirty, nbBodies);
+			const bool rev = (sweep & 1u) != 0u;
+			for (PxU32 k = 0; k < mDynBodyCount; ++k)
 			{
+				const PxU32 bi = coloredBodies[rev ? (mDynBodyCount - 1u - k) : k];
+				EmbedBody& b = mBodies[bi];
 				const PxReal stepErrSq = solveBodyPrimal(bi, invH2, lengthScaleSq);
 				maxStep = PxMax(maxStep, stepErrSq);
 				const bool rotDirty = b.dAngLin.magnitudeSquared() > rotRefThreshSq;
@@ -2048,9 +2116,27 @@ void AvbdEmbeddedIslandBlock::solveSubstepTGS(
 				if (rotDirty)
 					anyDirty = true;
 			}
-			else
+		}
+		else
+		{
+			const bool rev = (sweep & 1u) != 0u;
+			for (PxU32 k = 0; k < nbBodies; ++k)
 			{
-				dirty[bi] = 0u;
+				const PxU32 bi = rev ? (nbBodies - 1u - k) : k;
+				EmbedBody& b = mBodies[bi];
+				if (b.isDynamic)
+				{
+					const PxReal stepErrSq = solveBodyPrimal(bi, invH2, lengthScaleSq);
+					maxStep = PxMax(maxStep, stepErrSq);
+					const bool rotDirty = b.dAngLin.magnitudeSquared() > rotRefThreshSq;
+					dirty[bi] = PxU8(rotDirty ? 1u : 0u);
+					if (rotDirty)
+						anyDirty = true;
+				}
+				else
+				{
+					dirty[bi] = 0u;
+				}
 			}
 		}
 		if (anyDirty)
@@ -2350,7 +2436,7 @@ void AvbdEmbeddedIslandBlock::solveSubstepTGSParallel(
 		CoopSlot& dualSlotRef = mCoopSlots[ioSlotCursor + colorSlotsPerSweep + 1u];
 		for (PxU32 pass = 0; pass < primalPasses; ++pass)
 		{
-			const bool reverseColors = (pass == 1u);
+			const bool reverseColors = (((sweep + pass) & 1u) != 0u);
 			const bool isLastPass = (pass + 1u == primalPasses);
 			for (PxU32 ci = 0; ci < nbColors; ++ci)
 			{
@@ -2559,7 +2645,10 @@ bool AvbdEmbeddedIslandBlock::runVelProjectionSweeps(PxReal h, PxU32 nbSweeps)
 				row.minLambda = row.origMinLambda;
 				row.maxLambda = row.origMaxLambda;
 				if (!(row.flags & eROW_INACTIVE))
-					initMaxVelC = PxMax(initMaxVelC, PxMax(0.0f, -evalRowC(jnt, r, NULL, NULL, PX_MAX_U32)));
+				{
+					const PxReal velC = evalRowC(jnt, r, NULL, NULL, PX_MAX_U32);
+					initMaxVelC = PxMax(initMaxVelC, (row.flags & eROW_UNILATERAL_UPPER) ? PxMax(0.0f, velC) : PxMax(0.0f, -velC));
+				}
 			}
 			else
 			{
@@ -2600,7 +2689,10 @@ bool AvbdEmbeddedIslandBlock::runVelProjectionSweeps(PxReal h, PxU32 nbSweeps)
 					if (row.flags & (eROW_INACTIVE | eROW_DRIVE))
 						continue;
 					const PxReal C = evalRowC(jnt, r, NULL, NULL, PX_MAX_U32);
-					maxVelC = PxMax(maxVelC, (row.flags & eROW_UNILATERAL) ? PxMax(0.0f, -C) : PxAbs(C));
+					const PxReal errC = (row.flags & eROW_UNILATERAL)
+						? ((row.flags & eROW_UNILATERAL_UPPER) ? PxMax(0.0f, C) : PxMax(0.0f, -C))
+						: PxAbs(C);
+					maxVelC = PxMax(maxVelC, errC);
 					PxReal dualStep = row.rho;
 					(void)computeHardRowPenalty(row, invH2, &dualStep);
 					row.lambda = PxClamp(row.lambda + dualStep * C, row.minLambda, row.maxLambda);
@@ -2710,7 +2802,10 @@ void AvbdEmbeddedIslandBlock::runVelProjectionSweepsParallel(PxReal h, PxU32 nbS
 					row.C0 = 0.0f; row.CLin = 0.0f; row.lambda = 0.0f; row.rho = 0.0f;
 					row.minLambda = row.origMinLambda; row.maxLambda = row.origMaxLambda;
 					if (!(row.flags & eROW_INACTIVE))
-						initMaxVelC = PxMax(initMaxVelC, PxMax(0.0f, -evalRowC(jnt, r, NULL, NULL, PX_MAX_U32)));
+					{
+						const PxReal velC = evalRowC(jnt, r, NULL, NULL, PX_MAX_U32);
+						initMaxVelC = PxMax(initMaxVelC, (row.flags & eROW_UNILATERAL_UPPER) ? PxMax(0.0f, velC) : PxMax(0.0f, -velC));
+					}
 				}
 				else
 				{
@@ -2759,7 +2854,10 @@ void AvbdEmbeddedIslandBlock::runVelProjectionSweepsParallel(PxReal h, PxU32 nbS
 						if (row.flags & (eROW_INACTIVE | eROW_DRIVE))
 							continue;
 						const PxReal C = evalRowC(jnt, r, NULL, NULL, PX_MAX_U32);
-						chunkMaxVel = PxMax(chunkMaxVel, (row.flags & eROW_UNILATERAL) ? PxMax(0.0f, -C) : PxAbs(C));
+						const PxReal errC = (row.flags & eROW_UNILATERAL)
+							? ((row.flags & eROW_UNILATERAL_UPPER) ? PxMax(0.0f, C) : PxMax(0.0f, -C))
+							: PxAbs(C);
+						chunkMaxVel = PxMax(chunkMaxVel, errC);
 						PxReal dualStep = row.rho;
 						(void)computeHardRowPenalty(row, invH2, &dualStep);
 						row.lambda = PxClamp(row.lambda + dualStep * C, row.minLambda, row.maxLambda);
@@ -3104,11 +3202,43 @@ void AvbdEmbeddedIslandBlock::prepareFramePGS(
 			for (PxU32 r = 0; r < nb; ++r)
 			{
 				PxMemZero(&rows[r], sizeof(EmbedRow));
-				rows[r].lambda = hist.lambda[r] * 0.5f;
+				rows[r].lambda = 0.0f;
 				rows[r].rho = PxClamp(hist.rho[r] * AVBD_EMBED_GAMMA, AVBD_EMBED_RHO_INIT, AVBD_EMBED_RHO_MAX);
 			}
 		}
 		refreshJoint(j, dt, dt, true, true, true);
+	}
+
+	// Detect closed-loop multi-DOF mechanisms (e.g. scissor lifts, dense trusses) in PGS
+	// so full-dt single-step PGS retains adequate convergence sweeps under heavy loads.
+	mCompJoints.resizeUninitialized(nbBodies);
+	mCompMultiDof.resizeUninitialized(nbBodies);
+	if (nbBodies)
+	{
+		PxMemZero(mCompJoints.begin(), nbBodies * sizeof(PxU32));
+		PxMemZero(mCompMultiDof.begin(), nbBodies);
+	}
+	for (PxU32 j = 0; j < mJoints.size(); ++j)
+	{
+		const EmbedJoint& jnt = mJoints[j];
+		const PxU32 dynB = (jnt.bodyA < nbBodies && mBodies[jnt.bodyA].isDynamic) ? jnt.bodyA
+			: ((jnt.bodyB < nbBodies && mBodies[jnt.bodyB].isDynamic) ? jnt.bodyB : PX_MAX_U32);
+		if (dynB == PX_MAX_U32)
+			continue;
+		const PxU32 comp = mCompParent[dynB];
+		mCompJoints[comp]++;
+		if (jnt.nbRows > 3u)
+			mCompMultiDof[comp] = 1u;
+	}
+	for (PxU32 i = 0; i < nbBodies; ++i)
+	{
+		if (mCompMultiDof[i] && mCompJoints[i] >= 12u && mCompJoints[i] >= mCompBodies[i])
+		{
+			mHasClosedLoopMultiDofComp = true;
+			mSweepsSubstep0 = PxClamp(96u / PxMax(safePos >> 1, 1u), 24u, 36u);
+			mSweepsPerSubstep = PxClamp(36u / PxMax(safePos >> 1, 1u), 8u, 12u);
+			break;
+		}
 	}
 
 	for (PxU32 i = 0; i < nbBodies; ++i)
@@ -3262,21 +3392,36 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGS(
 	else
 	{
 		for (PxU32 j = 0; j < nbJoints; ++j)
+		{
 			refreshJoint(j, dt, dt, false, true, true);
+			EmbedJoint& jnt = mJoints[j];
+			EmbedRow* rows = mRows.begin() + jnt.rowStart;
+			for (PxU32 r = 0; r < jnt.nbRows; ++r)
+			{
+				EmbedRow& row = rows[r];
+				if ((row.flags & (eROW_DRIVE | eROW_INACTIVE)) == 0 && (row.lambda * row.C0 < 0.0f))
+					row.lambda = 0.0f;
+			}
+		}
 	}
 
-	const PxReal beta = AVBD_EMBED_BETA / PxMax(lengthScale, 1.0e-6f);
+	const PxReal beta = AVBD_EMBED_BETA_PGS / PxMax(lengthScale, 1.0e-6f);
 	const PxU32 nbSweeps = (iterIdx == 0u) ? mSweepsSubstep0 : mSweepsPerSubstep;
+	const bool useColored = (mColorOffsets.size() > 1u && mColoredBodies.size() == mDynBodyCount);
+	const PxU32* coloredBodies = useColored ? mColoredBodies.begin() : NULL;
 	for (PxU32 sweep = 0; sweep < nbSweeps; ++sweep)
 	{
 		PxReal maxStep = 0.0f;
 		const bool forceRefreshAll = (iterIdx == 0u && sweep == 0u);
 		bool anyDirty = forceRefreshAll;
-		for (PxU32 bi = 0; bi < nbBodies; ++bi)
+		if (useColored)
 		{
-			EmbedBody& b = mBodies[bi];
-			if (b.isDynamic)
+			PxMemSet(dirty, forceRefreshAll ? 1 : 0, nbBodies);
+			const bool rev = (sweep & 1u) != 0u;
+			for (PxU32 k = 0; k < mDynBodyCount; ++k)
 			{
+				const PxU32 bi = coloredBodies[rev ? (mDynBodyCount - 1u - k) : k];
+				EmbedBody& b = mBodies[bi];
 				const PxReal stepErrSq = solveBodyPrimal(bi, invH2, lengthScaleSq);
 				maxStep = PxMax(maxStep, stepErrSq);
 				const bool rotDirty = forceRefreshAll || (b.dAngLin.magnitudeSquared() > rotRefThreshSq);
@@ -3284,9 +3429,27 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGS(
 				if (rotDirty)
 					anyDirty = true;
 			}
-			else
+		}
+		else
+		{
+			const bool rev = (sweep & 1u) != 0u;
+			for (PxU32 k = 0; k < nbBodies; ++k)
 			{
-				dirty[bi] = PxU8(forceRefreshAll ? 1u : 0u);
+				const PxU32 bi = rev ? (nbBodies - 1u - k) : k;
+				EmbedBody& b = mBodies[bi];
+				if (b.isDynamic)
+				{
+					const PxReal stepErrSq = solveBodyPrimal(bi, invH2, lengthScaleSq);
+					maxStep = PxMax(maxStep, stepErrSq);
+					const bool rotDirty = forceRefreshAll || (b.dAngLin.magnitudeSquared() > rotRefThreshSq);
+					dirty[bi] = PxU8(rotDirty ? 1u : 0u);
+					if (rotDirty)
+						anyDirty = true;
+				}
+				else
+				{
+					dirty[bi] = PxU8(forceRefreshAll ? 1u : 0u);
+				}
 			}
 		}
 		if (anyDirty)
@@ -3422,7 +3585,7 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGSParallel(
 	const PxReal rotRefThreshSq = 0.015f * 0.015f;
 	const PxReal idleDispThreshSq = (1.0e-6f * safeScale) * (1.0e-6f * safeScale);
 	const PxReal idleRotThreshSq = 1.0e-6f * 1.0e-6f;
-	const PxReal beta = AVBD_EMBED_BETA / PxMax(lengthScale, 1.0e-6f);
+	const PxReal beta = AVBD_EMBED_BETA_PGS / PxMax(lengthScale, 1.0e-6f);
 	const PxU32 nbSweeps = (iterIdx == 0u) ? mSweepsSubstep0 : mSweepsPerSubstep;
 	const PxU32* colorOffs = mColorOffsets.begin();
 	const PxU32* coloredBodies = mColoredBodies.begin();
@@ -3503,7 +3666,10 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGSParallel(
 					if (row.flags & (eROW_INACTIVE | eROW_DRIVE))
 						continue;
 					const PxReal C = evalRowC(jnt, r, NULL, NULL, PX_MAX_U32);
-					localErr = PxMax(localErr, (row.flags & eROW_UNILATERAL) ? PxMax(0.0f, -C) : PxAbs(C));
+					const PxReal errC = (row.flags & eROW_UNILATERAL)
+						? ((row.flags & eROW_UNILATERAL_UPPER) ? PxMax(0.0f, C) : PxMax(0.0f, -C))
+						: PxAbs(C);
+					localErr = PxMax(localErr, errC);
 				}
 			}
 			if (localErr > 0.0f)
@@ -3601,6 +3767,12 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGSParallel(
 			else
 			{
 				refreshJoint(j, dt, dt, false, true, true);
+				for (PxU32 r = 0; r < jnt.nbRows; ++r)
+				{
+					EmbedRow& row = rows[r];
+					if ((row.flags & (eROW_DRIVE | eROW_INACTIVE)) == 0 && (row.lambda * row.C0 < 0.0f))
+						row.lambda = 0.0f;
+				}
 			}
 		}
 	});
@@ -3611,8 +3783,10 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGSParallel(
 		ioSlotCursor = sweepBaseSlot + sweep * slotsPerSweep;
 		const bool forceRefreshAll = (iterIdx == 0u && sweep == 0u);
 		CoopSlot& dualSlotRef = mCoopSlots[ioSlotCursor + nbColors + 1u];
-		for (PxU32 c = 0; c < nbColors; ++c)
+		const bool revColors = (sweep & 1u) != 0u;
+		for (PxU32 ci = 0; ci < nbColors; ++ci)
 		{
+			const PxU32 c = revColors ? (nbColors - 1u - ci) : ci;
 			const PxU32 cStart = colorOffs[c];
 			const PxU32 cCount = colorOffs[c + 1u] - cStart;
 			runPhase(cCount, 4u, [&](PxU32 lo, PxU32 hi, CoopSlot&)
@@ -3633,7 +3807,11 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGSParallel(
 		{
 			for (PxU32 i = lo; i < hi; ++i)
 			{
-				if (mBodies[i].isDynamic && dirty[i])
+				if (!mBodies[i].isDynamic)
+				{
+					dirty[i] = 0u;
+				}
+				else if (dirty[i])
 				{
 					EmbedBody& b = mBodies[i];
 					b.pLin = b.p;
@@ -3648,8 +3826,8 @@ void AvbdEmbeddedIslandBlock::solvePositionIterPGSParallel(
 			for (PxU32 j = lo; j < hi; ++j)
 			{
 				const EmbedJoint& jnt = mJoints[j];
-				const bool dA = forceRefreshAll || ((jnt.bodyA < nbBodies) ? (dirty[jnt.bodyA] != 0u) : false);
-				const bool dB = forceRefreshAll || ((jnt.bodyB < nbBodies) ? (dirty[jnt.bodyB] != 0u) : false);
+				const bool dA = forceRefreshAll || ((jnt.bodyA < nbBodies && mBodies[jnt.bodyA].isDynamic) ? (dirty[jnt.bodyA] != 0u) : false);
+				const bool dB = forceRefreshAll || ((jnt.bodyB < nbBodies && mBodies[jnt.bodyB].isDynamic) ? (dirty[jnt.bodyB] != 0u) : false);
 				bool needJ = dA || dB;
 				if (!needJ && !jnt.pointLock)
 				{

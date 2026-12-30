@@ -295,7 +295,7 @@ int snippetMain(int argc, const char*const* argv)
 	argc = int(launch.args.size());
 	argv = launch.args.data();
 	if(!launch.configureParticle3()) return 2;
-	std::printf("[AVBD_VOLUME_ROUTE] model=particle3 stateDof=3 commonStep=budget iterations=4\n");
+	std::printf("[AVBD_VOLUME_ROUTE] model=particle3 stateDof=3 commonStep=budget iterations=%u\n", launch.iterations);
 	if(snippetDeformableVolumeAvbdHeadlessShouldRun(argc, argv))
 		return snippetDeformableVolumeAvbdHeadlessMain(argc, argv);
 #ifdef RENDER_SNIPPET

@@ -452,6 +452,8 @@ namespace physx
 
 	void PxgSoftBodyCore::sortContacts(const PxU32 nbActiveSoftbodies)
 	{
+		if (usesNodalContacts())
+			return;
 
 		//We need 2x rsDesc on the host soft body system. The reason for this is that, while the sorting occurs synchronously on the 
 		//same stream on the device, the host-side buffers could get changed prior to the DMAs having occurred due to device latency

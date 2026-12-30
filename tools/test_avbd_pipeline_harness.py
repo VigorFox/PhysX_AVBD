@@ -14,6 +14,13 @@ import avbd_pipeline_harness as h
 
 
 class RcDevelopment(unittest.TestCase):
+    def test_truncated_device_error_blocks_even_without_a_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "terminated.log"
+            log.write_text("PhysX Internal CUDA error. Simulation cannot continue! Error code 700!", encoding="utf-16")
+            with mock.patch.object(sys, "argv", ["harness", "rc", str(log), "--sweep"]), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(h.main(), 1)
+
     def test_both_interfaces_and_strict_quality(self):
         header = ("[GPU_ARTI] case=arti_scissor_lift frames=120 completed=120 safe=1 covered=1 "
                   "maxTopY=5.7 maxBaseY=0.25 baseTiltDeg=0.1 topTiltDeg=1.2 minCargoY=4.1 ")
@@ -22,12 +29,73 @@ class RcDevelopment(unittest.TestCase):
         observations = h.scissor_observations(lines, "rc")
         self.assertEqual(h.development_decision("coverage", observations)["status"], "PASS")
         self.assertEqual(h.development_decision("quality", observations)["status"], "FAIL")
-        for old, new in [("safe=1", "safe=0"), ("loopErr=0.001", "loopErr=nan")]:
+        for old, new in [("safe=1", "safe=0"), ("loopErr=0.001", "loopErr=nan"), ("minCargoY=4.1", "minCargoY=0.25")]:
             bad = h.scissor_observations([r.replace(old, new) for r in lines], "rc")
             self.assertEqual(h.development_decision("coverage", bad)["status"], "FAIL")
         for bad in (lines[1:], lines[:-1], [r.replace("direct=1", "direct=0") for r in lines]):
             with self.assertRaises(ValueError):
                 h.scissor_observations(bad, "rc")
+        bad = h.scissor_observations(lines + ["PhysX Internal CUDA error. Error code 715!"], "rc")
+        self.assertEqual(h.development_decision("safety", bad)["status"], "FAIL")
+        nan = h.scissor_observations([r.replace("loopErr=0.001", "loopErr=nan") for r in lines], "rc")
+        self.assertIsNone(nan[0]["measurements"]["loopErr"])
+        with self.assertRaises(ValueError):
+            h.scissor_observations([lines[0] + " requestedIterations=8", *lines[1:]], "rc")
+        with self.assertRaises(ValueError):
+            h.scissor_observations([lines[0] + " direct=0", *lines[1:]], "rc")
+
+    def test_scissor_detects_cargo_below_a_rising_platform_and_reads_old_logs(self):
+        header = ("[GPU_ARTI] case=arti_scissor_lift frames=600 completed=600 safe=1 covered=1 "
+                  "maxTopY=6.6 maxBaseY=0.25 baseTiltDeg=0.2 topTiltDeg=5.2 minCargoY=4.1 "
+                  "loopErr=0.0012 pass=1 ")
+        summary = "[GPU_ARTI_SUMMARY] passed=2 total=2"
+        old = [header + "direct=0", header + "direct=1"]
+        extra = " minCargoLocalY=0.21 lowFrame=22 maxCargoLocalX=0.26"
+        current = [line + extra for line in old]
+        before = h.scissor_observations(old + [summary], "rc")
+        after = h.scissor_observations(current + [summary], "rc")
+        for a, b in zip(before, after):
+            self.assertNotIn("minCargoLocalY", a["measurements"])
+            self.assertEqual(b["measurements"], dict(a["measurements"], minCargoLocalY=0.21,
+                                                       lowFrame=22, maxCargoLocalX=0.26))
+            for stage in ("safety", "coverage", "quality"):
+                self.assertEqual(a[stage], b[stage])
+        dropped = current[1].replace("LocalY=0.21", "LocalY=-1.82")
+        lost = h.scissor_observations([current[0], dropped, summary], "rc")
+        self.assertEqual(h.development_decision("safety", lost)["status"], "PASS")
+        self.assertEqual(h.development_decision("coverage", lost)["status"], "FAIL")
+        current[1] = current[1].replace("LocalY=0.21", "LocalY=nan")
+        bad = h.scissor_observations(current + [summary], "rc")
+        self.assertEqual(h.development_decision("safety", bad)["status"], "FAIL")
+
+    def test_support_distinguishes_steady_state_from_impact_and_checks_graph(self):
+        lines = ["[VOLUME_REQUEST] position=8 velocity=1 scope=support",
+                 "[AVBD_UNIFIED_GRAPH] outerIters=8 volVerts=1331",
+                 "[SUPPORT_WINDOW] peakGap=-0.005 tailMinGap=-0.0008 safe=1 settled=1 targetFrames=180",
+                 "[STATIC_SUPPORT] gapMin=-0.005 supportRatio=1 tailSpeed=0.01 unload=0 energyRatio=1 minJ=0.96",
+                 "[GPU_VOLUME] mode=box workers=4 frames=180 nodes=1331 collisionNodes=1331 invalid=0 status=FAIL"]
+        rows = h.support_observations(lines, "box")
+        self.assertEqual(h.development_decision("coverage", rows)["status"], "PASS")
+        self.assertEqual(h.development_decision("quality", rows)["status"], "FAIL")
+        for old, new, expected in [("outerIters=8", "outerIters=4", "FAIL"), ("settled=1", "settled=0", "FAIL"),
+                                   ("AVBD_UNIFIED_GRAPH", "UNOBSERVED", "HOLD"), ("frames=180", "frames=50", "FAIL")]:
+            bad = h.support_observations([r.replace(old, new) for r in lines], "box")
+            self.assertEqual(h.development_decision("coverage", bad)["status"], expected)
+
+    def test_budget_sweep_never_combines_partial_successes_or_hides_unsafe_steps(self):
+        def sample(ok, safe=True):
+            return dict(source="x", safety=dict(valid=safe), coverage=dict(done=True), quality=dict(physics=ok))
+        trials = {("a", 4): [sample(True), sample(False)], ("a", 8): [sample(False), sample(True)]}
+        self.assertEqual(h.budget_decision("quality", trials)["status"], "FAIL")
+        trials["a", 12] = [sample(True), sample(True)]
+        trials["a", 16] = [sample(False), sample(True)]
+        result = h.budget_decision("quality", trials)
+        self.assertEqual(result["status"], "PASS")
+        self.assertFalse(result["releaseEligible"])
+        self.assertEqual(result["workloads"]["a"]["firstPassingRequest"]["quality"], 12)
+        self.assertEqual(result["workloads"]["a"]["qualityLossAtHigherRequests"], [16])
+        trials["a", 4][1] = sample(False, False)
+        self.assertEqual(h.budget_decision("quality", trials)["status"], "FAIL")
 
     def test_unknown_evidence_holds_requested_stage(self):
         sample = dict(source="partial", safety={"finite": True})
@@ -104,11 +172,12 @@ class GateFixture(unittest.TestCase):
             counts = h.workers(case)
             for arm in ("production", "candidate"):
                 for workers in counts:
-                    base = dict(case=case, arm=arm, workers=workers, source=self.source.name)
+                    base = dict(case=case, arm=arm, workers=workers, source=self.source.name, iterations=4)
                     self.records.append(
                         dict(
                             base,
                             phase="quality",
+                            actualIterations=4,
                             round=0,
                             checks=dict.fromkeys(h.COMMON + h.PHYSICS[case], True),
                         )
@@ -210,6 +279,49 @@ class JointCudaDecision(GateFixture):
 
 
 class PipelineGate(GateFixture):
+    def test_iteration_counts_are_locked_per_case_across_both_arms(self):
+        self.plan["iterationBudgets"]["five"] = 8
+        self.plan_path.unlink()
+        h.save(self.plan_path, self.plan)
+        self.assertEqual(self.evaluate()["status"], "FAIL")
+        for r in self.records:
+            if r["case"] == "five":
+                r["iterations"] = 8
+                if r["phase"] == "quality":
+                    r["actualIterations"] = 8
+        self.assertEqual(self.evaluate()["status"], "PASS")
+        self.records[0]["actualIterations"] = 4
+        self.assertEqual(self.evaluate()["status"], "FAIL")
+        del self.records[0]["actualIterations"]
+        self.assertEqual(self.evaluate()["status"], "HOLD")
+        self.records.append(dict(self.records[0], actualIterations=8, checks={"extra": True}))
+        self.assertEqual(self.evaluate()["status"], "PASS")
+        self.records[0]["actualIterations"] = 4
+        self.assertEqual(self.evaluate()["status"], "FAIL")
+        for invalid in (0, -1, 129, True, 4.0):
+            self.plan["iterationBudgets"]["five"] = invalid
+            with self.assertRaises(ValueError):
+                h.validate_plan(self.plan)
+
+    def test_legacy_plan_requires_original_four_sweep_evidence(self):
+        self.plan["version"] = 1
+        with self.assertRaises(ValueError):
+            h.validate_plan(self.plan)
+        del self.plan["iterationBudgets"]
+        self.plan_path.unlink()
+        h.save(self.plan_path, self.plan)
+        for r in self.records:
+            r.pop("iterations")
+            if r["phase"] == "quality":
+                del r["actualIterations"]
+                r["checks"]["fourSweeps"] = True
+        self.assertEqual(self.evaluate()["status"], "PASS")
+        self.records[0]["actualIterations"] = 8
+        self.assertEqual(self.evaluate()["status"], "FAIL")
+        del self.records[0]["actualIterations"]
+        self.records[0]["checks"]["fourSweeps"] = False
+        self.assertEqual(self.evaluate()["status"], "FAIL")
+
     def test_paired_improvement(self):
         self.assertEqual(self.evaluate()["status"], "PASS")
 
@@ -410,8 +522,9 @@ class RegisteredWorkers(GateFixture):
         self.plan_path.unlink()
         h.save(self.plan_path, self.plan)
         calls = []
-        def acquire(sdk, out, case, workers, rep, profile, timeout, registered=False):
+        def acquire(sdk, out, case, workers, rep, profile, timeout, registered=False, iterations=None):
             self.assertTrue(registered)
+            self.assertEqual(iterations, self.plan["iterationBudgets"][case])
             calls.append((case, workers, rep, profile))
             stem = f"{case}-{workers}-" + ("profile" if profile else str(rep))
             (out / (stem + ".log")).write_text("synthetic collector fixture; no real physics qualification\n")
@@ -557,6 +670,7 @@ class DiagnosticCompanions(GateFixture):
     def test_companion_does_not_grant_cuda_device_execution(self):
         p = h.template("shared", "cuda")
         self.plan.update(scope=p["scope"], backend=p["backend"])
+        self.plan["iterationBudgets"] = p["iterationBudgets"]
         self.plan["workloads"] = dict.fromkeys(p["workloads"], "fixed fixture and window")
         self.plan["qualityLimits"] = p["qualityLimits"]
         for limits in self.plan["qualityLimits"].values():

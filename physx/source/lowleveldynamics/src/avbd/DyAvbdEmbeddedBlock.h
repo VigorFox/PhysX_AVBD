@@ -242,7 +242,8 @@ private:
 		eROW_POINT_LOCK = 1u << 3,
 		eROW_OUTPUT_FORCE = 1u << 4,
 		eROW_ACCEL_DRIVE = 1u << 5,
-		eROW_FINITE_SPRING = 1u << 6
+		eROW_FINITE_SPRING = 1u << 6,
+		eROW_UNILATERAL_UPPER = 1u << 7
 	};
 
 	struct PendingJoint

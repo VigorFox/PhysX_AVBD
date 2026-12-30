@@ -1624,6 +1624,16 @@ __device__ __noinline__ bool solveFastLockPrimalBody(const Program& p, const Ite
 			bool stick = false;
 			const PxVec3 f = avbdRowForce(row, dual, coord, stick);
 			const PxVec3 vn = side ? -row.n : row.n;
+			if (!(f.x < 0.0f))
+			{
+				if (jBegin == jEnd && b < iter.numRigidBodies && (coord.x + vn.dot(bp.target - pose.p) > 0.0f))
+					continue;
+				if (zeroNArms)
+					avbdAccumPrimalRow3(h, rhs, vn, dual.penalty.x, 0.0f);
+				else
+					avbdAccumPrimalRow6(h, rhs, vn, normalArm, dual.penalty.x, 0.0f);
+				continue;
+			}
 			if (zeroNArms)
 				avbdAccumPrimalRow3(h, rhs, vn, dual.penalty.x, f.x);
 			else
@@ -1994,6 +2004,16 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 			bool stick = false;
 			const PxVec3 f = avbdRowForce(row, dual, coord, stick);
 			const PxVec3 vn = side ? -row.n : row.n;
+			if (!(f.x < 0.0f))
+			{
+				if (jBegin == jEnd && b < iter.numRigidBodies && (coord.x + vn.dot(bp.target - pose.p) > 0.0f))
+					continue;
+				if (zeroNArms)
+					avbdAccumPrimalRow3(h, rhs, vn, dual.penalty.x, 0.0f);
+				else
+					avbdAccumPrimalRow6(h, rhs, vn, normalArm, dual.penalty.x, 0.0f);
+				continue;
+			}
 			if (zeroNArms)
 				avbdAccumPrimalRow3(h, rhs, vn, dual.penalty.x, f.x);
 			else

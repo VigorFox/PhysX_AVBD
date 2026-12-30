@@ -370,9 +370,17 @@ __device__ static inline bool tetBoxFaceContacts(const TetCollideScratch& scratc
     {
         const PxU32 u=(axis+1)%3,v=(axis+2)%3;
         const bool inside=PxAbs(q[u])<=half[u] && PxAbs(q[v])<=half[v];
-        const PxReal side=__shfl_sync(FULL_MASK,q[axis],0)>=0 ? 1.f : -1.f;
+        const PxReal qa=lane<4 ? q[axis] : 0.f;
+        const PxReal qSum=qa+__shfl_xor_sync(FULL_MASK,qa,1)+__shfl_xor_sync(FULL_MASK,qa,2)+__shfl_xor_sync(FULL_MASK,qa,3);
+        const PxReal side=__shfl_sync(FULL_MASK,qSum,0)>=0 ? 1.f : -1.f;
         const PxReal gap=side*q[axis]-half[axis];
-        if(!__all_sync(FULL_MASK,lane>=4 || (inside && gap>=-eps)))continue;
+        const PxReal gLane=lane<4 ? gap : -PX_MAX_F32;
+        PxReal maxGap=PxMax(gLane,__shfl_xor_sync(FULL_MASK,gLane,1));
+        maxGap=PxMax(maxGap,__shfl_xor_sync(FULL_MASK,maxGap,2));
+        maxGap=__shfl_sync(FULL_MASK,maxGap,0);
+        const PxReal latMargin=PxMin(half[u]-PxAbs(q[u]),half[v]-PxAbs(q[v]));
+        const bool validGap=(gap>=-eps) || (maxGap>0.f && (-gap)<PxMin(0.5f*half[axis],latMargin));
+        if(!__all_sync(FULL_MASK,lane>=4 || (inside && validGap)))continue;
         const bool active=lane<4 && gap<=distance;
         const PxU32 index=globalScanExclusiveSingleWarp(active,writer.totalContactCount);
         if(active && index<writer.maxNumContacts)
@@ -486,7 +494,7 @@ __device__ static inline void sbPrimitiveCollision(
 
 	__syncwarp();
 	
-	if (vertexManifold && rigidType == PxGeometryType::eBOX && rigidId.isStaticBody() &&
+	if (vertexManifold && rigidType == PxGeometryType::eBOX &&
 		tetBoxFaceContacts(ss_scratch, rigidTransformCache.transform, rigidShape.scale.scale, rigidId,
 			softbodyId, tetrahedronIdx, cDistance, restDist, writer, rigidShape.materialIndex))
 		return;

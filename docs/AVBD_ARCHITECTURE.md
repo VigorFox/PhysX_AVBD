@@ -43,6 +43,8 @@ Native Featherstone kernels advance the tree, including drives, limits, mimics a
 
 On these trees, self-contact rows share existing narrow-phase witnesses and dual storage. A projected update reads both native link velocities, applies friction and carries a decayed normal seed only on matched, closed contacts. Both endpoints feed the native impulse flush before the drive update. The loop projection runs afterwards and flushes without a second drive solve. The existing coupling iteration budget is unchanged. The same-tree joint count gates the extra projection and flush, and the CUDA graph key includes this choice. Cross-tree and rigid attachments alone add no such launches. It does not establish a four-sweep cost or equivalence to GPU TGS.
 
+For an effective-mass link supporting a dynamic rigid body, a contact matched to a previous witness recovers a quarter of the initial overlap, capped by 0.025 length units and the rigid body's depenetration speed over the step. This row already participates in Featherstone coupling and skips the separate rigid velocity contact pass. Fresh impacts retain the usual cold-start conditioning. Same-tree and cross-tree contacts keep their own response.
+
 The RC probe exercises ordinary and Direct GPU lift, a 12-lock fixed-base tree, and a spatial tendon with a zero-stiffness control and hot scene edits. The Featherstone probe separately exercises a fixed tendon and a mimic. These cases do not qualify every tendon layout. The joint probe uses an unsupported PBD particle system to check rejection, zero drift and retry.
 
 Use CPU AVBD for contact modification, multi-body two-way deformable volume fixtures, and scenes without CUDA hardware.
@@ -63,7 +65,9 @@ For CPU material updates, each callback can process up to four ready jobs in one
 
 Cloth and volume may use specialized assembly, cooked topology, compact material data and kernels in the shared step. Both endpoints of a mixed constraint consume the same physical state and reaction. The solver publishes each body once. A separate integration loop, global post-correction or silent fallback violates this contract.
 
-The CPU deformable demos run the native Particle3 model. The general Particle3 row compiler currently requires zero surface elasticity and bending damping. Volumes require `PxDeformableVolumeMaterialModel::eNEO_HOOKEAN` and nonnegative elasticity damping. See the [migration matrix](../tools/run_snippet_avbd_migrations.py) for physical tests and expected unsupported cases.
+The scalar and eight-lane CUDA volume kernels retain the nearest open static point contact by dual-shifted gap during the incident-row gather. If the trial step closes it, a rank-one correction reuses the local 3×3 factorization. The ordinary dual update still processes all rows, including other planes and multi-node contacts. Pre-existing deep overlap with the world uses the same bounded gap target as dynamic overlap. The closing-speed check excludes gaps explained by the current impact.
+
+The CPU deformable demos run the native Particle3 model. Both surfaces and volumes support nonnegative Kelvin-Voigt elasticity damping (and nonnegative bending damping on surfaces); volumes require `PxDeformableVolumeMaterialModel::eNEO_HOOKEAN`. See the [migration matrix](../tools/run_snippet_avbd_migrations.py) for physical tests and expected unsupported cases.
 
 ### Rotating-sphere cloth
 
@@ -79,7 +83,7 @@ Run `SnippetDeformableSurfaceAVBD_64.exe --headless --case=rotating-sphere --fra
 
 ## Parallel acceptance
 
-The native Particle3 path uses a shared budget of four primal iterations. Evaluate physical quality, whole-step cost and actual worker scaling together. Validate action and reaction, penetration, strain, release and bounded energy independently on each run. Different schedules may produce different floating-point trajectories. CPU and future GPU implementations must preserve parallel work and bounded local kernels.
+The native Particle3 path defaults to four shared primal iterations for a practical balance of cost and quality. Assess harder workloads across a bounded range of requests, retaining the four-iteration result and any quality loss at higher budgets. Lock one budget per workload before a performance comparison and check actual execution against it on both arms. Evaluate physical quality, whole-step cost and actual worker scaling together. Validate action and reaction, penetration, strain, release and bounded energy independently on each run. Different schedules may produce different floating-point trajectories. CPU and GPU implementations must preserve parallel work and bounded local kernels.
 
 Changes to contact handoff, assembly, layout, coloring, SIMD, dispatch or device execution follow the [parallel pipeline harness](AVBD_PARALLEL_HARNESS.md). Register the affected workloads and resource budgets before acquisition. Promotion requires a passing comparison against both current production and the fixed baseline for the series.
 

@@ -997,13 +997,27 @@ void AvbdDynamicsContext::compileNodalContactRows()
             // A relative tangential displacement of h*v demands an impulse
             // of -v/W. Use the trace on the tangent plane for an isotropic disk.
             row.scalar().rhoT0=row.scalar().rhoT1=tangentMobility>0 ? 1.f/(tangentMobility*mDt*mDt) : 0.f;
-            row.scalar().contactRadius=PxMax(0.f,facts->contactDistance-domain.restDistance);
+            const bool isSurfaceDynamicRigid = !volumePair &&
+                ((facts->deformable[0] && facts->deformable[0]->simulation.arity==3 && !facts->deformable[1] &&
+                  domain.first[1]!=PX_MAX_U32 && avbdBodyResponds(mBodies[domain.first[1]]) && !mBodies[domain.first[1]].artic) ||
+                 (facts->deformable[1] && facts->deformable[1]->simulation.arity==3 && !facts->deformable[0] &&
+                  domain.first[0]!=PX_MAX_U32 && avbdBodyResponds(mBodies[domain.first[0]]) && !mBodies[domain.first[0]].artic));
+            const PxReal rawContactRadius=PxMax(0.f,facts->contactDistance-domain.restDistance);
+            const PxReal baseDynamicRadius=PxMin(rawContactRadius, PxMax(0.003f*getLengthScale(), 0.3f*domain.restDistance));
+            const PxReal dynamicRadius=(predictedGap < 0.f && row.scalar().C0 > baseDynamicRadius) ?
+                PxMin(rawContactRadius, PxMin(row.scalar().C0, PxMax(baseDynamicRadius, -predictedGap))) :
+                baseDynamicRadius;
+            row.scalar().contactRadius=isSurfaceDynamicRigid ? dynamicRadius : rawContactRadius;
             row.scalar().contactStiffness=mOgc.contactStiffness;
             // Initialize the single shared dual at the inertially loaded
             // contact. For an isolated row d = dHat + h^2 W f; eliminating
             // d gives this scalar resolvent. No pose is changed here.
+            // Dynamic rigid bodies contacting cloth meshes generate many simultaneous
+            // triangle rows; seeding each row with the full single-contact stopping
+            // impulse injects N*F_stop on frame 0 and causes super-elastic rebound.
             const PxReal inverseResponse=1.f/(mobility*mDt*mDt);
-            row.scalar().lambda=-avbdOGCNormalResolvent(-inverseResponse*predictedGap,
+            row.scalar().lambda=isSurfaceDynamicRigid ? 0.f :
+                -avbdOGCNormalResolvent(-inverseResponse*predictedGap,
                 inverseResponse,row.scalar().contactRadius,row.scalar().contactStiffness);
             if(planeVolume && planeVolume->planarSupport && predictedGap<row.scalar().C0)
             {
@@ -1053,10 +1067,17 @@ void AvbdDynamicsContext::compileNodalContactRows()
                 const bool isSurfacePlane=isSurfaceContact &&
                     ((facts->deformable[0] && !facts->deformable[1] && facts->shapes[1].kind==PxsContactShapeGeometry::ePLANE) ||
                      (facts->deformable[1] && !facts->deformable[0] && facts->shapes[0].kind==PxsContactShapeGeometry::ePLANE));
-                if(prior!=PX_MAX_U32 && avbdReadNodalFriction(mPreviousNodalFriction[prior],next,planeVolume!=NULL || isSurfacePlane,row.scalar()))
+                if(prior!=PX_MAX_U32 && avbdReadNodalFriction(mPreviousNodalFriction[prior],next,planeVolume!=NULL || isSurfacePlane || isSurfaceDynamicRigid,row.scalar()))
                 {
                     const PxReal oldNormal=mPreviousNodalFriction[prior].normalLambda;
-                    if(isSurfacePlane && oldNormal<0.f && row.scalar().contactRadius>0.f)
+                    if(isSurfaceDynamicRigid && oldNormal<0.f)
+                    {
+                        row.scalar().lambda=oldNormal*(AVBD_ALPHA*AVBD_GAMMA);
+                        if(row.scalar().contactRadius>0.f)
+                            row.scalar().rho=avbdOGCLoadedNormalMetric(mobility*mDt*mDt,-row.scalar().lambda,
+                                row.scalar().contactRadius,row.scalar().contactStiffness);
+                    }
+                    else if(isSurfacePlane && oldNormal<0.f && row.scalar().contactRadius>0.f)
                     {
                         const PxReal warmN=oldNormal*AVBD_GAMMA;
                         const PxReal warmGap=PxMax(row.scalar().C0,predictedGap);

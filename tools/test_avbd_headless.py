@@ -44,7 +44,7 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(self.check(gate.replace("attachment", "sleep"), "world-pin", 3, 3))
         self.assertFalse(self.check(gate + "\nsdk.cpp (14) : internal error : x", "world-pin", 3, 3))
 
-    def test_damping_probe_requires_the_exact_rejection(self):
+    def test_damping_probe_requires_a_completed_damped_run(self):
         case = "stretch-damped"
         fault = ("sdk.cpp (42) : invalid operation : AVBD could not verify the local "
                  "contact/material domain; step not published.")
@@ -53,12 +53,14 @@ class MigrationTests(unittest.TestCase):
                             "case=stretch-damped frames=180 completedFrames=0 status=FAIL "
                             "reason=initialization_or_fetch nonFinite=0 fatalErrors=1 "
                             "validation=GATED mutationReadback=1"])
-        self.assertTrue(probes.rejected(case, 1, output))
-        self.assertFalse(probes.rejected(case, 3, output))
-        for change in (output + "\n" + fault, output.replace("completedFrames=0", "completedFrames=1"),
-                       output.replace("0.100000001", "0"), output.replace(probes.REJECTION, ""),
-                       output.replace("invalid operation", "internal error"), output + "\n" + output):
-            self.assertFalse(probes.rejected(case, 1, change))
+        self.assertFalse(probes.rejected(case, 1, output))
+        good = "[AVBD_MEMBRANE] elasticityDamping=0.100000001\n" + self.gate.replace("case=stretch", "case=" + case)
+        self.assertTrue(probes.rejected(case, 0, good))
+        self.assertFalse(probes.rejected(case, 1, good))
+        for change in (good + "\n" + fault, good.replace("completedFrames=180", "completedFrames=1"),
+                       good.replace("0.100000001", "0"), good + "\n" + probes.REJECTION,
+                       good.replace(case, "stretch"), good + "\n" + good):
+            self.assertFalse(probes.rejected(case, 0, change))
 
     def test_pair_recovery_requires_both_runs(self):
         cases = [(case, frames, expected) for case, frames, expected in migrations.MATRICES["volume"][1]

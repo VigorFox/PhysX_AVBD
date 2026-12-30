@@ -48,16 +48,22 @@ template<class T> PX_CUDA_CALLABLE inline bool avbdNodalVolumePath(const AvbdNod
     const PxVec3T<T>* start,const PxVec3T<T>* end)
 {
     const T inverseDet=rest.shape[1].dot(rest.shape[2].cross(rest.shape[3]));
-    PxVec3T<T> edge[2][3];T product=1,coeff[4]={};
-    for(PxU32 j=0;j<3;++j)
-    {
-        edge[0][j]=start[j+1]-start[0];edge[1][j]=end[j+1]-end[0];
-        const auto l1=[](const PxVec3T<T>& v){return PxAbs(v.x)+PxAbs(v.y)+PxAbs(v.z);};
-        product*=PxMax(l1(edge[0][j]),l1(edge[1][j]));
-    }
-    for(PxU32 a=0;a<2;++a)for(PxU32 b=0;b<2;++b)for(PxU32 c=0;c<2;++c)
-        coeff[a+b+c]+=edge[a][0].dot(edge[b][1].cross(edge[c][2]))*inverseDet;
-    coeff[1]/=T(3);coeff[2]/=T(3);
+    const PxVec3T<T> e00=start[1]-start[0], e01=start[2]-start[0], e02=start[3]-start[0];
+    const PxVec3T<T> e10=end[1]-end[0],     e11=end[2]-end[0],     e12=end[3]-end[0];
+    const auto l1=[](const PxVec3T<T>& v){return PxAbs(v.x)+PxAbs(v.y)+PxAbs(v.z);};
+    const T product=PxMax(l1(e00),l1(e10))*PxMax(l1(e01),l1(e11))*PxMax(l1(e02),l1(e12));
+    const PxVec3T<T> c00=e01.cross(e02);
+    const PxVec3T<T> c01=e01.cross(e12);
+    const PxVec3T<T> c10=e11.cross(e02);
+    const PxVec3T<T> c11=e11.cross(e12);
+    const PxVec3T<T> cMid=c01+c10;
+    const T invDetThird=inverseDet*(T(1)/T(3));
+    const T coeff[4]={
+        e00.dot(c00)*inverseDet,
+        (e10.dot(c00)+e00.dot(cMid))*invDetThird,
+        (e00.dot(c11)+e10.dot(cMid))*invDetThird,
+        e10.dot(c11)*inverseDet
+    };
     // Device code cannot call the host implementation of numeric_limits.
     const T epsilon=sizeof(T)==sizeof(PxF32)?T(PX_EPS_F32):T(PX_EPS_F64);
     const T roundoff=T(64)*epsilon*product*PxAbs(inverseDet);

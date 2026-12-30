@@ -63,6 +63,32 @@ __device__ __forceinline__ void evalContactForce(
 	force = n * fn + tang * scale;
 }
 
+// Unified unilateral Coulomb contact law for FEM-FEM rows (volume-volume & cloth-volume).
+// Returns f = dE/d(delta) where delta = (p0 - p0Start) - (p1 - p1Start) and
+// normal points from endpoint 1 into endpoint 0 (gap + delta.dot(n) < 0 is penetration).
+__device__ __forceinline__ void evalFemContactForce(
+	const AvbdGpuFemAttachRow& row,
+	const PxVec3& delta,
+	PxVec3& force,
+	PxReal& normalSlope,
+	PxReal& tangentSlope)
+{
+	const PxVec3 n = row.normal;
+	const PxReal motion = delta.dot(n);
+	const auto normal = Dy::avbdUnilateralContactPotential(
+		row.gap + motion, row.rho, row.dual.dot(n), -PX_MAX_F32);
+	const PxReal fn = normal.gradient;
+	normalSlope = (fn < 0.0f) ? row.rho : 0.0f;
+	const PxVec3 slip = delta - n * motion;
+	const PxReal tangentMetric = row.rho / Dy::AVBD_CONTACT_CONDITIONING;
+	const PxVec3 tang = (row.dual - n * row.dual.dot(n)) + slip * tangentMetric;
+	const PxReal len = tang.magnitude();
+	const PxReal cap = row.friction * PxMax(-fn, 0.0f);
+	const PxReal scale = (len > cap && len > 0.0f) ? (cap / len) : 1.0f;
+	tangentSlope = (cap > 0.0f) ? (tangentMetric * scale) : 0.0f;
+	force = n * fn + tang * scale;
+}
+
 __device__ __forceinline__ void accumAxisHessian6(PxReal h[21], const PxVec3& u, const PxVec3& rArm, PxReal k)
 {
 	const PxVec3 w = rArm.cross(u);
@@ -105,7 +131,7 @@ __device__ __noinline__ void gatherOnRigid(
 		const PxVec3 rArm = pose.q.rotate(row.localAnchor);
 		if (row.flags & eAVBD_COUPLE_CONTACT)
 		{
-			const PxVec3 n = pose.q.rotate(row.localNormal);
+			const PxVec3 n = row.normal;
 			const PxVec3 rigidDisp = (pose.p + rArm) - row.startAnchor;
 			const PxVec3 delta = (row.femPoint - row.femStartPoint) - rigidDisp;
 			PxVec3 f(0.0f);
@@ -191,7 +217,7 @@ __device__ __noinline__ PxReal evalScalarEnergyOnRigid(
 		const PxVec3 rArm = cand.q.rotate(row.localAnchor);
 		if (row.flags & eAVBD_COUPLE_CONTACT)
 		{
-			const PxVec3 n = cand.q.rotate(row.localNormal);
+			const PxVec3 n = row.normal;
 			const PxVec3 rigidDisp = (cand.p + rArm) - row.startAnchor;
 			const PxVec3 delta = (row.femPoint - row.femStartPoint) - rigidDisp;
 			const PxReal cn = row.gap + delta.dot(n);

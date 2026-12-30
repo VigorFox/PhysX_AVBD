@@ -394,7 +394,7 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
             surfaceForce(row,surfaceDelta(t,row,fc),f,sn,st);
             g+=f*w;
             if(residualOnly) extraStiff+=(row.isDynamic?st:PxMax(sn,st))*(w*w);
-            else H+=(avbdNodalOuter(row.normal,row.normal)*(sn-st)+PxMat33(PxIdentity)*st)*(w*w);
+            if(needMetric) H+=(avbdNodalOuter(row.normal,row.normal)*(sn-st)+PxMat33(PxIdentity)*st)*(w*w);
         }
         ref=row.next[k];
     }
@@ -412,7 +412,7 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
             const PxVec3 f=aRow.dual+err*aRow.rho;
             g+=f*w;
             if(residualOnly) extraStiff+=aRow.rho*(w*w);
-            else H+=PxMat33(PxIdentity)*(aRow.rho*(w*w));
+            if(needMetric) H+=PxMat33(PxIdentity)*(aRow.rho*(w*w));
             ref=aRow.next[k];
         }
     }
@@ -428,12 +428,11 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
                 const float w=row.weights[k];
                 if(row.flags & eAVBD_COUPLE_CONTACT)
                 {
-                    PxVec3 n=row.normal;
+                    const PxVec3 n=row.normal;
                     PxVec3 rigidDisp(0.f);
                     if(row.body!=0u && livePoses)
                     {
                         const AvbdGpuLivePose lp=livePoses[row.body];
-                        n=lp.q.rotate(row.localNormal);
                         rigidDisp=(lp.p+lp.q.rotate(row.localAnchor))-row.startAnchor;
                     }
                     PxVec3 delta=-rigidDisp;
@@ -444,7 +443,7 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
                     softCoupling::evalContactForce(row,n,delta,f,sn,st);
                     g+=f*w;
                     if(residualOnly) extraStiff+=st*(w*w);
-                    else H+=(avbdNodalOuter(n,n)*(sn-st)+PxMat33(PxIdentity)*st)*(w*w);
+                    if(needMetric) H+=(avbdNodalOuter(n,n)*(sn-st)+PxMat33(PxIdentity)*st)*(w*w);
                 }
                 else
                 {
@@ -460,7 +459,7 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
                     const PxVec3 f=row.dual+(xc-pRb)*row.rho;
                     g+=f*w;
                     if(residualOnly) extraStiff+=row.rho*(w*w);
-                    else H+=PxMat33(PxIdentity)*(row.rho*(w*w));
+                    if(needMetric) H+=PxMat33(PxIdentity)*(row.rho*(w*w));
                 }
             }
             ref=row.next[k];
@@ -482,15 +481,30 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
                 for(PxU32 m=0u;m<arity;++m)
                     pSelf+=xyz(fc.mPosition_InvMass[nds[m]])*wts[m];
                 const PxVec3 pOther=(side==0u)?fRow.p1:fRow.p0;
-                const PxVec3 err=(side==0u)?(pSelf-pOther):(pOther-pSelf);
-                const PxVec3 f=fRow.dual+err*fRow.rho;
                 const float sign=(side==0u)?1.f:-1.f;
                 const float w=wts[k];
                 const bool sameDomainJacobi=!(fRow.flags & (eAVBD_FEM_ATT_VOL0 | eAVBD_FEM_ATT_VOL1));
                 const float mmScale=sameDomainJacobi ? 2.f : 1.f;
-                g+=f*(sign*w);
-                if(residualOnly) extraStiff+=mmScale*fRow.rho*(w*w);
-                else H+=PxMat33(PxIdentity)*(mmScale*fRow.rho*(w*w));
+                if(fRow.flags & eAVBD_FEM_ATT_CONTACT)
+                {
+                    const PxVec3 delta=(side==0u)
+                        ? ((pSelf-fRow.p0Start)-(pOther-fRow.p1Start))
+                        : ((pOther-fRow.p0Start)-(pSelf-fRow.p1Start));
+                    PxVec3 f(0.f);
+                    float sn=0.f, st=0.f;
+                    softCoupling::evalFemContactForce(fRow,delta,f,sn,st);
+                    g+=f*(sign*w);
+                    if(residualOnly) extraStiff+=mmScale*st*(w*w);
+                    if(needMetric) H+=(avbdNodalOuter(fRow.normal,fRow.normal)*(sn-st)+PxMat33(PxIdentity)*st)*(mmScale*w*w);
+                }
+                else
+                {
+                    const PxVec3 err=(side==0u)?(pSelf-pOther):(pOther-pSelf);
+                    const PxVec3 f=fRow.dual+err*fRow.rho;
+                    g+=f*(sign*w);
+                    if(residualOnly) extraStiff+=mmScale*fRow.rho*(w*w);
+                    if(needMetric) H+=PxMat33(PxIdentity)*(mmScale*fRow.rho*(w*w));
+                }
             }
             ref=(side==0u)?fRow.next0[k]:fRow.next1[k];
         }
@@ -538,12 +552,11 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
                 if((row.flags & (eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT)) ==
                     (eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT))
                 {
-                    PxVec3 n=row.normal;
+                    const PxVec3 n=row.normal;
                     PxVec3 rigidDisp(0.f);
                     if(row.body!=0u && livePoses)
                     {
                         const AvbdGpuLivePose lp=livePoses[row.body];
-                        n=lp.q.rotate(row.localNormal);
                         rigidDisp=(lp.p+lp.q.rotate(row.localAnchor))-row.startAnchor;
                     }
                     PxVec3 delta=-rigidDisp;

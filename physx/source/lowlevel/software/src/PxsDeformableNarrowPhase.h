@@ -113,7 +113,12 @@ class PxsDeformableNpBatch : public PxUserAllocated
         if(!view)return;
         for(auto* old:shapes)if(old==view)return;
         shapes.pushBack(const_cast<PxsDeformableGeometry*>(view));
-        if(!view->state || !view->state->mesh.matches(*view)){failed=1;return;}
+        if(!view->state){failed=1;return;}
+        if(!view->state->mesh.matches(*view) || view->state->mesh.bakedDegenerate)
+        {
+            if(!view->state->mesh.bake(*view)){failed=1;return;}
+            view->state->mesh.bakedDegenerate=false;
+        }
     }
     static PxVec3 point(const PxsDeformableMesh& mesh,PxU32 vertex)
     {const auto& p=mesh.points[vertex];return PxVec3(PxReal(p.x),PxReal(p.y),PxReal(p.z));}

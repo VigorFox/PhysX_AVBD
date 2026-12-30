@@ -850,6 +850,9 @@ namespace physx
 
 	void PxgFEMClothCore::sortContacts(PxU32 nbActiveFemCloths)
 	{
+		if (mGpuContext->getGpuSolverCore() && mGpuContext->getGpuSolverCore()->usesNodalVolumeStep())
+			return;
+
 		clampContactCounts();
 
 		// we need 2x rsDesc on the host fem cloth. The reason for this is that, while the sorting occurs synchronously

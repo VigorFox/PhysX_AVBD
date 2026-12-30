@@ -161,7 +161,8 @@ bool AvbdDynamicsContext::warmMaterialAdmissible(const AvbdRowConstRef& row,cons
     else
     {
         const auto& material=mNodalShellMaterials[row.header().geometryIndex-1];
-        sample=avbdSampleNodalShell(*material.rest,x,material.mu,material.lambda,material.bending,PX_MAX_U32);
+        sample=avbdSampleNodalShell<AvbdNodalReal>(*material.rest,x,material.mu,material.lambda,material.bending,PX_MAX_U32,
+            NULL,NULL,material.viscosity>0?&material.startMetric:NULL,material.viscosity);
         if(material.previous && row.header().supportCount==3)
         {
             AvbdNodalVec3 before[3],after[3];
@@ -830,6 +831,8 @@ void AvbdDynamicsContext::warmstartBlocks()
     // Projecting pHat block by block can inject elastic energy before the
     // energy-consistent primal solve. Normal GS still solves the same pHat.
     (void)admitWarmstartCandidate();
+    if(mStep.localBudget && mStep.hasParticleBlocks && !mStep.particlesRetired && !mLocalDomainFailed)
+        balanceLocalMomentum();
     traceLocalMomentum("initial");
 }
 
@@ -3479,7 +3482,8 @@ void AvbdDynamicsContext::compileImpactMaterialRangeImpl(PxU32 begin,PxU32 end)
 		// manifold owner, expressed with AvbdRow's signed solve-start separation.
 		const PxReal approach = -vnIn;
 		const PxReal detectionRate = dt > 0.0f ? row.scalar().C0 / dt : PX_MAX_F32;
-		const bool impactRow = vnIn < bounceThreshold && approach > detectionRate;
+		const bool posImpacted = (row.scalar().lambda < 0.0f);
+		const bool impactRow = vnIn < bounceThreshold && (approach > detectionRate || posImpacted);
 		const bool jointLinearRestitution = jointCoupledPair && impactRow &&
 			row.scalar().restitution > 0.0f;
 		// The joint component owns its passive material velocity through the
@@ -3577,8 +3581,27 @@ void AvbdDynamicsContext::compileImpactMaterialRangeImpl(PxU32 begin,PxU32 end)
 		const bool activeMaterialRow = row.scalar().lambda < 0.0f ||
 			evalGap <= 0.0f;
 		const bool solveRow = impactRow || activeMaterialRow;
+		PxReal bounceSpeed = approach;
+		if(impactRow && row.scalar().restitution > 0.0f && row.scalar().C0 > 0.0f && dt > 0.0f && approach > 1.0e-6f)
+		{
+			// Exact symplectic-Euler Hamiltonian conservation across a positive-C0 speculative arrest:
+			// H_SE(0, +v_out) = 0.5*v_out*(v_out - g*dt) == H_SE(C0, v_start) = 0.5*a*(a - g*dt) + g*C0.
+			const PxReal vnStart = jointCoupledPair ?
+				row.scalar().n.dot(
+					(mBodies[row.header().bodyA].core ? mBodies[row.header().bodyA].core->linearVelocity : PxVec3(0.0f)) -
+					(mBodies[row.header().bodyB].core ? mBodies[row.header().bodyB].core->linearVelocity : PxVec3(0.0f))) :
+				avbdContactVn(row, mBodies, false);
+			const PxReal gStep = PxMax(0.0f, vnStart - vnIn);
+			if(gStep > 0.0f)
+			{
+				const PxReal halfG = 0.5f * gStep;
+				const PxReal aShift = PxMax(0.0f, approach - halfG);
+				const PxReal gC0 = (gStep / dt) * PxMin(row.scalar().C0, approach * dt);
+				bounceSpeed = halfG + PxSqrt(aShift * aShift + 2.0f * gC0);
+			}
+		}
 		material.normalTarget = impactRow && row.scalar().restitution > 0.0f ?
-			-row.scalar().restitution * vnIn : 0.0f;
+			row.scalar().restitution * bounceSpeed : 0.0f;
         AvbdMaterialPoint point={};
         PxReal mobility[3]={}, tangentCross=0.f;
         const bool useTangents=solveRow && row.scalar().mu>0.f && !jointLinearRestitution && !jointPoseOwnedMaterial;

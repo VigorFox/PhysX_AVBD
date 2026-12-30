@@ -35,6 +35,7 @@ struct SurfaceCook
 {
     PxArray<SurfaceElement> elements;
     PxArray<PxU32> offsets, refs, order, colorEnds, colors;
+    PxArray<float> vertStiff;
     float minEdge = PX_MAX_F32;
     struct Edge { PxU32 a,b,wing,face; };
     template<class Material>
@@ -125,6 +126,17 @@ struct SurfaceCook
         order.resize(n);
         cursor=colorEnds;
         for(PxU32 v=0;v<n;++v) order[cursor[colors[v]]++]=v;
+        vertStiff.resize(n, 0.f);
+        for(PxU32 i=0;i<faces;++i)
+        {
+            const SurfaceElement& e=elements[i];
+            const float mod=(2.f*e.mu+e.lambda)*e.rest.area;
+            for(PxU32 k=0;k<3;++k)
+            {
+                const float s2=e.rest.shape[k].x*e.rest.shape[k].x+e.rest.shape[k].y*e.rest.shape[k].y;
+                vertStiff[e.node[k]]+=mod*s2;
+            }
+        }
         return true;
     }
 };

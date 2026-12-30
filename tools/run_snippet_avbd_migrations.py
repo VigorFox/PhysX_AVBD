@@ -27,8 +27,8 @@ MATRICES={
      ("visual-showcase",360,0), ("embedded-sync",180,0), ("embedded-same-count",180,0),
      ("buffer-mutation",1,0)]),
  "surface":("SnippetDeformableSurfaceAVBD",[
-     ("ground",180,0), ("stretch",180,0), ("free-fall-flat",30,0), ("free-flight",60,0),
-     ("bending",180,0), ("static-box",360,0), ("buffer-mutation",1,0),
+     ("ground",180,0), ("stretch",180,0), ("stretch-damped",180,0), ("free-fall-flat",30,0), ("free-flight",60,0),
+     ("bending",180,0), ("static-box",360,0), ("buffer-mutation",1,0), ("buffer-mutation-damped",1,0),
  ] + [(case,1,3) for case in SURFACE_REJECTIONS])
 }
 

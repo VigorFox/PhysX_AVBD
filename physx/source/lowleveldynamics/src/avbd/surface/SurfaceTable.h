@@ -82,6 +82,7 @@ struct SurfaceTable
     const SurfaceElement* elements;
     const PxU32 *offsets, *refs, *order, *colorEnds;
     SurfaceState* state;
+    const float* vertStiff;
     SurfaceRigidRow* rows;
     const PxU32* nrRows;
     PxU32* heads;

@@ -37,7 +37,8 @@ enum AvbdCouplingRowFlag
 	eAVBD_COUPLE_ACTIVE = 1u << 0,
 	eAVBD_COUPLE_CONTACT = 1u << 1,
 	eAVBD_COUPLE_IS_VOLUME = 1u << 2,
-	eAVBD_COUPLE_DYNAMIC_RB = 1u << 3
+	eAVBD_COUPLE_DYNAMIC_RB = 1u << 3,
+	eAVBD_COUPLE_BURIED = 1u << 4
 };
 
 // Unified GPU soft-rigid coupling row (unilateral Coulomb contact or 3D bilateral attachment)
@@ -73,10 +74,15 @@ enum AvbdFemAttachFlag
 {
 	eAVBD_FEM_ATT_ACTIVE = 1u << 0,
 	eAVBD_FEM_ATT_VOL0 = 1u << 1,
-	eAVBD_FEM_ATT_VOL1 = 1u << 2
+	eAVBD_FEM_ATT_VOL1 = 1u << 2,
+	eAVBD_FEM_ATT_CONTACT = 1u << 3,
+	eAVBD_FEM_ATT_SELF = 1u << 4
 };
 
-// Unified GPU FEM-FEM bilateral attachment row (cloth-cloth, volume-volume, cloth-volume).
+// Unified GPU FEM-FEM bilateral attachment or unilateral Coulomb contact row
+// (cloth-cloth, volume-volume, cloth-volume). For unilateral contacts, normal
+// points from endpoint 1 into endpoint 0 so delta = (p0 - p0Start) - (p1 - p1Start)
+// increases gap = row.gap + delta.dot(normal).
 PX_ALIGN_PREFIX(16)
 struct AvbdGpuFemAttachRow
 {
@@ -86,6 +92,12 @@ struct AvbdGpuFemAttachRow
 	PxU32 actor0;
 	PxVec3 p1;
 	PxU32 actor1;
+	PxVec3 normal;
+	PxReal gap;
+	PxVec3 p0Start;
+	PxReal friction;
+	PxVec3 p1Start;
+	PxU32 pad2;
 	PxU32 nodes0[4];
 	PxReal weights0[4];
 	PxU32 nodes1[4];

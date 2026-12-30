@@ -152,7 +152,7 @@ int snippetMain(int argc, const char*const* argv)
 #else
 	const char* backend = "cpu";
 #endif
-	std::printf("[AVBD_SURFACE_ROUTE] model=particle3 stateDof=3 commonStep=budget iterations=4 backend=%s\n", backend);
+	std::printf("[AVBD_SURFACE_ROUTE] model=particle3 stateDof=3 commonStep=budget iterations=%u backend=%s\n", launch.iterations, backend);
 	if(snippetDeformableSurfaceAvbdHeadlessShouldRun(argc, argv))
 		return snippetDeformableSurfaceAvbdHeadlessMain(argc, argv);
 #ifdef RENDER_SNIPPET

@@ -237,6 +237,59 @@ extern "C" __global__ __launch_bounds__(256, 1) void avbdGpuBuildSoftCouplingCsr
 		if (dst < iter.softCouplingCapacity)
 			iter.softCouplingRowIds[dst] = i;
 	}
+	__syncthreads();
+
+	// Normalize buried dynamic-rigid volume contacts by per-body contact multiplicity so
+	// dozens of internal tet witnesses cannot overpower static ground contacts or create
+	// discontinuous torque spikes while exiting a softbody.
+	const PxReal dt = sharedDesc->dt;
+	const PxReal invDt2 = (dt > 0.0f) ? (1.0f / (dt * dt)) : 0.0f;
+	const PxU32 volContactMask = eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT | eAVBD_COUPLE_IS_VOLUME | eAVBD_COUPLE_DYNAMIC_RB;
+	for (PxU32 b = threadIdx.x; b < n; b += 256u)
+	{
+		const PxU32 beg = iter.softCouplingOffsets[b];
+		const PxU32 end = iter.softCouplingOffsets[b + 1u];
+		if (beg >= end || end > iter.softCouplingCapacity || !iter.bodiesCold)
+			continue;
+		bool hasBuried = false;
+		PxU32 buriedCnt = 0u;
+		for (PxU32 slot = beg; slot < end; ++slot)
+		{
+			const AvbdGpuCouplingRow& r = iter.softCouplingRows[iter.softCouplingRowIds[slot]];
+			if ((r.flags & volContactMask) == volContactMask && (r.flags & eAVBD_COUPLE_BURIED))
+			{
+				hasBuried = true;
+				++buriedCnt;
+			}
+		}
+		if (!hasBuried)
+			continue;
+		const AvbdGpuBodyCold& bcBody = iter.bodiesCold[b];
+		if (!(bcBody.invMass > 1.0e-12f))
+			continue;
+		PxReal bodyCap = 1.5f;
+		if (b < iter.numRigidBodies && bcBody.maxPenBias < 0.0f && PxIsFinite(bcBody.maxPenBias))
+			bodyCap = PxMin(bodyCap, -bcBody.maxPenBias);
+		const PxReal maxNegGap = -bodyCap * dt;
+		const PxU32 effCnt = PxMax(buriedCnt, end - beg);
+		const PxReal buriedRhoCap = (0.35f * invDt2 / bcBody.invMass) / PxReal(PxMax(1u, effCnt));
+		for (PxU32 slot = beg; slot < end; ++slot)
+		{
+			AvbdGpuCouplingRow& r = iter.softCouplingRows[iter.softCouplingRowIds[slot]];
+			if ((r.flags & volContactMask) != volContactMask)
+				continue;
+			if ((r.flags & eAVBD_COUPLE_BURIED) || r.gap < -0.004f)
+			{
+				r.flags |= eAVBD_COUPLE_BURIED;
+				r.localAnchor = PxVec3(0.0f);
+				r.startAnchor = bcBody.startPose.p;
+				r.rigidMobility = bcBody.invMass;
+				r.friction = 0.0f;
+				r.gap = PxMax(r.gap, maxNegGap);
+				r.rho = PxMin(r.rho, buriedRhoCap);
+			}
+		}
+	}
 }
 
 extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuSyncCouplingFemLaunch(
@@ -322,13 +375,11 @@ extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuUpdateCouplingDualLa
 			const bool hasBody = (row.body != 0u && row.body < iter.totalBodies);
 			if (row.flags & eAVBD_COUPLE_CONTACT)
 			{
-				PxVec3 n = row.normal;
+				const PxVec3 n = row.normal;
 				PxVec3 rigidDisp(0.0f);
 				if (hasBody)
 				{
 					const AvbdGpuLivePose lp = iter.livePoses[row.body];
-					n = lp.q.rotate(row.localNormal);
-					row.normal = n;
 					rigidDisp = (lp.p + lp.q.rotate(row.localAnchor)) - row.startAnchor;
 				}
 				const PxVec3 delta = (pFem - row.femStartPoint) - rigidDisp;
@@ -336,7 +387,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuUpdateCouplingDualLa
 				PxReal sn = 0.0f, st = 0.0f;
 				softCoupling::evalContactForce(row, n, delta, f, sn, st);
 				row.dual = f;
-				if (sn > 0.0f)
+				if (sn > 0.0f && !(row.flags & eAVBD_COUPLE_BURIED))
 					row.rho = PxMin(row.rho * contactGrow, AVBD_CONTACT_PENALTY_MAX);
 			}
 			else
@@ -374,10 +425,23 @@ extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuUpdateCouplingDualLa
 				cloths, numCloths, volumePosCurr, totalVolumeVerts);
 			row.p0 = p0;
 			row.p1 = p1;
-			row.dual += (p0 - p1) * row.rho;
-			const PxReal femGrow = PxMax(attachGrow, 1.5f);
-			const PxReal rhoCap = PxMin(4096.0f * invDt2 / PxMax(1.0e-12f, row.invW), AVBD_CONTACT_PENALTY_MAX);
-			row.rho = PxMin(row.rho * femGrow, rhoCap);
+			if (row.flags & eAVBD_FEM_ATT_CONTACT)
+			{
+				const PxVec3 delta = (p0 - row.p0Start) - (p1 - row.p1Start);
+				PxVec3 f(0.0f);
+				PxReal sn = 0.0f, st = 0.0f;
+				softCoupling::evalFemContactForce(row, delta, f, sn, st);
+				row.dual = f;
+				if (sn > 0.0f)
+					row.rho = PxMin(row.rho * contactGrow, AVBD_CONTACT_PENALTY_MAX);
+			}
+			else
+			{
+				row.dual += (p0 - p1) * row.rho;
+				const PxReal femGrow = (attachGrow > 2.0f) ? 3.2f : PxMax(attachGrow, 1.5f);
+				const PxReal rhoCap = PxMin(4096.0f * invDt2 / PxMax(1.0e-12f, row.invW), AVBD_CONTACT_PENALTY_MAX);
+				row.rho = PxMin(row.rho * femGrow, rhoCap);
+			}
 		}
 	}
 }

@@ -127,7 +127,11 @@ namespace physx
 		PxU32 isDynamic;
 		PxU32 hasContact;
 		PxU32 pairLane;
-		PxU32 reserved;
+		union
+		{
+			PxU32 reserved;
+			PxReal maxPenBias;
+		};
 	}
 	PX_ALIGN_SUFFIX(16);
 

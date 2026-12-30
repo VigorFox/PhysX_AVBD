@@ -553,6 +553,7 @@ private:
         return pointBodyRetired(bodyA) || pointBodyRetired(bodyB);
     }
     void preparePrimalSweep();
+	void balanceLocalMomentum();
 	void solvePrimalBatch();
     void solveLocalBatch(PxU32 begin,PxU32 end,PxU32 stage,PxU32 slot);
     bool dispatchLocalBatch(PxU32 stage);
@@ -1024,7 +1025,7 @@ private:
     struct SurfaceBatch
     {
         PxU32 cacheIndex,firstRow,firstSupport,firstMaterial,count;
-        AvbdNodalReal mu,lambda,bending;
+        AvbdNodalReal mu,lambda,bending,elasticViscosity,bendViscosity;
         bool warm,reuseSupports,reuseMaterials;
     };
     PxU64 mSurfaceRevision=0;
@@ -1033,6 +1034,11 @@ private:
     PxArray<AvbdNodalShellMaterial> mNodalShellMaterials;
     PxArray<AvbdNodalVolumeMaterial> mNodalVolumeMaterials;
     PxArray<AvbdNodalMat33> mNodalVolumeStartMetrics;
+    PxArray<PxU32> mBalanceParent;
+    PxArray<PxU8> mBalanceState;
+    PxArray<PxVec3> mBalanceNormal;
+    PxArray<double> mBalanceMass;
+    PxArray<PxVec3d> mBalanceDefect;
 	PxU32 mNpContactRowCount;
 	PxU32 mIterations;
 	PxReal mLengthScale;

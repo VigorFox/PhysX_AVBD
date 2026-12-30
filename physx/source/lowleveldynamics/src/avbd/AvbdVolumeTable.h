@@ -33,12 +33,36 @@
 namespace physx
 {
 struct PxgFemOtherContactInfo;
+struct PxgFemFemContactInfo;
 struct PxsMaterialData;
 struct PxsDeformableVolumeMaterialData;
+struct PxsDeformableSurfaceMaterialData;
 class PxgFEMRigidAttachment;
 class PxgFEMFEMAttachment;
 class PxgFEMCloth;
 class PxgSoftBody;
+
+struct AvbdFemContactNp
+{
+	const PxgFemFemContactInfo* vvInfo;
+	const float4* vvNormalPen;
+	const float4* vvBary0;
+	const float4* vvBary1;
+	const PxU32* vvCount;
+	PxU32 vvCapacity;
+
+	const PxgFemFemContactInfo* cvInfo;
+	const float4* cvNormalPen;
+	const float4* cvBary0;
+	const float4* cvBary1;
+	const PxU32* cvCount;
+	PxU32 cvCapacity;
+
+	const PxsDeformableVolumeMaterialData* volMaterials;
+	const PxsDeformableSurfaceMaterialData* clothMaterials;
+	PxU32 volMaterialCount;
+	PxU32 clothMaterialCount;
+};
 
 struct AvbdVolumeNp
 {
@@ -93,6 +117,7 @@ struct AvbdGlobalVolumePool
 	PxVec3* posCurr;                            // totalVerts
 	PxVec3* posHat;                             // totalVerts
 	PxReal* invMass;                            // totalVerts
+	PxReal* vertStiff;                          // totalVerts (nodal elastic stiffness for contact conditioning)
 	PxU32* coupleHeads;                         // totalVerts (AvbdGpuCouplingRow list)
 	PxU32* femAttachHeads;                      // totalVerts (AvbdGpuFemAttachRow list)
 	PxReal* tetMinJ;                            // totalTets

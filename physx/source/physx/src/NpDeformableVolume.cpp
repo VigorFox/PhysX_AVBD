@@ -425,6 +425,13 @@ bool NpDeformableVolume::attachShape(PxShape& shape)
 	const PxU32 numVerts = tetMesh->getNbVerticesFast();
 	core.positionInvMass = reinterpret_cast<PxVec4*>(allocateBuffer(numVerts * sizeof(PxVec4)));
 	core.restPosition = reinterpret_cast<PxVec4*>(allocateBuffer(numVerts * sizeof(PxVec4)));
+	if (!mCudaContextManager)
+	{
+		if (core.positionInvMass)
+			PxMemZero(core.positionInvMass, numVerts * sizeof(PxVec4));
+		if (core.restPosition)
+			PxMemZero(core.restPosition, numVerts * sizeof(PxVec4));
+	}
 
 	updateMaterials();
 
@@ -575,6 +582,13 @@ bool NpDeformableVolume::attachSimulationMesh(PxTetrahedronMesh& simulationMesh,
 
 	core.simPositionInvMass = reinterpret_cast<PxVec4*>(allocateBuffer(numVertsGM * sizeof(PxVec4)));
 	core.simVelocity = reinterpret_cast<PxVec4*>(allocateBuffer(numVertsGM * sizeof(PxVec4)));
+	if (!mCudaContextManager)
+	{
+		if (core.simPositionInvMass)
+			PxMemZero(core.simPositionInvMass, numVertsGM * sizeof(PxVec4));
+		if (core.simVelocity)
+			PxMemZero(core.simVelocity, numVertsGM * sizeof(PxVec4));
+	}
 
 	return true;
 }

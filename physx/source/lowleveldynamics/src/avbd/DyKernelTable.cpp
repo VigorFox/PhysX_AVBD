@@ -146,7 +146,7 @@ void launchRigidRankOne(void* data)
 #endif
 
 void launchNodalShell(void* args)
-{auto& a=*static_cast<AvbdNodalShellArgs*>(args);*a.output=avbdSampleNodalShell(*a.rest,a.positions,a.mu,a.lambda,a.bending,a.corner,a.weights,a.work);}
+{auto& a=*static_cast<AvbdNodalShellArgs*>(args);*a.output=avbdSampleNodalShell(*a.rest,a.positions,a.mu,a.lambda,a.bending,a.corner,a.weights,a.work,a.startMetric,a.viscosity);}
 void launchNodalHingeBatch(void* args)
 {AvbdHingeBatchKernel<AvbdNodalReal>::sample(*static_cast<AvbdHingeBatchArgs*>(args));}
 void launchMembraneBatch(void* args)

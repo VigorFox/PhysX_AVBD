@@ -1654,7 +1654,6 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 
 	const bool hasDynRigids = (plan.nbDynamicBodies > 0u);
 	const bool hasArti = (mUseFeatherstoneCoupling && plan.nbActiveArticulations > 0u);
-	const bool hasVolumes = mSurface->hasActiveVolumes();
 	const bool hasFemAtt = mSurface->hasActiveFemAttachments();
 	const bool hasSelfJoints = plan.hasSelfArtiJoints;
 	const PxU32 numSolverBodies = plan.numSolverBodies;
@@ -1691,13 +1690,15 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 			return false;
 		}
 		stepPairs = makeFeatherstoneStepProgram();
+
+		// Autonomous GPU island split: solve all pure rigid-contact islands (pairLane == 0)
+		// directly on the fast 4-iteration contact lane without coupling overhead.
+		dispatchRigidPrimalDualStage(plan);
 	}
 
-	const PxU32 outerIters = (!hasDynRigids && !hasVolumes && !hasFemAtt)
-		? 4u
-		: (hasArti
-			? ((plan.jointCount > 0u) ? PxClamp(plan.maxPositionIterations + 12u, 20u, 24u) : PxClamp(plan.maxPositionIterations + 8u, 16u, 20u))
-			: ((plan.jointCount > 0u) ? PxClamp(plan.maxPositionIterations + 12u, 16u, 24u) : PxClamp(plan.maxPositionIterations * 3u, 12u, 16u)));
+	// Shared unified 4-iteration outer budget (AVBD_GPU_ITERATIONS = 4u at default posIters = 4,
+	// respecting higher user-configured position iteration counts when explicitly requested).
+	const PxU32 outerIters = PxClamp(plan.maxPositionIterations, AVBD_GPU_ITERATIONS, 16u);
 
 	const CUfunction fsStepFn = wrangler->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_STEP_COOP);
 	const CUfunction fsRefloorFn = wrangler->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_STEP_REFLOOR);
@@ -1710,16 +1711,20 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 	const CUfunction fsSyncFn = wrangler->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_SYNC);
 	const CUfunction fsCommitFn = wrangler->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_COMMIT);
 
-	const PxU32 innerSweeps = (hasArti && plan.jointCount > 0u) ? 2u : 1u;
+	const PxU32 innerSweeps = (plan.jointCount > 0u) ? 4u : (hasArti ? 2u : 1u);
+	const PxU32 artiInnerSweeps = (outerIters <= AVBD_GPU_ITERATIONS) ? 2u : 1u;
+	const PxReal couplingContactGrow = (outerIters <= AVBD_GPU_ITERATIONS) ? 2.5f : 1.5f;
+	const PxReal couplingAttachGrow = (outerIters <= AVBD_GPU_ITERATIONS) ? 2.5f : 1.25f;
 	PxU32 innerSweepsArg = innerSweeps;
 	void* stepParams[] = { &mSolverCoreDescd, &mSharedDescd, &stepPairs, &innerSweepsArg };
 
 	// 3) Single Unified Outer Primal-Dual Loop across Surface, Volume, Rigid, Joint, and RC Articulation.
+	const PxU32* volBodyJointOffsets = (hasDynRigids && plan.jointCount > 0u) ? stepPairs.genBodyJointOffsets : NULL;
 	auto emitUnifiedOuterLoop = [&]() -> bool
 	{
 		for (PxU32 it = 0u; it < outerIters; ++it)
 		{
-			if (!mSurface->stepIteration(it, outerIters, hasDynRigids || hasFemAtt))
+			if (!mSurface->stepIteration(it, outerIters, hasDynRigids || hasFemAtt, volBodyJointOffsets))
 				return false;
 
 			if (hasDynRigids)
@@ -1776,13 +1781,13 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 						if (mCudaContext->launchKernel(fsHarvestFn, artiBlocks, 1, 1, 32u, 1, 1, 0, mStream, harvestParams, sizeof(harvestParams), 0, PX_FL) != CUDA_SUCCESS)
 							return false;
 					}
-					artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 1u, false, false);
+					artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, artiInnerSweeps, false, false);
 					{
 						PxCudaKernelParam adaptParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd) };
 						if (mCudaContext->launchKernel(fsAdaptFn, artiBlocks, 1, 1, 32u, 1, 1, 0, mStream, adaptParams, sizeof(adaptParams), 0, PX_FL) != CUDA_SUCCESS)
 							return false;
 					}
-					artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 1u, true, false);
+					artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, artiInnerSweeps, true, false);
 					if (hasSelfJoints)
 					{
 						PxU32 loopOnly = 0u;
@@ -1801,35 +1806,38 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 				}
 				else
 				{
-					for (PxU32 c = 0u; c < 2u; ++c)
+					for (PxU32 sw = 0u; sw < innerSweeps; ++sw)
 					{
-						PxU32 colArg = c;
-						PxCudaKernelParam colParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd), PX_CUDA_KERNEL_PARAM(stepPairs), PX_CUDA_KERNEL_PARAM(colArg) };
-						if (mCudaContext->launchKernel(fsPrimalColFn, generalBlocks, 1, 1, 128u, 1, 1, 0, mStream, colParams, sizeof(colParams), 0, PX_FL) != CUDA_SUCCESS)
-							return false;
-					}
-					{
-						PxU32 startCol = 2u;
-						PxCudaKernelParam tailParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd), PX_CUDA_KERNEL_PARAM(stepPairs), PX_CUDA_KERNEL_PARAM(startCol) };
-						if (mCudaContext->launchKernel(fsPrimalTailFn, 1u, 1, 1, 128u, 1, 1, 0, mStream, tailParams, sizeof(tailParams), 0, PX_FL) != CUDA_SUCCESS)
-							return false;
-					}
-					if (plan.jointCount > 0u)
-					{
-						PxCudaKernelParam refParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd), PX_CUDA_KERNEL_PARAM(stepPairs) };
-						if (mCudaContext->launchKernel(fsRefreshFn, generalBlocks, 1, 1, 128u, 1, 1, 0, mStream, refParams, sizeof(refParams), 0, PX_FL) != CUDA_SUCCESS)
-							return false;
-					}
-					{
-						PxU32 isLast = 1u;
-						PxCudaKernelParam dualParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd), PX_CUDA_KERNEL_PARAM(stepPairs), PX_CUDA_KERNEL_PARAM(isLast) };
-						if (mCudaContext->launchKernel(fsDualFn, generalBlocks, 1, 1, 128u, 1, 1, 0, mStream, dualParams, sizeof(dualParams), 0, PX_FL) != CUDA_SUCCESS)
-							return false;
+						for (PxU32 c = 0u; c < 2u; ++c)
+						{
+							PxU32 colArg = c;
+							PxCudaKernelParam colParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd), PX_CUDA_KERNEL_PARAM(stepPairs), PX_CUDA_KERNEL_PARAM(colArg) };
+							if (mCudaContext->launchKernel(fsPrimalColFn, generalBlocks, 1, 1, 128u, 1, 1, 0, mStream, colParams, sizeof(colParams), 0, PX_FL) != CUDA_SUCCESS)
+								return false;
+						}
+						{
+							PxU32 startCol = 2u;
+							PxCudaKernelParam tailParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd), PX_CUDA_KERNEL_PARAM(stepPairs), PX_CUDA_KERNEL_PARAM(startCol) };
+							if (mCudaContext->launchKernel(fsPrimalTailFn, 1u, 1, 1, 128u, 1, 1, 0, mStream, tailParams, sizeof(tailParams), 0, PX_FL) != CUDA_SUCCESS)
+								return false;
+						}
+						if (plan.jointCount > 0u)
+						{
+							PxCudaKernelParam refParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd), PX_CUDA_KERNEL_PARAM(stepPairs) };
+							if (mCudaContext->launchKernel(fsRefreshFn, generalBlocks, 1, 1, 128u, 1, 1, 0, mStream, refParams, sizeof(refParams), 0, PX_FL) != CUDA_SUCCESS)
+								return false;
+						}
+						{
+							PxU32 isLast = (sw + 1u == innerSweeps) ? 1u : 0u;
+							PxCudaKernelParam dualParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd), PX_CUDA_KERNEL_PARAM(stepPairs), PX_CUDA_KERNEL_PARAM(isLast) };
+							if (mCudaContext->launchKernel(fsDualFn, generalBlocks, 1, 1, 128u, 1, 1, 0, mStream, dualParams, sizeof(dualParams), 0, PX_FL) != CUDA_SUCCESS)
+								return false;
+						}
 					}
 				}
 			}
 
-			if (!mSurface->updateCouplingDuals(1.5f, 1.25f))
+			if (!mSurface->updateCouplingDuals(couplingContactGrow, couplingAttachGrow))
 				return false;
 		}
 		return true;
@@ -1981,6 +1989,10 @@ bool PxgAvbdCudaSolverCore::dispatchFeatherstoneCoupledStage(const GpuStepPlan& 
 			mCudaContext->setAbortMode(true);
 			return false;
 		}
+
+		// Autonomous GPU island split: solve all pure rigid-contact islands (pairLane == 0)
+		// on the fast 4-iteration lane before running the coupled Featherstone loop.
+		dispatchRigidPrimalDualStage(plan);
 	}
 
 	const CUfunction fsStepFn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_STEP_COOP);
@@ -1997,12 +2009,10 @@ bool PxgAvbdCudaSolverCore::dispatchFeatherstoneCoupledStage(const GpuStepPlan& 
 
 	const PxReal dt = mSharedDesc->dt;
 	const PxReal invDt = mSharedDesc->invDtF32;
-	const PxU32 outerIters = (plan.jointCount > 0u)
-		? PxClamp(plan.maxPositionIterations + 12u, 20u, 24u)
-		: (pureStaticArti
-			? PxClamp(plan.maxPositionIterations * 2u - 2u, 6u, 16u)
-			: PxClamp(plan.maxPositionIterations + 8u, 16u, 20u));
-	PxU32 innerSweeps = (plan.jointCount > 0u) ? 2u : 1u;
+	// Shared unified 4-iteration outer budget (AVBD_GPU_ITERATIONS = 4u at default posIters = 4).
+	const PxU32 outerIters = PxClamp(plan.maxPositionIterations, AVBD_GPU_ITERATIONS, 16u);
+	PxU32 innerSweeps = (plan.jointCount > 0u) ? 4u : 2u;
+	const PxU32 artiPreSweeps = (outerIters <= AVBD_GPU_ITERATIONS) ? 2u : 1u;
 	nativeJoint::Program stepPairs = makeFeatherstoneStepProgram();
 	void* stepParams[] = { &mSolverCoreDescd, &mSharedDescd, &stepPairs, &innerSweeps };
 	const PxU32 artiBlocks = PxMax(1u, (plan.nbActiveArticulations + 31u) / 32u);
@@ -2081,7 +2091,7 @@ bool PxgAvbdCudaSolverCore::dispatchFeatherstoneCoupledStage(const GpuStepPlan& 
 				}
 			}
 
-			artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, 1u, false, false);
+			artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, artiPreSweeps, false, false);
 
 			{
 				PxCudaKernelParam adaptParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd) };
@@ -2090,7 +2100,7 @@ bool PxgAvbdCudaSolverCore::dispatchFeatherstoneCoupledStage(const GpuStepPlan& 
 					return false;
 			}
 
-			const PxU32 adaptSweeps = (pureStaticArti && (it + 1u < outerIters)) ? 0u : 1u;
+			const PxU32 adaptSweeps = (pureStaticArti && (it + 1u < outerIters)) ? 1u : artiPreSweeps;
 			artiCore->solveAvbdInternalAndFlush(dt, invDt, artiBias, mSharedDescd, adaptSweeps, true, false);
 
 			if (hasSelfJoints)

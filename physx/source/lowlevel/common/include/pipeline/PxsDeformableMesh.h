@@ -33,6 +33,7 @@ struct PxsDeformableMesh
     const PxReal* embeddingWeights=NULL;
     PxU32 leafBase=0,arity=0;
     bool ready=false;
+    bool bakedDegenerate=false;
 
     bool matches(const PxsDeformableGeometry& geometry) const
     {return leafBase && geometry.collision.same(collision) && geometry.simulation.same(simulation) &&
@@ -45,7 +46,7 @@ struct PxsDeformableMesh
     }
     bool bake(const PxsDeformableGeometry& geometry)
     {
-        ready=false;leafBase=0;arity=geometry.collision.arity;
+        ready=false;bakedDegenerate=false;leafBase=0;arity=geometry.collision.arity;
         displacement.clear();displacementBounds.clear();
         if(!geometry.collision.valid() || geometry.collision.count>(1u<<28))return false;
         collision=geometry.collision;simulation=geometry.simulation;
@@ -66,6 +67,7 @@ struct PxsDeformableMesh
         PxBounds3 extent=PxBounds3::empty();
         for(const auto& p:points)extent.include(PxVec3(PxReal(p.x),PxReal(p.y),PxReal(p.z)));
         if(!extent.isValid())return false;
+        bakedDegenerate=extent.getDimensions().isZero();
         struct Key {PxU32 code,id;};PxArray<Key> keys;keys.resize(vertices.size()/arity);
         const PxVec3 size=extent.maximum-extent.minimum;
         for(PxU32 p=0;p<keys.size();++p)

@@ -36,6 +36,7 @@
 #include "PxgSolverCoreDesc.h"
 #include "PxsMaterialCombiner.h"
 #include "PxsDeformableSurfaceMaterialCore.h"
+#include "PxsDeformableVolumeMaterialCore.h"
 
 using namespace physx;
 
@@ -179,7 +180,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuSurfaceCompileAllLau
 			const AvbdGpuLivePose lp = iter.livePoses[rb];
 			const PxVec3 localA = body.startPose.transformInv(anchor);
 			const PxVec3 localN = body.startPose.q.rotateInv(worldN);
-			const PxVec3 liveN = lp.q.rotate(localN);
 			const PxVec3 rigidTravel = (lp.p + lp.q.rotate(localA)) - anchor;
 			const PxVec3 rW = anchor - body.startPose.p;
 			const PxVec3 rn = body.startPose.q.rotateInv(rW.cross(worldN));
@@ -188,16 +188,24 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuSurfaceCompileAllLau
 				rn.y * rn.y * body.invInertia.y +
 				rn.z * rn.z * body.invInertia.z;
 			PxReal femMob = 0.f;
+			PxReal femComp = 0.f;
 			PxVec3 trial = -rigidTravel;
 			for (PxU32 k = 0u; k < arity; ++k)
 			{
 				const SurfaceState& st = table.state[verts[k]];
-				femMob += wts[k] * wts[k] * st.invMass;
+				const PxReal w2 = wts[k] * wts[k];
+				femMob += w2 * st.invMass;
+				const PxReal kEl = table.vertStiff ? table.vertStiff[verts[k]] : 0.f;
+				const PxReal denom = invDt2 + st.invMass * kEl;
+				if (st.invMass > 0.f && denom > 1.e-12f)
+					femComp += w2 * (st.invMass / denom);
 				trial += (st.hat - st.start) * wts[k];
 			}
 			const PxReal wTot = femMob + rigidMob;
 			if (!(wTot > 1.e-12f))
 				continue;
+			const PxReal totalComp = femComp + rigidMob * dt * dt;
+			const PxReal kEff = (totalComp > 1.e-12f) ? (1.f / totalComp) : (invDt2 / wTot);
 
 			const PxU32 rIdx = atomicAdd(&iter.softCouplingCounters->numRows, 1u);
 			if (rIdx >= iter.softCouplingCapacity)
@@ -207,16 +215,16 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuSurfaceCompileAllLau
 			}
 
 			AvbdGpuCouplingRow cRow = {};
-			cRow.normal = liveN;
+			cRow.normal = worldN;
 			cRow.gap = gap;
 			cRow.localNormal = localN;
 			cRow.friction = friction;
 			cRow.localAnchor = localA;
-			cRow.rho = PxMin(AVBD_CONTACT_CONDITIONING * invDt2 / wTot, AVBD_CONTACT_PENALTY_MAX);
+			cRow.rho = PxMin(PxMax(4.f * kEff, AVBD_CONTACT_CONDITIONING * invDt2 / wTot), AVBD_CONTACT_PENALTY_MAX);
 			cRow.startAnchor = anchor;
 			cRow.body = rb;
-			const PxReal pen = gap + trial.dot(liveN);
-			cRow.dual = liveN * (PxMin(0.f, pen) * invDt2 / wTot);
+			cRow.dual = PxVec3(0.f);
+			(void)trial;
 			cRow.flags = eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT | eAVBD_COUPLE_DYNAMIC_RB;
 			cRow.femPoint = anchor;
 			cRow.actorSlot = slot;
@@ -443,8 +451,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuSurfaceCompileAllLau
 }
 
 // Scene-wide single-pass compiler for all FEM-FEM bilateral attachments (cloth-cloth,
-// volume-volume, cloth-volume), emitting one shared AvbdGpuFemAttachRow per pair and
-// linking both endpoints symmetrically into their respective femAttachHeads lists.
+// volume-volume, cloth-volume) and unilateral contacts (volume-volume, volume self-collision,
+// cloth-volume), emitting shared AvbdGpuFemAttachRow entries linked symmetrically into both endpoints.
 extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuCompileFemFemAttachLaunch(
 	PxgSolverSharedDesc<IterativeSolveDataAvbd>* PX_RESTRICT shared,
 	const PxgFEMCloth* cloths, PxU32 numCloths,
@@ -452,7 +460,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuCompileFemFemAttachL
 	const PxgSoftBody* softBodies, AvbdGlobalVolumePool volPool,
 	const PxgFEMFEMAttachment* ccAtt, const PxU32* ccActive, PxU32 nbCC,
 	const PxgFEMFEMAttachment* vvAtt, const PxU32* vvActive, PxU32 nbVV,
-	const PxgFEMFEMAttachment* cvAtt, const PxU32* cvActive, PxU32 nbCV)
+	const PxgFEMFEMAttachment* cvAtt, const PxU32* cvActive, PxU32 nbCV,
+	AvbdFemContactNp femNp)
 {
 	IterativeSolveDataAvbd& iter = shared->iterativeData;
 	if (!iter.softFemAttachRows || !iter.softCouplingCounters)
@@ -640,6 +649,267 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuCompileFemFemAttachL
 			{
 				emitFemRow(false, true, s0, ac0, ar0, n0, w0, p0, invW0, s1, 0u, ar1, n1, w1, p1, invW1);
 			}
+		}
+	}
+
+	auto emitFemContactRow = [&](bool vol0, bool vol1, PxU32 slot0, PxU32 actCloth0, PxU32 ar0, const PxU32 n0[4], const PxReal w0[4],
+		const PxVec3& p0Start, const PxVec3& p0Curr, PxReal invW0, PxReal comp0,
+		PxU32 slot1, PxU32 actCloth1, PxU32 ar1, const PxU32 n1[4], const PxReal w1[4],
+		const PxVec3& p1Start, const PxVec3& p1Curr, PxReal invW1, PxReal comp1,
+		const PxVec3& worldN, PxReal gap, PxReal friction, bool isSelf)
+	{
+		const PxReal wTot = invW0 + invW1;
+		if (!(wTot > 1.e-12f) || !PxIsFinite(gap) || !PxIsFinite(friction))
+			return;
+		const PxReal totalComp = comp0 + comp1;
+		const PxReal kEff = (totalComp > 1.e-12f) ? (1.f / totalComp) : (invDt2 / wTot);
+		const PxReal rhoInertial = Dy::AVBD_CONTACT_CONDITIONING * invDt2 / wTot;
+		const PxReal rhoInit = PxMin(PxMax(4.f * kEff, rhoInertial), AVBD_CONTACT_PENALTY_MAX);
+		if (!(rhoInit > 0.f) || !PxIsFinite(rhoInit))
+			return;
+
+		const PxU32 fIdx = atomicAdd(&iter.softCouplingCounters->numFemAttachRows, 1u);
+		if (fIdx >= iter.softFemAttachCapacity)
+		{
+			atomicOr(&iter.softCouplingCounters->overflow, 1u);
+			return;
+		}
+		AvbdGpuFemAttachRow row = {};
+		row.dual = PxVec3(0.f);
+		row.rho = rhoInit;
+		row.p0 = p0Curr;
+		row.actor0 = slot0;
+		row.p1 = p1Curr;
+		row.actor1 = slot1;
+		row.normal = worldN;
+		row.gap = gap;
+		row.p0Start = p0Start;
+		row.friction = PxMax(0.f, friction);
+		row.p1Start = p1Start;
+		row.arity0 = ar0;
+		row.arity1 = ar1;
+		row.flags = eAVBD_FEM_ATT_ACTIVE | eAVBD_FEM_ATT_CONTACT |
+			(vol0 ? eAVBD_FEM_ATT_VOL0 : 0u) | (vol1 ? eAVBD_FEM_ATT_VOL1 : 0u) |
+			(isSelf ? eAVBD_FEM_ATT_SELF : 0u);
+		row.invW = wTot;
+		for (PxU32 k = 0u; k < 4u; ++k)
+		{
+			row.nodes0[k] = n0[k]; row.weights0[k] = w0[k]; row.next0[k] = PX_MAX_U32;
+			row.nodes1[k] = n1[k]; row.weights1[k] = w1[k]; row.next1[k] = PX_MAX_U32;
+		}
+		iter.softFemAttachRows[fIdx] = row;
+
+		PxU32* heads0 = vol0 ? volPool.femAttachHeads : clothTables[actCloth0].femAttachHeads;
+		PxU32* heads1 = vol1 ? volPool.femAttachHeads : clothTables[actCloth1].femAttachHeads;
+		if (heads0)
+		{
+			for (PxU32 k = 0u; k < ar0; ++k)
+				iter.softFemAttachRows[fIdx].next0[k] = atomicExch(heads0 + n0[k], (fIdx << 3) | k);
+		}
+		if (heads1)
+		{
+			for (PxU32 k = 0u; k < ar1; ++k)
+				iter.softFemAttachRows[fIdx].next1[k] = atomicExch(heads1 + n1[k], (fIdx << 3) | 4u | k);
+		}
+		if (!vol0 && clothTables[actCloth0].femAttachCount)
+			atomicAdd(clothTables[actCloth0].femAttachCount, 1u);
+		if (!vol1 && clothTables[actCloth1].femAttachCount)
+			atomicAdd(clothTables[actCloth1].femAttachCount, 1u);
+	};
+
+	auto decodeVolumeContact = [&](PxU32 elemId, const float4& bary,
+		PxU32& outSlot, PxU32& outTet, PxU32& outArity, PxU32 nodes[4], PxReal wts[4],
+		PxVec3& outPStart, PxVec3& outPCurr, PxReal& outW, PxReal& outComp) -> bool
+	{
+		outSlot = PxGetSoftBodyId(elemId);
+		outTet = PxGetSoftBodyElementIndex(elemId);
+		if (!softBodies || !volPool.slotToActive || outSlot >= volPool.numSoftBodySlots ||
+			outTet == PX_MAX_NB_DEFORMABLE_VOLUME_TET)
+			return false;
+		const PxU32 actIdx = volPool.slotToActive[outSlot];
+		if (actIdx >= volPool.nbActiveActors)
+			return false;
+		const AvbdVolumeActorDesc& act = volPool.actors[actIdx];
+		if (outTet >= act.tetCount)
+			return false;
+		const Dy::AvbdNodalVolumeElement& e = volPool.elements[act.tetBase + outTet];
+		const PxReal rawW[4] = { bary.x, bary.y, bary.z, bary.w };
+		if (!PxIsFinite(rawW[0]) || !PxIsFinite(rawW[1]) || !PxIsFinite(rawW[2]) || !PxIsFinite(rawW[3]))
+			return false;
+		outArity = 0u;
+		PxReal wSum = 0.f;
+		for (PxU32 k = 0u; k < 4u; ++k)
+		{
+			if (PxAbs(rawW[k]) > 1.e-5f)
+			{
+				nodes[outArity] = e.nodes[k];
+				wts[outArity] = rawW[k];
+				wSum += rawW[k];
+				++outArity;
+			}
+		}
+		if (outArity == 0u || PxAbs(wSum) < 1.e-4f)
+			return false;
+		const PxReal invSum = 1.f / wSum;
+		outPStart = PxVec3(0.f);
+		outPCurr = PxVec3(0.f);
+		outW = 0.f;
+		outComp = 0.f;
+		for (PxU32 k = 0u; k < outArity; ++k)
+		{
+			wts[k] *= invSum;
+			const PxU32 gv = nodes[k];
+			const PxReal im = volPool.invMass[gv];
+			outPStart += volPool.posStart[gv] * wts[k];
+			outPCurr += volPool.posCurr[gv] * wts[k];
+			outW += wts[k] * wts[k] * im;
+			if (im > 0.f)
+			{
+				const PxReal kEl = volPool.vertStiff ? volPool.vertStiff[gv] : 0.f;
+				outComp += (wts[k] * wts[k]) / (kEl + invDt2 / im);
+			}
+		}
+		for (PxU32 k = outArity; k < 4u; ++k) { nodes[k] = 0u; wts[k] = 0.f; }
+		return true;
+	};
+
+	// 4) Volume-Volume (and volume self-collision) unilateral contacts
+	if (softBodies && volPool.nbActiveActors > 0u && femNp.vvCount && femNp.vvInfo &&
+		femNp.vvNormalPen && femNp.vvBary0 && femNp.vvBary1)
+	{
+		const PxU32 nbVVContacts = PxMin(*femNp.vvCount, femNp.vvCapacity);
+		for (PxU32 i = tid; i < nbVVContacts; i += stride)
+		{
+			const PxgFemFemContactInfo info = femNp.vvInfo[i];
+			PxU32 s0 = 0u, t0 = 0u, ar0 = 0u, n0[4]; PxReal w0[4], invW0 = 0.f, comp0 = 0.f; PxVec3 p0S, p0C;
+			PxU32 s1 = 0u, t1 = 0u, ar1 = 0u, n1[4]; PxReal w1[4], invW1 = 0.f, comp1 = 0.f; PxVec3 p1S, p1C;
+			if (!decodeVolumeContact(PxU32(info.pairInd0), femNp.vvBary0[i], s0, t0, ar0, n0, w0, p0S, p0C, invW0, comp0) ||
+				!decodeVolumeContact(PxU32(info.pairInd1), femNp.vvBary1[i], s1, t1, ar1, n1, w1, p1S, p1C, invW1, comp1))
+				continue;
+			const bool isSelf = (s0 == s1);
+			if (isSelf)
+			{
+				if (t0 == t1) continue;
+				bool sharedVert = false;
+				for (PxU32 a = 0u; a < ar0 && !sharedVert; ++a)
+					for (PxU32 b = 0u; b < ar1; ++b)
+						if (n0[a] == n1[b]) { sharedVert = true; break; }
+				if (sharedVert) continue;
+			}
+			const float4 np4 = femNp.vvNormalPen[i];
+			PxVec3 worldN(np4.x, np4.y, np4.z);
+			if (!worldN.isFinite() || !(worldN.normalize() > 1.e-6f))
+				continue;
+			const PxgSoftBody& sb0 = softBodies[s0];
+			const PxgSoftBody& sb1 = softBodies[s1];
+			const PxReal gap = np4.w - (sb0.mRestDistance + sb1.mRestDistance);
+			PxReal fric = 0.f;
+			if (femNp.volMaterials && femNp.volMaterialCount > 0u)
+			{
+				const PxU32 m0 = sb0.mMaterialIndices[t0];
+				const PxU32 m1 = sb1.mMaterialIndices[t1];
+				if (m0 < femNp.volMaterialCount && m1 < femNp.volMaterialCount)
+					fric = 0.5f * (femNp.volMaterials[m0].dynamicFriction + femNp.volMaterials[m1].dynamicFriction);
+			}
+			emitFemContactRow(true, true, s0, 0u, ar0, n0, w0, p0S, p0C, invW0, comp0,
+				s1, 0u, ar1, n1, w1, p1S, p1C, invW1, comp1, worldN, gap, fric, isSelf);
+		}
+	}
+
+	// 5) Cloth-Volume unilateral contacts (pairInd0 = cloth, pairInd1 = softbody)
+	if (cloths && clothTables && clothSlotToActive && nbActiveCloths > 0u &&
+		softBodies && volPool.nbActiveActors > 0u && femNp.cvCount && femNp.cvInfo &&
+		femNp.cvNormalPen && femNp.cvBary0 && femNp.cvBary1)
+	{
+		const PxU32 nbCVContacts = PxMin(*femNp.cvCount, femNp.cvCapacity);
+		for (PxU32 i = tid; i < nbCVContacts; i += stride)
+		{
+			const PxgFemFemContactInfo info = femNp.cvInfo[i];
+			const PxU32 cElem = PxU32(info.pairInd0);
+			const PxU32 cSlot = PxGetClothId(cElem);
+			const PxU32 cIdx = PxGetClothElementIndex(cElem);
+			if (cSlot >= numCloths) continue;
+			const PxU32 cAct = clothSlotToActive[cSlot];
+			if (cAct >= nbActiveCloths) continue;
+			const PxgFEMCloth& cl = cloths[cSlot];
+			const SurfaceTable& ct = clothTables[cAct];
+			const float4 cBary = femNp.cvBary0[i];
+			PxU32 ar0 = 0u, n0[4] = { 0u, 0u, 0u, 0u };
+			PxReal w0[4] = { 0.f, 0.f, 0.f, 0.f };
+			PxVec3 p0S(0.f), p0C(0.f);
+			PxReal invW0 = 0.f, comp0 = 0.f, clothFric = 0.f;
+			if (cBary.w != 0.f)
+			{
+				if (cIdx >= cl.mNbVerts) continue;
+				ar0 = 1u; n0[0] = cIdx; w0[0] = 1.f;
+				const float4 p = cl.mPosition_InvMass[cIdx];
+				p0S = ct.state[cIdx].start;
+				p0C = PxVec3(p.x, p.y, p.z);
+				invW0 = p.w;
+				if (p.w > 0.f)
+				{
+					const PxReal kEl = ct.vertStiff ? ct.vertStiff[cIdx] : 0.f;
+					comp0 = 1.f / (kEl + invDt2 / p.w);
+				}
+				clothFric = cl.mDynamicFrictions ? cl.mDynamicFrictions[cIdx] : 0.f;
+			}
+			else
+			{
+				if (cIdx >= cl.mNbTriangles) continue;
+				const uint4 tri = cl.mTriangleVertexIndices[cIdx];
+				if (PxMax(tri.x, PxMax(tri.y, tri.z)) >= cl.mNbVerts) continue;
+				const PxReal rawC[3] = { cBary.x, cBary.y, cBary.z };
+				PxReal wSum = 0.f;
+				const PxU32 tIds[3] = { tri.x, tri.y, tri.z };
+				for (PxU32 k = 0u; k < 3u; ++k)
+				{
+					if (PxAbs(rawC[k]) > 1.e-5f)
+					{
+						n0[ar0] = tIds[k]; w0[ar0] = rawC[k]; wSum += rawC[k]; ++ar0;
+					}
+				}
+				if (ar0 == 0u || PxAbs(wSum) < 1.e-4f) continue;
+				const PxReal invSum = 1.f / wSum;
+				for (PxU32 k = 0u; k < ar0; ++k)
+				{
+					w0[k] *= invSum;
+					const PxU32 v = n0[k];
+					const float4 p = cl.mPosition_InvMass[v];
+					p0S += ct.state[v].start * w0[k];
+					p0C += PxVec3(p.x, p.y, p.z) * w0[k];
+					invW0 += w0[k] * w0[k] * p.w;
+					if (p.w > 0.f)
+					{
+						const PxReal kEl = ct.vertStiff ? ct.vertStiff[v] : 0.f;
+						comp0 += (w0[k] * w0[k]) / (kEl + invDt2 / p.w);
+					}
+				}
+				if (femNp.clothMaterials && femNp.clothMaterialCount > 0u && cl.mMaterialIndices)
+				{
+					const PxU32 cm = cl.mMaterialIndices[cIdx];
+					if (cm < femNp.clothMaterialCount)
+						clothFric = femNp.clothMaterials[cm].dynamicFriction;
+				}
+			}
+
+			PxU32 s1 = 0u, t1 = 0u, ar1 = 0u, n1[4]; PxReal w1[4], invW1 = 0.f, comp1 = 0.f; PxVec3 p1S, p1C;
+			if (!decodeVolumeContact(PxU32(info.pairInd1), femNp.cvBary1[i], s1, t1, ar1, n1, w1, p1S, p1C, invW1, comp1))
+				continue;
+			const float4 np4 = femNp.cvNormalPen[i];
+			PxVec3 worldN(-np4.x, -np4.y, -np4.z);
+			if (!worldN.isFinite() || !(worldN.normalize() > 1.e-6f))
+				continue;
+			const PxgSoftBody& sb1 = softBodies[s1];
+			const PxReal gap = np4.w - (cl.mRestDistance + sb1.mRestDistance);
+			PxReal volFric = 0.f;
+			if (femNp.volMaterials && femNp.volMaterialCount > 0u)
+			{
+				const PxU32 vm = sb1.mMaterialIndices[t1];
+				if (vm < femNp.volMaterialCount)
+					volFric = femNp.volMaterials[vm].dynamicFriction;
+			}
+			emitFemContactRow(false, true, cSlot, cAct, ar0, n0, w0, p0S, p0C, invW0, comp0,
+				s1, 0u, ar1, n1, w1, p1S, p1C, invW1, comp1, worldN, gap, 0.5f * (clothFric + volFric), false);
 		}
 	}
 }

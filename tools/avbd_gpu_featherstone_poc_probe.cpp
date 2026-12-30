@@ -830,24 +830,25 @@ static DirectGpuTrace runDirectGpuArm(PxPhysics& physics, PxCpuDispatcher* disp,
 	CUdeviceptr dIdx = 0, dTarget = 0, dPos = 0, dPoses = 0;
 	{
 		PxScopedCudaLock lock(*cuda);
-		cu->memAlloc(&dIdx, sizeof(PxArticulationGPUIndex));
-		cu->memAlloc(&dTarget, sizeof(PxReal) * counts.maxDofs);
-		cu->memAlloc(&dPos, sizeof(PxReal) * counts.maxDofs);
-		cu->memAlloc(&dPoses, sizeof(PxTransform) * counts.maxLinks);
-		cu->memcpyHtoD(dIdx, &hIdx, sizeof(PxArticulationGPUIndex));
+		out.ok = counts.maxDofs >= kLinks - 1 && counts.maxLinks >= kLinks &&
+			cu->memAlloc(&dIdx, sizeof(PxArticulationGPUIndex)) == 0 &&
+			cu->memAlloc(&dTarget, sizeof(PxReal) * counts.maxDofs) == 0 &&
+			cu->memAlloc(&dPos, sizeof(PxReal) * counts.maxDofs) == 0 &&
+			cu->memAlloc(&dPoses, sizeof(PxTransform) * counts.maxLinks) == 0 &&
+			cu->memcpyHtoD(dIdx, &hIdx, sizeof(PxArticulationGPUIndex)) == 0;
 	}
 
 	std::vector<PxReal> hTarget(counts.maxDofs, 0.0f);
-	for (PxU32 step = 1; step < 90; ++step)
+	for (PxU32 step = 1; out.ok && step < 90; ++step)
 	{
 		const PxReal t = PxReal(step) * dt;
 		for (PxU32 d = 0; d < counts.maxDofs; ++d)
 			hTarget[d] = 0.5f * PxSin(2.5f * t + 0.4f * PxReal(d));
 		{
 			PxScopedCudaLock lock(*cuda);
-			cu->memcpyHtoD(dTarget, hTarget.data(), sizeof(PxReal) * counts.maxDofs);
+			out.ok = cu->memcpyHtoD(dTarget, hTarget.data(), sizeof(PxReal) * counts.maxDofs) == 0;
 		}
-		if (!api.setArticulationData(reinterpret_cast<void*>(dTarget),
+		if (!out.ok || !api.setArticulationData(reinterpret_cast<void*>(dTarget),
 			reinterpret_cast<const PxArticulationGPUIndex*>(dIdx),
 			PxArticulationGPUAPIWriteType::eJOINT_TARGET_POSITION, 1u))
 		{
@@ -870,17 +871,17 @@ static DirectGpuTrace runDirectGpuArm(PxPhysics& physics, PxCpuDispatcher* disp,
 		if (out.ok)
 		{
 			PxScopedCudaLock lock(*cuda);
-			cu->memcpyDtoH(out.jointPos.data(), dPos, sizeof(PxReal) * counts.maxDofs);
-			cu->memcpyDtoH(out.linkPoses.data(), dPoses, sizeof(PxTransform) * counts.maxLinks);
+			out.ok = cu->memcpyDtoH(out.jointPos.data(), dPos, sizeof(PxReal) * counts.maxDofs) == 0 &&
+				cu->memcpyDtoH(out.linkPoses.data(), dPoses, sizeof(PxTransform) * counts.maxLinks) == 0;
 		}
 	}
 
 	{
 		PxScopedCudaLock lock(*cuda);
-		cu->memFree(dIdx);
-		cu->memFree(dTarget);
-		cu->memFree(dPos);
-		cu->memFree(dPoses);
+		if (dIdx) cu->memFree(dIdx);
+		if (dTarget) cu->memFree(dTarget);
+		if (dPos) cu->memFree(dPos);
+		if (dPoses) cu->memFree(dPoses);
 	}
 
 	art->release();
@@ -889,28 +890,39 @@ static DirectGpuTrace runDirectGpuArm(PxPhysics& physics, PxCpuDispatcher* disp,
 	return out;
 }
 
-static bool runProbe6DirectGpuApi(PxPhysics& physics, PxCpuDispatcher* disp, PxCudaContextManager* cuda, Errors& errors)
+static bool runProbe6DirectGpuApi(PxPhysics& physics, PxCpuDispatcher* disp, PxCudaContextManager* cuda, Errors& errors,
+	PxU32 requestedIterations)
 {
 	setEnvFlag("PHYSX_AVBD_EXPERIMENTAL_FEATHERSTONE", "");
 	const unsigned errBefore = errors.count.load();
 	const DirectGpuTrace refPgs = runDirectGpuArm(physics, disp, cuda, PxSolverType::ePGS, 64u);
 	const DirectGpuTrace refTgs = runDirectGpuArm(physics, disp, cuda, PxSolverType::eTGS, 8u);
-	const DirectGpuTrace avbd = runDirectGpuArm(physics, disp, cuda, PxSolverType::eAVBD, 8u);
+	const DirectGpuTrace avbd = runDirectGpuArm(physics, disp, cuda, PxSolverType::eAVBD, requestedIterations);
+	const unsigned errDelta = errors.count.load() - errBefore;
+	// The arm has three joint coordinates and four links. GPU buffer capacities may be larger.
+	const auto valid = [](const DirectGpuTrace& trace) {
+		if (!trace.ok || trace.jointPos.size() < 3 || trace.linkPoses.size() < 4) return false;
+		for (size_t i = 0; i < 3; ++i) if (!PxIsFinite(trace.jointPos[i])) return false;
+		for (size_t i = 0; i < 4; ++i) if (!trace.linkPoses[i].isFinite()) return false;
+		return true;
+	};
+	const bool covered = valid(refPgs) && valid(refTgs) && valid(avbd) && errDelta == 0u;
 	PxReal maxAngleDiffPgs = 0.0f, maxPoseDiffPgs = 0.0f;
 	PxReal maxAngleDiffTgs = 0.0f, maxPoseDiffTgs = 0.0f;
-	for (size_t i = 0; i < refPgs.jointPos.size() && i < avbd.jointPos.size(); ++i)
+	for (size_t i = 0; covered && i < 3; ++i)
 	{
 		maxAngleDiffPgs = PxMax(maxAngleDiffPgs, PxAbs(refPgs.jointPos[i] - avbd.jointPos[i]));
 		maxAngleDiffTgs = PxMax(maxAngleDiffTgs, PxAbs(refTgs.jointPos[i] - avbd.jointPos[i]));
 	}
-	for (size_t i = 0; i < refPgs.linkPoses.size() && i < avbd.linkPoses.size(); ++i)
+	for (size_t i = 0; covered && i < 4; ++i)
 	{
 		maxPoseDiffPgs = PxMax(maxPoseDiffPgs, (refPgs.linkPoses[i].p - avbd.linkPoses[i].p).magnitude());
 		maxPoseDiffTgs = PxMax(maxPoseDiffTgs, (refTgs.linkPoses[i].p - avbd.linkPoses[i].p).magnitude());
 	}
-	const unsigned errDelta = errors.count.load() - errBefore;
-	const bool pass = refPgs.ok && refTgs.ok && avbd.ok && errDelta == 0u &&
+	const bool pass = covered &&
 		maxAngleDiffPgs < 0.002f && maxPoseDiffPgs < 0.002f && maxAngleDiffTgs < 0.05f;
+	std::printf("[DIRECT_FIDELITY] covered=%u requested=%u referencePGS=64 referenceTGS=8 quality=%u\n",
+		unsigned(covered), requestedIterations, unsigned(pass));
 	std::printf("[PROBE_6_GPU_DIRECT_API] status=%s diffVsPGS64=(%.6f rad, %.6f m) diffVsTGS=(%.5f rad, %.5f m) errs=%u\n",
 		pass ? "PASS" : "FAIL", double(maxAngleDiffPgs), double(maxPoseDiffPgs),
 		double(maxAngleDiffTgs), double(maxPoseDiffTgs), errDelta);
@@ -1099,8 +1111,22 @@ static bool runProbe4AnimatedRcVsAvbdCloth(PxPhysics& physics, PxCpuDispatcher* 
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+	// Vary only the AVBD arm. Keep both references and the impact fixtures fixed.
+	PxU32 directIterations = 8u;
+	if (argc != 1)
+	{
+		if (argc != 3 || std::strcmp(argv[1], "--direct-iterations") != 0)
+		{
+			std::fprintf(stderr, "Expected --direct-iterations N (1-128).\n");
+			return 2;
+		}
+		char* end = NULL;
+		const unsigned long n = std::strtoul(argv[2], &end, 10);
+		if (*argv[2] < '0' || *argv[2] > '9' || *end || !n || n > 128) return 2;
+		directIterations = PxU32(n);
+	}
 	PxDefaultAllocator allocator;
 	Errors errors;
 	PxFoundation* foundation = PxCreateFoundation(PX_PHYSICS_VERSION, allocator, errors);
@@ -1128,7 +1154,7 @@ int main()
 	passed += runProbe3bRcOnMcBridge(*physics, disp, cuda, errors) ? 1 : 0;
 	passed += runProbe4AnimatedRcVsAvbdCloth(*physics, disp, cuda, errors) ? 1 : 0;
 	passed += runProbe5RcHoldingMcFlail(*physics, disp, cuda, errors) ? 1 : 0;
-	passed += runProbe6DirectGpuApi(*physics, disp, cuda, errors) ? 1 : 0;
+	passed += runProbe6DirectGpuApi(*physics, disp, cuda, errors, directIterations) ? 1 : 0;
 
 	std::printf("\nSUMMARY: %d/%d probes passed (totalErrors=%u)\n", passed, total, errors.count.load());
 

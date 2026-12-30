@@ -1,4 +1,4 @@
-"""Verify rejected inputs without counting any of them as physical passes."""
+"""Verify supported damping and the remaining explicit volume rejections."""
 import argparse
 import math
 from pathlib import Path
@@ -18,29 +18,36 @@ VOLUME_REJECTION = "[AVBD_PARTICLE3] status=UNSUPPORTED reason=volume_np_or_mate
 
 def rejected(case, code, output):
     gates = avbd_gate.gate_lines(output)
-    if code != 1 or len(gates) != 1:
+    if len(gates) != 1:
         return False
     fields, errors = avbd_gate.parse_fields(gates[0])
     surface = case in SURFACES
     probes = SURFACES if surface else VOLUMES
     if case not in probes:
         return False
-    expected = dict(schema="1", snippet=MATRICES["surface" if surface else "volume"][0], solver="avbd",
+    lines = output.splitlines()
+    rejected_rows = [line for line in lines if line.startswith("[AVBD_PARTICLE3]")]
+    if surface:
+        damp = [line.split("=", 1)[1] for line in lines if line.startswith("[AVBD_MEMBRANE] elasticityDamping=")]
+        expected = dict(schema="1", snippet=MATRICES["surface"][0], solver="avbd", case=case,
+                        status="PASS", reason="none", frames=str(probes[case]), completedFrames=str(probes[case]),
+                        validation="GATED", capability="SUPPORTED", fatalErrors="0", nonFinite="0")
+        return (code == 0 and not errors and all(fields.get(k) == v for k, v in expected.items()) and
+                not any(avbd_gate.SDK_FATAL_RE.search(line) for line in lines) and
+                len(damp) == 1 and avbd_gate.is_finite_token(damp[0]) and
+                math.isclose(float(damp[0]), 0.1, abs_tol=1e-7) and not rejected_rows)
+    if code != 1:
+        return False
+    expected = dict(schema="1", snippet=MATRICES["volume"][0], solver="avbd",
                     case=case, frames=str(probes[case]), completedFrames="0", status="FAIL",
                     reason="initialization_or_fetch", fatalErrors="1", nonFinite="0",
                     mutationReadback="1", validation="GATED")
     if errors or any(fields.get(k) != value for k, value in expected.items()):
         return False
-    lines = output.splitlines()
     faults = [line for line in lines if avbd_gate.SDK_FATAL_RE.search(line)]
     if (len(faults) != 1 or "invalid operation" not in faults[0] or
             "AVBD could not verify the local contact/material domain" not in faults[0]):
         return False
-    rejected_rows = [line for line in lines if line.startswith("[AVBD_PARTICLE3]")]
-    if surface:
-        damp = [line.split("=", 1)[1] for line in lines if line.startswith("[AVBD_MEMBRANE] elasticityDamping=")]
-        return (len(damp) == 1 and avbd_gate.is_finite_token(damp[0])
-                and math.isclose(float(damp[0]), 0.1, abs_tol=1e-7) and rejected_rows == [REJECTION])
     material = [line for line in lines if line.startswith("[AVBD_VOLUME_MATERIAL] ")]
     if len(material) != 1:
         return False
