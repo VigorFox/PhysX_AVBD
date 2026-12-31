@@ -228,16 +228,15 @@ AVBD_SHEET_NOINLINE void solveStaticSurfaceContact(const SurfaceTable& t, PxU32 
     dp=dpStick+dsFree*alpha;
     if(residualOnly)
     {
-        // Smooth physical Coulomb residual and secant tangent stiffness
-        // for coarse basis: anchors sticking ground/floor patches at
-        // tangent-Hessian scale while keeping sliding drapes compliant.
-        const float hTrace=H(0,0)+H(1,1)+H(2,2);
-        const float hn=staticNormal.dot(H*staticNormal);
-        const float ht=PxMax(inertia,0.5f*(hTrace-hn));
+        // Smooth physical Coulomb residual and secant tangent stiffness for
+        // coarse basis at contact-penalty scale (matching arity==3 rows so
+        // fine-grid membrane Hessians do not freeze coarse clusters on moving
+        // kinematic supports).
+        (void)inertia;
         const PxVec3 gT=g-staticNormal*staticNormal.dot(g);
         const PxVec3 slipVec=-toTarget+staticNormal*staticNormal.dot(toTarget);
         const float slipLen=slipVec.magnitude();
-        const float stCap=PxMax(row.rho/AVBD_CONTACT_CONDITIONING,2.f*ht);
+        const float stCap=row.rho/AVBD_CONTACT_CONDITIONING;
         const float activeSlip=(alpha>0.f && dsLen>0.f)?PxMax(slipLen,dsLen):slipLen;
         const float st=(cap>0.f)?((activeSlip*stCap>cap)?(cap/activeSlip):stCap):0.f;
         PxVec3 fric(0.f);
@@ -255,7 +254,7 @@ AVBD_SHEET_NOINLINE void solveStaticSurfaceContact(const SurfaceTable& t, PxU32 
             }
         }
         staticResidual=gT+fric;
-        extraStiff+=PxMax(PxMax(row.rho,hn),st);
+        extraStiff+=PxMax(row.rho,st);
         hasStaticResidual=true;
     }
 }

@@ -6216,7 +6216,7 @@ void PxgGpuNarrowphaseCore::testSDKFemClothSphere(PxgGpuContactManagers& gpuMana
 #endif
 	}
 
-	if (!sweptFaces) // cloth vertex vs. sphere contact gen. (disabled for swept AVBD, matching official PhysX 5.9)
+	if (1) // cloth vertex vs. sphere contact gen. (provides arity==1 sphere contacts for exact Schur friction)
 	{
 		CUfunction fcVertCollisionKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CLOTH_VERT_SPHERE_CG);
 

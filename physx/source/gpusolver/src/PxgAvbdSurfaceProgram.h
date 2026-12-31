@@ -126,7 +126,11 @@ public:
 	CUfunction surfacePrepSeed = NULL;
 	CUfunction surfaceIterRecenter = NULL;
 	CUfunction surfaceIterNode = NULL;
+	CUfunction surfaceIterNodeLean = NULL;
+	CUfunction surfaceIterResidual = NULL;
+	CUfunction surfaceIterResidualLean = NULL;
 	CUfunction surfaceIterBasis = NULL;
+	CUfunction surfaceRestrict = NULL;
 	CUfunction surfaceIterDual = NULL;
 	CUfunction surfacePublishAll = NULL;
 	CUfunction volBeginVerts = NULL;
@@ -181,6 +185,8 @@ public:
 	PxArray<PxU32> mUploadedCompactClothIds;
 	bool mClothMapsUploaded = false;
 	bool mHasFemContacts = false;
+	bool mHasDynamicRigids = false;
+	bool mHasRigidClothAttach = false;
 
 	const PxgFEMCloth* clothBuffer = NULL;
 	PxgSoftBody* softBodies = NULL;
@@ -289,7 +295,9 @@ public:
 	{
 		const bool needPhaseKernels = !solver.mCudaContext->isCudaBackend();
 		const bool havePhaseKernels = surfacePrepBvh && surfacePrepOgc && surfacePrepSeed &&
-			surfaceIterRecenter && surfaceIterNode && surfaceIterBasis && surfaceIterDual;
+			surfaceIterRecenter && surfaceIterNode && surfaceIterNodeLean &&
+			surfaceIterResidual && surfaceIterResidualLean &&
+			surfaceIterBasis && surfaceRestrict && surfaceIterDual;
 		if (writeRange && surfaceBeginAll && surfaceCompileAll && surfacePrepareBatch &&
 			surfaceIterBatch && surfacePrepareCoop && surfaceIterCoop && surfacePublishAll &&
 			(!needPhaseKernels || havePhaseKernels))
@@ -309,12 +317,18 @@ public:
 			surfacePrepSeed = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_PREP_SEED);
 			surfaceIterRecenter = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_RECENTER);
 			surfaceIterNode = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_NODE);
+			surfaceIterNodeLean = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_NODE_LEAN);
+			surfaceIterResidual = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_RESIDUAL);
+			surfaceIterResidualLean = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_RESIDUAL_LEAN);
 			surfaceIterBasis = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_BASIS);
+			surfaceRestrict = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_RESTRICT);
 			surfaceIterDual = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_DUAL);
 		}
 		surfacePublishAll = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_PUBLISH_ALL);
 		const bool resolvedPhaseKernels = surfacePrepBvh && surfacePrepOgc && surfacePrepSeed &&
-			surfaceIterRecenter && surfaceIterNode && surfaceIterBasis && surfaceIterDual;
+			surfaceIterRecenter && surfaceIterNode && surfaceIterNodeLean &&
+			surfaceIterResidual && surfaceIterResidualLean &&
+			surfaceIterBasis && surfaceRestrict && surfaceIterDual;
 		if (writeRange && surfaceBeginAll && surfaceCompileAll && surfacePrepareBatch &&
 			surfaceIterBatch && surfacePrepareCoop && surfaceIterCoop && surfacePublishAll &&
 			(!needPhaseKernels || resolvedPhaseKernels))
@@ -456,7 +470,8 @@ public:
 			table.boxes = allocateInto<SurfaceBox>(asset->allocations, 2u * table.leaves);
 			table.faceBoxes = allocateInto<SurfaceBox>(asset->allocations, table.faces);
 			table.selfHeads = allocateInto<PxU32>(asset->allocations, table.count);
-			table.featureCount = allocateInto<PxU32>(asset->allocations, 1u);
+			table.featureCount = allocateInto<PxU32>(asset->allocations, 2u);
+			table.forceFeatCount = table.featureCount ? (table.featureCount + 1u) : NULL;
 			table.seeds = allocateInto<PxVec3>(asset->allocations, table.count);
 			table.snapshot = allocateInto<PxVec3>(asset->allocations, table.count);
 			table.nodeColor = allocateInto(asset->allocations, cook.colors.size(), cook.colors.begin());
@@ -491,13 +506,86 @@ public:
 			asset->flagsBuf.allocate(3u * sizeof(PxU32), PX_FL);
 			if (failed) { failReason = "static_alloc"; return false; }
 
+			PX_COMPILE_TIME_ASSERT(sizeof(SurfaceTable) == 792u);
+			// Separate 16-byte aligned triangle & hinge CSR buffers for branch-free GPU primal loops.
+			PxArray<PxU32> elemToKindIdx(cook.elements.size(), PX_MAX_U32);
+			PxArray<SurfaceIndices> hTriNodes, hHingeNodes;
+			PxArray<SurfacePosition> hTriShape, hTriMat, hHingeRest;
+			hTriNodes.reserve(table.faces);
+			hTriShape.reserve(table.faces);
+			hTriMat.reserve(table.faces);
+			hHingeNodes.reserve(cook.elements.size() > table.faces ? (cook.elements.size() - table.faces) : 1u);
+			hHingeRest.reserve(cook.elements.size() > table.faces ? (cook.elements.size() - table.faces) : 1u);
+			for (PxU32 ei = 0u; ei < cook.elements.size(); ++ei)
+			{
+				const SurfaceElement& e = cook.elements[ei];
+				if (e.rest.kind == Dy::AvbdNodalShellRest::Membrane)
+				{
+					elemToKindIdx[ei] = hTriNodes.size();
+					SurfaceIndices tn = { e.node[0], e.node[1], e.node[2], 0u };
+					SurfacePosition ts = { e.rest.shape[1].x, e.rest.shape[1].y, e.rest.shape[2].x, e.rest.shape[2].y };
+					SurfacePosition tm = { 2.0f * e.mu * e.rest.area, e.lambda * e.rest.area, e.mu * e.rest.area, e.rest.area };
+					hTriNodes.pushBack(tn);
+					hTriShape.pushBack(ts);
+					hTriMat.pushBack(tm);
+				}
+				else
+				{
+					elemToKindIdx[ei] = hHingeNodes.size();
+					SurfaceIndices hn = { e.node[0], e.node[1], e.node[2], e.node[3] };
+					SurfacePosition hr = { e.bend * e.rest.length, e.rest.restCos, e.rest.restSin, e.rest.length };
+					hHingeNodes.pushBack(hn);
+					hHingeRest.pushBack(hr);
+				}
+			}
+			PxArray<PxU32> hTriOffsets(table.count + 1u, 0u), hHingeOffsets(table.count + 1u, 0u);
+			PxArray<PxU32> hTriRefs, hHingeRefs;
+			hTriRefs.reserve(cook.refs.size());
+			hHingeRefs.reserve(cook.refs.size());
+			for (PxU32 v = 0u; v < table.count; ++v)
+			{
+				hTriOffsets[v] = hTriRefs.size();
+				hHingeOffsets[v] = hHingeRefs.size();
+				for (PxU32 j = cook.offsets[v]; j < cook.offsets[v + 1u]; ++j)
+				{
+					const PxU32 ref = cook.refs[j];
+					const PxU32 ei = ref >> 2u;
+					const PxU32 corner = ref & 3u;
+					const PxU32 ki = elemToKindIdx[ei];
+					if (cook.elements[ei].rest.kind == Dy::AvbdNodalShellRest::Membrane)
+						hTriRefs.pushBack((ki << 2u) | corner);
+					else
+						hHingeRefs.pushBack((ki << 2u) | corner);
+				}
+			}
+			hTriOffsets[table.count] = hTriRefs.size();
+			hHingeOffsets[table.count] = hHingeRefs.size();
+
+			table.triOffsets = allocateInto(asset->allocations, hTriOffsets.size(), hTriOffsets.begin());
+			table.triRefs = hTriRefs.empty() ? NULL : allocateInto(asset->allocations, hTriRefs.size(), hTriRefs.begin());
+			table.triNodes = hTriNodes.empty() ? NULL : allocateInto(asset->allocations, hTriNodes.size(), hTriNodes.begin());
+			table.triShape = hTriShape.empty() ? NULL : allocateInto(asset->allocations, hTriShape.size(), hTriShape.begin());
+			table.triMat = hTriMat.empty() ? NULL : allocateInto(asset->allocations, hTriMat.size(), hTriMat.begin());
+			table.hingeOffsets = allocateInto(asset->allocations, hHingeOffsets.size(), hHingeOffsets.begin());
+			table.hingeRefs = hHingeRefs.empty() ? NULL : allocateInto(asset->allocations, hHingeRefs.size(), hHingeRefs.begin());
+			table.hingeNodes = hHingeNodes.empty() ? NULL : allocateInto(asset->allocations, hHingeNodes.size(), hHingeNodes.begin());
+			table.hingeRest = hHingeRest.empty() ? NULL : allocateInto(asset->allocations, hHingeRest.size(), hHingeRest.begin());
+			table.startInvMass = allocateInto<SurfacePosition>(asset->allocations, table.count);
+			table.hatPos = allocateInto<SurfacePosition>(asset->allocations, table.count);
+			table.snapshot4 = allocateInto<SurfacePosition>(asset->allocations, table.count);
+			table.selfCounts = allocateInto<PxU32>(asset->allocations, table.count);
+
 			// Size OGC self-collision working buffers with awareness of remaining device/arena memory
 			// so bounded-arena backends (WebGPU desktop/mobile) never OOM while keeping full fail-closed checks.
+			const bool isCuda = solver.mCudaContext->isCudaBackend();
 			PxU32 featureCap = 32u * table.count;
-			if (featureCap > PX_MAX_U32 / 6u)
+			if (featureCap > (PX_MAX_U32 >> 5u))
 				{ failReason = "feature_cap_overflow"; return false; }
 			PxU32 pairCap = 6u * featureCap;
-			const size_t bytesPerFeature = sizeof(SurfaceFeature) + sizeof(float) +
+			const size_t featStructBytes = isCuda
+				? sizeof(SurfaceFeature)
+				: (size_t(11u) * sizeof(SurfacePosition) + size_t(6u) * sizeof(PxU32));
+			const size_t bytesPerFeature = featStructBytes + sizeof(float) +
 				size_t(6u) * (sizeof(float4) + sizeof(PxU32) + sizeof(PxU32));
 			const size_t bytesPerPair = sizeof(uint2);
 			const size_t desiredOgcBytes = size_t(featureCap) * bytesPerFeature + size_t(pairCap) * bytesPerPair;
@@ -516,7 +604,21 @@ public:
 			table.featureCapacity = featureCap;
 			table.pairCapacity = pairCap;
 			const size_t maxIncidence = size_t(6u) * table.featureCapacity;
-			table.features = allocateInto<SurfaceFeature>(asset->allocations, table.featureCapacity);
+			if (isCuda)
+			{
+				table.features = allocateInto<SurfaceFeature>(asset->allocations, table.featureCapacity);
+			}
+			else
+			{
+				table.features = NULL;
+				table.featNrmGap = allocateInto<SurfacePosition>(asset->allocations, table.featureCapacity);
+				table.featIdsA = allocateInto<SurfaceIndices>(asset->allocations, table.featureCapacity);
+				table.featIdsB = allocateInto<SurfaceIndices>(asset->allocations, table.featureCapacity);
+				table.forceFeats = allocateInto<SurfacePosition>(asset->allocations, size_t(6u) * table.featureCapacity);
+				table.featFlrA = allocateInto<SurfacePosition>(asset->allocations, table.featureCapacity);
+				table.featFlrB = allocateInto<SurfacePosition>(asset->allocations, table.featureCapacity);
+				table.featNext = allocateInto<PxU32>(asset->allocations, maxIncidence);
+			}
 			table.pairs = allocateInto<uint2>(asset->allocations, table.pairCapacity);
 			table.planes = allocateInto<float4>(asset->allocations, maxIncidence);
 			table.planeRows = allocateInto<PxU32>(asset->allocations, maxIncidence);
@@ -909,6 +1011,9 @@ public:
 		AvbdGpuCouplingRow* couplingRowsPtr = solver.mSharedDesc->iterativeData.softCouplingRows;
 		AvbdGpuFemAttachRow* femAttachRowsPtr = solver.mSharedDesc->iterativeData.softFemAttachRows;
 		const PxU32 numRigid = PxMax(1u, solver.mTotalBodies);
+		const PxU32 bodyOffset = 1u + (solver.mGpuContext ? solver.mGpuContext->mKinematicCount : 0u);
+		mHasDynamicRigids = (solver.mTotalBodies > bodyOffset) || (solver.mNbActiveArticulations > 0u);
+		mHasRigidClothAttach = (nbRigidClothAtt > 0u);
 
 		for (PxU32 i = 0u; i < mCloths.size(); ++i) mCloths[i]->seen = false;
 		for (PxU32 i = 0u; i < mVolumes.size(); ++i) mVolumes[i]->seen = false;
@@ -1347,82 +1452,57 @@ public:
 			const PxU32 localIdx = mLargeClothLocalIndices[li];
 			ClothAsset& asset = *mCloths[mActiveClothIndices[localIdx]];
 			CUdeviceptr tablePtr = activeClothTablesDev.getDevicePtr() + size_t(localIdx) * sizeof(SurfaceTable);
-			if (!solver.mCudaContext->isCudaBackend() && surfacePrepBvh && surfacePrepOgc && surfacePrepSeed)
+			if (!solver.mCudaContext->isCudaBackend() && surfacePrepBvh && surfacePrepOgc && surfacePrepSeed && surfaceRestrict)
 			{
 				const SurfaceTable& t = asset.table;
 				auto runBvh = [&](PxU32 phase, PxU32 param, PxU32 workItems, PxU32 maxBlocks) -> bool
 				{
-					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, maxBlocks);
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 255u) / 256u, 1u, maxBlocks);
 					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase, &param };
-					return check(solver.mCudaContext->launchKernel(surfacePrepBvh, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep bvh");
+					return check(solver.mCudaContext->launchKernel(surfacePrepBvh, blocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep bvh");
+				};
+				auto runRestrict = [&](PxU32 mode, PxU32 lvlIdx) -> bool
+				{
+					const PxU32 clusters = PxMax(1u, t.levels[lvlIdx].count);
+					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &mode, &lvlIdx };
+					return check(solver.mCudaContext->launchKernel(surfaceRestrict, clusters, 1u, 1u, 32u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep restrict");
 				};
 				auto runOgc = [&](PxU32 phase, PxU32 workItems, PxU32 maxBlocks) -> bool
 				{
-					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, maxBlocks);
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 255u) / 256u, 1u, maxBlocks);
 					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase };
-					return check(solver.mCudaContext->launchKernel(surfacePrepOgc, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep ogc");
+					return check(solver.mCudaContext->launchKernel(surfacePrepOgc, blocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep ogc");
 				};
 				auto runSeed = [&](PxU32 phase, PxU32 workItems, PxU32 maxBlocks) -> bool
 				{
-					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, maxBlocks);
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 63u) / 64u, 1u, maxBlocks);
 					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase };
-					return check(solver.mCudaContext->launchKernel(surfacePrepSeed, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep seed");
+					return check(solver.mCudaContext->launchKernel(surfacePrepSeed, blocks, 1u, 1u, 64u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep seed");
 				};
-				if (!runBvh(0u, 0u, t.levels[2].count, 512u) ||
+				if (!runBvh(0u, 0u, 1u, 1u) ||
+					!runRestrict(1u, 2u) ||
 					!runBvh(1u, 0u, t.count, 512u) ||
 					!runBvh(2u, 0u, t.count, 512u) ||
-					!runBvh(3u, 0u, t.levels[0].count, 512u) ||
-					!runBvh(4u, 0u, t.count, 512u))
-					return false;
-				// Refine swept capsule endpoint t.seeds into membrane- and rigid-consistent
-				// equilibrium before OGC builds its separating planes, so vertices recovering
-				// from a contact/fold snag are never trapped inside a discontinuous hat capsule.
-				if (surfaceIterNode && surfaceIterBasis && surfaceIterRecenter)
-				{
-					auto runPredNode = [&](PxU32 phase, PxU32 colorIdx, PxU32 workItems) -> bool
-					{
-						const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, 512u);
-						void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase, &colorIdx };
-						return check(solver.mCudaContext->launchKernel(surfaceIterNode, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface seed pred node");
-					};
-					auto runPredBasis = [&](PxU32 lvlIdx) -> bool
-					{
-						PxU32 p0 = 0u, p2 = 2u, r3 = 3u;
-						const PxU32 bV = PxClamp((PxMax(1u, t.count) + 127u) / 128u, 1u, 512u);
-						const PxU32 bL = PxClamp((PxMax(1u, t.levels[lvlIdx].count) + 127u) / 128u, 1u, 512u);
-						void* rArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &p0, &lvlIdx };
-						void* pArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &p2, &lvlIdx };
-						void* cArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &r3 };
-						return runPredNode(3u, 0u, t.count) &&
-							check(solver.mCudaContext->launchKernel(surfaceIterBasis, bL, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, rArgs, NULL, PX_FL), "surface seed pred restrict") &&
-							check(solver.mCudaContext->launchKernel(surfaceIterBasis, bV, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, pArgs, NULL, PX_FL), "surface seed pred prolong") &&
-							check(solver.mCudaContext->launchKernel(surfaceIterRecenter, bV, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, cArgs, NULL, PX_FL), "surface seed pred commit");
-					};
-					if (!runBvh(8u, 0u, t.count, 512u))
-						return false;
-					if (!runPredBasis(2u) || !runPredBasis(0u))
-						return false;
-					for (PxU32 c = 0u; c < t.colors; ++c)
-					{
-						const PxU32 cWork = (c < asset.hostColorCounts.size()) ? asset.hostColorCounts[c] : t.count;
-						if (cWork > 0u && !runPredNode(2u, c, cWork))
-							return false;
-					}
-					if (!runBvh(9u, 0u, t.count, 512u))
-						return false;
-				}
-				if (!runOgc(0u, t.faces, 1024u) ||
+					!runRestrict(2u, 0u) ||
+					!runBvh(4u, 0u, t.count, 512u) ||
+					!runOgc(0u, t.faces, 1024u) ||
 					!runBvh(5u, 0u, t.leaves, 512u))
 					return false;
 				for (PxU32 base = t.leaves >> 1u; base > 0u; base >>= 1u)
 				{
+					if (base <= 128u)
+					{
+						if (!runBvh(6u, base, 256u, 1u))
+							return false;
+						break;
+					}
 					if (!runBvh(6u, base, base, 512u))
 						return false;
 				}
 				if (!runBvh(7u, 0u, t.faces, 1024u) ||
-					!runOgc(1u, t.faces, 1024u) ||
-					!runSeed(0u, t.count, 512u) ||
-					!runSeed(1u, t.count, 512u))
+					!runOgc(1u, t.faces * 4u, 2048u) ||
+					!runSeed(0u, t.count, 2048u) ||
+					!runSeed(1u, t.count, 2048u))
 					return false;
 			}
 			else
@@ -1461,67 +1541,93 @@ public:
 			const PxU32 localIdx = mLargeClothLocalIndices[li];
 			ClothAsset& asset = *mCloths[mActiveClothIndices[localIdx]];
 			CUdeviceptr tablePtr = activeClothTablesDev.getDevicePtr() + size_t(localIdx) * sizeof(SurfaceTable);
-			if (!solver.mCudaContext->isCudaBackend() && surfaceIterRecenter && surfaceIterNode && surfaceIterBasis && surfaceIterDual)
+			if (!solver.mCudaContext->isCudaBackend() && surfaceIterRecenter && surfaceIterNode &&
+				surfaceIterResidual && surfaceIterBasis && surfaceRestrict && surfaceIterDual)
 			{
 				const SurfaceTable& t = asset.table;
-				auto runRec = [&](PxU32 phase, PxU32 workItems) -> bool
+				const PxU32 featWork = PxMax(t.count, t.faces * 4u);
+				const bool useLean = (t.elasticDamp == 0.0f) && (t.bendDamp == 0.0f) &&
+					(t.attachCount == 0u) && !mHasDynamicRigids && !mHasRigidClothAttach &&
+					!hasActiveFemAttachments() && surfaceIterNodeLean && surfaceIterResidualLean;
+				auto runRec = [&](PxU32 phase, PxU32 param, PxU32 workItems) -> bool
 				{
-					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, 512u);
-					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase };
-					return check(solver.mCudaContext->launchKernel(surfaceIterRecenter, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface iter recenter");
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 255u) / 256u, 1u, 1024u);
+					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase, &param };
+					return check(solver.mCudaContext->launchKernel(surfaceIterRecenter, blocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface iter recenter");
 				};
-				auto runNode = [&](PxU32 phase, PxU32 colorIdx, PxU32 workItems) -> bool
+				auto runResidual = [&]() -> bool
 				{
-					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, 512u);
-					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase, &colorIdx };
+					const PxU32 threads = useLean ? 64u : 256u;
+					const PxU32 blocks = PxClamp((PxMax(1u, t.count) + threads - 1u) / threads, 1u, 2048u);
+					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer };
+					return check(solver.mCudaContext->launchKernel(useLean ? surfaceIterResidualLean : surfaceIterResidual, blocks, 1u, 1u, threads, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface iter residual");
+				};
+				auto runNode = [&](PxU32 colorIdx, PxU32 workItems) -> bool
+				{
+					if (useLean)
+					{
+						const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 63u) / 64u, 1u, 2048u);
+						void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &colorIdx };
+						return check(solver.mCudaContext->launchKernel(surfaceIterNodeLean, blocks, 1u, 1u, 64u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface iter node lean");
+					}
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, 1024u);
+					PxU32 phase1 = 1u;
+					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase1, &colorIdx };
 					return check(solver.mCudaContext->launchKernel(surfaceIterNode, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface iter node");
-				};
-				auto runBasisPhase = [&](PxU32 phase, PxU32 lvlIdx, PxU32 workItems) -> bool
-				{
-					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, 512u);
-					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase, &lvlIdx };
-					return check(solver.mCudaContext->launchKernel(surfaceIterBasis, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface iter basis");
 				};
 				auto runBasis = [&](PxU32 lvlIdx) -> bool
 				{
-					return runNode(0u, 0u, t.count) &&
-						runBasisPhase(0u, lvlIdx, t.levels[lvlIdx].count) &&
-						runBasisPhase(1u, lvlIdx, t.count) &&
-						runRec(3u, t.count);
+					PxU32 mode0 = 0u, p1 = 1u;
+					const PxU32 clusters = PxMax(1u, t.levels[lvlIdx].count);
+					const PxU32 bV = PxClamp((PxMax(1u, t.count) + 63u) / 64u, 1u, 2048u);
+					void* rArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &mode0, &lvlIdx };
+					void* pArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &p1, &lvlIdx };
+					return runResidual() &&
+						check(solver.mCudaContext->launchKernel(surfaceRestrict, clusters, 1u, 1u, 32u, 1u, 1u, 0u, solver.mStream, rArgs, NULL, PX_FL), "surface iter restrict") &&
+						check(solver.mCudaContext->launchKernel(surfaceIterBasis, bV, 1u, 1u, 64u, 1u, 1u, 0u, solver.mStream, pArgs, NULL, PX_FL), "surface iter prolong") &&
+						runRec(3u, 0u, t.count);
 				};
 				if (iterIdx == 0u)
 				{
-					for (PxU32 sweep = 0u; sweep < 2u; ++sweep)
-					{
-						if (!runRec(0u, t.count) || !runRec(1u, t.count))
-							return false;
-					}
+					if (!runRec(0u, 0u, featWork) || !runRec(1u, 0u, t.count) ||
+						!runRec(0u, 0u, featWork) || !runRec(1u, 0u, t.count) ||
+						!runRec(0u, 0u, featWork))
+						return false;
 				}
 				const bool finalIter = (iterIdx + 1u >= totalIters);
 				if (finalIter)
 				{
-					if (!runRec(0u, t.count) || !runBasis(0u))
+					// Prior iteration's fused Dual+Recenter already recentered planes for iterIdx > 0.
+					if (!runBasis(0u))
+						return false;
+					// Basis commit already updated snapshot4; recenter planes for post-basis positions.
+					if (!runRec(0u, 0u, featWork))
 						return false;
 				}
-				if (!runRec(2u, t.count))
-					return false;
+				// Note: snapshot4 is always maintained as (pos - start, guard) by PrepSeed,
+				// IterRecenter(1/3/4), and IterProjectColor; planes are already recentered.
 				for (PxU32 c = 0u; c < t.colors; ++c)
 				{
 					const PxU32 cWork = (c < asset.hostColorCounts.size()) ? asset.hostColorCounts[c] : t.count;
-					if (cWork > 0u && !runNode(1u, c, cWork))
-						return false;
+					if (cWork > 0u)
+					{
+						if (!runNode(c, cWork) || !runRec(4u, c, cWork))
+							return false;
+					}
 				}
-				if (!runRec(0u, t.count))
-					return false;
 				if (!finalIter)
 				{
-					if (!runBasis(iterIdx % 3u))
+					if (!runRec(0u, 0u, featWork) || !runBasis(iterIdx % 3u))
 						return false;
 				}
 				{
-					const PxU32 dualBlocks = PxClamp((PxMax(1u, t.count) + 127u) / 128u, 1u, 512u);
-					void* dArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer };
-					if (!check(solver.mCudaContext->launchKernel(surfaceIterDual, dualBlocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, dArgs, NULL, PX_FL), "surface iter dual"))
+					// Non-final iters fuse OGC dual + post-basis recenter (flags=3);
+					// final iter updates only rigid/attach duals (flags=0, OGC features are ephemeral).
+					PxU32 dualFlags = finalIter ? 0u : 3u;
+					const PxU32 dualWork = finalIter ? PxMax(t.count, t.attachCount) : featWork;
+					const PxU32 dualBlocks = PxClamp((PxMax(1u, dualWork) + 255u) / 256u, 1u, 1024u);
+					void* dArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &dualFlags };
+					if (!check(solver.mCudaContext->launchKernel(surfaceIterDual, dualBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, dArgs, NULL, PX_FL), "surface iter dual"))
 						return false;
 				}
 			}

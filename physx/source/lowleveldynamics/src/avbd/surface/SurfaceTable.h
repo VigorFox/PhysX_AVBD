@@ -35,10 +35,12 @@ namespace physx {
 using SurfaceIndices = uint4;
 using SurfacePosition = float4;
 using SurfacePair = uint2;
+using SurfaceFloat2 = float2;
 using SurfaceView = PxgFEMCloth;
 #else
 struct SurfaceIndices { PxU32 x,y,z,w; };
 struct SurfacePair { PxU32 x,y; };
+struct SurfaceFloat2 { float x,y; };
 using SurfacePosition = PxVec4;
 struct SurfaceView
 {
@@ -121,7 +123,30 @@ struct SurfaceTable
     SurfaceAttachRow* attachRows;
     PxU32* attachHeads;
     PxU32 attachCount;
-};
+    // Compact 16-byte SoA GPU buffers (populated for Slang SPIR-V/WGSL fast paths;
+    // CUDA cooperative path continues using the original fields above unchanged).
+    const PxU32* triOffsets;         // 624
+    const PxU32* triRefs;            // 632
+    const SurfaceIndices* triNodes;  // 640
+    const SurfacePosition* triShape; // 648: (sh1.x, sh1.y, sh2.x, sh2.y)
+    const SurfacePosition* triMat;   // 656: (2*mu*area, lam*area, mu*area, area)
+    const PxU32* hingeOffsets;       // 664
+    const PxU32* hingeRefs;          // 672
+    const SurfaceIndices* hingeNodes;// 680
+    const SurfacePosition* hingeRest;// 688: (bend*len, restCos, restSin, len)
+    SurfacePosition* startInvMass;   // 696: (start.xyz, invMass)
+    SurfacePosition* hatPos;         // 704: (hat.xyz, guard)
+    SurfacePosition* snapshot4;      // 712: (pos - start, guard) color-synchronized
+    PxU32* selfCounts;               // 720
+    SurfacePosition* featNrmGap;     // 728: (n.xyz, gap)
+    SurfaceIndices* featIdsA;        // 736: (id0, id1, id2, na)
+    SurfaceIndices* featIdsB;        // 744: (id3, id4, id5, nb)
+    SurfacePosition* forceFeats;     // 752: dense 6xfloat4 (96B) force-active OGC features
+    PxU32* forceFeatCount;           // 760: active count of forceFeats (points to featureCount + 1)
+    SurfacePosition* featFlrA;       // 768: (f0, f1, f2, asfloat(forceFeatIdx))
+    SurfacePosition* featFlrB;       // 776: (f3, f4, f5, seedPad)
+    PxU32* featNext;                 // 784: [6 * featureCapacity]
+}; // 792 bytes
 }
 
 #endif // DY_AVBD_SURFACE_TABLE_H
