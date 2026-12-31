@@ -180,7 +180,7 @@ const isFileProto = location.protocol === 'file:';
 const rawAssetBase = (qs.get('cdn') || qs.get('assetBase') || globalThis.__PX_ASSET_BASE__ || '').trim();
 const assetBase = rawAssetBase ? (rawAssetBase.endsWith('/') ? rawAssetBase : rawAssetBase + '/') : '';
 const forceRawAssets = qs.get('mode') === 'raw' && !isFileProto;
-const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=1798698103');
+const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=1798702262');
 const autorunFrames = parseInt(qs.get('autorun') || '0', 10) || 0;
 const canPostTelemetry = autorunFrames > 0 && !isFileProto;
 const diagPanelEl = document.getElementById('diagPanel');
@@ -1796,19 +1796,22 @@ async function gunzipBase64(b64) {
 
     let prewarmList = null;
     if (qs.get('noprewarm') !== '1') {
+      const prewarmKey = avbdSheet ? 'deformable_surface_avbd' : snippetCfg.id;
       try {
         if (!globalThis.__pxPrewarmManifest) {
           await loadScript(bustUrl(assetBase + 'prewarm_manifest.js'));
         }
         const mj = globalThis.__pxPrewarmManifest;
-        if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
+        if (mj && Array.isArray(mj[prewarmKey])) prewarmList = mj[prewarmKey];
+        else if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
       } catch (_e) {
         if (!isFileProto) {
           try {
             const mr = await fetch(bustUrl(assetBase + 'prewarm_manifest.json'), { cache: 'no-store' });
             if (mr.ok) {
               const mj = await mr.json();
-              if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
+              if (mj && Array.isArray(mj[prewarmKey])) prewarmList = mj[prewarmKey];
+              else if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
             }
           } catch (_e2) {}
         }
