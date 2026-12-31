@@ -1,5 +1,29 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 #ifndef DY_AVBD_NODAL_VOLUME_H
 #define DY_AVBD_NODAL_VOLUME_H
 #include "avbd/DyAvbdNodalShell.h"
@@ -24,16 +48,22 @@ template<class T> PX_CUDA_CALLABLE inline bool avbdNodalVolumePath(const AvbdNod
     const PxVec3T<T>* start,const PxVec3T<T>* end)
 {
     const T inverseDet=rest.shape[1].dot(rest.shape[2].cross(rest.shape[3]));
-    PxVec3T<T> edge[2][3];T product=1,coeff[4]={};
-    for(PxU32 j=0;j<3;++j)
-    {
-        edge[0][j]=start[j+1]-start[0];edge[1][j]=end[j+1]-end[0];
-        const auto l1=[](const PxVec3T<T>& v){return PxAbs(v.x)+PxAbs(v.y)+PxAbs(v.z);};
-        product*=PxMax(l1(edge[0][j]),l1(edge[1][j]));
-    }
-    for(PxU32 a=0;a<2;++a)for(PxU32 b=0;b<2;++b)for(PxU32 c=0;c<2;++c)
-        coeff[a+b+c]+=edge[a][0].dot(edge[b][1].cross(edge[c][2]))*inverseDet;
-    coeff[1]/=T(3);coeff[2]/=T(3);
+    const PxVec3T<T> e00=start[1]-start[0], e01=start[2]-start[0], e02=start[3]-start[0];
+    const PxVec3T<T> e10=end[1]-end[0],     e11=end[2]-end[0],     e12=end[3]-end[0];
+    const auto l1=[](const PxVec3T<T>& v){return PxAbs(v.x)+PxAbs(v.y)+PxAbs(v.z);};
+    const T product=PxMax(l1(e00),l1(e10))*PxMax(l1(e01),l1(e11))*PxMax(l1(e02),l1(e12));
+    const PxVec3T<T> c00=e01.cross(e02);
+    const PxVec3T<T> c01=e01.cross(e12);
+    const PxVec3T<T> c10=e11.cross(e02);
+    const PxVec3T<T> c11=e11.cross(e12);
+    const PxVec3T<T> cMid=c01+c10;
+    const T invDetThird=inverseDet*(T(1)/T(3));
+    const T coeff[4]={
+        e00.dot(c00)*inverseDet,
+        (e10.dot(c00)+e00.dot(cMid))*invDetThird,
+        (e00.dot(c11)+e10.dot(cMid))*invDetThird,
+        e10.dot(c11)*inverseDet
+    };
     // Device code cannot call the host implementation of numeric_limits.
     const T epsilon=sizeof(T)==sizeof(PxF32)?T(PX_EPS_F32):T(PX_EPS_F64);
     const T roundoff=T(64)*epsilon*product*PxAbs(inverseDet);
@@ -179,27 +209,48 @@ template<class T> PX_CUDA_CALLABLE inline T avbdVolumeDot(const PxMat33T<T>& a,c
 template<class T> PX_CUDA_CALLABLE inline bool avbdVolumeStressStepMetrics(
     const AvbdNodalVolumeRestT<T>& e, const PxVec3T<T>* x,
     T mu, T lambda, const PxMat33T<T>& previous, PxMat33T<T>& change,
-    const AvbdSym3T<T>& At, bool splitNormal, const AvbdSym3T<T>& An, const PxVec3T<T>& normal)
+    const AvbdSym3T<T>& At, bool splitNormal, const AvbdSym3T<T>& An, const PxVec3T<T>& normal,
+    bool allowInvertedIterate = false, const PxVec3T<T>* xStart = NULL, T viscosity = T(0))
 {
     typedef PxMat33T<T> M;
     typedef PxVec3T<T> V;
     M R=avbdVolumeGradient(e,x);
     const M C=avbdVolumeCofactor(R);
     const T J=R.column0.dot(C.column0), bulk=lambda+mu;
-    if(!(J>T(0) && PxIsFinite(J))) return false;
+    if(!PxIsFinite(J) || (!allowInvertedIterate && !(J>T(0)))) return false;
+    M viscStress(PxZero);
+    T muEff = mu;
+    T bulkEff = bulk;
+    if(xStart && viscosity > T(0))
+    {
+        // Rotation-invariant Kelvin-Voigt viscous 1st Piola stress: F * (2*mu*dE + lambda*tr(dE)*I) * visc
+        const M F0 = avbdVolumeGradient(e, xStart);
+        const M dE = (R.getTranspose() * R - F0.getTranspose() * F0) * T(.5);
+        const T tr = dE.column0.x + dE.column1.y + dE.column2.z;
+        M S = dE * (T(2) * mu);
+        S.column0.x += lambda * tr;
+        S.column1.y += lambda * tr;
+        S.column2.z += lambda * tr;
+        viscStress = (R * S) * viscosity;
+        // Exact SPD upper-bound tangent for F * S(F) so Gauss-Seidel never overshoots under impact.
+        const T f2 = PxMax(T(1), (R.column0.magnitudeSquared() + R.column1.magnitudeSquared() + R.column2.magnitudeSquared()) * T(1.0 / 3.0));
+        const T sFrob = PxSqrt(avbdVolumeDot(S, S));
+        muEff = mu + (T(2) * mu * f2 + sFrob) * viscosity;
+        bulkEff = bulk + (lambda + T(2) * mu) * f2 * viscosity;
+    }
     AvbdSym3T<T> Bt;
-    if(!At.invertShifted(mu, Bt)) return false;
-    // Reuse R in place for residual P(F) - previous.
+    if(!At.invertShifted(muEff, Bt)) return false;
+    // Reuse R in place for residual P(F) + P_visc(F, F0) - previous.
     const T cScale=bulk*(J-T(1))-mu;
-    R.column0=R.column0*mu+C.column0*cScale-previous.column0;
-    R.column1=R.column1*mu+C.column1*cScale-previous.column1;
-    R.column2=R.column2*mu+C.column2*cScale-previous.column2;
+    R.column0=R.column0*mu+C.column0*cScale+viscStress.column0-previous.column0;
+    R.column1=R.column1*mu+C.column1*cScale+viscStress.column1-previous.column1;
+    R.column2=R.column2*mu+C.column2*cScale+viscStress.column2-previous.column2;
     M D=Bt.rightMul(R), G=Bt.rightMul(C);
     V dca(T(0));
     if(splitNormal)
     {
         AvbdSym3T<T> Bn;
-        if(!An.invertShifted(mu, Bn)) return false;
+        if(!An.invertShifted(muEff, Bn)) return false;
         const AvbdSym3T<T> diff=Bn-Bt;
         const V cn(C.column0.dot(normal), C.column1.dot(normal), C.column2.dot(normal));
         const V rn(R.column0.dot(normal), R.column1.dot(normal), R.column2.dot(normal));
@@ -213,10 +264,10 @@ template<class T> PX_CUDA_CALLABLE inline bool avbdVolumeStressStepMetrics(
     const V ca1=C.column0*At.xy+C.column1*At.yy+C.column2*At.yz+normal*dca.y;
     const V ca2=C.column0*At.xz+C.column1*At.yz+C.column2*At.zz+normal*dca.z;
     const T caG=ca0.dot(G.column0)+ca1.dot(G.column1)+ca2.dot(G.column2);
-    const T denom=T(1)+bulk*caG;
+    const T denom=T(1)+bulkEff*caG;
     if(!(denom>T(0) && PxIsFinite(denom))) return false;
     const T caD=ca0.dot(D.column0)+ca1.dot(D.column1)+ca2.dot(D.column2);
-    const T alpha=bulk*caD/denom;
+    const T alpha=bulkEff*caD/denom;
     change.column0=D.column0-G.column0*alpha;
     change.column1=D.column1-G.column1*alpha;
     change.column2=D.column2-G.column2*alpha;

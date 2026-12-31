@@ -44,12 +44,6 @@ class PxsRigidBody;
 namespace Dy
 {
 
-struct ConstraintMultiBody
-{
-    PxsBodyCore* bodies[4];
-    PxConstraintTetrahedronPrep prepare;
-};
-
 #if PX_VC 
     #pragma warning(push)
 	#pragma warning( disable : 4324 ) // Padding was added at the end of a structure because of a __declspec(align) value.
@@ -65,7 +59,6 @@ public:
 	PxU16					flags;
 
 	PxConstraintSolverPrep	solverPrep;
-    PxConstraintElasticFramePrep elasticFramePrep = NULL;
 	void*					constantBlock;
 
 	PxsRigidBody*			body0;
@@ -75,7 +68,6 @@ public:
 	PxsBodyCore*			bodyCore1;
 	PxU32					index;
 	PxReal					minResponseThreshold;
-    ConstraintMultiBody* multiBody; // NULL for the original two-body contract
 }
 PX_ALIGN_SUFFIX(16);
 #if PX_VC 

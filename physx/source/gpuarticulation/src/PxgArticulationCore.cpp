@@ -807,6 +807,15 @@ namespace physx
 		}
 	}
 
+	bool PxgArticulationCore::hasAvbdTendonsOrMimics() const
+	{
+		const PxgArticulationCoreDesc* desc = mArticulationCoreDesc.data();
+		return desc != NULL &&
+			(desc->mMaxSpatialTendonsPerArticulation != 0u ||
+			 desc->mMaxFixedTendonsPerArticulation != 0u ||
+			 desc->mMaxMimicJointsPerArticulation != 0u);
+	}
+
 	void PxgArticulationCore::solveAvbdInternalAndFlush(const PxReal dt, const PxReal invDt,
 		const PxReal articulationBiasCoefficient, CUdeviceptr sharedDesc,
 		const PxU32 numSweeps, const bool onlyIfDirty, const bool velocityIteration)
@@ -818,9 +827,27 @@ namespace physx
 
 		if (numBlocks)
 		{
-			const CUfunction fn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::ARTI_AVBD_SOLVE_INTERNAL_AND_FLUSH);
 			CUdeviceptr descptr = mArticulationCoreDescd.getDevicePtr();
 			const PxU32 onlyIfDirtyU32 = onlyIfDirty ? 1u : 0u;
+			if (numSweeps == 0u)
+			{
+				const CUfunction fn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::ARTI_AVBD_PUSH_AND_FLUSH);
+				KERNEL_PARAM_TYPE kernelParams[] =
+				{
+					CUDA_KERNEL_PARAM(descptr),
+					CUDA_KERNEL_PARAM(onlyIfDirtyU32)
+				};
+				const CUresult result = mCudaContext->launchKernel(fn, numBlocks, 1, 1, numThreadsPerWarp, numWarpsPerBlock, 1, 0, *mSolverStream, EPILOG);
+				if (result != CUDA_SUCCESS)
+					PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU artiAvbdPushAndFlush fail to launch kernel!!\n");
+				gpuDebugStreamSync(mCudaContext, *mSolverStream, "GPU artiAvbdPushAndFlush kernel fail!\n");
+				return;
+			}
+
+			const PxU16 kernelId = hasAvbdTendonsOrMimics()
+				? PxU16(PxgKernelIds::ARTI_AVBD_SOLVE_INTERNAL_AND_FLUSH)
+				: PxU16(PxgKernelIds::ARTI_AVBD_SOLVE_INTERNAL_AND_FLUSH_FAST);
+			const CUfunction fn = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(kernelId);
 			KERNEL_PARAM_TYPE kernelParams[] =
 			{
 				CUDA_KERNEL_PARAM(descptr),

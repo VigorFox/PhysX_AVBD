@@ -6,7 +6,6 @@
 #include "SnippetDeformableVolumeAVBDCommon.h"
 #include "SnippetDeformableVolumeAVBDHeadless.h"
 #include "SnippetDeformableVolumeAVBDPvd.h"
-#include "../snippetjointsoftbody/SnippetJointSoftBodyApp.h"
 #include "../snippetcommon/SnippetDeformableAvbdLaunch.h"
 #include "../snippetcommon/SnippetHeadless.h"
 
@@ -295,10 +294,8 @@ int snippetMain(int argc, const char*const* argv)
 	if(!launch.parse(argc, argv)) return 2;
 	argc = int(launch.args.size());
 	argv = launch.args.data();
-	if(launch.model == Snippets::DeformableAvbdLaunch::Rigid6)
-		return JointSoftBodySnippet::runApplication(argc, argv, true);
 	if(!launch.configureParticle3()) return 2;
-	std::printf("[AVBD_VOLUME_ROUTE] model=particle3 stateDof=3 commonStep=budget iterations=4\n");
+	std::printf("[AVBD_VOLUME_ROUTE] model=particle3 stateDof=3 commonStep=budget iterations=%u\n", launch.iterations);
 	if(snippetDeformableVolumeAvbdHeadlessShouldRun(argc, argv))
 		return snippetDeformableVolumeAvbdHeadlessMain(argc, argv);
 #ifdef RENDER_SNIPPET

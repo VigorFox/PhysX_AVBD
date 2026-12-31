@@ -10,8 +10,8 @@ using namespace physx;using namespace physx::Dy;
 static AvbdRowBuilder makeRow(PxU32 id,PxReal* output)
 {
     AvbdRowBuilder row;PxMemZero(&row,sizeof(row));
-    row.header().kernelId=PxU8(id%7);row.header().bodyA=id;row.header().bodyB=id+1;
-    row.header().supportStart=4*id;row.header().supportCount=row.header().kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON?4:0;
+    row.header().kernelId=PxU8(id%9);row.header().bodyA=id;row.header().bodyB=id+1;
+    row.header().supportStart=4*id;row.header().supportCount=avbdIsNodalMaterial(row.header().kernelId)?4:0;
     row.header().geometryIndex=id+1;row.header().flags=PxU8(id%256);
     auto& p=row.scalar();p.rho=float(id+1);p.lambda=-float(id+2);
     p.n=PxVec3(float(id),2,3);p.rA=PxVec3(1,float(id),3);p.rB=PxVec3(1,2,float(id));
@@ -26,7 +26,7 @@ static bool same(const AvbdRowConstRef& row,const AvbdRowBuilder& expected)
     if(row.header().kernelId!=expected.kernelId || row.header().bodyA!=expected.bodyA || row.header().bodyB!=expected.bodyB ||
        row.header().supportStart!=expected.supportStart || row.header().supportCount!=expected.supportCount ||
        row.header().geometryIndex!=expected.geometryIndex || row.header().flags!=expected.flags)return false;
-    const bool scalar=row.header().kernelId!=eAVBD_ROW_KERNEL_ELASTIC_FRAME && row.header().kernelId!=eAVBD_ROW_KERNEL_TETRAHEDRON;
+    const bool scalar=!avbdIsNodalMaterial(row.header().kernelId);
     if(row.hasScalar()!=scalar)return false;if(!scalar)return row.header().scalarIndex==0;
     const auto& a=row.scalar();const auto& b=expected.scalar();
     return a.rho==b.rho && a.lambda==b.lambda && a.n==b.n && a.rA==b.rA && a.rB==b.rB &&
@@ -69,7 +69,7 @@ int main()
     {rows.truncate(count);scalarCount=0;for(const auto row:rows)scalarCount+=row.hasScalar();failures+=rows.scalarCount()!=scalarCount;}
     rows.truncate(0);failures+=!rows.empty() || rows.scalarCount()!=0;
     for(PxU32 i=0;i<4096;++i)
-    {AvbdRow row={};row.header().bodyA=i;row.header().bodyB=i+1;row.header().kernelId=i%2?eAVBD_ROW_KERNEL_ELASTIC_FRAME:eAVBD_ROW_KERNEL_TETRAHEDRON;rows.pushBack(row);}
+    {AvbdRow row={};row.header().bodyA=i;row.header().bodyB=i+1;row.header().kernelId=i%2?eAVBD_ROW_KERNEL_NODAL_SHELL:eAVBD_ROW_KERNEL_NODAL_VOLUME;rows.pushBack(row);}
     failures+=rows.scalarCount()!=0 || rows.bytes()!=PxU64(4096)*sizeof(AvbdRow);
     const AvbdRows& immutable=rows;PxU32 visited=0;for(const auto row:immutable){failures+=row.hasScalar();++visited;}
     failures+=visited!=rows.size();

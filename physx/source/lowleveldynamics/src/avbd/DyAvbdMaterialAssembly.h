@@ -1,10 +1,32 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 #ifndef DY_AVBD_MATERIAL_ASSEMBLY_H
 #define DY_AVBD_MATERIAL_ASSEMBLY_H
 #include "DyAvbdBlockGroup.h"
-#include "DyAvbdElasticFrame.h"
-#include "DyAvbdTetrahedron.h"
 
 namespace physx { namespace Dy {
 PX_FORCE_INLINE void avbdAddOuter(PxReal H[6][6],const PxVec3& jLin,const PxVec3& jAng,PxReal s)
@@ -45,49 +67,5 @@ template<class Scalar,PxU32 FactorCapacity=16> struct AvbdRigidAssemblyT
     {avbdAddOuter(hessian,linear,angular,curvature);record(row,linear,angular,curvature,rank);}
 };
 typedef AvbdRigidAssemblyT<PxReal> AvbdRigidAssembly;
-
-template<class Scalar> inline void avbdAssembleElasticFrame(PxU32 row,const AvbdElasticFrameEvaluation& e,
-    const PxU32 endpoints[2],const PxU32* blocks,PxU32 count,AvbdRigidAssemblyT<Scalar>* output)
-{
-    for(PxU32 b=0;b<count;++b)
-    {
-        double gradient[6]={},root[9][6]={};bool incident=false;
-        for(PxU32 s=0;s<2;++s)if(endpoints[s]==blocks[b])
-        {
-            incident=true;
-            for(PxU32 d=0;d<6;++d)
-            {
-                gradient[d]+=e.gradient[6*s+d];
-                for(PxU32 r=0;r<9;++r)root[r][d]+=e.root[r][6*s+d];
-            }
-        }
-        if(!incident)continue;
-        for(PxU32 d=0;d<6;++d)output[b].gradient[d]+=Scalar(gradient[d]);
-        for(PxU32 r=0;r<9;++r)output[b].addFactor(row,
-            PxVec3(PxReal(root[r][0]),PxReal(root[r][1]),PxReal(root[r][2])),
-            PxVec3(PxReal(root[r][3]),PxReal(root[r][4]),PxReal(root[r][5])),1,r);
-    }
-}
-
-template<class Scalar> inline void avbdAssembleTetrahedron(PxU32 row,const AvbdTetrahedronEvaluation& e,
-    const PxU32 supports[4],const PxVec3 arms[4],const PxU32* blocks,PxU32 count,AvbdRigidAssemblyT<Scalar>* output)
-{
-    for(PxU32 b=0;b<count;++b)
-    {
-        PxVec3d linear(0),angular(0);bool incident=false;
-        // Several points may belong to one body. Merge their Jacobians
-        // BEFORE forming an outer product, including all within-body terms.
-        for(PxU32 s=0;s<4;++s)if(supports[s]==blocks[b])
-        {
-            incident=true;const PxVec3d& j=e.jacobians[s];
-            linear+=j;angular+=PxVec3d(arms[s].x,arms[s].y,arms[s].z).cross(j);
-        }
-        if(!incident)continue;
-        output[b].addFactor(row,PxVec3(PxReal(linear.x),PxReal(linear.y),PxReal(linear.z)),
-            PxVec3(PxReal(angular.x),PxReal(angular.y),PxReal(angular.z)),PxReal(e.curvature));
-        const PxVec3d gl=linear*e.gradient,ga=angular*e.gradient;
-        for(PxU32 d=0;d<3;++d){output[b].gradient[d]+=Scalar(gl[d]);output[b].gradient[d+3]+=Scalar(ga[d]);}
-    }
-}
 } }
 #endif

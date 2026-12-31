@@ -1,5 +1,29 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 #ifndef DY_AVBD_ROWS_H
 #define DY_AVBD_ROWS_H
 #include "foundation/PxArray.h"
@@ -33,8 +57,6 @@ enum AvbdRowKernel
 	eAVBD_ROW_KERNEL_TRIANGLE_DOMAIN,
 	eAVBD_ROW_KERNEL_CONTACT_FRAME,
 	eAVBD_ROW_KERNEL_FINITE_SPRING,
-	eAVBD_ROW_KERNEL_TETRAHEDRON,
-    eAVBD_ROW_KERNEL_ELASTIC_FRAME,
     eAVBD_ROW_KERNEL_NP_CONTACT,
     eAVBD_ROW_KERNEL_NODAL_SHELL,
     eAVBD_ROW_KERNEL_NODAL_VOLUME,
@@ -110,10 +132,9 @@ struct AvbdScalarRowPayload
 	PxReal restitution;
 	PxU8 articAxis;
 	PxU8 articFlip;
-	// solverPrep angular rows whose objective is an integrated step angle.
-	// This covers velocity targets and angular couplings such as gear rows
-	// without inspecting an extension concrete type.
-	PxU8 integratedAngular;
+	// Evaluate C0 + J * (pose - step start) for frozen solverPrep coordinates
+	// such as transmissions, fixed-arm stops and restitution targets.
+	PxU8 integratedMotion;
 	// A Px1D spring/drive is a physical force objective, not a hard-row AL
 	// multiplier. Its position and this-step velocity residuals share J but
 	// retain their authored coefficients.
@@ -135,6 +156,15 @@ struct AvbdScalarRowPayload
 	// Rigid NP prefix publishes a point impulse (N s). An attachment
     // suffix binds its own persistent force coordinate (N).
     PxReal* reactionOutput;
+	// Step-invariant cached quantities to avoid redundant quaternion rotations
+	// and mobility inversions inside primal/dual/energy hot loops.
+	PxVec3 startRelAnchor;
+	PxReal cachedInvMobility;
+	PxReal cachedPointMinMass;
+	PxReal cachedPointMaxMass;
+	PxU8 startRelAnchorValid; // bit 0: startRelAnchor valid; bit 1: rA==ogcRA && rB==ogcRB
+	PxU8 cachedMobilityValid; // 1: cachedInvMobility/pointMass valid
+	PxU8 mixedPoint; // Point equality with additional angular rows in the same joint.
 };
 
 // Short-lived views never escape a synchronous solve/preparation operation.
@@ -233,13 +263,13 @@ public:
     void pushBack(const AvbdRowBuilder& source)
     {
         AvbdRow h=source;h.scalarIndex=0;
-        if(h.kernelId!=eAVBD_ROW_KERNEL_ELASTIC_FRAME && h.kernelId!=eAVBD_ROW_KERNEL_TETRAHEDRON && !avbdIsNodalMaterial(h.kernelId))
+        if(!avbdIsNodalMaterial(h.kernelId))
         {mScalars.pushBack(source.scalar());h.scalarIndex=mScalars.size();}
         mHeaders.pushBack(h);
     }
     void pushBack(const AvbdRow& source)
     {
-        PX_ASSERT(source.kernelId==eAVBD_ROW_KERNEL_ELASTIC_FRAME || source.kernelId==eAVBD_ROW_KERNEL_TETRAHEDRON || avbdIsNodalMaterial(source.kernelId));
+        PX_ASSERT(avbdIsNodalMaterial(source.kernelId));
         AvbdRow h=source;h.scalarIndex=0;mHeaders.pushBack(h);
     }
     AvbdRowRef operator[](PxU32 i)

@@ -4,13 +4,20 @@ import benchmark_avbd_dense_scaling as b
 
 
 class DevelopmentStages(unittest.TestCase):
-    def fixture(self, code=0, status='PASS reason=none'):
+    def fixture(self, code=0, status='PASS reason=none', separation=59):
         lines = ['[AVBD_VOLUME_ROUTE] model=particle3 iterations=8',
                  '[AVBD_GATE] solver=avbd snippet=SnippetDeformableVolumeAVBD case=visual-showcase '
                  'capability=SUPPORTED nonFinite=0 fatalErrors=0 completedFrames=360 status=' + status,
                  '[FIVE_REBOUND] pair=cone-ground contactFrame=1 departureFrame=2',
                  '[FIVE_REBOUND] pair=prism-sphere contactFrame=45 departureFrame=0']
+        if separation is not None:
+            lines.append(f'[FIVE_CONTACT_RESIDENCE] pair=prism-sphere firstEntry=45 sustainedExit={separation}')
         return b.observe('five', lines, code, 'fixture')
+
+    def test_separation_requires_a_measured_exit_after_impact(self):
+        for exit_frame, expected in [(0, 'FAIL'), (45, 'FAIL'), (361, 'FAIL'), (None, 'HOLD'), (59, 'PASS')]:
+            row = self.fixture(separation=exit_frame)
+            self.assertEqual(b.development_decision('coverage', [row])['status'], expected)
 
     def test_collect_with_known_defect_without_promoting(self):
         row = self.fixture()
@@ -53,6 +60,16 @@ class ProfileCounters(unittest.TestCase):
         self.assertIsNone(r['primalConcurrency'])
         self.assertEqual(r['primalWaves'],0)
         self.assertIn('Legacy stage 0',r['profileScopes']['primalSpanMs'])
+
+    def test_registered_budget_is_measured_on_every_frame_and_dense_node(self):
+        rows = [s.replace("iterations=4", "iterations=8").replace("particle3=25", "particle3=100 nodalSolves=800")
+                for s in self.fixture()] + ["[DRAPE_GRID] vertices=25"]
+        record = b.profile_metrics(rows, "dense", 150, 4, "fixture", 8)
+        self.assertEqual(record["actualIterations"], 8)
+        for old, new in [("iterations=8", "iterations=4"), ("nodalSolves=800", "nodalSolves=400"),
+                         ("poseForcePublications=1", "poseForcePublications=2")]:
+            with self.assertRaises(ValueError):
+                b.profile_metrics([s.replace(old, new) for s in rows], "dense", 150, 4, "fixture", 8)
 
     def test_executed_legacy_counter_keeps_its_value_and_scope(self):
         r=b.profile_metrics(self.fixture(2,3),'cloth',150,4,'fixture')

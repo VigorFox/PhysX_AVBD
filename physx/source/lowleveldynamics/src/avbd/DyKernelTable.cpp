@@ -1,25 +1,44 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
 
 #include "avbd/DyKernelTable.h"
 #include "avbd/DyAvbdPointResponse.h"
 #include "avbd/DyAvbdContactMaterial.h"
 #include "avbd/DyAvbdMaterialAssembly.h"
-#include "avbd/DyAvbdSparseSymmetric.h"
-#include "avbd/DyAvbdLocalResponse.h"
-#include "avbd/DyAvbdBoundedResponse.h"
 #include "avbd/DyAvbdNonlinearBlock.h"
 #include "avbd/DyAvbdNonlinearGroup.h"
 #include "avbd/DyAvbdLocalWork.h"
 #include "avbd/DyAvbdKernelsScalar.h"
 #include "avbd/DyAvbdVbd.h"
 #include "avbd/DyAvbdBlockGroup.h"
-#include "avbd/DyAvbdElasticFrame.h"
-#include "avbd/DyAvbdFrameAssembly.h"
 #include "avbd/DyAvbdNodalShell.h"
 #include "avbd/DyAvbdNodalVolume.h"
 #include "avbd/DyAvbdHingeBatch.h"
 #include "avbd/DyAvbdMembraneBatch.h"
+#include "avbd/DyAvbdVolumeBatch.h"
 #include "foundation/PxMemory.h"
 #include "foundation/PxMath.h"
 #include <cstring>
@@ -27,16 +46,17 @@
 #if defined(PX_AVBD_AVX256)
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
 namespace physx { namespace Dy { void avbdContactMaterialAvx256(void*); void avbdRankOneAvx256(void*); void avbdHingeBatch8Avx256(void*); void avbdMembraneBatch8Avx256(void*); } }
+#if defined(PX_AVBD_AVX2_FMA)
+namespace physx { namespace Dy { void avbdContactMaterialAvx2Fma(void*); void avbdRankOneAvx2Fma(void*); void avbdHingeBatch8Avx2Fma(void*); void avbdMembraneBatch8Avx2Fma(void*); void avbdVolumeBatch8Avx2Fma(void*); } }
+#endif
 #elif PX_A64 && PX_NEON
 #include <arm_neon.h>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #endif
 
 using namespace physx;
@@ -61,6 +81,26 @@ bool avbdUseAvx256()
     return __builtin_cpu_supports("avx");
 #endif
 }
+#if defined(PX_AVBD_AVX2_FMA)
+bool avbdUseAvx2Fma()
+{
+    const char* cap=std::getenv("PHYSX_AVBD_CPU_ISA");
+    if(cap && (std::strcmp(cap,"sse2")==0 || std::strcmp(cap,"avx")==0 || std::strcmp(cap,"avx256")==0))
+        return false;
+#if defined(_MSC_VER)
+    int cpu0[4];
+    __cpuidex(cpu0,0,0);
+    if(cpu0[0] < 7) return false;
+    int cpu1[4], cpu7[4];
+    __cpuidex(cpu1,1,0);
+    __cpuidex(cpu7,7,0);
+    const int avxFmaState=(1<<27)|(1<<28)|(1<<12);
+    return (cpu1[2]&avxFmaState)==avxFmaState && (_xgetbv(0)&6)==6 && (cpu7[1]&(1<<5))!=0;
+#else
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#endif
+}
+#endif
 #endif
 void launchScalarRankOne(void* data)
 {
@@ -106,7 +146,7 @@ void launchRigidRankOne(void* data)
 #endif
 
 void launchNodalShell(void* args)
-{auto& a=*static_cast<AvbdNodalShellArgs*>(args);*a.output=avbdSampleNodalShell(*a.rest,a.positions,a.mu,a.lambda,a.bending,a.corner,a.weights,a.work);}
+{auto& a=*static_cast<AvbdNodalShellArgs*>(args);*a.output=avbdSampleNodalShell(*a.rest,a.positions,a.mu,a.lambda,a.bending,a.corner,a.weights,a.work,a.startMetric,a.viscosity);}
 void launchNodalHingeBatch(void* args)
 {AvbdHingeBatchKernel<AvbdNodalReal>::sample(*static_cast<AvbdHingeBatchArgs*>(args));}
 void launchMembraneBatch(void* args)
@@ -115,6 +155,8 @@ void launchNodalHingeBatch8(void* args)
 {AvbdHingeBatch8Kernel<AvbdNodalReal>::sample(*static_cast<AvbdHingeBatch8Args*>(args));}
 void launchMembraneBatch8(void* args)
 {AvbdMembraneBatch8Kernel<AvbdNodalReal>::sample(*static_cast<AvbdMembraneBatch8Args*>(args));}
+void launchVolumeBatch8(void* args)
+{AvbdVolumeBatch8Kernel<AvbdNodalReal>::sample(*static_cast<AvbdVolumeBatch8Args*>(args));}
 void launchNodalSolve3(void* args)
 {
     auto& a=*static_cast<AvbdNodalSolveArgs*>(args);
@@ -134,54 +176,13 @@ void launchLocalNonlinearGroup(void* args)
 {
     auto& a=*static_cast<AvbdLocalNonlinearGroupArgs*>(args);
     if(a.loop)
-        a.solved=!a.loop->failed.load(std::memory_order_relaxed) && (a.reverse?a.loop->backColumn(a.pivot):a.loop->factorColumn(a.pivot));
+        a.solved=!a.loop->isFailed() && (a.reverse?a.loop->backColumn(a.pivot):a.loop->factorColumn(a.pivot));
     else a.group->solve();
 }
 void launchNonlinearGroup(void* args)
 {static_cast<AvbdNonlinearGroupArgs*>(args)->group->solve();}
 void launchLocalReduction(void* args)
 {auto& a=*static_cast<AvbdLocalReductionArgs*>(args);a.result->merge(*a.a,*a.b,a.trial);}
-void launchSparseFactor(void* args)
-{auto& a=*static_cast<AvbdSparseFactorArgs*>(args);*a.solved=a.matrix->factor();}
-void launchSparseSolve(void* args)
-{auto& a=*static_cast<AvbdSparseSolveArgs*>(args);*a.solved=a.matrix->solve(a.rhs,a.solution);}
-void launchLocalPrimal(void* args)
-{auto& a=*static_cast<AvbdLocalSweepArgs*>(args);a.response->primal(a.force,a.step,a.begin,a.end);}
-void launchLocalDual(void* args)
-{auto& a=*static_cast<AvbdLocalSweepArgs*>(args);a.response->dual(a.step,a.force,a.begin,a.end);}
-void launchLocalCorrection(void* args)
-{auto& a=*static_cast<AvbdLocalCorrectionArgs*>(args);a.accepted=a.correction->correct(*a.step,*a.force,*a.iterations);}
-void launchBoundedBatch(void* args)
-{auto& a=*static_cast<AvbdBoundedBatchArgs*>(args);a.executed=a.response->run(a.begin,a.end);}
-void launchCoulombNcp(void* args)
-{
-    avbdSolveCoulombNcp(*static_cast<AvbdCoulombNcpArgs*>(args));
-}
-void launchMixedKkt(void* args)
-{
-    avbdSolveMixedKkt(*static_cast<AvbdMixedKktArgs*>(args));
-}
-struct FrozenOperator
-{
-    void* context;
-    AvbdOperatorFn product,inverse;
-    void apply(const double* x,double* y) const {product(context,x,y);}
-    void precondition(const double* x,double* y) const {inverse(context,x,y);}
-};
-void launchLinearResponse(void* args)
-{
-    AvbdLinearResponseArgs& a=*static_cast<AvbdLinearResponseArgs*>(args);
-    const FrozenOperator op={a.context,a.apply,a.precondition};
-    *a.result=avbdLinearResponse(op,a.size,a.rhs,a.solution,a.work,a.budget,
-        a.relativeTolerance,a.absoluteTolerance);
-}
-void launchNormalCone(void* args)
-{
-    AvbdNormalConeArgs& a=*static_cast<AvbdNormalConeArgs*>(args);
-    const FrozenOperator op={a.context,a.apply,NULL};
-    *a.result=avbdSolveNormalCone(op,a.size,a.bilateral,a.demand,a.diagonal,
-        a.force,a.work,a.active,a.activeBudget,a.krylovBudget,a.tolerance);
-}
 void launchNpDomain(void* args)
 {
     AvbdNpDomainArgs& a=*static_cast<AvbdNpDomainArgs*>(args);
@@ -194,28 +195,6 @@ void launchRigidGroup(void* args)
     AvbdGroupSolveArgs* a=static_cast<AvbdGroupSolveArgs*>(args);
     *a->solved=avbdSolveBlockGroup(*a);
 }
-void launchTetrahedronMaterial(void* args)
-{
-    AvbdTetrahedronArgs* a=static_cast<AvbdTetrahedronArgs*>(args);
-    *a->evaluation=avbdEvaluateTetrahedron(*a->material,a->points);
-}
-void launchElasticFrameMaterial(void* args)
-{
-    AvbdElasticFrameArgs* a=static_cast<AvbdElasticFrameArgs*>(args);
-    switch(a->request)
-    {
-    case AvbdElasticFrameRequest::Energy:
-        *static_cast<AvbdElasticFrameEnergy*>(a->output)=avbdEvaluateElasticFrameEnergy(*a->material,a->poses);break;
-    case AvbdElasticFrameRequest::Contribution:
-        *static_cast<AvbdElasticFrameContribution*>(a->output)=avbdEvaluateElasticFrameContribution(*a->material,a->poses,a->derivativeBody);break;
-    case AvbdElasticFrameRequest::Reference:
-    case AvbdElasticFrameRequest::ReferenceGradient:
-        *static_cast<AvbdElasticFrameEvaluation*>(a->output)=avbdEvaluateElasticFrame(*a->material,a->poses,true,
-            a->request==AvbdElasticFrameRequest::Reference);break;
-    }
-}
-void launchFrameAssembly(void* args)
-{avbdAssembleFramePacket(*static_cast<AvbdFrameAssemblyArgs*>(args));}
 
 void launchPointResponse(void* args)
 {
@@ -262,30 +241,18 @@ KernelTable KernelTable::makeAvbdCpuScalar()
     t.bound[AVBD_MEMBRANE_BATCH]=&launchMembraneBatch;
     t.bound[AVBD_NODAL_HINGE_BATCH8]=&launchNodalHingeBatch8;
     t.bound[AVBD_MEMBRANE_BATCH8]=&launchMembraneBatch8;
+    t.bound[AVBD_NODAL_VOLUME_BATCH8]=&launchVolumeBatch8;
     t.bound[AVBD_CONTACT_MATERIAL_BATCH]=&avbdContactMaterialBatchImpl<contactMaterial::ScalarSpatial>;
     t.bound[AVBD_RIGID_RANK_ONE]=&launchScalarRankOne;
     t.bound[AVBD_MEMBRANE_PRIMAL]=&launchMembranePrimal;
     t.bound[AVBD_NODAL_VOLUME]=&launchNodalVolume;
     t.bound[AVBD_NODAL_SOLVE3]=&launchNodalSolve3;
-    t.bound[AVBD_LINEAR_RESPONSE]=&launchLinearResponse;
-    t.bound[AVBD_NORMAL_CONE]=&launchNormalCone;
-    t.bound[AVBD_MIXED_KKT]=&launchMixedKkt;
-    t.bound[AVBD_COULOMB_NCP]=&launchCoulombNcp;
-    t.bound[AVBD_SPARSE_FACTOR]=&launchSparseFactor;
-    t.bound[AVBD_SPARSE_SOLVE]=&launchSparseSolve;
-    t.bound[AVBD_LOCAL_PRIMAL]=&launchLocalPrimal;
-    t.bound[AVBD_LOCAL_DUAL]=&launchLocalDual;
-    t.bound[AVBD_LOCAL_CORRECTION]=&launchLocalCorrection;
-    t.bound[AVBD_BOUNDED_BATCH]=&launchBoundedBatch;
     t.bound[AVBD_NONLINEAR_BLOCK]=&launchNonlinearBlock;
     t.bound[AVBD_NONLINEAR_GROUP]=&launchNonlinearGroup;
     t.bound[AVBD_LOCAL_NONLINEAR_GROUP]=&launchLocalNonlinearGroup;
     t.bound[AVBD_LOCAL_REDUCTION]=&launchLocalReduction;
 	t.bound[AVBD_NP_DOMAIN]=&launchNpDomain;
 	t.bound[AVBD_RIGID_GROUP]=&launchRigidGroup;
-	t.bound[AVBD_TETRAHEDRON_MATERIAL] = &launchTetrahedronMaterial;
-    t.bound[AVBD_ELASTIC_FRAME_MATERIAL] = &launchElasticFrameMaterial;
-    t.bound[AVBD_ELASTIC_FRAME_BATCH] = &launchFrameAssembly;
 	t.bound[AVBD_LDLT6] = &launchLdlt6;
     t.bound[AVBD_POINT_RESPONSE] = &launchPointResponse;
 	t.bound[AVBD_LDLT3] = &launchLdlt3;
@@ -303,9 +270,29 @@ KernelTable KernelTable::makeAvbdCpu()
     t.bound[AVBD_CONTACT_MATERIAL_BATCH]=&avbdContactMaterialBatch;
     t.bound[AVBD_RIGID_RANK_ONE]=&launchRigidRankOne;
 #if defined(PX_AVBD_AVX256)
-    const bool wide=avbdUseAvx256();
+#if defined(PX_AVBD_AVX2_FMA)
+    const bool avx2Fma=avbdUseAvx2Fma();
+#else
+    const bool avx2Fma=false;
+#endif
+    const bool wide=avx2Fma || avbdUseAvx256();
     if(std::getenv("PHYSX_AVBD_MATERIAL_STATS"))
-        std::fprintf(stderr,"[AVBD_CPU_KERNELS] rigidRankOne=%s contactMaterial=%s\n",wide?"avx256":"sse2",wide?"avx256":"sse2");
+    {
+        const char* isa = avx2Fma ? "avx2_fma" : (wide ? "avx256" : "sse2");
+        std::fprintf(stderr,"[AVBD_CPU_KERNELS] rigidRankOne=%s contactMaterial=%s\n",isa,isa);
+    }
+#if defined(PX_AVBD_AVX2_FMA)
+    if(avx2Fma)
+    {
+        t.device=DEVICE_AVX2_FMA;
+        t.bound[AVBD_CONTACT_MATERIAL_BATCH]=&avbdContactMaterialAvx2Fma;
+        t.bound[AVBD_RIGID_RANK_ONE]=&avbdRankOneAvx2Fma;
+        t.bound[AVBD_NODAL_HINGE_BATCH8]=&avbdHingeBatch8Avx2Fma;
+        t.bound[AVBD_MEMBRANE_BATCH8]=&avbdMembraneBatch8Avx2Fma;
+        t.bound[AVBD_NODAL_VOLUME_BATCH8]=&avbdVolumeBatch8Avx2Fma;
+    }
+    else
+#endif
     if(wide)
     {
         t.device=DEVICE_AVX256;
@@ -329,6 +316,16 @@ KernelTable KernelTable::makeAvbdCpu()
     }
 #endif
     return t;
+}
+
+bool Dy::avbdCpuSupportsAvx2Fma()
+{
+#if defined(PX_AVBD_AVX256) && defined(PX_AVBD_AVX2_FMA)
+    static const bool supported = avbdUseAvx2Fma();
+    return supported;
+#else
+    return false;
+#endif
 }
 
 bool Dy::avbdKernelLdltSelfCheck()

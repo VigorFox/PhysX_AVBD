@@ -432,7 +432,12 @@ void PxgTGSCudaSolverCore::gpuMemDmaUpBodyData(Cm::PinnableArray<PxgSolverBodyDa
 
 	const PxU32 totalBodiesSize = (numRigidBodyMirrorBodies + numArticConstraintMirrorBodies + numAccumulationBodies + numOutputBodies);
 	//Allocate solver body pool
-	mSolverBodyPool.allocate(sizeof(float4) * totalBodiesSize, PX_FL);
+	const size_t solverBodyPoolBytes = sizeof(float4) * totalBodiesSize;
+	mSolverBodyPool.allocate(solverBodyPoolBytes, PX_FL);
+	// ZeroBodiesTGS() only clears the dynamic batch mirror slots; zero the full pool so static
+	// and self-articulation mirror slots never expose stale/uninitialised data on reused buffers.
+	if (solverBodyPoolBytes > 0 && mSolverBodyPool.getDevicePtr())
+		mCudaContext->memsetD32Async(mSolverBodyPool.getDevicePtr(), 0, solverBodyPoolBytes / 4u, mStream);
 
 	const PxU32 numEncodedReferenceCount = numSolverBodies * ((PxMax(1u, nbSlabs) + 31) / 32);
 	mSolverEncodedReferenceCount.allocate(sizeof(PxU32) * numEncodedReferenceCount, PX_FL);
@@ -589,6 +594,24 @@ void PxgTGSCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& hostA
 	mFrictionHeaderBlockStream.allocate(totalContactBatches * sizeof(PxgTGSBlockSolverFrictionHeader), PX_FL);
 	mContactBlockStream.allocate(totalContactBlocks * sizeof(PxgTGSBlockSolverContactPoint), PX_FL);
 	mFrictionBlockStream.allocate(totalFrictionBlocks * sizeof(PxgTGSBlockSolverContactFriction), PX_FL);
+
+	// The prep kernels only write lanes below a batch's mDescStride; zero the 32-wide block
+	// streams so unused lanes cannot carry stale/uninitialised values across buffer reuse.
+	if (totalContactBatches > 0)
+	{
+		if (mContactHeaderBlockStream.getDevicePtr())
+			mCudaContext->memsetD32Async(mContactHeaderBlockStream.getDevicePtr(), 0,
+				(size_t)(totalContactBatches * sizeof(PxgTGSBlockSolverContactHeader)) / 4u, mStream);
+		if (mFrictionHeaderBlockStream.getDevicePtr())
+			mCudaContext->memsetD32Async(mFrictionHeaderBlockStream.getDevicePtr(), 0,
+				(size_t)(totalContactBatches * sizeof(PxgTGSBlockSolverFrictionHeader)) / 4u, mStream);
+	}
+	if (totalContactBlocks > 0 && mContactBlockStream.getDevicePtr())
+		mCudaContext->memsetD32Async(mContactBlockStream.getDevicePtr(), 0,
+			(size_t)(totalContactBlocks * sizeof(PxgTGSBlockSolverContactPoint)) / 4u, mStream);
+	if (totalFrictionBlocks > 0 && mFrictionBlockStream.getDevicePtr())
+		mCudaContext->memsetD32Async(mFrictionBlockStream.getDevicePtr(), 0,
+			(size_t)(totalFrictionBlocks * sizeof(PxgTGSBlockSolverContactFriction)) / 4u, mStream);
 
 	mGpuContactBlockBuffer.allocate(totalContactBlocks * sizeof(PxgBlockContactPoint), PX_FL);
 
@@ -751,12 +774,13 @@ void PxgTGSCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU constraintPartition fail to launch kernel!!\n");
 	}
 
-	if (copyStreamsToHost)
+	if (copyAllToHost)
 	{
 		PxcDataStreamPool& frictionPatchesStreamPool = mGpuContext->getFrictionPatchStreamPool();
-		if (frictionPatchesStreamPool.mSharedDataIndexGPU > 0)
+		if (copyStreamsToHost && frictionPatchesStreamPool.mSharedDataIndexGPU > 0)
 			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mHostDataStream, mFrictionPatches.getDevicePtr(),
 				frictionPatchesStreamPool.mSharedDataIndexGPU, mStream2);
+		// CPU fallback narrowphase reads back its upper-region friction patches next frame.
 		if (frictionPatchesStreamPool.mSharedDataIndex > 0)
 			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mHostDataStream + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,
 				mFrictionPatches.getDevicePtr() + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,

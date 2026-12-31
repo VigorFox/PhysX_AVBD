@@ -1,10 +1,35 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 #ifndef DY_AVBD_NODAL_SHELL_H
 #define DY_AVBD_NODAL_SHELL_H
 #include "foundation/PxMat33.h"
 #include "foundation/PxMath.h"
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 
 namespace physx { namespace Dy {
@@ -78,7 +103,7 @@ template<class T> PX_CUDA_CALLABLE inline bool avbdMembranePath(const PxVec3T<T>
 // mu/lambda are plane-stress coefficients integrated through the sheet thickness.
 template<class T> PX_CUDA_CALLABLE inline AvbdNodalShellSampleT<T> avbdSampleNodalShell(
     const AvbdNodalShellRestT<T>& rest,const PxVec3T<T>* x,T mu,T lambda,T bend,PxU32 corner,const T* weights=NULL,
-    AvbdNodalWorkT<T>* work=NULL)
+    AvbdNodalWorkT<T>* work=NULL,const PxVec3T<T>* startMetric=NULL,T viscosity=T(0))
 {
     typedef PxVec3T<T> V;
     AvbdNodalShellSampleT<T> out;
@@ -95,6 +120,14 @@ template<class T> PX_CUDA_CALLABLE inline AvbdNodalShellSampleT<T> avbdSampleNod
         out.areaRatio=F0.cross(F1).magnitude();
         if(!(out.areaRatio>T(0)))return out;
         out.energy=T(.25)*u*(a*a+b*b+T(2)*c*c)+T(.125)*l*trace*trace;
+        const bool hasVisc=(startMetric!=NULL && viscosity>T(0));
+        const T av=hasVisc?(F0.magnitudeSquared()-startMetric->x):T(0);
+        const T bv=hasVisc?(F1.magnitudeSquared()-startMetric->y):T(0);
+        const T cv=hasVisc?(F0.dot(F1)-startMetric->z):T(0);
+        const T trv=av+bv;
+        const T uv=hasVisc?(u*viscosity):T(0),lv=hasVisc?(l*viscosity):T(0);
+        if(hasVisc)
+            out.energy+=T(.25)*uv*(av*av+bv*bv+T(2)*cv*cv)+T(.125)*lv*trv*trv;
         if(corner<3 || weights)
         {
             V shape(0);if(weights){for(PxU32 i=0;i<3;++i)shape+=rest.shape[i]*weights[i];}
@@ -105,6 +138,13 @@ template<class T> PX_CUDA_CALLABLE inline AvbdNodalShellSampleT<T> avbdSampleNod
             const V w=F0*s+F1*t;
             out.metric=(avbdNodalOuter(F0,F0)+avbdNodalOuter(F1,F1))*(u*(s*s+t*t))+
                 avbdNodalOuter(w,w)*(u+l);
+            if(hasVisc)
+            {
+                out.gradient+=(F0*(uv*av+T(.5)*lv*trv)+F1*(uv*cv))*s+
+                    (F1*(uv*bv+T(.5)*lv*trv)+F0*(uv*cv))*t;
+                out.metric+=(avbdNodalOuter(F0,F0)+avbdNodalOuter(F1,F1))*(uv*(s*s+t*t))+
+                    avbdNodalOuter(w,w)*(uv+lv);
+            }
             if(work)
             {
                 const T ss=s*s+t*t;
@@ -112,6 +152,12 @@ template<class T> PX_CUDA_CALLABLE inline AvbdNodalShellSampleT<T> avbdSampleNod
                 work->geometric=(u*a+T(.5)*l*trace)*s*s+(u*b+T(.5)*l*trace)*t*t+T(2)*u*c*s*t;
                 work->cubic=w*((u+T(.5)*l)*ss);
                 work->quartic=(T(.25)*u+T(.125)*l)*ss*ss;
+                if(hasVisc)
+                {
+                    work->geometric+=(uv*av+T(.5)*lv*trv)*s*s+(uv*bv+T(.5)*lv*trv)*t*t+T(2)*uv*cv*s*t;
+                    work->cubic+=w*((uv+T(.5)*lv)*ss);
+                    work->quartic+=(T(.25)*uv+T(.125)*lv)*ss*ss;
+                }
             }
         }
     }
@@ -125,6 +171,13 @@ template<class T> PX_CUDA_CALLABLE inline AvbdNodalShellSampleT<T> avbdSampleNod
         const T cosine=n0.dot(n1),sine=axis.dot(n0.cross(n1)),k=bend*rest.length;
         const T dc=cosine-rest.restCos,ds=sine-rest.restSin;
         out.energy=T(.5)*k*(dc*dc+ds*ds);out.areaRatio=PxMin(r0,r1);
+        const bool hasVisc=(startMetric!=NULL && viscosity>T(0) && startMetric->z>T(0));
+        const T kd=hasVisc?(k*viscosity):T(0);
+        if(hasVisc)
+        {
+            const T dcs=cosine-startMetric->x,dss=sine-startMetric->y;
+            out.energy+=T(.5)*kd*(dcs*dcs+dss*dss);
+        }
         if(corner<4 || weights)
         {
             T one[4]={};if(!weights){one[corner]=1;weights=one;}
@@ -133,6 +186,11 @@ template<class T> PX_CUDA_CALLABLE inline AvbdNodalShellSampleT<T> avbdSampleNod
                 n1*((edge*axis.dot(f)-(weights[1]-weights[2])*length)/r1);
             out.gradient=dTheta*(k*(sine*rest.restCos-cosine*rest.restSin));
             out.metric=avbdNodalOuter(dTheta,dTheta)*k;
+            if(hasVisc)
+            {
+                out.gradient+=dTheta*(kd*(sine*startMetric->x-cosine*startMetric->y));
+                out.metric+=avbdNodalOuter(dTheta,dTheta)*kd;
+            }
         }
     }
     else return out;
@@ -340,6 +398,8 @@ struct AvbdNodalShellArgs
     AvbdNodalShellSampleT<AvbdNodalReal>* output;
     const AvbdNodalReal* weights=NULL; // rank-one local coordinate, never a second material
     AvbdNodalWorkT<AvbdNodalReal>* work=NULL;
+    const AvbdNodalVec3* startMetric=NULL;
+    AvbdNodalReal viscosity=0;
 };
 struct AvbdNodalShellMaterial
 {
@@ -347,6 +407,8 @@ struct AvbdNodalShellMaterial
     AvbdNodalReal mu,lambda,bending;
     PxVec3* previous=NULL;
     bool warm=false;
+    AvbdNodalVec3 startMetric=AvbdNodalVec3(0);
+    AvbdNodalReal viscosity=0;
 };
 struct AvbdNodalSolveArgs
 {

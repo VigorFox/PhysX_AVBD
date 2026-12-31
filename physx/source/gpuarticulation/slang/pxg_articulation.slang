@@ -25021,8 +25021,78 @@ void pxgArtiClearStateDirtyWarpWgsl(uint stateDirtyBase, uint lane, bool clearLa
     }
 }
 
+void pxgArtiAvbdPushDirtyAndFlushWgsl(
+    uint blockData,
+    PxgArticulationBlockDataWgsl ab,
+    uint artiLinks,
+    uint artiDofs,
+    uint numLinks,
+    bool fixBase,
+    uint lane)
+{
+    for (uint index = numLinks - 1u; index > 0u; --index)
+    {
+        const uint linkData = artiLinks + index * 29184u;
+        const PxgArticulationBlockLinkDataWgsl ld = pxgArenaLdArticulationBlockLinkDataWgsl(linkData);
+        const PxgSpatialVector Z = pxgLoadSpatialVectorWgsl(ld.mScratchImpulse, lane);
+        if (Z.top.x == 0.0f && Z.top.y == 0.0f && Z.top.z == 0.0f &&
+            Z.bottom.x == 0.0f && Z.bottom.y == 0.0f && Z.bottom.z == 0.0f)
+            continue;
+        const uint dofData = artiDofs + pxgArenaU(ld.mJointOffset + lane * 4u) * 12160u;
+        const uint parent = pxgArenaU(ld.mParents + lane * 4u);
+        const PxgVec3 rw = pxgVec3(
+            pxgArenaF(ld.mRw_x + lane * 4u),
+            pxgArenaF(ld.mRw_y + lane * 4u),
+            pxgArenaF(ld.mRw_z + lane * 4u));
+        const uint dofCount = pxgArenaLdU8(ld.mDofs + lane);
+        const PxgSpatialVector propagatedZ = pxgPropagateImpulseWDeferredWgsl(rw, dofData, Z, dofCount, lane, float3(0.0f, 0.0f, 0.0f));
+        pxgAddSpatialVectorWgsl(pxgArenaLdArticulationBlockLinkDataWgsl(artiLinks + parent * 29184u).mScratchImpulse, propagatedZ, lane);
+        pxgStoreSpatialVectorWgsl(ld.mScratchImpulse, pxgSpatialVectorZero(), lane);
+    }
+    {
+        const uint rootScratch = pxgArenaLdArticulationBlockLinkDataWgsl(artiLinks).mScratchImpulse;
+        const PxgSpatialVector rootZ = pxgLoadSpatialVectorWgsl(rootScratch, lane);
+        if (rootZ.top.x != 0.0f || rootZ.top.y != 0.0f || rootZ.top.z != 0.0f ||
+            rootZ.bottom.x != 0.0f || rootZ.bottom.y != 0.0f || rootZ.bottom.z != 0.0f)
+        {
+            pxgAddSpatialVectorWgsl(ab.mRootDeferredZ, rootZ, lane);
+            pxgStoreSpatialVectorWgsl(rootScratch, pxgSpatialVectorZero(), lane);
+        }
+    }
+    pxgPxcFsFlushVelocityWgsl(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
+}
+
+[shader("compute")]
 [numthreads(32, 1, 1)]
-void artiAvbdSolveInternalAndFlush(
+void artiAvbdPushAndFlush(
+    uint scDesc,
+    uint onlyIfDirty,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const PxgArticulationCoreDescWgsl d = pxgArenaLdArticulationCoreDescWgsl(scDesc);
+    const uint lane = gtid.x;
+    const uint globalThreadIndex = gid.x * PXG_ARTI_WARP_SIZE + lane;
+    const uint blockData = d.mArticulationBlocks + gid.x * 7168u;
+    const PxgArticulationBlockDataWgsl ab = pxgArenaLdArticulationBlockDataWgsl(blockData);
+    const bool inRange = (globalThreadIndex < d.nbArticulations);
+    const uint dirtyFlag = inRange ? pxgArenaLdU8(ab.mStateDirty + lane) : 0u;
+    const bool active = inRange && (onlyIfDirty == 0u || dirtyFlag != 0u);
+    const uint numLinks = active ? pxgArenaU(ab.mNumLinks + lane * 4u) : 0u;
+    const bool didFlush = active && (dirtyFlag != 0u) && (numLinks > 0u);
+    if (didFlush)
+    {
+        const uint maxLinks = d.mMaxLinksPerArticulation;
+        const uint maxDofs = d.mMaxDofsPerArticulation;
+        const uint artiLinks = d.mArticulationLinkBlocks + gid.x * maxLinks * 29184u;
+        const uint artiDofs = d.mArticulationDofBlocks + gid.x * maxDofs * 12160u;
+        const bool fixBase = ((pxgArenaU(ab.mFlags + lane * 4u) & PXG_ARTI_FIX_BASE) != 0u);
+        pxgArtiAvbdPushDirtyAndFlushWgsl(blockData, ab, artiLinks, artiDofs, numLinks, fixBase, lane);
+    }
+    pxgArtiClearStateDirtyWarpWgsl(ab.mStateDirty, lane, didFlush);
+}
+
+void pxgArtiAvbdSolveInternalAndFlushImplWgsl<let WithTendonMimic : bool>(
     uint scDesc,
     uint sharedDesc,
     float dt,
@@ -25031,8 +25101,8 @@ void artiAvbdSolveInternalAndFlush(
     uint numSweeps,
     uint onlyIfDirty,
     uint velocityIteration,
-    uint3 gid : SV_GroupID,
-    uint3 gtid : SV_GroupThreadID)
+    uint3 gid,
+    uint3 gtid)
 {
     const PxgArticulationCoreDescWgsl d = pxgArenaLdArticulationCoreDescWgsl(scDesc);
     const uint lane = gtid.x;
@@ -25052,51 +25122,30 @@ void artiAvbdSolveInternalAndFlush(
 
     const bool didInitialFlush = active && (dirtyFlag != 0u) && (numLinks > 0u);
     if (didInitialFlush)
-    {
-        for (uint index = numLinks - 1u; index > 0u; --index)
-        {
-            const uint linkData = artiLinks + index * 29184u;
-            const PxgArticulationBlockLinkDataWgsl ld = pxgArenaLdArticulationBlockLinkDataWgsl(linkData);
-            const uint dofData = artiDofs + pxgArenaU(ld.mJointOffset + lane * 4u) * 12160u;
-            const uint parent = pxgArenaU(ld.mParents + lane * 4u);
-            const PxgVec3 rw = pxgVec3(
-                pxgArenaF(ld.mRw_x + lane * 4u),
-                pxgArenaF(ld.mRw_y + lane * 4u),
-                pxgArenaF(ld.mRw_z + lane * 4u));
-            const uint dofCount = pxgArenaLdU8(ld.mDofs + lane);
-            const PxgSpatialVector Z = pxgLoadSpatialVectorWgsl(ld.mScratchImpulse, lane);
-            const PxgSpatialVector propagatedZ = pxgPropagateImpulseWDeferredWgsl(rw, dofData, Z, dofCount, lane, float3(0.0f, 0.0f, 0.0f));
-            pxgAddSpatialVectorWgsl(pxgArenaLdArticulationBlockLinkDataWgsl(artiLinks + parent * 29184u).mScratchImpulse, propagatedZ, lane);
-            pxgStoreSpatialVectorWgsl(ld.mScratchImpulse, pxgSpatialVectorZero(), lane);
-        }
-        {
-            const uint rootScratch = pxgArenaLdArticulationBlockLinkDataWgsl(artiLinks).mScratchImpulse;
-            const PxgSpatialVector rootZ = pxgLoadSpatialVectorWgsl(rootScratch, lane);
-            pxgAddSpatialVectorWgsl(ab.mRootDeferredZ, rootZ, lane);
-            pxgStoreSpatialVectorWgsl(rootScratch, pxgSpatialVectorZero(), lane);
-        }
-        pxgPxcFsFlushVelocityWgsl(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
-    }
+        pxgArtiAvbdPushDirtyAndFlushWgsl(blockData, ab, artiLinks, artiDofs, numLinks, fixBase, lane);
     pxgArtiClearStateDirtyWarpWgsl(ab.mStateDirty, lane, didInitialFlush);
 
-    const bool hasTendonOrMimic = active && (
+    const bool hasTendonOrMimic = WithTendonMimic && active && (
         (pxgArenaU(ab.mNumSpatialTendons + lane * 4u) != 0u) ||
         (pxgArenaU(ab.mNumFixedTendons + lane * 4u) != 0u) ||
         (pxgArenaU(ab.mNumMimicJoints + lane * 4u) != 0u));
 
+    const float effDt = (sharedDesc != 0u) ? pxgArenaF(sharedDesc + 76u) : dt;
+    const float effInvDt = (sharedDesc != 0u) ? pxgArenaF(sharedDesc + 84u) : invDt;
+
     for (uint sw = 0u; sw < numSweeps; ++sw)
     {
-        if (hasTendonOrMimic)
+        if (WithTendonMimic && hasTendonOrMimic)
         {
             pxgSolveInternalSpatialConstraintsWgsl(d, false, lane, gid.x);
             pxgSolveInternalFixedConstraintsWgsl(d, lane, gid.x);
-            pxgSolveInternalMimicJointConstraintsWgsl(d, articulationBiasCoefficient, dt, velocityIteration != 0u, lane, gid.x);
+            pxgSolveInternalMimicJointConstraintsWgsl(d, articulationBiasCoefficient, effDt, velocityIteration != 0u, lane, gid.x);
             pxgPxcFsFlushVelocityWgsl(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
         }
         if (active)
         {
             pxgArtiSolveInternalConstraints1TWgsl<true>(
-                scDesc, dt, invDt, 0.0f, velocityIteration,
+                scDesc, effDt, effInvDt, 0.0f, velocityIteration,
                 sharedDesc, articulationBiasCoefficient, 0.0f,
                 0u, 0u,
                 1u, 1u, 0u,
@@ -25105,6 +25154,44 @@ void artiAvbdSolveInternalAndFlush(
         }
         pxgArtiClearStateDirtyWarpWgsl(ab.mStateDirty, lane, active);
     }
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void artiAvbdSolveInternalAndFlushFast(
+    uint scDesc,
+    uint sharedDesc,
+    float dt,
+    float invDt,
+    float articulationBiasCoefficient,
+    uint numSweeps,
+    uint onlyIfDirty,
+    uint velocityIteration,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    pxgArtiAvbdSolveInternalAndFlushImplWgsl<false>(
+        scDesc, sharedDesc, dt, invDt, articulationBiasCoefficient,
+        numSweeps, onlyIfDirty, velocityIteration, gid, gtid);
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void artiAvbdSolveInternalAndFlush(
+    uint scDesc,
+    uint sharedDesc,
+    float dt,
+    float invDt,
+    float articulationBiasCoefficient,
+    uint numSweeps,
+    uint onlyIfDirty,
+    uint velocityIteration,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    pxgArtiAvbdSolveInternalAndFlushImplWgsl<true>(
+        scDesc, sharedDesc, dt, invDt, articulationBiasCoefficient,
+        numSweeps, onlyIfDirty, velocityIteration, gid, gtid);
 }
 #else
 // two warp each block
@@ -25136,9 +25223,74 @@ void artiPropagateRigidImpulsesAndSolveSelfConstraintsTGS1T(PxgArticulationCoreD
         &sharedDesc->base, doFriction != 0u, 0.0f, true, gid, gtid);
 }
 
+void pxgArtiAvbdPushDirtyAndFlush(
+    PxgArticulationBlockData* blockData,
+    PxgArticulationBlockLinkData* artiLinks,
+    PxgArticulationBlockDofData* artiDofs,
+    uint numLinks,
+    bool fixBase,
+    uint lane)
+{
+    for (uint index = numLinks - 1u; index > 0u; --index)
+    {
+        PxgArticulationBlockLinkData* linkData = &artiLinks[index];
+        const PxgSpatialVector Z = pxgLoadSpatialVector(linkData->mScratchImpulse, lane);
+        if (Z.top.x == 0.0f && Z.top.y == 0.0f && Z.top.z == 0.0f &&
+            Z.bottom.x == 0.0f && Z.bottom.y == 0.0f && Z.bottom.z == 0.0f)
+            continue;
+        PxgArticulationBlockDofData* dofData = &artiDofs[linkData->mJointOffset[lane]];
+        const uint parent = linkData->mParents[lane];
+        const PxgVec3 rw = pxgVec3(linkData->mRw_x[lane], linkData->mRw_y[lane], linkData->mRw_z[lane]);
+        const uint dofCount = linkData->mDofs[lane];
+        const PxgSpatialVector propagatedZ = pxgPropagateImpulseWDeferred(rw, dofData, Z, dofCount, lane, float3(0.0f, 0.0f, 0.0f));
+        pxgAddSpatialVector(artiLinks[parent].mScratchImpulse, propagatedZ, lane);
+        pxgStoreSpatialVector(linkData->mScratchImpulse, pxgSpatialVectorZero(), lane);
+    }
+    {
+        const PxgSpatialVector rootZ = pxgLoadSpatialVector(artiLinks[0].mScratchImpulse, lane);
+        if (rootZ.top.x != 0.0f || rootZ.top.y != 0.0f || rootZ.top.z != 0.0f ||
+            rootZ.bottom.x != 0.0f || rootZ.bottom.y != 0.0f || rootZ.bottom.z != 0.0f)
+        {
+            pxgAddSpatialVector(blockData->mRootDeferredZ, rootZ, lane);
+            pxgStoreSpatialVector(artiLinks[0].mScratchImpulse, pxgSpatialVectorZero(), lane);
+        }
+    }
+    pxgPxcFsFlushVelocity(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
+    blockData->mStateDirty[lane] = 0u;
+}
+
 [shader("compute")]
 [numthreads(32, 1, 1)]
-void artiAvbdSolveInternalAndFlush(
+void artiAvbdPushAndFlush(
+    PxgArticulationCoreDesc* scDesc,
+    uint onlyIfDirty,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const uint nbArticulations = scDesc->nbArticulations;
+    const uint lane = gtid.x;
+    const uint globalThreadIndex = gid.x * PXG_ARTI_WARP_SIZE + lane;
+    if (globalThreadIndex >= nbArticulations)
+        return;
+
+    PxgArticulationBlockData* blockData = &scDesc->mArticulationBlocks[gid.x];
+    const uint dirtyFlag = blockData->mStateDirty[lane];
+    if (onlyIfDirty != 0u && dirtyFlag == 0u)
+        return;
+
+    const uint numLinks = blockData->mNumLinks[lane];
+    if (dirtyFlag != 0u && numLinks > 0u)
+    {
+        const uint maxLinks = scDesc->mMaxLinksPerArticulation;
+        const uint maxDofs = scDesc->mMaxDofsPerArticulation;
+        PxgArticulationBlockLinkData* artiLinks = scDesc->mArticulationLinkBlocks + gid.x * maxLinks;
+        PxgArticulationBlockDofData* artiDofs = scDesc->mArticulationDofBlocks + gid.x * maxDofs;
+        const bool fixBase = (blockData->mFlags[lane] & PXG_ARTI_FIX_BASE) != 0u;
+        pxgArtiAvbdPushDirtyAndFlush(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
+    }
+}
+
+void pxgArtiAvbdSolveInternalAndFlushImpl<let WithTendonMimic : bool>(
     PxgArticulationCoreDesc* scDesc,
     PxgSolverSharedDescPGS* sharedDesc,
     float dt,
@@ -25147,8 +25299,8 @@ void artiAvbdSolveInternalAndFlush(
     uint numSweeps,
     uint onlyIfDirty,
     bool velocityIteration,
-    uint3 gid : SV_GroupID,
-    uint3 gtid : SV_GroupThreadID)
+    uint3 gid,
+    uint3 gtid)
 {
     const uint nbArticulations = scDesc->nbArticulations;
     const uint lane = gtid.x;
@@ -25169,46 +25321,29 @@ void artiAvbdSolveInternalAndFlush(
     const bool fixBase = (blockData->mFlags[lane] & PXG_ARTI_FIX_BASE) != 0u;
 
     if (dirtyFlag != 0u && numLinks > 0u)
-    {
-        for (uint index = numLinks - 1u; index > 0u; --index)
-        {
-            PxgArticulationBlockLinkData* linkData = &artiLinks[index];
-            PxgArticulationBlockDofData* dofData = &artiDofs[linkData->mJointOffset[lane]];
-            const uint parent = linkData->mParents[lane];
-            const PxgVec3 rw = pxgVec3(linkData->mRw_x[lane], linkData->mRw_y[lane], linkData->mRw_z[lane]);
-            const uint dofCount = linkData->mDofs[lane];
-            const PxgSpatialVector Z = pxgLoadSpatialVector(linkData->mScratchImpulse, lane);
-            const PxgSpatialVector propagatedZ = pxgPropagateImpulseWDeferred(rw, dofData, Z, dofCount, lane, float3(0.0f, 0.0f, 0.0f));
-            pxgAddSpatialVector(artiLinks[parent].mScratchImpulse, propagatedZ, lane);
-            pxgStoreSpatialVector(linkData->mScratchImpulse, pxgSpatialVectorZero(), lane);
-        }
-        {
-            const PxgSpatialVector rootZ = pxgLoadSpatialVector(artiLinks[0].mScratchImpulse, lane);
-            pxgAddSpatialVector(blockData->mRootDeferredZ, rootZ, lane);
-            pxgStoreSpatialVector(artiLinks[0].mScratchImpulse, pxgSpatialVectorZero(), lane);
-        }
-        pxgPxcFsFlushVelocity(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
-        blockData->mStateDirty[lane] = 0u;
-    }
+        pxgArtiAvbdPushDirtyAndFlush(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
 
-    const bool hasTendonOrMimic =
+    const bool hasTendonOrMimic = WithTendonMimic && (
         (blockData->mNumSpatialTendons[lane] != 0u) ||
         (blockData->mNumFixedTendons[lane] != 0u) ||
-        (blockData->mNumMimicJoints[lane] != 0u);
+        (blockData->mNumMimicJoints[lane] != 0u));
+
+    const float effDt = (sharedDesc != (PxgSolverSharedDescPGS*)0) ? sharedDesc->base.dt : dt;
+    const float effInvDt = (sharedDesc != (PxgSolverSharedDescPGS*)0) ? sharedDesc->base.invDtF32 : invDt;
 
     for (uint sw = 0u; sw < numSweeps; ++sw)
     {
-        if (hasTendonOrMimic)
+        if (WithTendonMimic && hasTendonOrMimic)
         {
             pxgSolveInternalSpatialConstraints(scDesc, false, lane, gid.x);
             pxgSolveInternalFixedConstraints(scDesc, false, lane, gid.x);
-            pxgSolveInternalMimicJointConstraints(scDesc, articulationBiasCoefficient, dt, invDt, velocityIteration, false, lane, gid.x);
+            pxgSolveInternalMimicJointConstraints(scDesc, articulationBiasCoefficient, effDt, effInvDt, velocityIteration, false, lane, gid.x);
             pxgPxcFsFlushVelocity(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
             blockData->mStateDirty[lane] = 0u;
         }
 
         pxgArtiSolveInternalConstraints1T(
-            scDesc, dt, invDt, 0.0f, velocityIteration ? 1u : 0u, (uint*)0, (uint*)0,
+            scDesc, effDt, effInvDt, 0.0f, velocityIteration ? 1u : 0u, (uint*)0, (uint*)0,
             &sharedDesc->base, articulationBiasCoefficient, 0.0f,
             0u, 0u,
             1u, 1u, 0u,
@@ -25216,6 +25351,44 @@ void artiAvbdSolveInternalAndFlush(
         pxgPxcFsFlushVelocity(blockData, artiLinks, artiDofs, numLinks, fixBase, lane);
         blockData->mStateDirty[lane] = 0u;
     }
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void artiAvbdSolveInternalAndFlushFast(
+    PxgArticulationCoreDesc* scDesc,
+    PxgSolverSharedDescPGS* sharedDesc,
+    float dt,
+    float invDt,
+    float articulationBiasCoefficient,
+    uint numSweeps,
+    uint onlyIfDirty,
+    bool velocityIteration,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    pxgArtiAvbdSolveInternalAndFlushImpl<false>(
+        scDesc, sharedDesc, dt, invDt, articulationBiasCoefficient,
+        numSweeps, onlyIfDirty, velocityIteration, gid, gtid);
+}
+
+[shader("compute")]
+[numthreads(32, 1, 1)]
+void artiAvbdSolveInternalAndFlush(
+    PxgArticulationCoreDesc* scDesc,
+    PxgSolverSharedDescPGS* sharedDesc,
+    float dt,
+    float invDt,
+    float articulationBiasCoefficient,
+    uint numSweeps,
+    uint onlyIfDirty,
+    bool velocityIteration,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    pxgArtiAvbdSolveInternalAndFlushImpl<true>(
+        scDesc, sharedDesc, dt, invDt, articulationBiasCoefficient,
+        numSweeps, onlyIfDirty, velocityIteration, gid, gtid);
 }
 #endif
 

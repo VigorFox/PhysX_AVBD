@@ -338,6 +338,7 @@ public:
 	void									setInboundJoint(MaximalArticulationJoint* joint) { mInboundJoint = joint; }
 	MaximalArticulationJoint*				getInboundJointInternal() const { return mInboundJoint; }
 	void									addChild(MaximalArticulationLink* child) { mChildren.pushBack(child); }
+	void									removeLastChild() { if(!mChildren.empty()) mChildren.popBack(); }
 	PxRigidDynamic*							getActorPtr() const { return mActor; }
 
 private:
@@ -355,7 +356,6 @@ class MaximalArticulation : public PxMaximalArticulation, public PxUserAllocated
 public:
 	explicit MaximalArticulation(PxPhysics& physics)
 		: mPhysics(physics)
-		, mScene(NULL)
 		, mAggregate(NULL)
 		, mFlags(0)
 		, mMinPosIters(8u)
@@ -378,7 +378,7 @@ public:
 
 	virtual void							release() PX_OVERRIDE;
 	virtual PxPhysics&						getPhysics() const PX_OVERRIDE { return mPhysics; }
-	virtual PxScene*						getScene() const PX_OVERRIDE { return mScene; }
+	virtual PxScene*						getScene() const PX_OVERRIDE;
 	virtual PxAggregate*					getAggregate() const PX_OVERRIDE { return mAggregate; }
 
 	virtual void							setArticulationFlags(PxMaximalArticulationFlags flags) PX_OVERRIDE;
@@ -429,7 +429,6 @@ private:
 	void									applyActorProperties(PxRigidDynamic& actor, bool isRoot);
 
 	PxPhysics&								mPhysics;
-	PxScene*								mScene;
 	PxAggregate*							mAggregate;
 	PxMaximalArticulationFlags				mFlags;
 
@@ -532,12 +531,14 @@ void MaximalArticulationJoint::wakeEndpointsIfNeeded(bool autowake)
 
 void MaximalArticulationJoint::setParentPose(const PxTransform& pose)
 {
+	PX_CHECK_AND_RETURN(pose.isSane(), "PxMaximalArticulationJoint::setParentPose: pose is not valid.");
 	mParentPose = pose;
 	syncToD6(true);
 }
 
 void MaximalArticulationJoint::setChildPose(const PxTransform& pose)
 {
+	PX_CHECK_AND_RETURN(pose.isSane(), "PxMaximalArticulationJoint::setChildPose: pose is not valid.");
 	mChildPose = pose;
 	syncToD6(true);
 }
@@ -561,24 +562,25 @@ void MaximalArticulationJoint::setMotion(PxMaximalArticulationAxis::Enum axis, P
 
 void MaximalArticulationJoint::setLimitParams(PxMaximalArticulationAxis::Enum axis, const PxMaximalArticulationLimit& limit)
 {
-	if(axis >= PxMaximalArticulationAxis::eCOUNT)
-		return;
+	PX_CHECK_AND_RETURN(axis < PxMaximalArticulationAxis::eCOUNT, "PxMaximalArticulationJoint::setLimitParams: invalid axis.");
+	PX_CHECK_AND_RETURN(PxIsFinite(limit.low) && PxIsFinite(limit.high), "PxMaximalArticulationJoint::setLimitParams: limit bounds must be finite.");
 	mLimits[axis] = limit;
 	syncToD6(false);
 }
 
 void MaximalArticulationJoint::setDriveParams(PxMaximalArticulationAxis::Enum axis, const PxMaximalArticulationDrive& drive)
 {
-	if(axis >= PxMaximalArticulationAxis::eCOUNT)
-		return;
+	PX_CHECK_AND_RETURN(axis < PxMaximalArticulationAxis::eCOUNT, "PxMaximalArticulationJoint::setDriveParams: invalid axis.");
+	PX_CHECK_AND_RETURN(PxIsFinite(drive.stiffness) && PxIsFinite(drive.damping) && PxIsFinite(drive.maxForce),
+		"PxMaximalArticulationJoint::setDriveParams: drive parameters must be finite.");
 	mDrives[axis] = drive;
 	syncToD6(false);
 }
 
 void MaximalArticulationJoint::setDriveTarget(PxMaximalArticulationAxis::Enum axis, PxReal target, bool autowake)
 {
-	if(axis >= PxMaximalArticulationAxis::eCOUNT)
-		return;
+	PX_CHECK_AND_RETURN(axis < PxMaximalArticulationAxis::eCOUNT, "PxMaximalArticulationJoint::setDriveTarget: invalid axis.");
+	PX_CHECK_AND_RETURN(PxIsFinite(target), "PxMaximalArticulationJoint::setDriveTarget: target must be finite.");
 	mDriveTarget[axis] = target;
 	syncToD6(false);
 	wakeEndpointsIfNeeded(autowake);
@@ -586,8 +588,8 @@ void MaximalArticulationJoint::setDriveTarget(PxMaximalArticulationAxis::Enum ax
 
 void MaximalArticulationJoint::setDriveVelocity(PxMaximalArticulationAxis::Enum axis, PxReal velocity, bool autowake)
 {
-	if(axis >= PxMaximalArticulationAxis::eCOUNT)
-		return;
+	PX_CHECK_AND_RETURN(axis < PxMaximalArticulationAxis::eCOUNT, "PxMaximalArticulationJoint::setDriveVelocity: invalid axis.");
+	PX_CHECK_AND_RETURN(PxIsFinite(velocity), "PxMaximalArticulationJoint::setDriveVelocity: velocity must be finite.");
 	mDriveVelocity[axis] = velocity;
 	syncToD6(false);
 	wakeEndpointsIfNeeded(autowake);
@@ -595,8 +597,8 @@ void MaximalArticulationJoint::setDriveVelocity(PxMaximalArticulationAxis::Enum 
 
 void MaximalArticulationJoint::setJointForce(PxMaximalArticulationAxis::Enum axis, PxReal force, bool autowake)
 {
-	if(axis >= PxMaximalArticulationAxis::eCOUNT)
-		return;
+	PX_CHECK_AND_RETURN(axis < PxMaximalArticulationAxis::eCOUNT, "PxMaximalArticulationJoint::setJointForce: invalid axis.");
+	PX_CHECK_AND_RETURN(PxIsFinite(force), "PxMaximalArticulationJoint::setJointForce: force must be finite.");
 	mJointForce[axis] = force;
 	wakeEndpointsIfNeeded(autowake);
 }
@@ -1173,17 +1175,20 @@ PxU32 MaximalArticulationLink::getChildren(PxMaximalArticulationLink** userBuffe
 
 void MaximalArticulationLink::setGlobalPose(const PxTransform& pose, bool autowake)
 {
+	PX_CHECK_AND_RETURN(pose.isSane(), "PxMaximalArticulationLink::setGlobalPose: pose is not valid.");
 	mActor->setGlobalPose(pose, autowake);
 }
 
 void MaximalArticulationLink::setLinearVelocity(const PxVec3& velocity, bool autowake)
 {
+	PX_CHECK_AND_RETURN(velocity.isFinite(), "PxMaximalArticulationLink::setLinearVelocity: velocity is not finite.");
 	if(isDynamicNonKinematic(*mActor))
 		mActor->setLinearVelocity(velocity, autowake);
 }
 
 void MaximalArticulationLink::setAngularVelocity(const PxVec3& velocity, bool autowake)
 {
+	PX_CHECK_AND_RETURN(velocity.isFinite(), "PxMaximalArticulationLink::setAngularVelocity: velocity is not finite.");
 	if(isDynamicNonKinematic(*mActor))
 		mActor->setAngularVelocity(velocity, autowake);
 }
@@ -1202,6 +1207,13 @@ void MaximalArticulationLink::getIncomingJointForce(PxVec3& linear, PxVec3& angu
 ///////////////////////////////////////////////////////////////////////////////
 // MaximalArticulation
 ///////////////////////////////////////////////////////////////////////////////
+
+PxScene* MaximalArticulation::getScene() const
+{
+	if(mAggregate)
+		return mAggregate->getScene();
+	return mLinks.empty() ? NULL : mLinks[0]->getRigidDynamic().getScene();
+}
 
 void MaximalArticulation::release()
 {
@@ -1289,7 +1301,9 @@ void MaximalArticulation::setArticulationFlag(PxMaximalArticulationFlag::Enum fl
 
 PxMaximalArticulationLink* MaximalArticulation::createLink(PxMaximalArticulationLink* parent, const PxTransform& pose)
 {
-	if(mScene)
+	PX_CHECK_AND_RETURN_NULL(pose.isSane(), "PxMaximalArticulation::createLink: pose is not valid.");
+
+	if(getScene())
 	{
 		PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
 			"PxMaximalArticulation::createLink: cannot add links while articulation is in a scene.");
@@ -1336,6 +1350,14 @@ PxMaximalArticulationLink* MaximalArticulation::createLink(PxMaximalArticulation
 		parentImpl->addChild(link);
 		MaximalArticulationJoint* joint = PX_NEW(MaximalArticulationJoint)(
 			*this, *parentImpl, *link, PxTransform(PxIdentity), PxTransform(PxIdentity), false);
+		if(!joint)
+		{
+			parentImpl->removeLastChild();
+			mLinks.popBack();
+			actor->release();
+			PX_DELETE(link);
+			return NULL;
+		}
 		link->setInboundJoint(joint);
 		mTreeJoints.pushBack(joint);
 	}
@@ -1345,6 +1367,8 @@ PxMaximalArticulationLink* MaximalArticulation::createLink(PxMaximalArticulation
 PxMaximalArticulationJoint* MaximalArticulation::createLoopJoint(PxMaximalArticulationLink& link0, const PxTransform& localFrame0,
 	PxMaximalArticulationLink& link1, const PxTransform& localFrame1)
 {
+	PX_CHECK_AND_RETURN_NULL(localFrame0.isSane() && localFrame1.isSane(),
+		"PxMaximalArticulation::createLoopJoint: local frames must be valid transforms.");
 	if(&link0 == &link1 || &link0.getArticulation() != this || &link1.getArticulation() != this)
 	{
 		PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL,
@@ -1399,7 +1423,7 @@ PxU32 MaximalArticulation::computeInboundDofOffset(PxU32 linkIndex) const
 
 bool MaximalArticulation::addToScene(PxScene& scene)
 {
-	if(mScene)
+	if(getScene())
 	{
 		PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
 			"PxMaximalArticulation::addToScene: articulation is already in a scene.");
@@ -1407,6 +1431,10 @@ bool MaximalArticulation::addToScene(PxScene& scene)
 	}
 	if(mLinks.empty())
 		return false;
+
+	// If a prior scene was released before removeFromScene(), clean up the detached aggregate first.
+	if(mAggregate)
+		removeFromScene();
 
 	PxU32 totalShapes = 0u;
 	for(PxU32 i = 0u; i < mLinks.size(); ++i)
@@ -1438,10 +1466,8 @@ bool MaximalArticulation::addToScene(PxScene& scene)
 			}
 		}
 		if(allAdded && scene.addAggregate(*mAggregate))
-		{
-			mScene = &scene;
 			return true;
-		}
+
 		for(PxU32 i = 0u; i < mLinks.size(); ++i)
 			mAggregate->removeActor(mLinks[i]->getRigidDynamic());
 		mAggregate->release();
@@ -1452,29 +1478,30 @@ bool MaximalArticulation::addToScene(PxScene& scene)
 	// Fallback if aggregate creation failed: add actors directly.
 	for(PxU32 i = 0u; i < mLinks.size(); ++i)
 		scene.addActor(mLinks[i]->getRigidDynamic());
-	mScene = &scene;
 	return true;
 }
 
 void MaximalArticulation::removeFromScene()
 {
-	if(!mScene)
-		return;
-
+	PxScene* scene = getScene();
 	if(mAggregate)
 	{
-		mScene->removeAggregate(*mAggregate);
+		if(scene)
+			scene->removeAggregate(*mAggregate);
 		for(PxU32 i = 0u; i < mLinks.size(); ++i)
 			mAggregate->removeActor(mLinks[i]->getRigidDynamic());
 		mAggregate->release();
 		mAggregate = NULL;
 	}
-	else
+	else if(scene)
 	{
 		for(PxU32 i = 0u; i < mLinks.size(); ++i)
-			mScene->removeActor(mLinks[i]->getRigidDynamic());
+		{
+			PxRigidDynamic& a = mLinks[i]->getRigidDynamic();
+			if(a.getScene() == scene)
+				scene->removeActor(a);
+		}
 	}
-	mScene = NULL;
 }
 
 void MaximalArticulation::preStep()
@@ -1529,7 +1556,7 @@ void MaximalArticulation::setWakeCounter(PxReal wakeCounterValue)
 
 void MaximalArticulation::wakeUp()
 {
-	if(!mScene)
+	if(!getScene())
 		return;
 	for(PxU32 i = 0u; i < mLinks.size(); ++i)
 	{
@@ -1541,7 +1568,7 @@ void MaximalArticulation::wakeUp()
 
 void MaximalArticulation::putToSleep()
 {
-	if(!mScene)
+	if(!getScene())
 		return;
 	for(PxU32 i = 0u; i < mLinks.size(); ++i)
 	{
@@ -1553,7 +1580,7 @@ void MaximalArticulation::putToSleep()
 
 bool MaximalArticulation::isSleeping() const
 {
-	if(!mScene)
+	if(!getScene())
 		return false;
 	bool hasDynamic = false;
 	for(PxU32 i = 0u; i < mLinks.size(); ++i)

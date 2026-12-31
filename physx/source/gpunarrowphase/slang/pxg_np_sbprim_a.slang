@@ -321,10 +321,15 @@ bool pxgSbPrimTetBoxFaceContacts(uint warpIndex, PxgTransform pose, PxgVec3 half
         const float hv = pxgGetVec3Comp(halfExt, v);
         const float ha = pxgGetVec3Comp(halfExt, axis);
         const bool inside = (abs(qu) <= hu) && (abs(qv) <= hv);
-        const float q0 = pxgShfl(qa, 0u);
-        const float side = (q0 >= 0.f) ? 1.f : -1.f;
+        const float qLane = (idxInWarp < 4u) ? qa : 0.f;
+        const float qSum = pxgShfl(qLane, 0u) + pxgShfl(qLane, 1u) + pxgShfl(qLane, 2u) + pxgShfl(qLane, 3u);
+        const float side = (qSum >= 0.f) ? 1.f : -1.f;
         const float gap = side * qa - ha;
-        if (!pxgAll(idxInWarp >= 4u || (inside && gap >= -eps)))
+        const float gLane = (idxInWarp < 4u) ? gap : -3.402823466e+38f;
+        const float maxGap = max(max(pxgShfl(gLane, 0u), pxgShfl(gLane, 1u)), max(pxgShfl(gLane, 2u), pxgShfl(gLane, 3u)));
+        const float latMargin = min(hu - abs(qu), hv - abs(qv));
+        const bool validGap = (gap >= -eps) || (maxGap > 0.f && (-gap) < min(0.5f * ha, latMargin));
+        if (!pxgAll(idxInWarp >= 4u || (inside && validGap)))
             continue;
         const bool active = (idxInWarp < 4u) && (gap <= distance);
         const uint index = pxgDefGlobalScanExclusiveSingleWarp(active, writer->totalContactCount);
@@ -411,7 +416,7 @@ void pxgSbPrimitiveCollision(uint globalWarpIndex, float toleranceLength,
 
     AllMemoryBarrierWithWaveSync();
 
-    if (vertexManifold && rigidType == PXG_GEOMETRY_BOX && ((rigidId & 0xFFFFFFFFull) == 0xFFFFFFFFull) &&
+    if (vertexManifold && rigidType == PXG_GEOMETRY_BOX &&
         pxgSbPrimTetBoxFaceContacts(warpIndex, rigidTransformCache.transform, rigidShape.scale.scale, rigidId,
             softbodyId, tetrahedronIdx, cDistance, restDist, writer, rigidShape.materialIndex, idxInWarp))
         return;
@@ -1127,10 +1132,15 @@ bool pxgSbPrimTetBoxFaceContactsWgsl(uint warpIndex, PxgTransform pose, PxgVec3 
         const float hv = pxgGetVec3Comp(halfExt, v);
         const float ha = pxgGetVec3Comp(halfExt, axis);
         const bool inside = (abs(qu) <= hu) && (abs(qv) <= hv);
-        const float q0 = pxgShfl(qa, 0u);
-        const float side = (q0 >= 0.f) ? 1.f : -1.f;
+        const float qLane = (idxInWarp < 4u) ? qa : 0.f;
+        const float qSum = pxgShfl(qLane, 0u) + pxgShfl(qLane, 1u) + pxgShfl(qLane, 2u) + pxgShfl(qLane, 3u);
+        const float side = (qSum >= 0.f) ? 1.f : -1.f;
         const float gap = side * qa - ha;
-        if (!pxgWgUniformB(pxgAll(idxInWarp >= 4u || (inside && gap >= -eps))))
+        const float gLane = (idxInWarp < 4u) ? gap : -3.402823466e+38f;
+        const float maxGap = max(max(pxgShfl(gLane, 0u), pxgShfl(gLane, 1u)), max(pxgShfl(gLane, 2u), pxgShfl(gLane, 3u)));
+        const float latMargin = min(hu - abs(qu), hv - abs(qv));
+        const bool validGap = (gap >= -eps) || (maxGap > 0.f && (-gap) < min(0.5f * ha, latMargin));
+        if (!pxgWgUniformB(pxgAll(idxInWarp >= 4u || (inside && validGap))))
             continue;
         const bool active = (idxInWarp < 4u) && (gap <= distance);
         const uint index = pxgDefGlobalScanExclusiveSingleWarpWgsl(active ? 1u : 0u, writer.totalContactCount);
@@ -1219,7 +1229,7 @@ void pxgSbPrimitiveCollisionWgsl(uint globalWarpIndex, float toleranceLength, ui
 
     pxgWaveBarrier();
 
-    if (pxgWgUniformB(vertexManifold && rigidType == PXG_GEOMETRY_BOX && rigidIdLo == 0xFFFFFFFFu) &&
+    if (pxgWgUniformB(vertexManifold && rigidType == PXG_GEOMETRY_BOX) &&
         pxgSbPrimTetBoxFaceContactsWgsl(warpIndex, rigidTransformCache.transform, rigidShape.scale.scale,
             rigidIdLo, rigidIdHi, softbodyId, tetrahedronIdx, cDistance, restDist, writer,
             rigidShape.materialIndex, idxInWarp))

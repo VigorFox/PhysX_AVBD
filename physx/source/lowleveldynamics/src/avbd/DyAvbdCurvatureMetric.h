@@ -1,9 +1,51 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 #ifndef DY_AVBD_CURVATURE_METRIC_H
 #define DY_AVBD_CURVATURE_METRIC_H
-#include "DyAvbdCommonProgram.h"
+#include "foundation/PxSimpleTypes.h"
+#include <cmath>
+#include <limits>
 namespace physx { namespace Dy {
+// Fixed physical block LDLT factorization shared by local curvature regularization and nonlinear blocks.
+inline bool avbdSolveSmallBlock(const double* matrix,const double* rhs,double* x,PxU32 n)
+{
+    double L[36]={},D[6]={},v[6]={};
+    for(PxU32 i=0;i<n;++i)
+    {
+        for(PxU32 j=0;j<i;++j)
+        {double a=matrix[6*i+j];for(PxU32 k=0;k<j;++k)a-=L[6*i+k]*D[k]*L[6*j+k];L[6*i+j]=a/D[j];}
+        double a=matrix[6*i+i];for(PxU32 k=0;k<i;++k)a-=L[6*i+k]*L[6*i+k]*D[k];
+        if(!(a>0) || !std::isfinite(a))return false;D[i]=a;
+        v[i]=rhs[i];for(PxU32 j=0;j<i;++j)v[i]-=L[6*i+j]*v[j];
+    }
+    for(PxU32 ii=n;ii>0;--ii)
+    {const PxU32 i=ii-1;x[i]=v[i]/D[i];for(PxU32 j=i+1;j<n;++j)x[i]-=L[6*j+i]*x[j];if(!std::isfinite(x[i]))return false;}
+    return true;
+}
 // Modify only nonpositive modes of an ASSEMBLED physical block. Positive
 // blocks retain their exact curvature, including cancellation between rows.
 // The old SPD metric supplies units and a positive model in indefinite modes.

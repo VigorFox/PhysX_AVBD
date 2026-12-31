@@ -1,3 +1,29 @@
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 template<bool useHat = false>
 AVBD_SHEET_FN PxVec3 admissibleRigid(const SurfaceTable& t,const SurfaceView& fc,PxU32 id,PxVec3 p)
 {
@@ -65,7 +91,7 @@ AVBD_SHEET_FN void restrictSurfaceElastic(const SurfaceTable& t,float dt,PxU32 i
 
 AVBD_SHEET_FN void seedSurfaceRowSlip(const SurfaceTable& t,SurfaceRigidRow& row)
 {
-    if(!row.arity)return;
+    if(!row.arity || row.slot!=t.slot)return;
     float w=row.rigidMobility;
     PxVec3 trial=-row.rigidTravel,elastic(0);
     const auto& level=t.levels[2];
@@ -168,6 +194,26 @@ AVBD_SHEET_FN PxVec3 predictOnSupport(const SurfaceTable& t,const SurfaceView& f
             }
             ref=row.next[ref%3];
         }
+#if defined(__CUDACC__)
+        if(t.coupleHeads && t.couplingRows)
+        {
+            for(PxU32 ref=t.coupleHeads[i];ref!=PX_MAX_U32;)
+            {
+                const AvbdGpuCouplingRow& row=t.couplingRows[ref>>2];
+                if((row.flags & (eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT)) ==
+                    (eAVBD_COUPLE_ACTIVE | eAVBD_COUPLE_CONTACT))
+                {
+                    const float pen=row.gap+row.normal.dot(seed-t.state[i].start);
+                    if(pen<0.f)
+                    {
+                        const float share=invM/(invM+row.rigidMobility);
+                        seed-=row.normal*(pen*share);
+                    }
+                }
+                ref=row.next[ref&3u];
+            }
+        }
+#endif
     }
     return seed;
 }

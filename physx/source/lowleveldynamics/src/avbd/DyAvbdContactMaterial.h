@@ -1,5 +1,28 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
 
 #ifndef DY_AVBD_CONTACT_MATERIAL_H
 #define DY_AVBD_CONTACT_MATERIAL_H
@@ -19,7 +42,9 @@ namespace physx { namespace Dy {
 struct AvbdMaterialVelocityDelta
 {
     // One adjacent pair per coordinate can be loaded by either SIMD width.
+    // Pad to 64 bytes so distinct bodies do not false-share a cache line across cores.
     double coordinate[3][2] = {};
+    double pad[2] = {};
     void addLinear(const PxVec3& value, double scale=1.)
     {
         for(PxU32 k=0;k<3;++k) coordinate[k][0]+=double(value[k])*scale;
@@ -54,6 +79,14 @@ struct AvbdMaterialJob
     AvbdMaterialResidual residual;
 };
 
+struct AvbdMaterialCoopSlot
+{
+    PxI32 cursor;
+    PxI32 done;
+    PxI32 flag;
+    PxI32 pad[13];
+};
+
 struct AvbdContactMaterial
 {
     enum { PointsPerPatch=4, PatchesPerTask=32, IslandPatchLimit=192, MaxSweepsPerCheck=4, MaxColorsPerWave=4 };
@@ -69,6 +102,7 @@ struct AvbdContactMaterial
     // Colored jobs index order; independent jobs index contiguous components.
     PxArray<AvbdMaterialJob> jobs;
     PxArray<AvbdMaterialComponent> islands;
+    PxArray<AvbdMaterialCoopSlot> coopSlots;
     PxArray<BodyColors> scratchUsed;
     PxArray<PxU32> scratchColors, scratchCounts, scratchStarts, scratchColorStarts, scratchColored;
     PxArray<PxU32> scratchIslandOffsets, scratchParent, scratchSize, scratchNext;
@@ -81,6 +115,10 @@ struct AvbdContactMaterial
     PxU32 nextCheck=1;
     bool checksResidual() const {return iteration+sweepsPerCheck==nextCheck;}
     bool friction=false;
+    bool islandsDone=false;
+    bool coloredHasBounce=false;
+    bool coloredSpinPending=false;
+    bool measureFinal=false;
 
     void clearSchedule()
     {
@@ -93,7 +131,7 @@ struct AvbdContactMaterial
         if(bodies) PxMemZero(delta.begin(), size_t(bodies)*sizeof(AvbdMaterialVelocityDelta));
         points.clear(); patches.clear();
         color=cursor=iteration=islandCursor=coloredSweeps=0;
-        sweepsPerCheck=1; nextCheck=1; friction=false;
+        sweepsPerCheck=1; nextCheck=1; friction=false; islandsDone=false; coloredHasBounce=false; coloredSpinPending=false;
     }
     void schedule(const PxArray<PxU32>& components, PxU32 workers);
     void packColorWaves(const PxArray<PxU32>& colored);
@@ -239,7 +277,7 @@ inline void AvbdContactMaterial::schedule(const PxArray<PxU32>& components,PxU32
     }
     PxU32 total=0;
     for(PxU32 n:counts) if(n<=IslandPatchLimit) total+=n;
-    const PxU32 target=PxClamp(total/(2*PxClamp(workers,1u,32u)),8u,PxU32(IslandPatchLimit));
+    const PxU32 target=PxClamp(total/(4*PxClamp(workers,1u,32u)),8u,PxU32(IslandPatchLimit));
     scratchIslandOffsets.clear();
     auto& islandOffsets=scratchIslandOffsets;
     islandPatches.resize(total);
@@ -303,6 +341,9 @@ struct AvbdMaterialBatch
     AvbdMaterialRow* states;
     PxU32 begin, end;
     enum Operation { Update, Residual, IndependentIslands } operation;
+    bool friction;
+    bool anyChanged;
+    bool largeStep;
 };
 
 namespace contactMaterial {
@@ -389,7 +430,20 @@ template<class V> struct PatchVelocity
 
     void store()
     {
-        for(PxU32 k=0;k<3;++k) coordinate[k].split(a->coordinate[k],b->coordinate[k]);
+        if(a != &zero && b != &zero)
+        {
+            for(PxU32 k=0;k<3;++k) coordinate[k].split(a->coordinate[k],b->coordinate[k]);
+        }
+        else if(a != &zero)
+        {
+            double dummy[2];
+            for(PxU32 k=0;k<3;++k) coordinate[k].split(a->coordinate[k],dummy);
+        }
+        else if(b != &zero)
+        {
+            double dummy[2];
+            for(PxU32 k=0;k<3;++k) coordinate[k].split(dummy,b->coordinate[k]);
+        }
     }
 };
 
@@ -410,6 +464,46 @@ inline void visit(AvbdContactMaterial& p, const AvbdMaterialPatch& patch,
 
 #include "DyAvbdSingleContact.inl"
 
+template<class V, bool PhaseFriction>
+inline void avbdSolveIndependentIslandPhase(
+    AvbdContactMaterial& p, AvbdMaterialComponent& local, AvbdMaterialRow* states)
+{
+    AvbdMaterialResidual dummy;
+    PxU32 iter = 0;
+    PxU32 nextCheck = 1;
+    const bool singlePatch = (local.end - local.begin == 1u);
+    if(PhaseFriction && singlePatch)
+    {
+        const AvbdMaterialPatch& patch = p.patches[p.islandPatches[local.begin]];
+        if(patch.count == 1u && contactMaterial::solveSinglePoint<V>(p, patch, states))
+        {
+            iter = 1u;
+            AvbdMaterialResidual measured;
+            contactMaterial::visit<true, PhaseFriction, V>(p, patch, states, measured);
+            local.residual = measured;
+            if(measured.converged())
+                return;
+            nextCheck = 2u;
+        }
+    }
+    while(iter < AVBD_MATERIAL_MAX_ITERS)
+    {
+        const PxU32 target = PxMin(AVBD_MATERIAL_MAX_ITERS, nextCheck);
+        for(; iter < target; ++iter)
+            for(PxU32 j = local.begin; j < local.end; ++j)
+                contactMaterial::visit<false, PhaseFriction, V>(p, p.patches[p.islandPatches[j]], states, dummy);
+        if(iter >= AVBD_MATERIAL_MAX_ITERS && !p.measureFinal)
+            break;
+        AvbdMaterialResidual measured;
+        for(PxU32 j = local.begin; j < local.end; ++j)
+            contactMaterial::visit<true, PhaseFriction, V>(p, p.patches[p.islandPatches[j]], states, measured);
+        local.residual = measured;
+        if(measured.converged())
+            break;
+        nextCheck = PxMin(AVBD_MATERIAL_MAX_ITERS, PxMax(1u, 2u * iter));
+    }
+}
+
 template<class V,bool Friction> inline void avbdRunContactMaterialBatch(void* data)
 {
     AvbdMaterialBatch& args=*static_cast<AvbdMaterialBatch*>(data);
@@ -420,40 +514,28 @@ template<class V,bool Friction> inline void avbdRunContactMaterialBatch(void* da
         if(args.operation==AvbdMaterialBatch::IndependentIslands)
         {
             auto& job=p.jobs[p.coloredJobs()+i];
-            // Once verified, a disconnected component has no external velocity
-            // writes. Its residual stays valid until the contact law changes.
+            // Solve each disconnected component completely in one L1-resident pass
+            // with zero inter-sweep barriers. Only components with active bounce
+            // targets run the normal-only phase before coupled normal+friction.
             for(PxU32 id=job.begin; id<job.end; ++id)
             {
                 AvbdMaterialComponent& local=p.islands[id];
-                if(local.friction!=Friction)
+                bool hasBounce = false;
+                for(PxU32 j=local.begin; j<local.end && !hasBounce; ++j)
                 {
-                    local.certified=false;
-                    local.friction=Friction;
+                    const AvbdMaterialPatch& patch=p.patches[p.islandPatches[j]];
+                    for(PxU32 pt=patch.begin; pt<patch.begin+patch.count; ++pt)
+                        if(args.states[p.points[pt].state].normalTarget > 0.0f)
+                            { hasBounce = true; break; }
                 }
-                if(!local.certified)
-                {
-                    PxU32 firstSweep=0;
-                    if(Friction && !p.iteration && local.end-local.begin==1)
-                    {
-                        const AvbdMaterialPatch& patch=p.patches[p.islandPatches[local.begin]];
-                        if(patch.count==1 && contactMaterial::solveSinglePoint<V>(p,patch,args.states))
-                            firstSweep=1;
-                    }
-                    for(PxU32 sweep=firstSweep; sweep<p.sweepsPerCheck; ++sweep)
-                        for(PxU32 j=local.begin; j<local.end; ++j)
-                            contactMaterial::visit<false,Friction,V>(p,p.patches[p.islandPatches[j]],args.states,result);
-                    if(p.checksResidual())
-                    {
-                        AvbdMaterialResidual measured;
-                        for(PxU32 j=local.begin; j<local.end; ++j)
-                            contactMaterial::visit<true,Friction,V>(p,p.patches[p.islandPatches[j]],args.states,measured);
-                        local.residual=measured;
-                        local.certified=measured.converged();
-                    }
-                }
-                if(p.checksResidual()) result.include(local.residual.error,local.residual.scale);
+                if(hasBounce)
+                    avbdSolveIndependentIslandPhase<V, false>(p, local, args.states);
+                avbdSolveIndependentIslandPhase<V, true>(p, local, args.states);
+                local.certified = local.residual.converged();
+                local.friction = true;
+                result.include(local.residual.error, local.residual.scale);
             }
-            if(p.checksResidual()) job.residual=result;
+            job.residual = result;
         }
         else if(args.operation==AvbdMaterialBatch::Residual)
         {
@@ -470,7 +552,10 @@ template<class V,bool Friction> inline void avbdRunContactMaterialBatch(void* da
 
 template<class V> inline void avbdContactMaterialBatchImpl(void* data)
 {
-    if(static_cast<AvbdMaterialBatch*>(data)->program.friction) avbdRunContactMaterialBatch<V,true>(data);
+    AvbdMaterialBatch& args = *static_cast<AvbdMaterialBatch*>(data);
+    args.anyChanged = true;
+    args.largeStep = false;
+    if(args.friction) avbdRunContactMaterialBatch<V,true>(data);
     else avbdRunContactMaterialBatch<V,false>(data);
 }
 

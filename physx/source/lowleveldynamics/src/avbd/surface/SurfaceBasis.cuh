@@ -1,4 +1,31 @@
-#pragma once
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
+#ifndef DY_AVBD_SURFACE_BASIS_CUH
+#define DY_AVBD_SURFACE_BASIS_CUH
 
 // CPU tasks own whole cooked support stencils. CUDA reduces one per warp.
 AVBD_SHEET_FN void restrictSurfaceBasis(const SurfaceTable& t, const SurfaceView& fc,
@@ -43,7 +70,8 @@ AVBD_SHEET_FN void restrictSurfaceBasis(const SurfaceTable& t, const SurfaceView
 #endif
         if(!lane)
         {
-            const float diagonal=level.stiffness[i]+extraStiff+mass/(dt*dt);
+            const float dampFactor=1.f+PxMax(0.f,t.elasticDamp/dt);
+            const float diagonal=level.stiffness[i]*dampFactor+extraStiff+mass/(dt*dt);
             level.delta[i]=diagonal>0?-g/diagonal:PxVec3(0);
             const PxVec3 center=mass>0?centroid/mass:PxVec3(0);
             const float radius2=mass>0?second/mass-center.magnitudeSquared():0;
@@ -72,28 +100,31 @@ AVBD_SHEET_FN PxVec3 prolongSurfaceBasisPos(const SurfaceTable& t, const Surface
 #if defined(__CUDACC__)
 // Restrict the gradient of the same incremental potential, then prolongate a
 // smooth displacement. No new spring, multiplier or velocity publication.
+template<bool BlockLocal = false>
 AVBD_SHEET_FN void surfaceBasisPrimal(const SurfaceTable& t,SurfaceView& fc,float dt,
-    PxU32 tid,PxU32 stride,const SurfaceLevel& level)
+    PxU32 tid,PxU32 stride,const SurfaceLevel& level,const AvbdGpuLivePose* livePoses=NULL)
 {
-    for(PxU32 v=tid;v<t.count;v+=stride)solveSurfaceNode<true>(t,fc,v,dt);
-    avbdGridSync();
+    for(PxU32 v=tid;v<t.count;v+=stride)solveSurfaceNode<true>(t,fc,v,dt,false,livePoses);
+    surfaceBarrier<BlockLocal>();
     const PxU32 lane=threadIdx.x%32;
     for(PxU32 i=tid/32;i<level.count;i+=stride/32)
     {
         restrictSurfaceBasis(t,fc,dt,level,i,lane,32);
 
     }
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     for(PxU32 v=tid;v<t.count;v+=stride)
     {
         t.residual[v]=prolongSurfaceBasisPos(t,fc,level,v);
     }
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     for(PxU32 v=tid;v<t.count;v+=stride)
     {
         const auto x=fc.mPosition_InvMass[v];
         if(x.w!=0) fc.mPosition_InvMass[v]=pack(t.residual[v],x.w);
     }
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
 }
 #endif
+
+#endif // DY_AVBD_SURFACE_BASIS_CUH

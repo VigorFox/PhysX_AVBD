@@ -818,7 +818,6 @@ public:
 					const bool useEmbeddedAvbd = constraint && constraint->solverPrep &&
 						!(constraint->flags & disabledMask) &&
 						(constraint->flags & PxU16(PxConstraintFlag::eFORCE_AVBD_SOLVER)) &&
-						!constraint->multiBody && !constraint->elasticFramePrep &&
 						desc.linkIndexA == PxSolverConstraintDesc::RIGID_BODY &&
 						desc.linkIndexB == PxSolverConstraintDesc::RIGID_BODY;
 					if (useEmbeddedAvbd)
@@ -1372,6 +1371,7 @@ public:
 						solverBodyDatas,
 						mContext.mDt,
 						params.positionIterations,
+						params.velocityIterations,
 						mContext.getLengthScale(),
 						mContext.getAvbdEmbeddedHistory());
 				}
@@ -1390,7 +1390,9 @@ public:
 				// PT: small improvement: if there's no contacts, use the number of bodies instead.
 				// That way the integration work still benefits from multiple tasks.
 				const PxU32 numWorkItems = threadContext.numContactConstraintBatches ? threadContext.numContactConstraintBatches : mIslandContext.mCounts.bodies;
-				const PxU32 idealThreads = (numWorkItems+denom-1)/denom;
+				const PxU32 avbdIdealThreads = (params.avbdEmbedded && params.avbdEmbedded->canSolveParallel())
+					? params.avbdEmbedded->getParallelWorkerSuggestion() : 1u;
+				const PxU32 idealThreads = PxMax((numWorkItems+denom-1)/denom, avbdIdealThreads);
 				const PxU32 numTasks = PxMax(1u, PxMin(idealThreads, maxTasks));
 				
 				if(numTasks > 1)

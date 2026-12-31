@@ -39,9 +39,26 @@ static const float AVBD_EMBED_RHO_INIT = 1.0e3f;
 static const float AVBD_EMBED_RHO_MAX = 1.0e10f;
 static const float AVBD_EMBED_ALPHA = 0.99f;
 static const float AVBD_EMBED_GAMMA = 0.99f;
-static const float AVBD_EMBED_BETA = 1000.0f;
-static const float AVBD_EMBED_BETA_ANG_SCALE = 0.01f;
+static const float AVBD_EMBED_BETA = 10000.0f;
+static const float AVBD_EMBED_BETA_PGS = 3500.0f;
+static const float AVBD_EMBED_BETA_ANG_SCALE = 0.1f;
 static const float AVBD_EMBED_MAX_ROT_STEP = 0.5f;
+static const float AVBD_EMBED_MAX_LIN_STEP = 0.5f;
+
+static const float AVBD_CONTACT_CONDITIONING = 2.0f;
+
+static const uint AVBD_COUPLE_ACTIVE = 1u << 0;
+static const uint AVBD_COUPLE_CONTACT = 1u << 1;
+static const uint AVBD_COUPLE_IS_VOLUME = 1u << 2;
+static const uint AVBD_COUPLE_DYNAMIC_RB = 1u << 3;
+static const uint AVBD_COUPLE_BURIED = 1u << 4;
+static const uint AVBD_COUPLE_CLOSING = 1u << 5;
+
+static const uint AVBD_FEM_ATT_ACTIVE = 1u << 0;
+static const uint AVBD_FEM_ATT_VOL0 = 1u << 1;
+static const uint AVBD_FEM_ATT_VOL1 = 1u << 2;
+static const uint AVBD_FEM_ATT_CONTACT = 1u << 3;
+static const uint AVBD_FEM_ATT_SELF = 1u << 4;
 
 static const uint AVBD_EMBED_MAX_GEN_ROWS = 12u;
 static const uint AVBD_EMBED_MAX_GEN_COLORS = 32u;
@@ -72,6 +89,7 @@ static const uint AVBD_WORK_ARTIC_EXTERNAL = 1u << 11;
 static const uint AVBD_WORK_ARTIC_INTERNAL = 1u << 12;
 static const uint AVBD_WORK_HYBRID_SKIP = 1u << 13;
 static const uint AVBD_WORK_FS_LOOP = 1u << 14;
+static const uint AVBD_WORK_FAST_LOCK = 1u << 15;
 
 static const uint AVBD_GEN_ROW_ACTIVE = 1u << 0;
 static const uint AVBD_GEN_ROW_UNILATERAL = 1u << 1;
@@ -85,6 +103,8 @@ static const uint AVBD_GEN_ROW_ARTIC_FLIP = 1u << 7;
 static const uint AVBD_GEN_JOINT_HAS_DRIVE = 1u << 0;
 static const uint AVBD_GEN_JOINT_POINT_LOCK = 1u << 1;
 static const uint AVBD_GEN_JOINT_ARTIC_INTERNAL = 1u << 2;
+static const uint AVBD_GEN_JOINT_FAST_LOCK_ACTIVE = 1u << 3;
+static const uint AVBD_GEN_JOINT_FIXED_ANG = 1u << 4;
 
 static const uint AVBD_JOINT_MODE_REJECTED = 0u;
 static const uint AVBD_JOINT_MODE_DISJOINT_PAIRS = 1u;
@@ -340,6 +360,106 @@ float avbdEmbedBoundedRowEnergy(float C, float penalty, float lam, float lower, 
     if (shifted > upper * invP)
         return upper * (shifted - 0.5f * upper * invP);
     return 0.5f * penalty * shifted * shifted;
+}
+
+void avbdOrthonormalBasis(PxgVec3 n, out PxgVec3 t0, out PxgVec3 t1)
+{
+    const PxgVec3 tmp = (abs(n.z) > 0.7071f) ? pxgVec3(1.0f, 0.0f, 0.0f) : pxgVec3(0.0f, 0.0f, 1.0f);
+    const PxgVec3 c = pxgCross(n, tmp);
+    const float c2 = pxgDot(c, c);
+    t0 = (c2 > 0.0f) ? (c * (1.0f / sqrt(c2))) : pxgVec3(1.0f, 0.0f, 0.0f);
+    t1 = pxgCross(n, t0);
+}
+
+struct AvbdContactPotential
+{
+    float energy;
+    float gradient;
+    float curvature;
+};
+
+AvbdContactPotential avbdUnilateralContactPotential(float C, float penalty, float lam, float minForce)
+{
+    AvbdContactPotential res;
+    res.energy = 0.0f;
+    res.gradient = 0.0f;
+    res.curvature = 0.0f;
+    if (!(penalty > 0.0f))
+        return res;
+    const float shifted = C + lam / penalty;
+    if (shifted >= 0.0f)
+        return res;
+    const float lower = min(0.0f, minForce);
+    const float saturation = lower / penalty;
+    if (shifted < saturation)
+    {
+        res.energy = lower * (shifted - 0.5f * saturation);
+        res.gradient = lower;
+        return res;
+    }
+    res.gradient = penalty * shifted;
+    res.energy = 0.5f * res.gradient * shifted;
+    res.curvature = penalty;
+    return res;
+}
+
+void avbdUpdateHardRowDual(float C, float dualStep, float minLambda, float maxLambda,
+    float rowBeta, float rhoMax, inout float lam, inout float rho)
+{
+    const float next = clamp(lam + dualStep * C, minLambda, maxLambda);
+    lam = next;
+    if (next > minLambda && next < maxLambda)
+        rho = min(rhoMax, rho + rowBeta * abs(C));
+}
+
+void avbdAddGeometricStiffness3x3(
+    float fx, float fy, float fz, float rx, float ry, float rz,
+    inout float h00, inout float h01, inout float h02,
+    inout float h11, inout float h12, inout float h22)
+{
+    const float r2 = rx * rx + ry * ry + rz * rz;
+    const float v2 = fx * fx + fy * fy + fz * fz;
+    if (!(r2 > 1.0e-12f && v2 > 1.0e-12f))
+        return;
+    const float vx = -fx, vy = -fy, vz = -fz;
+    const float rLen = sqrt(r2);
+    const float vLen = sqrt(v2);
+    const float invR = 1.0f / rLen;
+    const float invV = 1.0f / vLen;
+    const float m = rLen * vLen;
+    const float d = vx * rx + vy * ry + vz * rz;
+    const float rhx = rx * invR, rhy = ry * invR, rhz = rz * invR;
+    const float vhx = vx * invV, vhy = vy * invV, vhz = vz * invV;
+    const float g00 = d - vx * rx;
+    const float g11 = d - vy * ry;
+    const float g22 = d - vz * rz;
+    const float g01 = -0.5f * (vx * ry + rx * vy);
+    const float g02 = -0.5f * (vx * rz + rx * vz);
+    const float g12 = -0.5f * (vy * rz + ry * vz);
+    if (d >= 0.0f)
+    {
+        const float ux = vhx + rhx, uy = vhy + rhy, uz = vhz + rhz;
+        const float u2 = ux * ux + uy * uy + uz * uz;
+        const float s = (u2 > 1.0e-12f) ? ((m - d) / u2) : 0.0f;
+        h00 += g00 + s * ux * ux;
+        h01 += g01 + s * ux * uy;
+        h02 += g02 + s * ux * uz;
+        h11 += g11 + s * uy * uy;
+        h12 += g12 + s * uy * uz;
+        h22 += g22 + s * uz * uz;
+    }
+    else
+    {
+        const float ux = vhx - rhx, uy = vhy - rhy, uz = vhz - rhz;
+        const float u2 = ux * ux + uy * uy + uz * uz;
+        const float s = (u2 > 1.0e-12f) ? ((m + d) / u2) : 0.0f;
+        h00 += -g00 + s * ux * ux;
+        h01 += -g01 + s * ux * uy;
+        h02 += -g02 + s * ux * uz;
+        h11 += -g11 + s * uy * uy;
+        h12 += -g12 + s * uy * uz;
+        h22 += -g22 + s * uz * uz;
+    }
 }
 
 bool avbdEmbedLdlt6(inout float h[21], inout float rhs[6], uint lockFlags, out float xOut[6])
@@ -741,9 +861,9 @@ struct AvbdGpuRowPrimal
     uint bodyB;          // 68
     uint flags;          // 72
     float minForce;      // 76
-    PxgVec3 tangentArmA; // 80
-    float pad0;          // 92
-    PxgVec3 tangentArmB; // 96
+    PxgVec3 tangentArmA;   // 80
+    float slidingFriction; // 92
+    PxgVec3 tangentArmB;   // 96
     float pad1;          // 108
     PxgVec3 fsSelfMass;  // 112
     uint pad2;           // 124
@@ -810,7 +930,9 @@ struct AvbdGpuVelTangentRO
     PxgVec3 spin2A;         // 60
     PxgVec3 spin1B;         // 72
     PxgVec3 spin2B;         // 84
-};                          // 96
+    float slidingFriction;  // 96
+    float padT[3];          // 100..111
+};                          // 112
 
 struct AvbdGpuVelStateRW
 {
@@ -943,6 +1065,65 @@ struct AvbdGpuPreIntDesc
     uint pad;                                        // 172
 };                                                   // 176
 
+struct AvbdGpuCouplingRow
+{
+    PxgVec3 normal;        // 0
+    float gap;             // 12
+    PxgVec3 localNormal;   // 16
+    float friction;        // 28
+    PxgVec3 localAnchor;   // 32
+    float rho;             // 44
+    PxgVec3 startAnchor;   // 48
+    uint body;             // 60
+    PxgVec3 dual;          // 64
+    uint flags;            // 76
+    PxgVec3 femPoint;      // 80
+    uint actorSlot;        // 92
+    PxgVec3 femStartPoint; // 96
+    uint arity;            // 108
+    uint nodes[4];         // 112
+    float weights[4];      // 128
+    uint next[4];          // 144
+    float rigidMobility;   // 160
+    float femMobility;     // 164
+    uint srcRowIdx;        // 168
+    float rhoT;            // 172
+};                         // 176
+
+struct AvbdGpuFemAttachRow
+{
+    PxgVec3 dual;          // 0
+    float rho;             // 12
+    PxgVec3 p0;            // 16
+    uint actor0;           // 28
+    PxgVec3 p1;            // 32
+    uint actor1;           // 44
+    PxgVec3 normal;        // 48
+    float gap;             // 60
+    PxgVec3 p0Start;       // 64
+    float friction;        // 76
+    PxgVec3 p1Start;       // 80
+    float rhoT;            // 92
+    uint nodes0[4];        // 96
+    float weights0[4];     // 112
+    uint nodes1[4];        // 128
+    float weights1[4];     // 144
+    uint next0[4];         // 160
+    uint next1[4];         // 176
+    uint arity0;           // 192
+    uint arity1;           // 196
+    uint flags;            // 200
+    float invW;            // 204
+};                         // 208
+
+struct AvbdCouplingCounters
+{
+    uint numRows;          // 0
+    uint numDynamicRows;   // 4
+    uint numFemAttachRows; // 8
+    uint overflow;         // 12
+};                         // 16
+
 struct AvbdIterativeSolveData
 {
     PxgBlockConstraintBatch* blockConstraintBatch; // 0
@@ -1025,7 +1206,16 @@ struct AvbdIterativeSolveData
     float beta;                                    // 548
     float bounceThreshold;                         // 552
     float lengthScale;                             // 556
-};                                                 // 560
+    AvbdGpuCouplingRow* softCouplingRows;          // 560
+    AvbdGpuFemAttachRow* softFemAttachRows;        // 568
+    AvbdCouplingCounters* softCouplingCounters;    // 576
+    uint* softCouplingCounts;                      // 584
+    uint* softCouplingOffsets;                     // 592
+    uint* softCouplingCursors;                     // 600
+    uint* softCouplingRowIds;                      // 608
+    uint softCouplingCapacity;                     // 616
+    uint softFemAttachCapacity;                    // 620
+};                                                 // 624
 
 struct PxgSolverSharedDescAvbd
 {
@@ -1045,7 +1235,7 @@ struct PxgSolverSharedDescAvbd
     float stepInvDtF32;                   // 88
     float lengthScale;                    // 92
     AvbdIterativeSolveData iterativeData; // 96
-};                                        // 656
+};                                        // 720
 
 struct AvbdJointWrench
 {
@@ -1188,7 +1378,11 @@ struct AvbdEmbeddedJointExtra
     uint substep0Captured;    // 580
     uint finiteSpring;        // 584
     uint pad[3];              // 588
-};                            // 600
+    PxgVec3 armWorldA;        // 600
+    uint armPad0;             // 612
+    PxgVec3 armWorldB;        // 616
+    uint armPad1;             // 628
+};                            // 632
 
 struct AvbdJointDeviceState
 {
@@ -1625,6 +1819,40 @@ bool avbdEmbedRefreshJointSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, u
 
         if (!initFromHistory)
         {
+            if ((jr->jointFlags & AVBD_GEN_JOINT_POINT_LOCK) != 0u)
+            {
+                const AvbdGpuLivePose lpA = iter.livePoses[bA];
+                const AvbdGpuLivePose lpB = iter.livePoses[bB];
+                PxgTransform poseA = avbdTransformIdentity();
+                PxgTransform poseB = avbdTransformIdentity();
+                if ((w.flags & AVBD_WORK_STATIC_A) == 0u) { poseA.p = lpA.p; poseA.q = lpA.q; }
+                if ((w.flags & AVBD_WORK_STATIC_B) == 0u) { poseB.p = lpB.p; poseB.q = lpB.q; }
+                const PxgVec3 armA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : pxgQuatRotate(poseA.q, jr->pointLocalA);
+                const PxgVec3 armB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : pxgQuatRotate(poseB.q, jr->pointLocalB);
+                const PxgVec3 pA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? jr->pointLocalA : (poseA.p + armA);
+                const PxgVec3 pB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? jr->pointLocalB : (poseB.p + armB);
+                const PxgVec3 diff = pA - pB;
+                jr->body0WorldOffset = (w.flags & AVBD_WORK_STATIC_A) != 0u ? jr->pointLocalA : armA;
+                ex->armWorldA = armA;
+                ex->armWorldB = armB;
+                const AvbdGpuBodyCold bcA = iter.bodiesCold[bA];
+                const AvbdGpuBodyCold bcB = iter.bodiesCold[bB];
+                const uint nRowsPL = jr->numRows;
+                for (uint r = 0u; r < nRowsPL; ++r)
+                {
+                    if ((avbdJrGetRowFlags(jr, r) & AVBD_GEN_ROW_POINT_LOCK) != 0u)
+                    {
+                        const PxgVec3 axis = jr->jLinA[r];
+                        jr->jAngA[r] = (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : pxgCross(armA, axis);
+                        jr->jAngB[r] = (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : pxgCross(armB, -axis);
+                        jr->C[r] = pxgDot(axis, diff);
+                        jr->invMob[r] = avbdEmbedComputeJointRowInvMobSpv(
+                            jr->jLinA[r], jr->jAngA[r], jr->jLinB[r], jr->jAngB[r], bcA, bcB, w);
+                        if (!avbdIsFiniteF(jr->C[r]))
+                            return false;
+                    }
+                }
+            }
             const uint lim = min(jr->numRows, nbRows);
             for (uint r = 0u; r < lim; ++r)
             {
@@ -1664,17 +1892,32 @@ bool avbdEmbedRefreshJointSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, u
 
         const PxgTransform startA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? avbdTransformIdentity() : p.embedBodies[bA].frameStartPose;
         const PxgTransform startB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? avbdTransformIdentity() : p.embedBodies[bB].frameStartPose;
+        const PxgVec3 rAWorld = pxgVec3(cd.mRaWorld_linBreakForceW.x, cd.mRaWorld_linBreakForceW.y, cd.mRaWorld_linBreakForceW.z);
+        const PxgVec3 rBWorld = pxgVec3(cd.mRbWorld_angBreakForceW.x, cd.mRbWorld_angBreakForceW.y, cd.mRbWorld_angBreakForceW.z);
+        const PxgVec3 localA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? rAWorld : pxgQuatRotateInv(startA.q, rAWorld);
+        const PxgVec3 localB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? rBWorld : pxgQuatRotateInv(startB.q, rBWorld);
+        const PxgVec3 startPA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? localA : (startA.p + rAWorld);
+        const PxgVec3 startPB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? localB : (startB.p + rBWorld);
+        const PxgVec3 startDiff = startPA - startPB;
+        const float angTolA = 1.0e-3f * (1.0f + sqrt(pxgDot(rAWorld, rAWorld)));
+        const float angTolB = 1.0e-3f * (1.0f + sqrt(pxgDot(rBWorld, rBWorld)));
+        const float errTol = 1.0e-3f * (1.0f + sqrt(pxgDot(startDiff, startDiff)));
 
         jr->pLinA = startA.p;
         jr->qLinA = startA.q;
         jr->pLinB = startB.p;
         jr->qLinB = startB.q;
-        jr->pointLocalA = pxgVec3Zero();
-        jr->pointLocalB = pxgVec3Zero();
-        jr->body0WorldOffset = pxgVec3(cd.mRaWorld_linBreakForceW.x, cd.mRaWorld_linBreakForceW.y, cd.mRaWorld_linBreakForceW.z);
+        jr->pointLocalA = localA;
+        jr->pointLocalB = localB;
+        jr->body0WorldOffset = rAWorld;
+        ex->armWorldA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : rAWorld;
+        ex->armWorldB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : rBWorld;
         jr->numRows = nbRows;
 
         bool finiteSprings = (nbRows > 0u);
+        uint pointLockMask = 0u;
+        uint pointLockCount = 0u;
+        PxgVec3 pointLockAxes[3];
         for (uint r = 0u; r < nbRows; ++r)
         {
             const Px1DConstraint c1d = srcRows[rowStart + r];
@@ -1754,10 +1997,29 @@ bool avbdEmbedRefreshJointSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, u
                 if (canWarm)
                 {
                     const AvbdJointHistory hist = p.history[w.wb];
-                    lam = hist.lambda[r] * (isPgsMode ? 0.5f : (AVBD_EMBED_ALPHA * AVBD_EMBED_GAMMA));
+                    lam = 0.0f;
                     rho = clamp(hist.rho[r] * AVBD_EMBED_GAMMA, AVBD_EMBED_RHO_INIT, AVBD_EMBED_RHO_MAX);
                 }
                 lam = clamp(lam, minL, maxL);
+
+                const PxgVec3 linDiff = c1d.linear0 - c1d.linear1;
+                if ((rFlags & AVBD_GEN_ROW_UNILATERAL) == 0u &&
+                    c1d.velocityTarget == 0.0f &&
+                    abs(pxgDot(c1d.linear0, c1d.linear0) - 1.0f) < 1.0e-3f &&
+                    pxgDot(linDiff, linDiff) < 1.0e-6f)
+                {
+                    const PxgVec3 dAngA = c1d.angular0 - pxgCross(rAWorld, c1d.linear0);
+                    const PxgVec3 dAngB = c1d.angular1 - pxgCross(rBWorld, c1d.linear1);
+                    const bool okA = ((w.flags & AVBD_WORK_STATIC_A) != 0u) || (sqrt(pxgDot(dAngA, dAngA)) <= angTolA);
+                    const bool okB = ((w.flags & AVBD_WORK_STATIC_B) != 0u) || (sqrt(pxgDot(dAngB, dAngB)) <= angTolB);
+                    if (okA && okB && abs(c1d.geometricError - pxgDot(c1d.linear0, startDiff)) <= errTol)
+                    {
+                        if (pointLockCount < 3u)
+                            pointLockAxes[pointLockCount] = c1d.linear0;
+                        ++pointLockCount;
+                        pointLockMask |= (1u << r);
+                    }
+                }
             }
 
             ex->origMinLambda[r] = minL;
@@ -1771,6 +2033,17 @@ bool avbdEmbedRefreshJointSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, u
             if (!avbdIsFiniteV3(jr->jLinA[r]) || !avbdIsFiniteV3(jr->jAngA[r]) ||
                 !avbdIsFiniteV3(jr->jLinB[r]) || !avbdIsFiniteV3(jr->jAngB[r]) || !avbdIsFiniteF(jr->C[r]))
                 return false;
+        }
+        if (pointLockCount == 3u &&
+            abs(pxgDot(pointLockAxes[0], pointLockAxes[1])) < 1.0e-2f &&
+            abs(pxgDot(pointLockAxes[0], pointLockAxes[2])) < 1.0e-2f &&
+            abs(pxgDot(pointLockAxes[1], pointLockAxes[2])) < 1.0e-2f)
+        {
+            for (uint r = 0u; r < nbRows; ++r)
+            {
+                if ((pointLockMask & (1u << r)) != 0u)
+                    avbdJrSetRowFlags(jr, r, avbdJrGetRowFlags(jr, r) | AVBD_GEN_ROW_POINT_LOCK);
+            }
         }
         avbdEmbedFinalizeJointCacheSpv(jr, w, iter.bodiesCold);
         return true;
@@ -1820,6 +2093,8 @@ bool avbdEmbedRefreshJointSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, u
         const PxgVec3 pB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? c2b1.p : (poseB.p + armB);
         const PxgVec3 diff = pA - pB;
         jr->body0WorldOffset = (w.flags & AVBD_WORK_STATIC_A) != 0u ? c2b0.p : armA;
+        ex->armWorldA = armA;
+        ex->armWorldB = armB;
         jr->numRows = 3u;
         ex->finiteSpring = 0u;
 
@@ -1843,7 +2118,7 @@ bool avbdEmbedRefreshJointSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, u
             avbdJrSetRowFlags(jr, r, AVBD_GEN_ROW_ACTIVE | AVBD_GEN_ROW_POINT_LOCK | AVBD_GEN_ROW_OUTPUT_FORCE);
             if (initFromHistory)
             {
-                jr->lambda[r] = warm ? (p.history[w.wb].lambda[r] * (isPgsMode ? 0.5f : (AVBD_EMBED_ALPHA * AVBD_EMBED_GAMMA))) : 0.0f;
+                jr->lambda[r] = 0.0f;
                 jr->rho[r] = warm
                     ? clamp(p.history[w.wb].rho[r] * AVBD_EMBED_GAMMA, AVBD_EMBED_RHO_INIT, AVBD_EMBED_RHO_MAX)
                     : AVBD_EMBED_RHO_INIT;
@@ -1915,6 +2190,8 @@ bool avbdEmbedRefreshJointSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, u
     jr->pointLocalA = pxgVec3Zero();
     jr->pointLocalB = pxgVec3Zero();
     jr->body0WorldOffset = cA2w - poseA.p;
+    ex->armWorldA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : (cA2w - poseA.p);
+    ex->armWorldB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : (cB2w - poseB.p);
     jr->numRows = nbRows;
 
     bool finiteSprings = (nbRows > 0u);
@@ -1962,7 +2239,8 @@ bool avbdEmbedRefreshJointSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, u
         float minL = -c1d.maxImpulse;
         float maxL = -c1d.minImpulse;
         const bool isDrive = (c1dFlags & PXG_1D_eSPRING) != 0u;
-        bool isUnilateral = (c1d.minImpulse >= 0.0f && c1d.maxImpulse > 0.0f);
+        bool isUnilateral = (c1d.minImpulse >= 0.0f && c1d.maxImpulse > 0.0f) ||
+            (!isDrive && c1d.minImpulse < 0.0f && c1d.maxImpulse <= 0.0f);
         if (isDrive && (c1dFlags & PXG_1D_eHAS_DRIVE_LIMIT) == 0u)
         {
             maxL = min(maxL, 0.0f);
@@ -2072,14 +2350,14 @@ bool avbdEmbedRefreshJointSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, u
                 if (histExact)
                 {
                     const AvbdJointHistory hist = p.history[w.wb];
-                    lam = hist.lambda[r] * (isPgsMode ? 0.5f : (AVBD_EMBED_ALPHA * AVBD_EMBED_GAMMA));
+                    lam = 0.0f;
                     rho = clamp(hist.rho[r] * AVBD_EMBED_GAMMA, AVBD_EMBED_RHO_INIT, AVBD_EMBED_RHO_MAX);
                 }
                 else if (histTail && r >= (nbRows - lockedCount))
                 {
                     const AvbdJointHistory hist = p.history[w.wb];
                     const uint oldIdx = (histCount - lockedCount) + (r - (nbRows - lockedCount));
-                    lam = hist.lambda[oldIdx] * (isPgsMode ? 0.5f : (AVBD_EMBED_ALPHA * AVBD_EMBED_GAMMA));
+                    lam = 0.0f;
                     rho = clamp(hist.rho[oldIdx] * AVBD_EMBED_GAMMA, AVBD_EMBED_RHO_INIT, AVBD_EMBED_RHO_MAX);
                 }
                 jr->minLambda[r] = minL;
@@ -2244,6 +2522,7 @@ bool avbdEmbedSolveBodyPrimalSpv(
             scalarObjective = false;
         const float crossScale = (linScale == angScale) ? linScale : sqrt(linScale * angScale);
 
+        const float rhsPrev0 = rhs[0], rhsPrev1 = rhs[1], rhsPrev2 = rhs[2];
         AvbdEmbedJointEvalCache jc;
         avbdEmbedBuildJointEvalCacheSpv(jr, w, poses, iter.bodiesCold, b, true, pose,
             (ex->finiteSpring == 0u), true, jc);
@@ -2339,6 +2618,19 @@ bool avbdEmbedSolveBodyPrimalSpv(
                 }
             }
         }
+
+        if (angScale > 0.0f && linScale > 0.0f)
+        {
+            const float fScale = angScale / linScale;
+            const PxgVec3 armW = ((jr->jointFlags & AVBD_GEN_JOINT_POINT_LOCK) != 0u) ? jc.selfArm : (isA ? ex->armWorldA : ex->armWorldB);
+            avbdAddGeometricStiffness3x3(
+                (rhsPrev0 - rhs[0]) * fScale,
+                (rhsPrev1 - rhs[1]) * fScale,
+                (rhsPrev2 - rhs[2]) * fScale,
+                armW.x, armW.y, armW.z,
+                h[avbdSymIdx(3u, 3u)], h[avbdSymIdx(3u, 4u)], h[avbdSymIdx(3u, 5u)],
+                h[avbdSymIdx(4u, 4u)], h[avbdSymIdx(4u, 5u)], h[avbdSymIdx(5u, 5u)]);
+        }
     }
 
     const float grad[6] = { -rhs[0], -rhs[1], -rhs[2], -rhs[3], -rhs[4], -rhs[5] };
@@ -2349,11 +2641,17 @@ bool avbdEmbedSolveBodyPrimalSpv(
     PxgVec3 dp = pxgVec3(x[0], x[1], x[2]);
     PxgVec3 dth = pxgVec3(x[3], x[4], x[5]);
     const float angMag = sqrt(pxgDot(dth, dth));
+    const float linMag = sqrt(pxgDot(dp, dp));
+    float stepSc = 1.0f;
     if (angMag > AVBD_EMBED_MAX_ROT_STEP)
+        stepSc = min(stepSc, AVBD_EMBED_MAX_ROT_STEP / angMag);
+    const float maxLin = AVBD_EMBED_MAX_LIN_STEP * max(iter.lengthScale, 1.0e-3f);
+    if (linMag > maxLin)
+        stepSc = min(stepSc, maxLin / linMag);
+    if (stepSc < 1.0f)
     {
-        const float sc = AVBD_EMBED_MAX_ROT_STEP / angMag;
-        dp = dp * sc;
-        dth = dth * sc;
+        dp = dp * stepSc;
+        dth = dth * stepSc;
     }
 
     const bool fastQuadraticAccept = !anyNonlinearOrBound && angMag <= 0.005f &&
@@ -2415,7 +2713,7 @@ bool avbdEmbedSolveBodyPrimalSpv(
     return true;
 }
 
-bool avbdEmbedUpdateJointDualSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, uint jid, float h, float totalDt)
+bool avbdEmbedUpdateJointDualSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, uint jid, float h, float totalDt, bool isPgsMode)
 {
     const AvbdJointWork w = p.work[jid];
     AvbdGeneralJointRows* jr = &p.genRows[jid];
@@ -2426,7 +2724,8 @@ bool avbdEmbedUpdateJointDualSpv(AvbdJointProgram p, AvbdIterativeSolveData iter
 
     const float invH2 = (h > 0.0f) ? (1.0f / (h * h)) : 0.0f;
     const float stepScale = (h > 0.0f && totalDt > h) ? (totalDt / h) : 1.0f;
-    const float beta = (AVBD_EMBED_BETA / max(iter.lengthScale, 1.0e-6f)) * stepScale;
+    const float baseBeta = isPgsMode ? AVBD_EMBED_BETA_PGS : AVBD_EMBED_BETA;
+    const float beta = (baseBeta / max(iter.lengthScale, 1.0e-6f)) * stepScale;
 
     AvbdEmbedJointEvalCache jc;
     avbdEmbedBuildJointEvalCacheSpv(jr, w, iter.livePoses, iter.bodiesCold,
@@ -2446,17 +2745,15 @@ bool avbdEmbedUpdateJointDualSpv(AvbdJointProgram p, AvbdIterativeSolveData iter
         avbdEmbedHardJointPenaltyCached(false, jr->rho[r],
             jr->invMob[r], jr->pointMinMass, jr->pointMaxMass, invH2, dualStep);
         const float C = avbdEmbedEvalRowCCachedSpv(jr, ex, w, r, jc);
-        float next = jr->lambda[r] + dualStep * C;
-        next = clamp(next, jr->minLambda[r], jr->maxLambda[r]);
-        jr->lambda[r] = next;
-        if (next > jr->minLambda[r] && next < jr->maxLambda[r])
-        {
-            const bool angRow = (pxgDot(jr->jLinA[r], jr->jLinA[r]) < 1.0e-12f &&
-                pxgDot(jr->jLinB[r], jr->jLinB[r]) < 1.0e-12f);
-            const float rowBeta = angRow ? (beta * AVBD_EMBED_BETA_ANG_SCALE) : beta;
-            jr->rho[r] = min(AVBD_EMBED_RHO_MAX, jr->rho[r] + rowBeta * abs(C));
-        }
-        if (!avbdIsFiniteF(jr->lambda[r]) || !avbdIsFiniteF(jr->rho[r]))
+        const bool angRow = (pxgDot(jr->jLinA[r], jr->jLinA[r]) < 1.0e-12f &&
+            pxgDot(jr->jLinB[r], jr->jLinB[r]) < 1.0e-12f);
+        const float rowBeta = angRow ? (beta * AVBD_EMBED_BETA_ANG_SCALE) : beta;
+        float lam = jr->lambda[r];
+        float rho = jr->rho[r];
+        avbdUpdateHardRowDual(C, dualStep, jr->minLambda[r], jr->maxLambda[r], rowBeta, AVBD_EMBED_RHO_MAX, lam, rho);
+        jr->lambda[r] = lam;
+        jr->rho[r] = rho;
+        if (!avbdIsFiniteF(lam) || !avbdIsFiniteF(rho))
             return false;
     }
     return true;
@@ -3309,7 +3606,7 @@ void avbdGpuEmbeddedStepCoopLaunch(
         pxgStorageGroupBarrier();
 
         for (uint jid = tid; jid < p.rigidJointCount; jid += stride)
-            avbdEmbedUpdateJointDualSpv(p, iter, jid, h, totalDt);
+            avbdEmbedUpdateJointDualSpv(p, iter, jid, h, totalDt, isTGS == 0u);
         pxgStorageGroupBarrier();
 
         if (sweep >= 1u)
@@ -3334,7 +3631,16 @@ void avbdGpuEmbeddedStepCoopLaunch(
                     if ((rf & AVBD_GEN_ROW_ACTIVE) == 0u || (rf & AVBD_GEN_ROW_DRIVE) != 0u)
                         continue;
                     const float C = avbdEmbedEvalRowCCachedSpv(jr, ex, w, r, jc);
-                    const float err = ((rf & AVBD_GEN_ROW_UNILATERAL) != 0u) ? ((C < 0.0f) ? -C : 0.0f) : abs(C);
+                    float err;
+                    if ((rf & AVBD_GEN_ROW_UNILATERAL) != 0u)
+                    {
+                        const bool isUpper = (ex->origMinLambda[r] >= 0.0f && ex->origMaxLambda[r] > 0.0f);
+                        err = isUpper ? ((C > 0.0f) ? C : 0.0f) : ((C < 0.0f) ? -C : 0.0f);
+                    }
+                    else
+                    {
+                        err = abs(C);
+                    }
                     if (err > tol)
                     {
                         exceeded = true;
@@ -5113,7 +5419,7 @@ void avbdGpuEmbedStepDualConvLaunch(
     const uint jid = gid.x * 128u + gtid.x;
     if (jid >= p.rigidJointCount)
         return;
-    avbdEmbedUpdateJointDualSpv(p, iter, jid, h, totalDt);
+    avbdEmbedUpdateJointDualSpv(p, iter, jid, h, totalDt, isTGS == 0u);
     if (sweep >= 1u)
     {
         const AvbdJointWork w = p.work[jid];
@@ -5678,10 +5984,11 @@ void avbdGpuEmbedVelEndLaunch(
 //                                  maxCI@56, invInertia@60, lockFlags@72,
 //                                  limits@76, nodeIndex@92, isDynamic@96)
 //   AvbdGpuCounters        = 64B
-//   SharedDesc<Avbd>       = 656B (dt@76, stepDt@80, invDtF32@84,
+//   SharedDesc<Avbd>       = 720B (dt@76, stepDt@80, invDtF32@84,
 //                                  stepInvDtF32@88, lengthScale@92, iter@96)
-//   IterativeSolveDataAvbd = 560B (livePoses@8, bodiesPrimal@16, bodiesCold@24,
-//                                  counters@424, bodyOffset@532, lengthScale@556)
+//   IterativeSolveDataAvbd = 624B (livePoses@8, bodiesPrimal@16, bodiesCold@24,
+//                                  counters@424, bodyOffset@532, lengthScale@556,
+//                                  softCouplingRows@560..softFemAttachCapacity@620)
 //   nativeJoint::Work      = 328B (solver@0, slot@8, wb@12, locked@16, flags@20,
 //                                  linBreak@24, angBreak@28, invMassScale@32)
 //   nativeJoint::History   = 216B (node@0, revision@8, mask@12, wb@16, numRows@20,
@@ -5698,14 +6005,15 @@ void avbdGpuEmbedVelEndLaunch(
 //                                   pointLocalB@1200, rowFlags@1216)
 //   EmbeddedBody           = 128B (frameStartPose@0, kinLinVel@28, isKinematic@40,
 //                                  kinAngVel@44, sqrtInertia0@60, savedP@96, savedQ@112)
-//   EmbeddedJointExtra     = 600B (origMin@0, origMax@48, accumLambda@96,
+//   EmbeddedJointExtra     = 632B (origMin@0, origMax@48, accumLambda@96,
 //                                  prevDriveForce@144, driveBaseForce@192,
 //                                  substep0Lambda@240, startC0@288, savedC@336,
 //                                  savedLambda@384, savedRho@432, savedDriveK@480,
 //                                  savedRowFlags@528, startC0Valid@540,
 //                                  accumLinImpulse@552, substep0NbRows@564,
 //                                  accumAngImpulse@568, substep0Captured@580,
-//                                  finiteSpring@584, pad@588)
+//                                  finiteSpring@584, pad@588,
+//                                  armWorldA@600, armWorldB@616)
 //   DeviceState            = 72B  (numGenActiveBodies@40, numGenColors@44,
 //                                  genOverflowCount@48, genAllPointLock@52,
 //                                  genStepConverged@68)
@@ -5726,6 +6034,15 @@ struct AvbdSharedDescWgsl
     uint counters;
     uint bodyOffset;
     float lengthScale;
+    uint softCouplingRows;
+    uint softFemAttachRows;
+    uint softCouplingCounters;
+    uint softCouplingCounts;
+    uint softCouplingOffsets;
+    uint softCouplingCursors;
+    uint softCouplingRowIds;
+    uint softCouplingCapacity;
+    uint softFemAttachCapacity;
 };
 
 uint avbdNodeIdWgsl(PxgNodeIndexWgsl n) { return n.lo; }
@@ -5749,6 +6066,15 @@ AvbdSharedDescWgsl avbdLdSharedDescWgsl(uint w)
     s.counters = pxgArenaU(it + 424u);
     s.bodyOffset = pxgArenaU(it + 532u);
     s.lengthScale = pxgArenaF(it + 556u);
+    s.softCouplingRows = pxgArenaU(it + 560u);
+    s.softFemAttachRows = pxgArenaU(it + 568u);
+    s.softCouplingCounters = pxgArenaU(it + 576u);
+    s.softCouplingCounts = pxgArenaU(it + 584u);
+    s.softCouplingOffsets = pxgArenaU(it + 592u);
+    s.softCouplingCursors = pxgArenaU(it + 600u);
+    s.softCouplingRowIds = pxgArenaU(it + 608u);
+    s.softCouplingCapacity = pxgArenaU(it + 616u);
+    s.softFemAttachCapacity = pxgArenaU(it + 620u);
     return s;
 }
 
@@ -6212,7 +6538,7 @@ bool avbdEmbedRefreshJointWgsl<let kInitFromHistory : bool>(AvbdProgramWgsl p, A
 {
     const AvbdWorkMetaWgsl w = avbdLdWorkMetaWgsl(p.work + jid * 328u);
     const uint jrBase = p.genRows + jid * 1240u;
-    const uint exBase = p.embedExtra + jid * 600u;
+    const uint exBase = p.embedExtra + jid * 632u;
     if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) != 0u)
     {
         pxgArenaSetU(jrBase + 1180u, 0u);
@@ -6236,6 +6562,53 @@ bool avbdEmbedRefreshJointWgsl<let kInitFromHistory : bool>(AvbdProgramWgsl p, A
 
         if (!kInitFromHistory)
         {
+            if ((pxgArenaU(jrBase + 1196u) & AVBD_GEN_JOINT_POINT_LOCK) != 0u)
+            {
+                PxgTransform poseA = avbdTransformIdentity();
+                PxgTransform poseB = avbdTransformIdentity();
+                if ((w.flags & AVBD_WORK_STATIC_A) == 0u)
+                {
+                    const uint lpA = s.livePoses + bA * 32u;
+                    poseA.p = pxgArenaLdVec3(lpA + 0u);
+                    poseA.q = pxgArenaLdQuat(lpA + 16u);
+                }
+                if ((w.flags & AVBD_WORK_STATIC_B) == 0u)
+                {
+                    const uint lpB = s.livePoses + bB * 32u;
+                    poseB.p = pxgArenaLdVec3(lpB + 0u);
+                    poseB.q = pxgArenaLdQuat(lpB + 16u);
+                }
+                const PxgVec3 ptLA = pxgArenaLdVec3(jrBase + 1184u);
+                const PxgVec3 ptLB = pxgArenaLdVec3(jrBase + 1200u);
+                const PxgVec3 armA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : pxgQuatRotate(poseA.q, ptLA);
+                const PxgVec3 armB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : pxgQuatRotate(poseB.q, ptLB);
+                const PxgVec3 pA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? ptLA : (poseA.p + armA);
+                const PxgVec3 pB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? ptLB : (poseB.p + armB);
+                const PxgVec3 diff = pA - pB;
+                pxgArenaStVec3(jrBase + 1168u, (w.flags & AVBD_WORK_STATIC_A) != 0u ? ptLA : armA);
+                pxgArenaStVec3(exBase + 600u, armA);
+                pxgArenaStVec3(exBase + 616u, armB);
+                const uint bcA = s.bodiesCold + bA * 112u;
+                const uint bcB = s.bodiesCold + bB * 112u;
+                const uint nRowsPL = pxgArenaU(jrBase + 1180u);
+                for (uint r = 0u; r < nRowsPL; ++r)
+                {
+                    if ((pxgArenaLdU8(jrBase + 1216u + r) & AVBD_GEN_ROW_POINT_LOCK) != 0u)
+                    {
+                        const PxgVec3 axis = pxgArenaLdVec3(jrBase + 0u + r * 12u);
+                        const PxgVec3 jAA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : pxgCross(armA, axis);
+                        const PxgVec3 jAB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : pxgCross(armB, -axis);
+                        const float cVal = pxgDot(axis, diff);
+                        pxgArenaStVec3(jrBase + 144u + r * 12u, jAA);
+                        pxgArenaStVec3(jrBase + 432u + r * 12u, jAB);
+                        pxgArenaSetF(jrBase + 576u + r * 4u, cVal);
+                        pxgArenaSetF(jrBase + 1056u + r * 4u,
+                            avbdEmbedComputeJointRowInvMobWgsl(axis, jAA, pxgArenaLdVec3(jrBase + 288u + r * 12u), jAB, bcA, bcB, w));
+                        if (!avbdIsFiniteF(cVal))
+                            return false;
+                    }
+                }
+            }
             const uint lim = min(pxgArenaU(jrBase + 1180u), nbRows);
             for (uint r = 0u; r < lim; ++r)
             {
@@ -6275,18 +6648,34 @@ bool avbdEmbedRefreshJointWgsl<let kInitFromHistory : bool>(AvbdProgramWgsl p, A
 
         const PxgTransform startA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? avbdTransformIdentity() : pxgArenaLdTransform(p.embedBodies + bA * 128u);
         const PxgTransform startB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? avbdTransformIdentity() : pxgArenaLdTransform(p.embedBodies + bB * 128u);
+        const float4 raF = pxgArenaLdFloat4(cdBase + 16u);
+        const float4 rbF = pxgArenaLdFloat4(cdBase + 32u);
+        const PxgVec3 rAWorld = pxgVec3(raF.x, raF.y, raF.z);
+        const PxgVec3 rBWorld = pxgVec3(rbF.x, rbF.y, rbF.z);
+        const PxgVec3 localA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? rAWorld : pxgQuatRotateInv(startA.q, rAWorld);
+        const PxgVec3 localB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? rBWorld : pxgQuatRotateInv(startB.q, rBWorld);
+        const PxgVec3 startPA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? localA : (startA.p + rAWorld);
+        const PxgVec3 startPB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? localB : (startB.p + rBWorld);
+        const PxgVec3 startDiff = startPA - startPB;
+        const float angTolA = 1.0e-3f * (1.0f + sqrt(pxgDot(rAWorld, rAWorld)));
+        const float angTolB = 1.0e-3f * (1.0f + sqrt(pxgDot(rBWorld, rBWorld)));
+        const float errTol = 1.0e-3f * (1.0f + sqrt(pxgDot(startDiff, startDiff)));
 
         pxgArenaStVec3(jrBase + 1104u, startA.p);
         pxgArenaStQuat(jrBase + 1136u, startA.q);
         pxgArenaStVec3(jrBase + 1120u, startB.p);
         pxgArenaStQuat(jrBase + 1152u, startB.q);
-        pxgArenaStVec3(jrBase + 1184u, pxgVec3Zero());
-        pxgArenaStVec3(jrBase + 1200u, pxgVec3Zero());
-        const float4 raF = pxgArenaLdFloat4(cdBase + 16u);
-        pxgArenaStVec3(jrBase + 1168u, pxgVec3(raF.x, raF.y, raF.z));
+        pxgArenaStVec3(jrBase + 1184u, localA);
+        pxgArenaStVec3(jrBase + 1200u, localB);
+        pxgArenaStVec3(jrBase + 1168u, rAWorld);
+        pxgArenaStVec3(exBase + 600u, (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : rAWorld);
+        pxgArenaStVec3(exBase + 616u, (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : rBWorld);
         pxgArenaSetU(jrBase + 1180u, nbRows);
 
         bool finiteSprings = (nbRows > 0u);
+        uint pointLockMask = 0u;
+        uint pointLockCount = 0u;
+        PxgVec3 pointLockAxes[3];
         for (uint r = 0u; r < nbRows; ++r)
         {
             const uint c1d = preConstraintRows + (rowStart + r) * 80u;
@@ -6374,10 +6763,29 @@ bool avbdEmbedRefreshJointWgsl<let kInitFromHistory : bool>(AvbdProgramWgsl p, A
                 pxgArenaSetF(jrBase + 960u + r * 4u, 0.0f);
                 if (canWarm)
                 {
-                    lam = pxgArenaF(hBase + 120u + r * 4u) * (isPgsMode ? 0.5f : (AVBD_EMBED_ALPHA * AVBD_EMBED_GAMMA));
+                    lam = 0.0f;
                     rho = clamp(pxgArenaF(hBase + 168u + r * 4u) * AVBD_EMBED_GAMMA, AVBD_EMBED_RHO_INIT, AVBD_EMBED_RHO_MAX);
                 }
                 lam = clamp(lam, minL, maxL);
+
+                const PxgVec3 linDiff = lin0 - lin1;
+                if ((rFlags & AVBD_GEN_ROW_UNILATERAL) == 0u &&
+                    velTgt == 0.0f &&
+                    abs(pxgDot(lin0, lin0) - 1.0f) < 1.0e-3f &&
+                    pxgDot(linDiff, linDiff) < 1.0e-6f)
+                {
+                    const PxgVec3 dAngA = ang0 - pxgCross(rAWorld, lin0);
+                    const PxgVec3 dAngB = ang1 - pxgCross(rBWorld, lin1);
+                    const bool okA = ((w.flags & AVBD_WORK_STATIC_A) != 0u) || (sqrt(pxgDot(dAngA, dAngA)) <= angTolA);
+                    const bool okB = ((w.flags & AVBD_WORK_STATIC_B) != 0u) || (sqrt(pxgDot(dAngB, dAngB)) <= angTolB);
+                    if (okA && okB && abs(geomErr - pxgDot(lin0, startDiff)) <= errTol)
+                    {
+                        if (pointLockCount < 3u)
+                            pointLockAxes[pointLockCount] = lin0;
+                        ++pointLockCount;
+                        pointLockMask |= (1u << r);
+                    }
+                }
             }
 
             pxgArenaSetF(exBase + 0u + r * 4u, minL);
@@ -6391,6 +6799,17 @@ bool avbdEmbedRefreshJointWgsl<let kInitFromHistory : bool>(AvbdProgramWgsl p, A
             if (!avbdIsFiniteV3(lin0) || !avbdIsFiniteV3(ang0) ||
                 !avbdIsFiniteV3(lin1) || !avbdIsFiniteV3(ang1) || !avbdIsFiniteF(geomErr))
                 return false;
+        }
+        if (pointLockCount == 3u &&
+            abs(pxgDot(pointLockAxes[0], pointLockAxes[1])) < 1.0e-2f &&
+            abs(pxgDot(pointLockAxes[0], pointLockAxes[2])) < 1.0e-2f &&
+            abs(pxgDot(pointLockAxes[1], pointLockAxes[2])) < 1.0e-2f)
+        {
+            for (uint r = 0u; r < nbRows; ++r)
+            {
+                if ((pointLockMask & (1u << r)) != 0u)
+                    avbdEmbedStU8Owned(jrBase + 1216u + r, pxgArenaLdU8(jrBase + 1216u + r) | AVBD_GEN_ROW_POINT_LOCK);
+            }
         }
         avbdEmbedFinalizeJointCacheWgsl(jrBase, w, s.bodiesCold);
         return true;
@@ -6454,6 +6873,8 @@ bool avbdEmbedRefreshJointWgsl<let kInitFromHistory : bool>(AvbdProgramWgsl p, A
         const PxgVec3 pB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? c2b1.p : (poseB.p + armB);
         const PxgVec3 diff = pA - pB;
         pxgArenaStVec3(jrBase + 1168u, (w.flags & AVBD_WORK_STATIC_A) != 0u ? c2b0.p : armA);
+        pxgArenaStVec3(exBase + 600u, armA);
+        pxgArenaStVec3(exBase + 616u, armB);
         pxgArenaSetU(jrBase + 1180u, 3u);
         pxgArenaSetU(exBase + 584u, 0u);
 
@@ -6477,7 +6898,7 @@ bool avbdEmbedRefreshJointWgsl<let kInitFromHistory : bool>(AvbdProgramWgsl p, A
             avbdEmbedStU8Owned(jrBase + 1216u + r, AVBD_GEN_ROW_ACTIVE | AVBD_GEN_ROW_POINT_LOCK | AVBD_GEN_ROW_OUTPUT_FORCE);
             if (kInitFromHistory)
             {
-                const float l0 = warm ? (pxgArenaF(hBase + 120u + r * 4u) * (isPgsMode ? 0.5f : (AVBD_EMBED_ALPHA * AVBD_EMBED_GAMMA))) : 0.0f;
+                const float l0 = 0.0f;
                 const float r0 = warm ? clamp(pxgArenaF(hBase + 168u + r * 4u) * AVBD_EMBED_GAMMA, AVBD_EMBED_RHO_INIT, AVBD_EMBED_RHO_MAX) : AVBD_EMBED_RHO_INIT;
                 pxgArenaSetF(jrBase + 672u + r * 4u, l0);
                 pxgArenaSetF(jrBase + 720u + r * 4u, r0);
@@ -6538,6 +6959,8 @@ bool avbdEmbedRefreshJointWgsl<let kInitFromHistory : bool>(AvbdProgramWgsl p, A
     pxgArenaStVec3(jrBase + 1184u, pxgVec3Zero());
     pxgArenaStVec3(jrBase + 1200u, pxgVec3Zero());
     pxgArenaStVec3(jrBase + 1168u, cA2w - poseA.p);
+    pxgArenaStVec3(exBase + 600u, (w.flags & AVBD_WORK_STATIC_A) != 0u ? pxgVec3Zero() : (cA2w - poseA.p));
+    pxgArenaStVec3(exBase + 616u, (w.flags & AVBD_WORK_STATIC_B) != 0u ? pxgVec3Zero() : (cB2w - poseB.p));
     pxgArenaSetU(jrBase + 1180u, nbRows);
 
     bool finiteSprings = (nbRows > 0u);
@@ -6600,7 +7023,8 @@ bool avbdEmbedRefreshJointWgsl<let kInitFromHistory : bool>(AvbdProgramWgsl p, A
         float minL = -maxImp;
         float maxL = -minImp;
         const bool isDrive = (c1dFlags & PXG_1D_eSPRING) != 0u;
-        bool isUnilateral = (minImp >= 0.0f && maxImp > 0.0f);
+        bool isUnilateral = (minImp >= 0.0f && maxImp > 0.0f) ||
+            (!isDrive && minImp < 0.0f && maxImp <= 0.0f);
         if (isDrive && (c1dFlags & PXG_1D_eHAS_DRIVE_LIMIT) == 0u)
         {
             maxL = min(maxL, 0.0f);
@@ -6708,13 +7132,13 @@ bool avbdEmbedRefreshJointWgsl<let kInitFromHistory : bool>(AvbdProgramWgsl p, A
                 pxgArenaSetF(exBase + 96u + r * 4u, 0.0f);
                 if (histExact)
                 {
-                    lam = pxgArenaF(hBase + 120u + r * 4u) * (isPgsMode ? 0.5f : (AVBD_EMBED_ALPHA * AVBD_EMBED_GAMMA));
+                    lam = 0.0f;
                     rho = clamp(pxgArenaF(hBase + 168u + r * 4u) * AVBD_EMBED_GAMMA, AVBD_EMBED_RHO_INIT, AVBD_EMBED_RHO_MAX);
                 }
                 else if (histTail && r >= (nbRows - lockedCount))
                 {
                     const uint oldIdx = (histCount - lockedCount) + (r - (nbRows - lockedCount));
-                    lam = pxgArenaF(hBase + 120u + oldIdx * 4u) * (isPgsMode ? 0.5f : (AVBD_EMBED_ALPHA * AVBD_EMBED_GAMMA));
+                    lam = 0.0f;
                     rho = clamp(pxgArenaF(hBase + 168u + oldIdx * 4u) * AVBD_EMBED_GAMMA, AVBD_EMBED_RHO_INIT, AVBD_EMBED_RHO_MAX);
                 }
                 pxgArenaSetF(jrBase + 768u + r * 4u, minL);
@@ -6769,7 +7193,7 @@ float avbdEmbedEvalBodyScalarEnergyWgsl(
         const uint jid = pxgArenaU(p.genBodyJointIds + slot * 4u);
         const AvbdWorkMetaWgsl w = avbdLdWorkMetaWgsl(p.work + jid * 328u);
         const uint jrBase = p.genRows + jid * 1240u;
-        const uint exBase = p.embedExtra + jid * 600u;
+        const uint exBase = p.embedExtra + jid * 632u;
         const bool isA = (w.solver0 == b);
         const float scale = isA ? w.invMassScale.x : w.invMassScale.z;
         const uint nRows = pxgArenaU(jrBase + 1180u);
@@ -6863,7 +7287,7 @@ bool avbdEmbedSolveBodyPrimalWgsl<let kDoLineSearch : bool>(
         const uint jid = pxgArenaU(p.genBodyJointIds + slot * 4u);
         const AvbdWorkMetaWgsl w = avbdLdWorkMetaWgsl(p.work + jid * 328u);
         const uint jrBase = p.genRows + jid * 1240u;
-        const uint exBase = p.embedExtra + jid * 600u;
+        const uint exBase = p.embedExtra + jid * 632u;
         const bool isA = (w.solver0 == b);
         const float linScale = isA ? w.invMassScale.x : w.invMassScale.z;
         const float angScale = isA ? w.invMassScale.y : w.invMassScale.w;
@@ -6874,6 +7298,7 @@ bool avbdEmbedSolveBodyPrimalWgsl<let kDoLineSearch : bool>(
             scalarObjective = false;
         const float crossScale = (linScale == angScale) ? linScale : sqrt(linScale * angScale);
 
+        const float rhsPrev0 = rhs.v0, rhsPrev1 = rhs.v1, rhsPrev2 = rhs.v2;
         AvbdEmbedJointEvalCache jc;
         avbdEmbedBuildJointEvalCacheWgsl(jrBase, w, s.livePoses, s.bodiesCold, b, true, pose,
             (pxgArenaU(exBase + 584u) == 0u), true, jc);
@@ -6935,6 +7360,20 @@ bool avbdEmbedSolveBodyPrimalWgsl<let kDoLineSearch : bool>(
 
             avbdSym6AddJointRow(h, rhs, jLin, jAng, linScale, angScale, crossScale, pen, f);
         }
+
+        if (angScale > 0.0f && linScale > 0.0f)
+        {
+            const float fScale = angScale / linScale;
+            const PxgVec3 armW = ((pxgArenaU(jrBase + 1196u) & AVBD_GEN_JOINT_POINT_LOCK) != 0u)
+                ? jc.selfArm
+                : (isA ? pxgArenaLdVec3(exBase + 600u) : pxgArenaLdVec3(exBase + 616u));
+            avbdAddGeometricStiffness3x3(
+                (rhsPrev0 - rhs.v0) * fScale,
+                (rhsPrev1 - rhs.v1) * fScale,
+                (rhsPrev2 - rhs.v2) * fScale,
+                armW.x, armW.y, armW.z,
+                h.m33, h.m34, h.m35, h.m44, h.m45, h.m55);
+        }
     }
 
     const float g0 = -rhs.v0, g1 = -rhs.v1, g2 = -rhs.v2;
@@ -6946,11 +7385,17 @@ bool avbdEmbedSolveBodyPrimalWgsl<let kDoLineSearch : bool>(
     PxgVec3 dp = pxgVec3(x.v0, x.v1, x.v2);
     PxgVec3 dth = pxgVec3(x.v3, x.v4, x.v5);
     const float angMag = sqrt(pxgDot(dth, dth));
+    const float linMag = sqrt(pxgDot(dp, dp));
+    float stepSc = 1.0f;
     if (angMag > AVBD_EMBED_MAX_ROT_STEP)
+        stepSc = min(stepSc, AVBD_EMBED_MAX_ROT_STEP / angMag);
+    const float maxLin = AVBD_EMBED_MAX_LIN_STEP * max(s.lengthScale, 1.0e-3f);
+    if (linMag > maxLin)
+        stepSc = min(stepSc, maxLin / linMag);
+    if (stepSc < 1.0f)
     {
-        const float sc = AVBD_EMBED_MAX_ROT_STEP / angMag;
-        dp = dp * sc;
-        dth = dth * sc;
+        dp = dp * stepSc;
+        dth = dth * stepSc;
     }
 
     if (kDoLineSearch)
@@ -7007,18 +7452,19 @@ bool avbdEmbedSolveBodyPrimalWgsl<let kDoLineSearch : bool>(
     return true;
 }
 
-bool avbdEmbedUpdateJointDualWgsl(AvbdProgramWgsl p, AvbdSharedDescWgsl s, uint jid, float h, float totalDt)
+bool avbdEmbedUpdateJointDualWgsl(AvbdProgramWgsl p, AvbdSharedDescWgsl s, uint jid, float h, float totalDt, bool isPgsMode)
 {
     const AvbdWorkMetaWgsl w = avbdLdWorkMetaWgsl(p.work + jid * 328u);
     const uint jrBase = p.genRows + jid * 1240u;
-    const uint exBase = p.embedExtra + jid * 600u;
+    const uint exBase = p.embedExtra + jid * 632u;
     const uint nRows = pxgArenaU(jrBase + 1180u);
     if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) != 0u || nRows == 0u)
         return true;
 
     const float invH2 = (h > 0.0f) ? (1.0f / (h * h)) : 0.0f;
     const float stepScale = (h > 0.0f && totalDt > h) ? (totalDt / h) : 1.0f;
-    const float beta = (AVBD_EMBED_BETA / max(s.lengthScale, 1.0e-6f)) * stepScale;
+    const float baseBeta = isPgsMode ? AVBD_EMBED_BETA_PGS : AVBD_EMBED_BETA;
+    const float beta = (baseBeta / max(s.lengthScale, 1.0e-6f)) * stepScale;
 
     AvbdEmbedJointEvalCache jc;
     avbdEmbedBuildJointEvalCacheWgsl(jrBase, w, s.livePoses, s.bodiesCold,
@@ -7036,26 +7482,22 @@ bool avbdEmbedUpdateJointDualWgsl(AvbdProgramWgsl p, AvbdSharedDescWgsl s, uint 
             pxgArenaSetF(jrBase + 672u + r * 4u, 0.0f);
             continue;
         }
-        const float curRho = pxgArenaF(jrBase + 720u + r * 4u);
+        float curRho = pxgArenaF(jrBase + 720u + r * 4u);
         float dualStep = curRho;
         avbdEmbedHardJointPenaltyCached(false, curRho, pxgArenaF(jrBase + 1056u + r * 4u),
             ptMin, ptMax, invH2, dualStep);
         const float C = avbdEmbedEvalRowCCachedWgsl(jrBase, exBase, w, r, jc);
         const float minL = pxgArenaF(jrBase + 768u + r * 4u);
         const float maxL = pxgArenaF(jrBase + 816u + r * 4u);
-        float next = clamp(pxgArenaF(jrBase + 672u + r * 4u) + dualStep * C, minL, maxL);
-        pxgArenaSetF(jrBase + 672u + r * 4u, next);
-        float nextRho = curRho;
-        if (next > minL && next < maxL)
-        {
-            const PxgVec3 jLA = pxgArenaLdVec3(jrBase + 0u + r * 12u);
-            const PxgVec3 jLB = pxgArenaLdVec3(jrBase + 288u + r * 12u);
-            const bool angRow = (pxgDot(jLA, jLA) < 1.0e-12f && pxgDot(jLB, jLB) < 1.0e-12f);
-            const float rowBeta = angRow ? (beta * AVBD_EMBED_BETA_ANG_SCALE) : beta;
-            nextRho = min(AVBD_EMBED_RHO_MAX, curRho + rowBeta * abs(C));
-            pxgArenaSetF(jrBase + 720u + r * 4u, nextRho);
-        }
-        if (!avbdIsFiniteF(next) || !avbdIsFiniteF(nextRho))
+        float nextLam = pxgArenaF(jrBase + 672u + r * 4u);
+        const PxgVec3 jLA = pxgArenaLdVec3(jrBase + 0u + r * 12u);
+        const PxgVec3 jLB = pxgArenaLdVec3(jrBase + 288u + r * 12u);
+        const bool angRow = (pxgDot(jLA, jLA) < 1.0e-12f && pxgDot(jLB, jLB) < 1.0e-12f);
+        const float rowBeta = angRow ? (beta * AVBD_EMBED_BETA_ANG_SCALE) : beta;
+        avbdUpdateHardRowDual(C, dualStep, minL, maxL, rowBeta, AVBD_EMBED_RHO_MAX, nextLam, curRho);
+        pxgArenaSetF(jrBase + 672u + r * 4u, nextLam);
+        pxgArenaSetF(jrBase + 720u + r * 4u, curRho);
+        if (!avbdIsFiniteF(nextLam) || !avbdIsFiniteF(curRho))
             return false;
     }
     return true;
@@ -7218,7 +7660,7 @@ void avbdGpuEmbeddedPrepareCoopLaunch(
     for (uint id = tid; id < rigidJointCount; id += stride)
     {
         const uint wBase = p.work + id * 328u;
-        const uint exBase = p.embedExtra + id * 600u;
+        const uint exBase = p.embedExtra + id * 632u;
         pxgArenaStVec3(exBase + 552u, pxgVec3Zero());
         pxgArenaSetU(exBase + 564u, 0u);
         pxgArenaStVec3(exBase + 568u, pxgVec3Zero());
@@ -7769,7 +8211,7 @@ void avbdGpuEmbeddedStepCoopLaunch(
                 const uint flg = pxgArenaU(p.work + jid * 328u + 20u);
                 if ((flg & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) != 0u) continue;
                 const uint jrBase = p.genRows + jid * 1240u;
-                const uint exBase = p.embedExtra + jid * 600u;
+                const uint exBase = p.embedExtra + jid * 632u;
                 const uint nRows = pxgArenaU(jrBase + 1180u);
                 for (uint r = 0u; r < nRows; ++r)
                 {
@@ -7865,7 +8307,7 @@ void avbdGpuEmbeddedStepCoopLaunch(
         else if (isSweep)
         {
             for (uint jid = tid; jid < rigidJointCount; jid += stride)
-                avbdEmbedUpdateJointDualWgsl(p, s, jid, h, totalDt);
+                avbdEmbedUpdateJointDualWgsl(p, s, jid, h, totalDt, isTGS == 0u);
             pxgStorageGroupBarrier();
 
             if (sweep >= 1u)
@@ -7875,7 +8317,7 @@ void avbdGpuEmbeddedStepCoopLaunch(
                     const AvbdWorkMetaWgsl w = avbdLdWorkMetaWgsl(p.work + jid * 328u);
                     if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) != 0u) continue;
                     const uint jrBase = p.genRows + jid * 1240u;
-                    const uint exBase = p.embedExtra + jid * 600u;
+                    const uint exBase = p.embedExtra + jid * 632u;
                     const uint nRows = pxgArenaU(jrBase + 1180u);
                     if (nRows == 0u) continue;
                     AvbdEmbedJointEvalCache jc;
@@ -7887,7 +8329,16 @@ void avbdGpuEmbeddedStepCoopLaunch(
                         const uint rf = pxgArenaLdU8(jrBase + 1216u + r);
                         if ((rf & AVBD_GEN_ROW_ACTIVE) == 0u || (rf & AVBD_GEN_ROW_DRIVE) != 0u) continue;
                         const float C = avbdEmbedEvalRowCCachedWgsl(jrBase, exBase, w, r, jc);
-                        const float err = ((rf & AVBD_GEN_ROW_UNILATERAL) != 0u) ? ((C < 0.0f) ? -C : 0.0f) : abs(C);
+                        float err;
+                        if ((rf & AVBD_GEN_ROW_UNILATERAL) != 0u)
+                        {
+                            const bool isUpper = (pxgArenaF(exBase + 0u + r * 4u) >= 0.0f && pxgArenaF(exBase + 48u + r * 4u) > 0.0f);
+                            err = isUpper ? ((C > 0.0f) ? C : 0.0f) : ((C < 0.0f) ? -C : 0.0f);
+                        }
+                        else
+                        {
+                            err = abs(C);
+                        }
                         if (err > tol) { exceeded = true; break; }
                     }
                     if (exceeded)
@@ -7932,7 +8383,7 @@ void avbdGpuEmbeddedStepCoopLaunch(
             const AvbdWorkMetaWgsl w = avbdLdWorkMetaWgsl(p.work + jid * 328u);
             if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) != 0u) continue;
             const uint jrBase = p.genRows + jid * 1240u;
-            const uint exBase = p.embedExtra + jid * 600u;
+            const uint exBase = p.embedExtra + jid * 632u;
             const uint bcA = s.bodiesCold + w.solver0 * 112u;
             const uint bcB = s.bodiesCold + w.solver1 * 112u;
             const uint nRows = pxgArenaU(jrBase + 1180u);
@@ -7976,7 +8427,7 @@ void avbdGpuEmbeddedStepCoopLaunch(
             const AvbdWorkMetaWgsl w = avbdLdWorkMetaWgsl(p.work + jid * 328u);
             if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) != 0u) continue;
             const uint jrBase = p.genRows + jid * 1240u;
-            const uint exBase = p.embedExtra + jid * 600u;
+            const uint exBase = p.embedExtra + jid * 632u;
             const uint bcA = s.bodiesCold + w.solver0 * 112u;
             const uint bcB = s.bodiesCold + w.solver1 * 112u;
             const uint nRows = pxgArenaU(jrBase + 1180u);
@@ -8183,7 +8634,7 @@ void avbdGpuEmbeddedVelIterCoopLaunch(
         const AvbdWorkMetaWgsl w = avbdLdWorkMetaWgsl(p.work + jid * 328u);
         if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) != 0u) continue;
         const uint jrBase = p.genRows + jid * 1240u;
-        const uint exBase = p.embedExtra + jid * 600u;
+        const uint exBase = p.embedExtra + jid * 632u;
         pxgArenaSetU(exBase + 588u, pxgArenaU(exBase + 584u));
         pxgArenaSetU(exBase + 592u, pxgArenaU(jrBase + 1196u));
         pxgArenaSetU(exBase + 584u, 0u);
@@ -8266,7 +8717,7 @@ void avbdGpuEmbeddedVelIterCoopLaunch(
             const AvbdWorkMetaWgsl w = avbdLdWorkMetaWgsl(p.work + jid * 328u);
             if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) != 0u) continue;
             const uint jrBase = p.genRows + jid * 1240u;
-            const uint exBase = p.embedExtra + jid * 600u;
+            const uint exBase = p.embedExtra + jid * 632u;
             const uint nRows = pxgArenaU(jrBase + 1180u);
             if (nRows == 0u) continue;
             AvbdEmbedJointEvalCache jc;
@@ -8345,7 +8796,7 @@ void avbdGpuEmbeddedVelIterCoopLaunch(
         const uint flg = pxgArenaU(p.work + jid * 328u + 20u);
         if ((flg & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) != 0u) continue;
         const uint jrBase = p.genRows + jid * 1240u;
-        const uint exBase = p.embedExtra + jid * 600u;
+        const uint exBase = p.embedExtra + jid * 632u;
         pxgArenaSetU(exBase + 584u, pxgArenaU(exBase + 588u));
         pxgArenaSetU(jrBase + 1196u, pxgArenaU(exBase + 592u));
         const uint nRows = pxgArenaU(jrBase + 1180u);
@@ -8384,7 +8835,7 @@ void avbdGpuEmbeddedWritebackLaunch(
     const PxgSolverCoreDescWgsl core = pxgArenaLdSolverCoreDescWgsl(solverCoreDesc);
     const AvbdSharedDescWgsl s = avbdLdSharedDescWgsl(sharedDesc);
     const uint jrBase = p.genRows + jid * 1240u;
-    const uint exBase = p.embedExtra + jid * 600u;
+    const uint exBase = p.embedExtra + jid * 632u;
     const float totalDt = s.dt;
 
     const PxgVec3 lin = pxgArenaLdVec3(exBase + 552u);
@@ -8599,7 +9050,7 @@ void avbdGpuEmbedPrepJointsLaunch(
     const uint disabledMask = PXG_CF_eDISABLE_CONSTRAINT | AVBD_CF_eBROKEN;
 
     const uint wBase = p.work + id * 328u;
-    const uint exBase = p.embedExtra + id * 600u;
+    const uint exBase = p.embedExtra + id * 632u;
     pxgArenaStVec3(exBase + 552u, pxgVec3Zero());
     pxgArenaSetU(exBase + 564u, 0u);
     pxgArenaStVec3(exBase + 568u, pxgVec3Zero());
@@ -9455,7 +9906,7 @@ void avbdGpuEmbedStepBeginJointsLaunch(
             }
             else
             {
-                const uint exBase = p.embedExtra + jid * 600u;
+                const uint exBase = p.embedExtra + jid * 632u;
                 for (uint r = 0u; r < nRows; ++r)
                 {
                     if ((pxgArenaLdU8(jrBase + 1216u + r) & AVBD_GEN_ROW_DRIVE) != 0u)
@@ -9674,14 +10125,14 @@ void avbdGpuEmbedStepDualConvLaunch(
     const uint jid = gid.x * 128u + tid;
     if (jid < p.rigidJointCount)
     {
-        avbdEmbedUpdateJointDualWgsl(p, s, jid, h, totalDt);
+        avbdEmbedUpdateJointDualWgsl(p, s, jid, h, totalDt, isTGS == 0u);
         if (sweep >= 1u)
         {
             const AvbdWorkMetaWgsl w = avbdLdWorkMetaWgsl(p.work + jid * 328u);
             if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) == 0u)
             {
                 const uint jrBase = p.genRows + jid * 1240u;
-                const uint exBase = p.embedExtra + jid * 600u;
+                const uint exBase = p.embedExtra + jid * 632u;
                 const uint nRows = pxgArenaU(jrBase + 1180u);
                 if (nRows > 0u)
                 {
@@ -9695,7 +10146,16 @@ void avbdGpuEmbedStepDualConvLaunch(
                         const uint rf = pxgArenaLdU8(jrBase + 1216u + r);
                         if ((rf & AVBD_GEN_ROW_ACTIVE) == 0u || (rf & AVBD_GEN_ROW_DRIVE) != 0u) continue;
                         const float C = avbdEmbedEvalRowCCachedWgsl(jrBase, exBase, w, r, jc);
-                        const float err = ((rf & AVBD_GEN_ROW_UNILATERAL) != 0u) ? ((C < 0.0f) ? -C : 0.0f) : abs(C);
+                        float err;
+                        if ((rf & AVBD_GEN_ROW_UNILATERAL) != 0u)
+                        {
+                            const bool isUpper = (pxgArenaF(exBase + 0u + r * 4u) >= 0.0f && pxgArenaF(exBase + 48u + r * 4u) > 0.0f);
+                            err = isUpper ? ((C > 0.0f) ? C : 0.0f) : ((C < 0.0f) ? -C : 0.0f);
+                        }
+                        else
+                        {
+                            err = abs(C);
+                        }
                         if (err > tol) { exceeded = true; break; }
                     }
                     if (exceeded)
@@ -9769,7 +10229,7 @@ void avbdGpuEmbedStepEndLaunch(
             if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) == 0u)
             {
                 const uint jrBase = p.genRows + jid * 1240u;
-                const uint exBase = p.embedExtra + jid * 600u;
+                const uint exBase = p.embedExtra + jid * 632u;
                 const uint bcA = s.bodiesCold + w.solver0 * 112u;
                 const uint bcB = s.bodiesCold + w.solver1 * 112u;
                 const uint nRows = pxgArenaU(jrBase + 1180u);
@@ -9816,7 +10276,7 @@ void avbdGpuEmbedStepEndLaunch(
             if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) == 0u)
             {
                 const uint jrBase = p.genRows + jid * 1240u;
-                const uint exBase = p.embedExtra + jid * 600u;
+                const uint exBase = p.embedExtra + jid * 632u;
                 const uint bcA = s.bodiesCold + w.solver0 * 112u;
                 const uint bcB = s.bodiesCold + w.solver1 * 112u;
                 const uint nRows = pxgArenaU(jrBase + 1180u);
@@ -10040,7 +10500,7 @@ void avbdGpuEmbedVelPrepJointsLaunch(
     if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) != 0u)
         return;
     const uint jrBase = p.genRows + jid * 1240u;
-    const uint exBase = p.embedExtra + jid * 600u;
+    const uint exBase = p.embedExtra + jid * 632u;
     pxgArenaSetU(exBase + 588u, pxgArenaU(exBase + 584u));
     pxgArenaSetU(exBase + 592u, pxgArenaU(jrBase + 1196u));
     pxgArenaSetU(exBase + 584u, 0u);
@@ -10119,7 +10579,7 @@ void avbdGpuEmbedVelDualLaunch(
     if ((w.flags & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) != 0u)
         return;
     const uint jrBase = p.genRows + jid * 1240u;
-    const uint exBase = p.embedExtra + jid * 600u;
+    const uint exBase = p.embedExtra + jid * 632u;
     const uint nRows = pxgArenaU(jrBase + 1180u);
     if (nRows == 0u)
         return;
@@ -10227,7 +10687,7 @@ void avbdGpuEmbedVelEndLaunch(
         if ((flg & (AVBD_WORK_DISABLED | AVBD_WORK_HYBRID_SKIP)) == 0u)
         {
             const uint jrBase = p.genRows + jid * 1240u;
-            const uint exBase = p.embedExtra + jid * 600u;
+            const uint exBase = p.embedExtra + jid * 632u;
             pxgArenaSetU(exBase + 584u, pxgArenaU(exBase + 588u));
             pxgArenaSetU(jrBase + 1196u, pxgArenaU(exBase + 592u));
             const uint nRows = pxgArenaU(jrBase + 1180u);

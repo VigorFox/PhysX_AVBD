@@ -15,9 +15,12 @@ def main():
     parser.add_argument("--profile", action="store_true", help="Collect per-zone profiler breakdown on benchmarks")
     parser.add_argument("--rc", choices=("suite", "lift", "long"),
                         help="Run strict reduced-coordinate checks, or only the 120/600-frame lift")
+    parser.add_argument("--iterations", type=int, help="Position iteration request for --rc lift/long (default 32)")
     args = parser.parse_args()
     if args.rc and args.profile:
         parser.error("RC checks do not run benchmarks")
+    if args.iterations is not None and (args.rc not in ("lift", "long") or not 1 <= args.iterations <= 128):
+        parser.error("Use --iterations 1..128 with --rc lift or --rc long")
 
     sdk = args.sdk.resolve()
     with tempfile.TemporaryDirectory(prefix="avbd_gpu_full_probe_") as directory:
@@ -37,6 +40,8 @@ def main():
         cmd = [str(work / "probe.exe")]
         if args.rc in ("lift", "long"):
             cmd.extend(["--case", "arti_scissor_" + args.rc])
+            if args.iterations is not None:
+                cmd.extend(["--iterations", str(args.iterations)])
         elif args.no_bench and not args.rc:
             cmd.append("--no-bench")
         if args.profile:

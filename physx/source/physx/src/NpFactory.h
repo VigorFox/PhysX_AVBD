@@ -176,8 +176,6 @@ public:
 
 				// Constraints
 				PxConstraint*							createConstraint(PxRigidActor* actor0, PxRigidActor* actor1, PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize);
-    // Four distinct supports for a tetrahedron shader; no GPU/serialization.
-    PxConstraint* createConstraint(PxRigidActor* const* actors, PxU32 count, PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize);
 				void									addConstraint(PxConstraint*, bool lock=true);
 				void									releaseConstraintToPool(NpConstraint&);
 // PT: TODO: add missing functions

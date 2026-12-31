@@ -1,4 +1,31 @@
-#pragma once
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
+#ifndef DY_AVBD_SURFACE_OGC_CUH
+#define DY_AVBD_SURFACE_OGC_CUH
 // Resident triangle pairs, including opposite features of incident faces.
 // The baked face order gives each pair one writer. A plane at both ends of the linear trajectory
 // separates the entire swept pair. Candidate domains are bounded capsules.
@@ -54,6 +81,14 @@ AVBD_SHEET_FN void collectSurfacePairs(const SurfaceTable& t,PxU32 a)
 }
 
 #if defined(__CUDACC__)
+template<bool BlockLocal = false>
+AVBD_SHEET_FN void surfaceBarrier()
+{
+    if(BlockLocal) __syncthreads();
+    else avbdGridSync();
+}
+
+template<bool BlockLocal = false>
 AVBD_SHEET_FN void buildSurfaceOgc(const SurfaceTable& t,SurfaceView& fc,float dt,PxU32 tid,PxU32 stride)
 {
     if(!tid)
@@ -66,37 +101,37 @@ AVBD_SHEET_FN void buildSurfaceOgc(const SurfaceTable& t,SurfaceView& fc,float d
     {
         const PxU32 rows=PxMin(*t.nrRows,t.capacity);
         for(PxU32 i=tid;i<t.levels[2].count;i+=stride)restrictSurfaceElastic(t,dt,i);
-        avbdGridSync();
+        surfaceBarrier<BlockLocal>();
         for(PxU32 i=tid;i<rows;i+=stride)seedSurfaceRowSlip(t,t.rows[i]);
-        avbdGridSync();
+        surfaceBarrier<BlockLocal>();
         for(PxU32 v=tid;v<t.count;v+=stride)t.residual[v]=surfaceSlipSeed(t,v);
-        avbdGridSync();
+        surfaceBarrier<BlockLocal>();
         for(PxU32 i=tid;i<t.levels[0].count;i+=stride)restrictSurfaceSlip(t,i);
-        avbdGridSync();
+        surfaceBarrier<BlockLocal>();
     }
     for(PxU32 v=tid;v<t.count;v+=stride)
     {
         t.selfHeads[v]=PX_MAX_U32;
         t.seeds[v]=t.state[v].invMass>0?predictOnSupport(t,fc,v):t.state[v].start;
     }
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     for(PxU32 f=tid;f<t.faces;f+=stride)
         boundSurfaceFace(t,f,fc,dt);
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     for(PxU32 l=tid;l<t.leaves;l+=stride)
         boundSurfaceLeaf(t,l);
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     for(PxU32 base=t.leaves/2;base>0;base/=2)
     {
         for(PxU32 j=tid;j<base;j+=stride)
         {
             const auto node=base+j;t.boxes[node]=mergeSurfaceBox(t.boxes[2*node],t.boxes[2*node+1]);
         }
-        avbdGridSync();
+        surfaceBarrier<BlockLocal>();
     }
     for(PxU32 a=tid;a<t.faces;a+=stride)
         collectSurfacePairs(t,a);
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     const auto pairCount=*t.pairCount;
     if(pairCount>t.pairCapacity)return;
     for(unsigned long long j=tid;j<pairCount;j+=stride)
@@ -104,10 +139,10 @@ AVBD_SHEET_FN void buildSurfaceOgc(const SurfaceTable& t,SurfaceView& fc,float d
         const auto pair=t.pairs[j];
         querySurfacePair(t,fc,pair.x,pair.y,dt);
     }
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     if(t.diagnostics[3])return;
     for(PxU32 v=tid;v<t.count;v+=stride)packSurfacePlaneRange(t,v);
-    avbdGridSync();
+    surfaceBarrier<BlockLocal>();
     if(!tid){atomicMax(t.diagnostics+4,*t.featureCount);if(*t.featureCount)surfaceAdd(t.diagnostics+5,1u);}
 }
 
@@ -221,3 +256,5 @@ AVBD_SHEET_FN float selfMotion(const SurfaceTable& t,const SurfaceFeature& r,
     }
     return r.n.dot(displacement);
 }
+
+#endif // DY_AVBD_SURFACE_OGC_CUH

@@ -1,5 +1,29 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 #ifndef DY_AVBD_RIGID_METRIC_H
 #define DY_AVBD_RIGID_METRIC_H
 
@@ -78,14 +102,14 @@ PX_FORCE_INLINE PxVec3 avbdAcceptedRotationDisplacement(const PxQuat& q0, const 
 // A finite positional spring damps material strain, not accumulated world
 // displacement projected onto the current tangent. Common finite motion
 // leaves C unchanged. The return value uses the existing (k + d/dt) metric.
-template<class T> PX_FORCE_INLINE T avbdFiniteSpringResidual(T stiffness,
+template<class T> PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdFiniteSpringResidual(T stiffness,
 	T dampingOverDt, T current, T initial, T targetStep)
 {
 	return (stiffness * current + dampingOverDt * (current - initial - targetStep)) /
 		(stiffness + dampingOverDt);
 }
 
-PX_FORCE_INLINE PxReal avbdFiniteSpringResidual(PxReal stiffness,
+PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal avbdFiniteSpringResidual(PxReal stiffness,
 	PxReal dampingOverDt, PxReal current, PxReal initial, PxReal targetStep)
 {
 	return avbdFiniteSpringResidual<PxReal>(stiffness, dampingOverDt, current, initial, targetStep);
@@ -101,7 +125,7 @@ template<class T> struct AvbdRotationPotentialT
 typedef AvbdRotationPotentialT<PxReal> AvbdRotationPotential;
 
 // Pull a row covector through r(q)=2 im(q*qReference^-1).
-PX_FORCE_INLINE PxVec3 avbdRotationChartGradient(const PxQuat& reference,
+PX_CUDA_CALLABLE PX_FORCE_INLINE PxVec3 avbdRotationChartGradient(const PxQuat& reference,
 	const PxQuat& candidate, const PxVec3& covector)
 {
 	// At the relinearization pose the chart differential is exactly I.
@@ -117,27 +141,35 @@ PX_FORCE_INLINE PxVec3 avbdRotationChartGradient(const PxQuat& reference,
 template<class T> PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdRotationPotentialT<T> avbdRotationInertialPotential(
 	const PxQuatT<T>& target, const PxQuatT<T>& candidate, const PxMat33T<T>& inertia)
 {
+	AvbdRotationPotentialT<T> result;
+	PxMat33T<T> symmetricInertia = inertia;
+	symmetricInertia[0][1] = symmetricInertia[1][0] = T(0.5) * (inertia[0][1] + inertia[1][0]);
+	symmetricInertia[0][2] = symmetricInertia[2][0] = T(0.5) * (inertia[0][2] + inertia[2][0]);
+	symmetricInertia[1][2] = symmetricInertia[2][1] = T(0.5) * (inertia[1][2] + inertia[2][1]);
+	if(candidate == target || candidate == -target)
+	{
+		result.energy = T(0);
+		result.gradient = PxVec3T<T>(T(0));
+		result.coordinate = PxVec3T<T>(T(0));
+		result.conjugate = PxVec3T<T>(T(0));
+		result.gaussNewton = symmetricInertia;
+		return result;
+	}
 	PxQuatT<T> error = candidate * target.getConjugate();
-	if(error.w < 0.0f) error = -error;
+	if(error.w < T(0)) error = -error;
 	const PxVec3T<T> v(error.x, error.y, error.z);
 	const PxVec3T<T> residual = v * T(2);
 	const PxMat33T<T> jacobian(PxVec3T<T>(error.w, -v.z, v.y),
 		PxVec3T<T>(v.z, error.w, -v.x), PxVec3T<T>(-v.y, v.x, error.w));
-	AvbdRotationPotentialT<T> result;
-	// A quadratic depends on the symmetric part of I. World-frame products
-	// may round its two triangles differently; the gradient and metric must
-	// still differentiate the same energy. Evaluate each GN entry once so the
-	// assembled full operator and triangular local solve see the same metric.
-	PxMat33T<T> symmetricInertia=inertia;
-	for(PxU32 r=0;r<3;++r)for(PxU32 c=0;c<r;++c)
-		symmetricInertia[r][c]=symmetricInertia[c][r]=T(.5)*(inertia[r][c]+inertia[c][r]);
-	const PxVec3T<T> weightedResidual=symmetricInertia*residual;
-	result.coordinate=residual;result.conjugate=weightedResidual;
-	result.energy = T(.5)*residual.dot(weightedResidual);
-	result.gradient = jacobian.getTranspose()*weightedResidual;
-	const PxMat33T<T> weightedJacobian=symmetricInertia*jacobian;
-	for(PxU32 r=0;r<3;++r)for(PxU32 c=0;c<=r;++c)
-		result.gaussNewton[r][c]=result.gaussNewton[c][r]=jacobian[r].dot(weightedJacobian[c]);
+	const PxVec3T<T> weightedResidual = symmetricInertia * residual;
+	result.coordinate = residual;
+	result.conjugate = weightedResidual;
+	result.energy = T(0.5) * residual.dot(weightedResidual);
+	result.gradient = jacobian.getTranspose() * weightedResidual;
+	const PxMat33T<T> weightedJacobian = symmetricInertia * jacobian;
+	for(PxU32 r = 0; r < 3; ++r)
+		for(PxU32 c = 0; c <= r; ++c)
+			result.gaussNewton[r][c] = result.gaussNewton[c][r] = jacobian[r].dot(weightedJacobian[c]);
 	return result;
 }
 
@@ -190,6 +222,151 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE bool avbdJointAngularCoordinate(const PxQuat& f
 	gradient = frameA.rotate(
 		(g * rel.w + imag.cross(g) - imag * gw) * 0.5f);
 	return PxIsFinite(C) && gradient.isFinite();
+}
+
+// Primitive for a bounded bilateral/unilateral AL row potential. Shared across
+// Full CPU, Embedded CPU, Full CUDA, and Embedded CUDA paths.
+template<class T>
+PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdBoundedRowEnergyT(
+	T C, T penalty, T lambda, T lower, T upper)
+{
+	if(!(penalty > T(0)))
+	{
+		const T clamped = (lambda < lower) ? lower : ((lambda > upper) ? upper : lambda);
+		return clamped * C;
+	}
+	const T invP = T(1) / penalty;
+	const T shifted = C + lambda * invP;
+	const T loShift = lower * invP;
+	const T hiShift = upper * invP;
+	if(shifted < loShift)
+		return lower * (shifted - T(0.5) * loShift);
+	if(shifted > hiShift)
+		return upper * (shifted - T(0.5) * hiShift);
+	return T(0.5) * penalty * shifted * shifted;
+}
+
+// Derivative and active Gauss-Newton stiffness of avbdBoundedRowEnergyT.
+template<class T>
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdBoundedRowForceAndStiffness(
+	T fRaw, T penalty, T lower, T upper, T& outForce, T& outStiffness)
+{
+	if(fRaw < lower)
+	{
+		outForce = lower;
+		outStiffness = T(0);
+	}
+	else if(fRaw > upper)
+	{
+		outForce = upper;
+		outStiffness = T(0);
+	}
+	else
+	{
+		outForce = fRaw;
+		outStiffness = penalty;
+	}
+}
+
+// One rigid endpoint's spatial effective inverse mass J M^-1 J^T at frozen
+// solve-start inertia orientation qStart, with optional inverse mass scales.
+PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal avbdEndpointRowMobility(
+	PxReal invMass, const PxVec3& invInertia, const PxQuat& qStart,
+	const PxVec3& jLin, const PxVec3& jAng,
+	PxReal linScale = 1.0f, PxReal angScale = 1.0f)
+{
+	const PxVec3 jAngLocal = qStart.rotateInv(jAng);
+	return (invMass * linScale) * jLin.magnitudeSquared() +
+		angScale * (jAngLocal.x * jAngLocal.x * invInertia.x +
+			jAngLocal.y * jAngLocal.y * invInertia.y +
+			jAngLocal.z * jAngLocal.z * invInertia.z);
+}
+
+// Project linear and angular velocities onto unlocked DOFs.
+// Bit layout matches PxRigidDynamicLockFlag (bits 0..2 linear XYZ, 3..5 angular XYZ).
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdApplyLockFlagsToVel(
+	PxU16 lockFlags, PxVec3& lin, PxVec3& ang)
+{
+	if(!lockFlags)
+		return;
+	if(lockFlags & (1u << 0)) lin.x = 0.0f;
+	if(lockFlags & (1u << 1)) lin.y = 0.0f;
+	if(lockFlags & (1u << 2)) lin.z = 0.0f;
+	if(lockFlags & (1u << 3)) ang.x = 0.0f;
+	if(lockFlags & (1u << 4)) ang.y = 0.0f;
+	if(lockFlags & (1u << 5)) ang.z = 0.0f;
+}
+
+// Clamped Augmented Lagrangian dual update with interior-only penalty growth.
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdUpdateHardRowDual(
+	PxReal C, PxReal dualStep, PxReal minLambda, PxReal maxLambda,
+	PxReal rowBeta, PxReal rhoMax, PxReal& lambda, PxReal& rho)
+{
+	const PxReal next = PxClamp(lambda + dualStep * C, minLambda, maxLambda);
+	lambda = next;
+	if(next > minLambda && next < maxLambda)
+		rho = PxMin(rhoMax, rho + rowBeta * PxAbs(C));
+}
+
+PX_CUDA_CALLABLE PX_FORCE_INLINE float avbdGeomSqrt(float x) { return PxSqrt(x); }
+PX_CUDA_CALLABLE PX_FORCE_INLINE double avbdGeomSqrt(double x) { return sqrt(x); }
+
+// Closed-form absolute-eigenvalue trust-region rotational geometric stiffness |H_geom|
+// for a joint's net linear potential gradient F_grad = sum_r (f_r * jLin_r) acting at
+// world lever arm r_w. Exact second variation of F_grad . (p + R(q) * r_local) is
+//   H_geom = d * I - 0.5 * (v * r^T + r * v^T),  v = -F_grad,  d = v . r,
+// with exact eigenvalues { d, 0.5*(d + m), 0.5*(d - m) }, m = |v| * |r|.
+// Taking absolute eigenvalues produces a strictly PSD curvature regularizer with
+// denominator 2 * (1 + |cos|) >= 2 (singularity-free everywhere on S^2) that prevents
+// Gauss-Newton rotational overshoot under high tension, compression, or impact loads.
+template<class T>
+PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdAddGeometricStiffness3x3(
+	T fx, T fy, T fz, T rx, T ry, T rz,
+	T& h00, T& h01, T& h02, T& h11, T& h12, T& h22)
+{
+	const T r2 = rx * rx + ry * ry + rz * rz;
+	const T v2 = fx * fx + fy * fy + fz * fz;
+	if(!(r2 > T(1.0e-12) && v2 > T(1.0e-12)))
+		return;
+	const T vx = -fx, vy = -fy, vz = -fz;
+	const T rLen = avbdGeomSqrt(r2);
+	const T vLen = avbdGeomSqrt(v2);
+	const T invR = T(1) / rLen;
+	const T invV = T(1) / vLen;
+	const T m = rLen * vLen;
+	const T d = vx * rx + vy * ry + vz * rz;
+	const T rhx = rx * invR, rhy = ry * invR, rhz = rz * invR;
+	const T vhx = vx * invV, vhy = vy * invV, vhz = vz * invV;
+	const T g00 = d - vx * rx;
+	const T g11 = d - vy * ry;
+	const T g22 = d - vz * rz;
+	const T g01 = T(-0.5) * (vx * ry + rx * vy);
+	const T g02 = T(-0.5) * (vx * rz + rx * vz);
+	const T g12 = T(-0.5) * (vy * rz + ry * vz);
+	if(d >= T(0))
+	{
+		const T ux = vhx + rhx, uy = vhy + rhy, uz = vhz + rhz;
+		const T u2 = ux * ux + uy * uy + uz * uz;
+		const T s = (u2 > T(1.0e-12)) ? ((m - d) / u2) : T(0);
+		h00 += g00 + s * ux * ux;
+		h01 += g01 + s * ux * uy;
+		h02 += g02 + s * ux * uz;
+		h11 += g11 + s * uy * uy;
+		h12 += g12 + s * uy * uz;
+		h22 += g22 + s * uz * uz;
+	}
+	else
+	{
+		const T ux = vhx - rhx, uy = vhy - rhy, uz = vhz - rhz;
+		const T u2 = ux * ux + uy * uy + uz * uz;
+		const T s = (u2 > T(1.0e-12)) ? ((m + d) / u2) : T(0);
+		h00 += -g00 + s * ux * ux;
+		h01 += -g01 + s * ux * uy;
+		h02 += -g02 + s * ux * uz;
+		h11 += -g11 + s * uy * uy;
+		h12 += -g12 + s * uy * uz;
+		h22 += -g22 + s * uz * uz;
+	}
 }
 
 } // namespace Dy

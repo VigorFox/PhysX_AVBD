@@ -277,6 +277,11 @@ bool RaycastCCDManagerInternal::unregisterRaycastCCDObject(PxRigidDynamic* actor
 
 void RaycastCCDManagerInternal::doRaycastCCD(bool doDynamicDynamicCCD)
 {
+	// AVBD owns the published pose. A second, post-fetch correction would
+	// bypass its contact and velocity updates.
+	if(mScene && mScene->getSolverType() == PxSolverType::eAVBD)
+		return;
+
 	const PxU32 nbObjects = mObjects.size();
 	for(PxU32 i=0;i<nbObjects;i++)
 	{

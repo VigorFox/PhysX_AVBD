@@ -1,5 +1,29 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 #ifndef DY_AVBD_OGC_ACTIVATION_H
 #define DY_AVBD_OGC_ACTIVATION_H
 
@@ -81,7 +105,7 @@ template<typename T> PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdOGCNormalResolvent(T
 }
 
 // Gap carrying the given compressive load on the same quadratic/log law.
-template<typename T> PX_FORCE_INLINE T avbdOGCLoadedGap(T force,T radius,T stiffness)
+template<typename T> PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdOGCLoadedGap(T force,T radius,T stiffness)
 {
     if(!(radius>T(0)))return T(0);
     const T half=T(.5)*radius,transition=half*stiffness;
@@ -123,6 +147,22 @@ avbdOGCNormalEnvelope(T d,T lambda,T rho,T r,T kc)
 		const T A=transition*tau;
 		result.energy=T(0.5)*A+A*(std::log(f)-std::log(transition))+T(0.5)*f*(f/rho);
 		result.hessian=rho/(T(1)+(rho/f)*(A/f));
+	}
+	return result;
+}
+
+// Continue the envelope linearly from the gap carrying the cap. Clamping
+// only the gradient would make the energy line search inconsistent.
+template<typename T> PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdOGCActivationT<T>
+avbdBoundedNormalEnvelope(T d,T lambda,T rho,T r,T kc,T limit)
+{
+	auto result=avbdOGCNormalEnvelope(d,lambda,rho,r,kc);
+	if(result.force>limit)
+	{
+		const T onset=avbdOGCLoadedGap(limit,r,kc)-(lambda+limit)/rho;
+		result.energy=avbdOGCNormalEnvelope(onset,lambda,rho,r,kc).energy+limit*(onset-d);
+		result.force=limit;
+		result.hessian=T(0);
 	}
 	return result;
 }

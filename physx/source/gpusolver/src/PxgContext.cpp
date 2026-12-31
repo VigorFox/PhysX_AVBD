@@ -2105,6 +2105,8 @@ void PxgGpuContext::doArticulationGPU()
 
 void PxgGpuContext::doSoftbodyGPU()
 {
+	if (getSolverType() == PxSolverType::eAVBD)
+		return;
 	PxgSoftBodyCore* softBodyCore = static_cast<PxgSimulationController*>(mSimulationController)->getSoftBodyCore();
 	if(softBodyCore)
 		softBodyCore->updateTetraRotations();

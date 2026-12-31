@@ -89,6 +89,7 @@ namespace physx
 
 			/**
 			\brief Perform raycast CCD. Call this after your simulate/fetchResults calls.
+			AVBD scenes leave the solver result unchanged.
 
 			\param[in] doDynamicDynamicCCD	True to enable dynamic-vs-dynamic CCD (more expensive, not always needed)
 			*/

@@ -113,7 +113,12 @@ class PxsDeformableNpBatch : public PxUserAllocated
         if(!view)return;
         for(auto* old:shapes)if(old==view)return;
         shapes.pushBack(const_cast<PxsDeformableGeometry*>(view));
-        if(!view->state || !view->state->mesh.matches(*view)){failed=1;return;}
+        if(!view->state){failed=1;return;}
+        if(!view->state->mesh.matches(*view) || view->state->mesh.bakedDegenerate)
+        {
+            if(!view->state->mesh.bake(*view)){failed=1;return;}
+            view->state->mesh.bakedDegenerate=false;
+        }
     }
     static PxVec3 point(const PxsDeformableMesh& mesh,PxU32 vertex)
     {const auto& p=mesh.points[vertex];return PxVec3(PxReal(p.x),PxReal(p.y),PxReal(p.z));}
@@ -173,7 +178,18 @@ class PxsDeformableNpBatch : public PxUserAllocated
                 rest[0][i]=(*view.restPositions)[first[i]].getXYZ();
                 rest[1][i]=(*view.restPositions)[second[i]].getXYZ();
             }
-            if(pxsTriangleRestFiltered(live,rest,pair.reach,*view.selfFilterDistance))return false;
+            PxReal reach=pair.reach;
+            if(reach>pair.facts->contactDistance && view.velocities && *view.velocities)
+            {
+                PxBounds3 velocities=PxBounds3::empty();
+                for(PxU32 s=0;s<2;++s)for(PxU32 k=0;k<3;++k)
+                {
+                    const PxU32 v=(s?second:first)[k];
+                    velocities.include((*view.positions)[v].w>0 ? (*view.velocities)[v].getXYZ() : PxVec3(0));
+                }
+                reach=PxMax(pair.facts->contactDistance,dt*velocities.getDimensions().magnitude()+view.inertialGravityReach);
+            }
+            if(pxsTriangleRestFiltered(live,rest,reach,*view.selfFilterDistance))return false;
         }
         return true;
     }
@@ -556,6 +572,32 @@ class PxsDeformableNpBatch : public PxUserAllocated
         const PxVec3 delta=contact.point[0]-contact.point[1];
         if(normal.dot(delta)*separation<0)normal=-normal;
         if(normal.normalize()==0){PxAtomicExchange(&failed,1);return;}
+        // The enlarged query is not a force shell. For a remote self pair,
+        // use all six corners to bound relative approach along the witness
+        // normal. Common translation cancels and pinned corners stay fixed.
+        if(pair.self && geometry.simulation.arity==3 && separation>pair.facts->contactDistance &&
+           geometry.velocities && *geometry.velocities)
+        {
+            // The sum of the two minimum affine supports is concave,
+            // so its minimum over the step is attained at an endpoint.
+            PxReal startGap=0,endGap=0;
+            for(PxU32 s=0;s<2;++s)
+            {
+                const auto* ids=&geometry.state->mesh.vertices[3*candidate.feature[s]];
+                const PxVec3 n=s?-normal:normal;
+                PxReal start=PX_MAX_F32,end=PX_MAX_F32;
+                for(PxU32 k=0;k<3;++k)
+                {
+                    const auto& p=(*geometry.positions)[ids[k]];
+                    const PxVec3 v=p.w>0 ? (*geometry.velocities)[ids[k]].getXYZ() : PxVec3(0);
+                    const PxReal x=n.dot(p.getXYZ()-contact.point[0]);
+                    start=PxMin(start,x);
+                    end=PxMin(end,x+n.dot(v)*dt);
+                }
+                startGap+=start;endGap+=end;
+            }
+            if(startGap>pair.facts->contactDistance && endGap>geometry.inertialGravityReach)return;
+        }
         // GJK's tolerance is for distance iteration. Its witness normal at a
         // near-tie need not separate every vertex used by the downstream
         // certificate. Box versus simplex has a complete, bounded SAT basis.
@@ -634,7 +676,22 @@ class PxsDeformableNpBatch : public PxUserAllocated
         if(phase<=Tree)
         {
             auto& geometry=*shapes[range.object];auto& mesh=geometry.state->mesh;
-            if(phase==Sample){if(!mesh.sampleVertices(geometry,begin,end))PxAtomicExchange(&failed,1);}
+            if(phase==Sample)
+            {
+                if(!mesh.sampleVertices(geometry,begin,end)){PxAtomicExchange(&failed,1);return;}
+                // Only fast sheets need inertial vertex bounds. One fast
+                // corner must not inflate every other query in the tree.
+                if(mesh.arity==3 && geometry.selfCollision() && geometry.velocities && *geometry.velocities &&
+                    dt*geometry.selfRelativeSpeed+geometry.inertialGravityReach>2*geometry.contactOffset)
+                {
+                    for(PxU32 i=begin;i<end;++i)if((*geometry.positions)[i].w>0)
+                    {
+                        const PxVec3 endPoint=point(mesh,i)+(*geometry.velocities)[i].getXYZ()*dt;
+                        if(!endPoint.isFinite()){PxAtomicExchange(&failed,1);return;}
+                        mesh.pointEnclosures[i].include(mesh.pointBounds(PxsDeformableVec3(endPoint.x,endPoint.y,endPoint.z)));
+                    }
+                }
+            }
             else if(phase==Leaves)mesh.refitLeaves(begin,end);
             else for(PxU32 i=begin;i<end;++i)mesh.refitTile(treeRoots[range.object]+i,treeLevels[range.object]);
             return;
@@ -648,7 +705,9 @@ class PxsDeformableNpBatch : public PxUserAllocated
             {
                 auto& query=out.queries[i];query.root=two?1:pair.roots+i;
                 query.feature=two?mesh.order[i]:PX_MAX_U32;
-                query.bounds=expanded(two?mesh.bounds[mesh.leafBase+i]:rigidBounds(pair.facts->shapes[1-pair.soft]),pair.reach);
+                const PxReal padding=pair.self && mesh.arity==3 ?
+                    PxMax(pair.facts->contactDistance,pair.facts->deformable[0]->inertialGravityReach) : pair.reach;
+                query.bounds=expanded(two?mesh.bounds[mesh.leafBase+i]:rigidBounds(pair.facts->shapes[1-pair.soft]),padding);
                 query.count=query.offset=query.written=0;query.cursor.start(query.root);
             }
         }
@@ -803,7 +862,11 @@ public:
             facts.deformable[0]=facts.deformable[1]=geometry;facts.contactDistance=2*geometry->contactOffset;
             if(!state.selfContacts.birthEpoch) state.selfContacts.birthEpoch=context.mCpuDeformableEpoch;
             state.selfContacts.friction=*geometry->friction;state.selfEpoch=context.mCpuDeformableEpoch;
-            pairs.pushBack({&facts,&state.selfContacts,0,1,1,0,facts.contactDistance,0.f,true,false,true,0.f,0.f,0.f});
+            // Relative travel expands the witness search, never the force shell.
+            const PxReal reach=geometry->simulation.arity==3 ?
+                PxMax(facts.contactDistance,dt*geometry->selfRelativeSpeed+geometry->inertialGravityReach) :
+                facts.contactDistance;
+            pairs.pushBack({&facts,&state.selfContacts,0,1,1,0,reach,0.f,true,false,true,0.f,0.f,0.f});
         }
         treeSource.resize(shapes.size());treeRoots.resize(shapes.size());treeLevels.resize(shapes.size());
         for(PxU32 i=0;i<shapes.size();++i)

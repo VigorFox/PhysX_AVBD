@@ -33,6 +33,7 @@
 
 namespace physx
 {
+	class PxgBodySimManager;
 	struct PxgAllocatorDesc;
 	template <typename IterData> struct PxgSolverSharedDesc;
 
@@ -50,16 +51,12 @@ namespace physx
 		PxU32 mNbTruePartitions;
 		PxU32 mTotalManagers;
 		PxU32 mTotalContactBatches;
-		PxU32 mTotalRigidContactBatches;
-		PxU32 mTotalArtiContactBatches;
 		PxU32 mMaxPositionIterations;
 		PxU32 mNumRigidBodies;
 		PxU32 mTotalBodies;
 		PxU32 mNbActiveArticulations;
 		PxU32 mTotalArtiLinks;
 		PxU32 mTotalArticulationCapacity;
-		PxU32 mArtiHistorySlots;
-		PxU32 mArtiHistoryMaxLinks;
 		PxU32 mGraphResidentBlocks;
 		PxU32 mPrimalResidentBlocks;
 		PxU32 mVelResidentBlocks;
@@ -84,7 +81,6 @@ namespace physx
 		PxArray<PxU32> mTruePartitionContactBatchOffsets;
 		PxArray<PxU32> mHostArtiActiveLinkOffsets;
 		PxArray<PxU32> mHostArtiLinkOwner;
-		PxArray<PxU32> mHostArtiJointOwner;
 
 		PxgTypedCudaBuffer<Dy::ThresholdStreamElement> mForceThresholdStream;
 		PxgTypedCudaBuffer<Dy::ThresholdStreamElement> mTmpForceThresholdStream;
@@ -157,6 +153,17 @@ namespace physx
 		PxgTypedCudaBuffer<AvbdGpuCounters> mAvbdCounters;
 		PxgTypedCudaBuffer<PxU32> mAvbdIndirectArgs;
 
+		// Unified soft-rigid coupling CSR buffers (Route B).
+		PxgTypedCudaBuffer<AvbdGpuCouplingRow> mSoftCouplingRows;
+		PxgTypedCudaBuffer<AvbdGpuFemAttachRow> mSoftFemAttachRows;
+		PxgTypedCudaBuffer<AvbdCouplingCounters> mSoftCouplingCounters;
+		PxgTypedCudaBuffer<PxU32> mSoftCouplingCounts;
+		PxgTypedCudaBuffer<PxU32> mSoftCouplingOffsets;
+		PxgTypedCudaBuffer<PxU32> mSoftCouplingCursors;
+		PxgTypedCudaBuffer<PxU32> mSoftCouplingRowIds;
+		PxU32 mSoftCouplingCapacity;
+		PxU32 mSoftFemAttachCapacity;
+
 		// Native GPU joint buffers (Mode A disjoint pairs + Mode B coupled Schur networks).
 		PxgTypedCudaBuffer<nativeJoint::Work> mPairWork;
 		PxgTypedCudaBuffer<nativeJoint::History> mPairHistory;
@@ -191,8 +198,6 @@ namespace physx
 		PxgTypedCudaBuffer<PxU32> mArtiLinkBase;
 		PxgTypedCudaBuffer<PxU32> mArtiActiveLinkOffsets;
 		PxgTypedCudaBuffer<PxU32> mArtiLinkOwner;
-		PxgTypedCudaBuffer<PxU32> mArtiJointOwner;
-		PxgTypedCudaBuffer<nativeJoint::ArtiHistory> mArtiJointHistory;
 		PxgTypedCudaBuffer<AvbdGpuArtiProxy> mArtiProxies;
 		PxgTypedCudaBuffer<PxU32> mArtiAnyScaleBoosted;
 		nativeJoint::Program mPairs = {};
@@ -227,19 +232,77 @@ namespace physx
 			nativeJoint::Program stepPairs;
 			PxU32 generalBlocks;
 			PxU32 artiBlocks;
+			PxU32 linkBlocks;
 			PxU32 nbActiveArticulations;
 			PxU32 outerIters;
 			PxU32 innerSweeps;
+			PxU32 hasJoints;
 			PxU32 hasSelfJoints;
-			PxReal dt;
-			PxReal invDt;
+			PxU32 pureStaticArti;
+			PxU32 hasTendonsOrMimics;
 			PxReal artiBias;
 		};
 		FsLoopGraphKey mFsLoopGraphKey;
 		void* mFsLoopGraphExec;
 		bool mFsLoopGraphValid;
 
+		struct UnifiedNodalGraphKey
+		{
+			CUdeviceptr sharedDescd;
+			CUdeviceptr artiCoreDescd;
+			CUdeviceptr activeClothTablesPtr;
+			CUdeviceptr compactClothIdsPtr;
+			CUdeviceptr clothBufferPtr;
+			CUdeviceptr volPoolDevPtr;
+			CUdeviceptr volPosCurrPtr;
+			PxU64 volTopologyHash;
+			nativeJoint::Program stepPairs;
+			PxU32 nbCompactCloths;
+			PxU32 numClothSlots;
+			PxU32 volTotalVerts;
+			PxU32 volNbColors;
+			PxU32 couplingBlocks;
+			PxU32 generalBlocks;
+			PxU32 artiBlocks;
+			PxU32 linkBlocks;
+			PxU32 nbActiveArticulations;
+			PxU32 outerIters;
+			PxU32 innerSweeps;
+			PxU32 hasDynRigids;
+			PxU32 hasArti;
+			PxU32 hasJoints;
+			PxU32 hasFemAtt;
+			PxU32 hasTendonsOrMimics;
+			PxReal artiBias;
+		};
+		UnifiedNodalGraphKey mUnifiedNodalGraphKey;
+		void* mUnifiedNodalGraphExec;
+		bool mUnifiedNodalGraphValid;
+		PxU32 mUnifiedNodalGraphCaptures;
+
 		PxgSolverSharedDesc<IterativeSolveDataAvbd>* mSharedDesc;
+
+		enum GpuRoute : PxU8
+		{
+			eGPU_ROUTE_RIGID_ONLY = 0,
+			eGPU_ROUTE_NATIVE_JOINTS_ABC = 1,
+			eGPU_ROUTE_FEATHERSTONE_RC = 2
+		};
+
+		struct GpuStepPlan
+		{
+			GpuRoute route;
+			PxU32 nbDynamicBodies;
+			PxU32 numSolverBodies;
+			PxU32 totalManagers;
+			PxU32 jointCount;
+			PxU32 nbActiveArticulations;
+			PxU32 maxPositionIterations;
+			bool hasDenseJointInput;
+			bool hasUnsupportedConstraints;
+			bool hasSelfArtiJoints;
+			bool hasPreparedNodal;
+		};
 
 		void radixSort(const PxU32 nbPasses);
 		void ensureEdgeWarmCapacity(PxU32 totalEdges);
@@ -247,7 +310,25 @@ namespace physx
 		void releaseFsLoopGraph();
 		CUdeviceptr uploadPairProgramAsync(const nativeJoint::Program& prog);
 		CUdeviceptr uploadStepPairProgramAsync(const nativeJoint::Program& prog);
+		bool launchJointSetupMultiWg(CUdeviceptr pairProgramd, PxU32 numSolverBodies);
+		bool launchGenGraphColorMultiWg(CUdeviceptr pairProgramd, PxU32 numSolverBodies, PxU32 resetExtraFlags);
+		bool launchGenPrimalPassMultiWg(CUdeviceptr progPtr, PxU32 isFsArg, PxU32 itArg);
 		bool launchCoop1D(CUfunction fn, PxU32 blockDim, PxU32 wantedBlocks, PxU32& cachedResidentBlocks, void** args, const char* name, PxU32 sharedMemBytes = 0u);
+		void prepareArticulationBinding(const PxgBodySimManager& bodySimManager, PxU32 numSolverBodies, PxU32 nbArticulations);
+		void bindGeneralJointDeviceBuffers(PxU32 safeJoints, PxU32 safeBodies, PxU32 maxGenRefs);
+		void ensureNativeJointDeviceBuffers(const PxgConstraintPrePrepData& data, const PxgPartitionData& pData,
+			PxU32 nbArticulations, bool hasUnsupportedConstraints, bool hasActiveDeformables);
+		void bindSoftCouplingBuffers(PxU32 rowCapacity, PxU32 femAttachCapacity);
+		void uploadTruePartitionBatchOffsets(PxU32 numDynamicContactBatches);
+		GpuStepPlan buildStepPlan() const;
+		nativeJoint::Program makeFeatherstoneStepProgram() const;
+		void dispatchGraphAndColorStage();
+		bool dispatchUnifiedNodalCoupledStage(const GpuStepPlan& plan, const PxVec3& gravity, PxReal artiBias);
+		bool dispatchFeatherstoneCoupledStage(const GpuStepPlan& plan, PxReal artiBias);
+		bool dispatchNativeJointsStage(const GpuStepPlan& plan);
+		void dispatchRigidPrimalDualStage(const GpuStepPlan& plan);
+		void ensureVelocitySharedMemoryBudget(CUfunction velSolveFn);
+		void dispatchVelocitySolveStage(const GpuStepPlan& plan);
 		void constructSolverSharedDesc(PxgSolverSharedDesc<IterativeSolveDataAvbd>& desc, const PxgConstantData& cData,
 			const PxReal lengthScale, Cm::UnAlignedSpatialVector* deferredZ, PxU32* articulationDirty,
 			uint4* articulationSlabMask);

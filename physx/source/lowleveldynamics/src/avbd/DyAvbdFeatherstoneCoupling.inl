@@ -1,10 +1,34 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 // Included inside physx::Dy (DyAvbdDynamics.cpp).
 //
 // Embedded Havok/Newton-style ADMM / Block-GS coupling between CPU AVBD and
-// PhysX native Dy::FeatherstoneArticulation (Phase 1 experimental PoC, gated
-// behind PHYSX_AVBD_EXPERIMENTAL_FEATHERSTONE=1).
+// PhysX native Dy::FeatherstoneArticulation (enabled by default; set
+// PHYSX_AVBD_EXPERIMENTAL_FEATHERSTONE=0 to exercise legacy RC rejection).
 //
 // Ownership contract:
 //   - Native Featherstone owns all RC internal constraints (drives, limits,
@@ -110,6 +134,21 @@ static PX_FORCE_INLINE void avbdReadFsVelocity(const FeatherstoneArticulation& a
 }
 } // namespace
 
+// A full-step solve keeps the joint coordinates fixed during the sweeps.
+// Evaluate tendon stops at the predicted end length, then close mimic
+// velocities after the drive has changed them. No temporal substeps.
+static PX_FORCE_INLINE void avbdSolveArticulationSweep(FeatherstoneArticulation& articulation,
+	PxReal dt, PxReal invDt, bool velocityIteration, PxReal bias)
+{
+	const auto config = ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(false);
+	articulation.solveInternalSpatialTendonConstraints(false, dt);
+	articulation.solveInternalFixedTendonConstraints(false, dt);
+	articulation.solveInternalJointConstraints(dt, dt, invDt, velocityIteration, false,
+		config.mDoFrictionDrivePosLimit, config.mDoVelLimit, config.mDoStaticContactsAnd1dConstraints,
+		0.0f, bias, false);
+	articulation.solveInternalMimicJointConstraints(dt, invDt, velocityIteration, false, bias);
+}
+
 void AvbdDynamicsContext::prepareFeatherstoneCoupling(PxReal dt, const PxVec3& gravity)
 {
 	const PxU32 nbArtics = mArticulationArray.size();
@@ -124,10 +163,12 @@ void AvbdDynamicsContext::prepareFeatherstoneCoupling(PxReal dt, const PxVec3& g
 	bias.set(false, false, 0);
 	mStep.featherstoneBiasCoeff = bias.articulation;
 
-	const ArticulationConstraintProcessingConfigCPU config =
-		ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(false);
 
 	mFeatherstoneTreeOmega.clear(); mFeatherstoneTreeOmega.resize(nbArtics, 0.75f);
+	mFeatherstoneScratch.articMap.clear();
+	for(PxU32 a = 0; a < nbArtics; ++a)
+		if(mArticulationArray[a])
+			mFeatherstoneScratch.articMap.insert(mArticulationArray[a], a);
 
 	for(PxU32 a = 0; a < nbArtics; ++a)
 	{
@@ -137,10 +178,10 @@ void AvbdDynamicsContext::prepareFeatherstoneCoupling(PxReal dt, const PxVec3& g
 			artic, dt, gravity, invLengthScale, false, false);
 		// Pre-solve internal constraints (drives, limits, tendons, mimic joints)
 		// so AVBD iteration 0 sees the exact post-drive animated velocity target.
-		for(PxU32 it = 0; it < 4; ++it)
+		const PxU32 positionIters = PxMax(4u, PxU32(artic->getIterationCounts() & 0xff));
+		for(PxU32 it = 0; it < positionIters; ++it)
 		{
-			artic->solveInternalConstraints(
-				dt, dt, invDt, false, false, config, 0.0f, mStep.featherstoneBiasCoeff);
+			avbdSolveArticulationSweep(*artic, dt, invDt, false, mStep.featherstoneBiasCoeff);
 		}
 	}
 
@@ -313,6 +354,36 @@ void AvbdDynamicsContext::prepareFeatherstoneCoupling(PxReal dt, const PxVec3& g
 		b.articImpAng = PxVec3(0.0f);
 		PxMemZero(b.articForceBias, sizeof(b.articForceBias));
 	}
+
+	// Build compact per-articulation CSR index of movable proxy bodies so
+	// stepFeatherstoneCoupling avoids scanning mBodies or hashing per iteration.
+	AvbdFeatherstoneCouplingScratch& sc = mFeatherstoneScratch;
+	sc.articBodyOffsets.resize(nbArtics + 1u);
+	PxMemZero(sc.articBodyOffsets.begin(), (nbArtics + 1u) * sizeof(PxU32));
+	for(PxU32 i = 0; i < mBodies.size(); ++i)
+	{
+		const AvbdSolverBody& b = mBodies[i];
+		if(!b.hasArticEffMass || !b.artic)
+			continue;
+		const PxU32 aIdx = findFeatherstoneArticIndex(b.artic);
+		if(aIdx < nbArtics)
+			sc.articBodyOffsets[aIdx + 1u]++;
+	}
+	for(PxU32 a = 0; a < nbArtics; ++a)
+		sc.articBodyOffsets[a + 1u] += sc.articBodyOffsets[a];
+	sc.articBodyIndices.resizeUninitialized(sc.articBodyOffsets[nbArtics]);
+	PxArray<PxU32> writeCur(nbArtics);
+	for(PxU32 a = 0; a < nbArtics; ++a)
+		writeCur[a] = sc.articBodyOffsets[a];
+	for(PxU32 i = 0; i < mBodies.size(); ++i)
+	{
+		const AvbdSolverBody& b = mBodies[i];
+		if(!b.hasArticEffMass || !b.artic)
+			continue;
+		const PxU32 aIdx = findFeatherstoneArticIndex(b.artic);
+		if(aIdx < nbArtics)
+			sc.articBodyIndices[writeCur[aIdx]++] = i;
+	}
 }
 
 void AvbdDynamicsContext::prepareFeatherstoneSelfLoops(PxReal dt)
@@ -408,15 +479,12 @@ void AvbdDynamicsContext::prepareFeatherstoneSelfLoops(PxReal dt)
 	if(mFeatherstoneSelfLoopRows.empty())
 		return;
 
-	const ArticulationConstraintProcessingConfigCPU config =
-		ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(false);
 	for(PxU32 sw = 0; sw < 8; ++sw)
 	{
 		for(PxU32 a = 0; a < mArticulationArray.size(); ++a)
 		{
 			if(mArticulationArray[a])
-				mArticulationArray[a]->solveInternalConstraints(
-					dt, dt, invDt, false, false, config, 0.0f, mStep.featherstoneBiasCoeff);
+				avbdSolveArticulationSweep(*mArticulationArray[a], dt, invDt, false, mStep.featherstoneBiasCoeff);
 		}
 		solveFeatherstoneSelfLoops(dt, invDt, false);
 	}
@@ -623,87 +691,72 @@ void AvbdDynamicsContext::solveFeatherstoneSelfLoops(PxReal dt, PxReal invDt, bo
 	}
 }
 
-bool AvbdDynamicsContext::stepFeatherstoneCoupling(bool allowPoseSnap)
+PxU32 AvbdDynamicsContext::findFeatherstoneArticIndex(const FeatherstoneArticulation* artic) const
 {
-	const PxU32 nbArtics = mArticulationArray.size();
-	if(nbArtics == 0 || mDt <= 0.0f)
-		return false;
+	if(!artic)
+		return PX_MAX_U32;
+	const PxHashMap<const FeatherstoneArticulation*, PxU32>::Entry* entry =
+		mFeatherstoneScratch.articMap.find(artic);
+	return entry ? entry->second : PX_MAX_U32;
+}
 
-	const PxReal dt = mDt;
-	const PxReal invDt = 1.0f / dt;
-	const PxReal invDt2 = invDt * invDt;
-	if(mFeatherstoneTreeOmega.size() < nbArtics)
-	{
-		mFeatherstoneTreeOmega.clear();
-		mFeatherstoneTreeOmega.resize(nbArtics, 0.75f);
-	}
-
-	struct LinkRecord
-	{
-		PxU32 bodyIndex;
-		PxU32 articIndex;
-		PxVec3 prevFsPos;
-		PxQuat prevFsRot;
-		PxVec3 reqDp;
-		PxVec3 reqDth;
-		PxVec3 dJLin;
-		PxVec3 dJAng;
-		double reqWork;
-		double actWork;
-		double reqGeomSq;
-		double actGeomSq;
-		bool applied;
-	};
-
-	PxArray<LinkRecord> records;
-	records.reserve(mBodies.size());
-
-	PxU8 articAppliedStack[64];
-	PxU8 articHasSelfStack[64];
-	PxU8 articResyncStack[64];
-	PxArray<PxU8> articAppliedHeap, articHasSelfHeap, articResyncHeap;
-	PxU8* articApplied = articAppliedStack;
-	PxU8* articHasSelf = articHasSelfStack;
-	PxU8* articResync = articResyncStack;
-	if(nbArtics > 64u)
-	{
-		articAppliedHeap.resize(nbArtics, 0);
-		articHasSelfHeap.resize(nbArtics, 0);
-		articResyncHeap.resize(nbArtics, 0);
-		articApplied = articAppliedHeap.begin();
-		articHasSelf = articHasSelfHeap.begin();
-		articResync = articResyncHeap.begin();
-	}
-	else
-	{
-		PxMemZero(articAppliedStack, nbArtics);
-		PxMemZero(articHasSelfStack, nbArtics);
-		PxMemZero(articResyncStack, nbArtics);
-	}
-
-	auto findArticIndex = [&](const FeatherstoneArticulation* artic) -> PxU32
-	{
-		for(PxU32 a = 0; a < nbArtics; ++a)
-			if(mArticulationArray[a] == artic)
-				return a;
-		return 0u;
-	};
+bool AvbdDynamicsContext::gatherAndApplyFeatherstoneLinkImpulses(PxReal invDt, PxU32 nbArtics, bool& outAnyApplied)
+{
+	outAnyApplied = false;
+	AvbdFeatherstoneCouplingScratch& sc = mFeatherstoneScratch;
+	sc.records.forceSize_Unsafe(0);
+	if(sc.records.capacity() < mBodies.size())
+		sc.records.reserve(mBodies.size());
+	sc.articApplied.resize(nbArtics);
+	sc.articHasSelf.resize(nbArtics);
+	sc.articResync.resize(nbArtics);
+	PxMemZero(sc.articApplied.begin(), nbArtics * sizeof(PxU8));
+	PxMemZero(sc.articHasSelf.begin(), nbArtics * sizeof(PxU8));
+	PxMemZero(sc.articResync.begin(), nbArtics * sizeof(PxU8));
 
 	for(PxU32 ri = 0; ri < mFeatherstoneSelfLoopRows.size(); ++ri)
-		if(mFeatherstoneSelfLoopRows[ri].artic)
-			articHasSelf[findArticIndex(mFeatherstoneSelfLoopRows[ri].artic)] = 1u;
+	{
+		const FeatherstoneArticulation* artic = mFeatherstoneSelfLoopRows[ri].artic;
+		if(!artic) continue;
+		const PxU32 aIdx = findFeatherstoneArticIndex(artic);
+		if(aIdx >= nbArtics)
+		{
+			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+				"AVBD Featherstone coupling: self-loop references unknown articulation.");
+			PxAtomicExchange(&mLocalDomainFailed, 1);
+			return false;
+		}
+		sc.articHasSelf[aIdx] = 1u;
+	}
 	for(PxU32 ri = 0; ri < mFeatherstoneSelfContactRows.size(); ++ri)
-		if(mFeatherstoneSelfContactRows[ri].artic)
-			articHasSelf[findArticIndex(mFeatherstoneSelfContactRows[ri].artic)] = 1u;
+	{
+		const FeatherstoneArticulation* artic = mFeatherstoneSelfContactRows[ri].artic;
+		if(!artic) continue;
+		const PxU32 aIdx = findFeatherstoneArticIndex(artic);
+		if(aIdx >= nbArtics)
+		{
+			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+				"AVBD Featherstone coupling: self-contact references unknown articulation.");
+			PxAtomicExchange(&mLocalDomainFailed, 1);
+			return false;
+		}
+		sc.articHasSelf[aIdx] = 1u;
+	}
 
-	bool anyApplied = false;
 	for(PxU32 i = 0; i < mBodies.size(); ++i)
 	{
 		AvbdSolverBody& b = mBodies[i];
 		if(!b.hasArticEffMass || !b.artic)
 			continue;
 
-		const PxU32 aIdx = findArticIndex(b.artic);
+		const PxU32 aIdx = findFeatherstoneArticIndex(b.artic);
+		if(aIdx >= nbArtics)
+		{
+			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
+				"AVBD Featherstone coupling: proxy link references unknown articulation.");
+			PxAtomicExchange(&mLocalDomainFailed, 1);
+			return false;
+		}
 		if(mStep.particlesRetired && aIdx < mRetiredArticMask.size() && mRetiredArticMask[aIdx])
 			continue;
 		const PxReal omega = mFeatherstoneTreeOmega[aIdx];
@@ -727,7 +780,7 @@ bool AvbdDynamicsContext::stepFeatherstoneCoupling(bool allowPoseSnap)
 		const bool finite = dJLin.isFinite() && dJAng.isFinite();
 		const bool nonZero = finite && (dJLin.magnitudeSquared() + dJAng.magnitudeSquared() > 1.0e-18f);
 
-		LinkRecord rec;
+		AvbdFeatherstoneLinkRecord rec;
 		rec.bodyIndex = i;
 		rec.articIndex = aIdx;
 		rec.prevFsPos = b.articFsPos;
@@ -741,7 +794,7 @@ bool AvbdDynamicsContext::stepFeatherstoneCoupling(bool allowPoseSnap)
 		rec.reqGeomSq = 0.0;
 		rec.actGeomSq = 0.0;
 		rec.applied = nonZero;
-		records.pushBack(rec);
+		sc.records.pushBack(rec);
 
 		if(nonZero)
 		{
@@ -751,136 +804,174 @@ bool AvbdDynamicsContext::stepFeatherstoneCoupling(bool allowPoseSnap)
 				b.linkIndex,
 				aos::V3LoadU(dJLin),
 				aos::V3LoadU(dJAng));
-			anyApplied = true;
-			articApplied[aIdx] = 1u;
+			outAnyApplied = true;
+			sc.articApplied[aIdx] = 1u;
 		}
 	}
+	return true;
+}
 
-	if(!anyApplied && !allowPoseSnap && mFeatherstoneSelfLoopRows.empty() && mFeatherstoneSelfContactRows.empty())
-		return false;
-
-	const ArticulationConstraintProcessingConfigCPU config =
-		ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(false);
-
-	if(!anyApplied && (!mFeatherstoneSelfLoopRows.empty() || !mFeatherstoneSelfContactRows.empty()))
+void AvbdDynamicsContext::solveFeatherstoneInternalAndSelfSweeps(
+	PxReal dt, PxReal invDt, PxU32 nbArtics, const PxU8* activeMask, bool useAppliedMask)
+{
+	const PxU8* hasSelf = mFeatherstoneScratch.articHasSelf.begin();
+	for(PxU32 a = 0; a < nbArtics; ++a)
 	{
-		for(PxU32 a = 0; a < nbArtics; ++a)
+		const bool runTree = useAppliedMask ? (activeMask[a] != 0u || hasSelf[a] != 0u) : (activeMask[a] != 0u);
+		if(!runTree) continue;
+		FeatherstoneArticulation* artic = mArticulationArray[a];
+		if(!artic) continue;
+		for(PxU32 it = 0; it < 2; ++it)
 		{
-			if(!articHasSelf[a]) continue;
-			FeatherstoneArticulation* artic = mArticulationArray[a];
-			if(!artic) continue;
-			for(PxU32 it = 0; it < 2; ++it)
-			{
-				artic->solveInternalConstraints(
-					dt, dt, invDt, false, false, config, 0.0f, mStep.featherstoneBiasCoeff);
-			}
+			avbdSolveArticulationSweep(*artic, dt, invDt, false, mStep.featherstoneBiasCoeff);
 		}
+	}
+	if(!mFeatherstoneSelfLoopRows.empty() || !mFeatherstoneSelfContactRows.empty())
+	{
 		for(PxU32 it = 0; it < 2; ++it)
 			solveFeatherstoneSelfLoops(dt, invDt, false);
 	}
+}
 
-	if(anyApplied)
+void AvbdDynamicsContext::evaluateAndAdaptFeatherstoneTrees(
+	PxReal dt, PxU32 nbArtics, bool& outNeedResync, bool& outAnyScaleBoosted)
+{
+	// Adaptive secant conditioning + tree-wide Rayleigh line-search rollback:
+	//   - Evaluates exact coupled Featherstone work dJ^T W_tree dJ * dt across
+	//     all simultaneously active links of each articulation so closed-loop
+	//     multi-link trees (e.g. 18-link 8-loop scissor lift) strictly contract
+	//     under uniform pullback without cross-link feedback.
+	//   - Preserves exact per-link secant adaptation when only 1 link is active.
+	AvbdFeatherstoneCouplingScratch& sc = mFeatherstoneScratch;
+	sc.treeStats.resize(nbArtics);
+	PxMemZero(sc.treeStats.begin(), nbArtics * sizeof(AvbdFeatherstoneTreeStats));
+
+	outNeedResync = false;
+	outAnyScaleBoosted = false;
+	const PxReal lenScaleSq = PxMax(mLengthScale * mLengthScale, 1.0e-4f);
+	for(PxU32 ri = 0; ri < sc.records.size(); ++ri)
 	{
-		for(PxU32 a = 0; a < nbArtics; ++a)
+		AvbdFeatherstoneLinkRecord& rec = sc.records[ri];
+		if(!rec.applied) continue;
+		AvbdSolverBody& b = mBodies[rec.bodyIndex];
+
+		PxVec3 vLin, vAng;
+		avbdReadFsVelocity(*b.artic, b.linkIndex, vLin, vAng);
+		const PxVec3 newFsPos = b.pStart + vLin * dt;
+		const PxQuat newFsRot = (avbdExpWorldQuat(vAng * dt) * b.qStart).getNormalized();
+		const PxVec3 actDp = newFsPos - rec.prevFsPos;
+		const PxVec3 actDth = avbdQuatLogWorld(rec.prevFsRot, newFsRot);
+
+		const double dj[6] = { rec.dJLin.x, rec.dJLin.y, rec.dJLin.z, rec.dJAng.x, rec.dJAng.y, rec.dJAng.z };
+		const double req[6] = { rec.reqDp.x, rec.reqDp.y, rec.reqDp.z, rec.reqDth.x, rec.reqDth.y, rec.reqDth.z };
+		const double act[6] = { actDp.x, actDp.y, actDp.z, actDth.x, actDth.y, actDth.z };
+		// Exact identity: dJ = omega * scale * invDt * M_mov * dx and W * M_mov = P_mov,
+		// so (dJ^T W dJ * dt) / scale == omega * (dJ . dx) without a 6x6 W matvec.
+		const double treeOmega = double(mFeatherstoneTreeOmega[rec.articIndex]);
+		double reqWork = 0.0;
+		double actWork = 0.0;
+		for(PxU32 r = 0; r < 6; ++r)
 		{
-			if(!articApplied[a] && !articHasSelf[a]) continue;
-			FeatherstoneArticulation* artic = mArticulationArray[a];
-			if(!artic) continue;
-			for(PxU32 it = 0; it < 2; ++it)
-			{
-				artic->solveInternalConstraints(
-					dt, dt, invDt, false, false, config, 0.0f, mStep.featherstoneBiasCoeff);
-			}
+			reqWork += dj[r] * req[r];
+			actWork += dj[r] * act[r];
 		}
-		if(!mFeatherstoneSelfLoopRows.empty() || !mFeatherstoneSelfContactRows.empty())
+		rec.reqWork = treeOmega * reqWork;
+		rec.actWork = actWork;
+		rec.reqGeomSq = double(rec.reqDp.magnitudeSquared()) + double(rec.reqDth.magnitudeSquared()) * double(lenScaleSq);
+		rec.actGeomSq = double(actDp.magnitudeSquared()) + double(actDth.magnitudeSquared()) * double(lenScaleSq);
+
+		AvbdFeatherstoneTreeStats& ts = sc.treeStats[rec.articIndex];
+		ts.activeCount += 1u;
+		ts.reqWork += rec.reqWork;
+		ts.actWork += rec.actWork;
+		ts.reqGeomSq += rec.reqGeomSq;
+		ts.actGeomSq += rec.actGeomSq;
+	}
+
+	for(PxU32 a = 0; a < nbArtics; ++a)
+	{
+		const AvbdFeatherstoneTreeStats& ts = sc.treeStats[a];
+		if(ts.activeCount == 0u)
+			continue;
+
+		const bool multiLink = (ts.activeCount > 1u);
+		const double treeRatio = (ts.reqWork > 1.0e-12) ? (ts.actWork / ts.reqWork) : 0.0;
+		const bool treeGeomOvershoot = (ts.reqGeomSq > 1.0e-12) && (ts.actGeomSq > 2.25 * ts.reqGeomSq);
+		const bool treeOvershoot = (ts.reqWork > 1.0e-12 && treeRatio > 1.25) || treeGeomOvershoot;
+
+		if(multiLink)
 		{
-			for(PxU32 it = 0; it < 2; ++it)
-				solveFeatherstoneSelfLoops(dt, invDt, false);
-		}
-
-		// Adaptive secant conditioning + tree-wide Rayleigh line-search rollback:
-		//   - Evaluates exact coupled Featherstone work dJ^T W_tree dJ * dt across
-		//     all simultaneously active links of each articulation so closed-loop
-		//     multi-link trees (e.g. 18-link 8-loop scissor lift) strictly contract
-		//     under uniform pullback without cross-link feedback.
-		//   - Preserves exact per-link secant adaptation when only 1 link is active.
-		struct TreeStats
-		{
-			PxU32 activeCount = 0u;
-			double reqWork = 0.0;
-			double actWork = 0.0;
-			double reqGeomSq = 0.0;
-			double actGeomSq = 0.0;
-		};
-		PxArray<TreeStats> treeStats;
-		treeStats.resize(nbArtics);
-
-		bool needResync = false;
-		bool anyScaleBoosted = false;
-		const PxReal lenScaleSq = PxMax(mLengthScale * mLengthScale, 1.0e-4f);
-		for(PxU32 ri = 0; ri < records.size(); ++ri)
-		{
-			LinkRecord& rec = records[ri];
-			if(!rec.applied) continue;
-			AvbdSolverBody& b = mBodies[rec.bodyIndex];
-
-			PxVec3 vLin, vAng;
-			avbdReadFsVelocity(*b.artic, b.linkIndex, vLin, vAng);
-			const PxVec3 newFsPos = b.pStart + vLin * dt;
-			const PxQuat newFsRot = (avbdExpWorldQuat(vAng * dt) * b.qStart).getNormalized();
-			const PxVec3 actDp = newFsPos - rec.prevFsPos;
-			const PxVec3 actDth = avbdQuatLogWorld(rec.prevFsRot, newFsRot);
-
-			const double dj[6] = { rec.dJLin.x, rec.dJLin.y, rec.dJLin.z, rec.dJAng.x, rec.dJAng.y, rec.dJAng.z };
-			const double act[6] = { actDp.x, actDp.y, actDp.z, actDth.x, actDth.y, actDth.z };
-			double freeWork = 0.0;
-			double actWork = 0.0;
-			for(PxU32 r = 0; r < 6; ++r)
+			if(treeOvershoot)
 			{
-				double wDj = 0.0;
-				for(PxU32 c = 0; c < 6; ++c)
-					wDj += double(b.articRespExact[r][c]) * dj[c];
-				freeWork += dj[r] * wDj;
-				actWork += dj[r] * act[r];
-			}
-			freeWork *= double(dt);
-			rec.reqWork = freeWork / double(b.articEffScale);
-			rec.actWork = actWork;
-			rec.reqGeomSq = double(rec.reqDp.magnitudeSquared()) + double(rec.reqDth.magnitudeSquared()) * double(lenScaleSq);
-			rec.actGeomSq = double(actDp.magnitudeSquared()) + double(actDth.magnitudeSquared()) * double(lenScaleSq);
-
-			TreeStats& ts = treeStats[rec.articIndex];
-			ts.activeCount += 1u;
-			ts.reqWork += rec.reqWork;
-			ts.actWork += rec.actWork;
-			ts.reqGeomSq += rec.reqGeomSq;
-			ts.actGeomSq += rec.actGeomSq;
-		}
-
-		for(PxU32 a = 0; a < nbArtics; ++a)
-		{
-			const TreeStats& ts = treeStats[a];
-			if(ts.activeCount == 0u)
-				continue;
-
-			const bool multiLink = (ts.activeCount > 1u);
-			const double treeRatio = (ts.reqWork > 1.0e-12) ? (ts.actWork / ts.reqWork) : 0.0;
-			const bool treeGeomOvershoot = (ts.reqGeomSq > 1.0e-12) && (ts.actGeomSq > 2.25 * ts.reqGeomSq);
-			const bool treeOvershoot = (ts.reqWork > 1.0e-12 && treeRatio > 1.25) || treeGeomOvershoot;
-
-			if(multiLink)
-			{
-				if(treeOvershoot)
+				const double geomRatio = treeGeomOvershoot ? PxSqrt(ts.actGeomSq / PxMax(ts.reqGeomSq, 1.0e-12)) : 1.0;
+				const double effectiveRatio = PxMax(treeRatio, geomRatio);
+				const PxReal keep = PxClamp(PxReal(0.80 / PxMax(effectiveRatio, 1.25)), 0.005f, 0.80f);
+				const PxReal beta = 1.0f - keep;
+				for(PxU32 ri = 0; ri < sc.records.size(); ++ri)
 				{
-					const double geomRatio = treeGeomOvershoot ? PxSqrt(ts.actGeomSq / PxMax(ts.reqGeomSq, 1.0e-12)) : 1.0;
-					const double effectiveRatio = PxMax(treeRatio, geomRatio);
-					const PxReal keep = PxClamp(PxReal(0.80 / PxMax(effectiveRatio, 1.25)), 0.005f, 0.80f);
-					const PxReal beta = 1.0f - keep;
-					for(PxU32 ri = 0; ri < records.size(); ++ri)
+					const AvbdFeatherstoneLinkRecord& rec = sc.records[ri];
+					if(!rec.applied || rec.articIndex != a) continue;
+					AvbdSolverBody& b = mBodies[rec.bodyIndex];
+					const PxVec3 undoLin = -rec.dJLin * beta;
+					const PxVec3 undoAng = -rec.dJAng * beta;
+					b.articImpLin += undoLin;
+					b.articImpAng += undoAng;
+					b.artic->pxcFsApplyImpulse(
+						b.linkIndex,
+						aos::V3LoadU(undoLin),
+						aos::V3LoadU(undoAng));
+					if(b.articEffScale > 1.0f)
+						b.articEffScale = PxMax(1.0f, b.articEffScale * keep);
+				}
+				mFeatherstoneTreeOmega[a] = PxClamp(mFeatherstoneTreeOmega[a] * keep, 0.02f, 0.75f);
+				outNeedResync = true;
+				sc.articResync[a] = 1u;
+			}
+			else
+			{
+				if(ts.reqWork > 1.0e-12 && treeRatio > 0.0 && treeRatio < 0.75)
+					mFeatherstoneTreeOmega[a] = PxMin(0.75f, mFeatherstoneTreeOmega[a] * 1.10f);
+				// Only boost individual link effective stiffness if the whole tree
+				// is stiffly resisted (e.g. drive/limit resistance), never due to
+				// cross-link opposition inside a closed loop.
+				if(ts.reqWork > 1.0e-12 && treeRatio > 0.0 && treeRatio < 0.45)
+				{
+					for(PxU32 ri = 0; ri < sc.records.size(); ++ri)
 					{
-						LinkRecord& rec = records[ri];
-						if(!rec.applied || rec.articIndex != a) continue;
-						AvbdSolverBody& b = mBodies[rec.bodyIndex];
+						const AvbdFeatherstoneLinkRecord& rec = sc.records[ri];
+						if(!rec.applied || rec.articIndex != a || rec.reqWork <= 1.0e-12) continue;
+						const double linkRatio = rec.actWork / rec.reqWork;
+						if(linkRatio > 0.0 && linkRatio < 0.45)
+						{
+							AvbdSolverBody& b = mBodies[rec.bodyIndex];
+							const double denom = PxMax(PxMax(linkRatio, treeRatio), 0.25);
+							const PxReal boost = PxClamp(PxReal(1.0 / denom), 1.0f, 2.5f);
+							const PxReal newScale = PxMin(128.0f, b.articEffScale * boost);
+							if(newScale > b.articEffScale * 1.05f)
+								outAnyScaleBoosted = true;
+							b.articEffScale = newScale;
+						}
+					}
+				}
+			}
+		}
+		else
+		{
+			// Single active link: exact per-link secant conditioning & pullback.
+			for(PxU32 ri = 0; ri < sc.records.size(); ++ri)
+			{
+				const AvbdFeatherstoneLinkRecord& rec = sc.records[ri];
+				if(!rec.applied || rec.articIndex != a) continue;
+				AvbdSolverBody& b = mBodies[rec.bodyIndex];
+				const bool geomOvershoot = (rec.reqGeomSq > 1.0e-12) && (rec.actGeomSq > 2.25 * rec.reqGeomSq);
+				if(rec.reqWork > 1.0e-12 || geomOvershoot)
+				{
+					const double ratio = (rec.reqWork > 1.0e-12) ? (rec.actWork / rec.reqWork) : 0.0;
+					if(ratio > 1.25 || geomOvershoot)
+					{
+						const double effectiveRatio = PxMax(ratio, geomOvershoot ? PxSqrt(rec.actGeomSq / PxMax(rec.reqGeomSq, 1.0e-12)) : 1.0);
+						const PxReal keep = PxClamp(PxReal(0.85 / PxMax(effectiveRatio, 1.25)), 0.02f, 0.80f);
+						const PxReal beta = 1.0f - keep;
 						const PxVec3 undoLin = -rec.dJLin * beta;
 						const PxVec3 undoAng = -rec.dJAng * beta;
 						b.articImpLin += undoLin;
@@ -889,138 +980,62 @@ bool AvbdDynamicsContext::stepFeatherstoneCoupling(bool allowPoseSnap)
 							b.linkIndex,
 							aos::V3LoadU(undoLin),
 							aos::V3LoadU(undoAng));
-						if(b.articEffScale > 1.0f)
-							b.articEffScale = PxMax(1.0f, b.articEffScale * keep);
+						outNeedResync = true;
+						sc.articResync[a] = 1u;
+						b.articEffScale = PxMax(0.25f, b.articEffScale * keep);
 					}
-					mFeatherstoneTreeOmega[a] = PxClamp(mFeatherstoneTreeOmega[a] * keep, 0.02f, 0.75f);
-					needResync = true;
-					articResync[a] = 1u;
-				}
-				else
-				{
-					if(ts.reqWork > 1.0e-12 && treeRatio > 0.0 && treeRatio < 0.75)
-						mFeatherstoneTreeOmega[a] = PxMin(0.75f, mFeatherstoneTreeOmega[a] * 1.10f);
-					// Only boost individual link effective stiffness if the whole tree
-					// is stiffly resisted (e.g. drive/limit resistance), never due to
-					// cross-link opposition inside a closed loop.
-					if(ts.reqWork > 1.0e-12 && treeRatio > 0.0 && treeRatio < 0.45)
+					else if(ratio > 0.0 && ratio < 0.45)
 					{
-						for(PxU32 ri = 0; ri < records.size(); ++ri)
-						{
-							const LinkRecord& rec = records[ri];
-							if(!rec.applied || rec.articIndex != a || rec.reqWork <= 1.0e-12) continue;
-							const double linkRatio = rec.actWork / rec.reqWork;
-							if(linkRatio > 0.0 && linkRatio < 0.45)
-							{
-								AvbdSolverBody& b = mBodies[rec.bodyIndex];
-								const double denom = PxMax(PxMax(linkRatio, treeRatio), 0.25);
-								const PxReal boost = PxClamp(PxReal(1.0 / denom), 1.0f, 2.5f);
-								const PxReal newScale = PxMin(128.0f, b.articEffScale * boost);
-								if(newScale > b.articEffScale * 1.05f)
-									anyScaleBoosted = true;
-								b.articEffScale = newScale;
-							}
-						}
+						const double denom = PxMax(ratio, 0.25);
+						const PxReal boost = PxClamp(PxReal(1.0 / denom), 1.0f, 2.5f);
+						const PxReal newScale = PxMin(128.0f, b.articEffScale * boost);
+						if(newScale > b.articEffScale * 1.05f)
+							outAnyScaleBoosted = true;
+						b.articEffScale = newScale;
 					}
-				}
-			}
-			else
-			{
-				// Single active link: exact per-link secant conditioning & pullback.
-				for(PxU32 ri = 0; ri < records.size(); ++ri)
-				{
-					LinkRecord& rec = records[ri];
-					if(!rec.applied || rec.articIndex != a) continue;
-					AvbdSolverBody& b = mBodies[rec.bodyIndex];
-					const bool geomOvershoot = (rec.reqGeomSq > 1.0e-12) && (rec.actGeomSq > 2.25 * rec.reqGeomSq);
-					if(rec.reqWork > 1.0e-12 || geomOvershoot)
-					{
-						const double ratio = (rec.reqWork > 1.0e-12) ? (rec.actWork / rec.reqWork) : 0.0;
-						if(ratio > 1.25 || geomOvershoot)
-						{
-							const double effectiveRatio = PxMax(ratio, geomOvershoot ? PxSqrt(rec.actGeomSq / PxMax(rec.reqGeomSq, 1.0e-12)) : 1.0);
-							const PxReal keep = PxClamp(PxReal(0.85 / PxMax(effectiveRatio, 1.25)), 0.02f, 0.80f);
-							const PxReal beta = 1.0f - keep;
-							const PxVec3 undoLin = -rec.dJLin * beta;
-							const PxVec3 undoAng = -rec.dJAng * beta;
-							b.articImpLin += undoLin;
-							b.articImpAng += undoAng;
-							b.artic->pxcFsApplyImpulse(
-								b.linkIndex,
-								aos::V3LoadU(undoLin),
-								aos::V3LoadU(undoAng));
-							needResync = true;
-							articResync[a] = 1u;
-							b.articEffScale = PxMax(0.25f, b.articEffScale * keep);
-						}
-						else if(ratio > 0.0 && ratio < 0.45)
-						{
-							const double denom = PxMax(ratio, 0.25);
-							const PxReal boost = PxClamp(PxReal(1.0 / denom), 1.0f, 2.5f);
-							const PxReal newScale = PxMin(128.0f, b.articEffScale * boost);
-							if(newScale > b.articEffScale * 1.05f)
-								anyScaleBoosted = true;
-							b.articEffScale = newScale;
-						}
-					}
-				}
-			}
-		}
-
-		if(needResync)
-		{
-			for(PxU32 a = 0; a < nbArtics; ++a)
-			{
-				if(!articResync[a]) continue;
-				FeatherstoneArticulation* artic = mArticulationArray[a];
-				if(!artic) continue;
-				for(PxU32 it = 0; it < 2; ++it)
-				{
-					artic->solveInternalConstraints(
-						dt, dt, invDt, false, false, config, 0.0f, mStep.featherstoneBiasCoeff);
-				}
-			}
-			if(!mFeatherstoneSelfLoopRows.empty() || !mFeatherstoneSelfContactRows.empty())
-			{
-				for(PxU32 it = 0; it < 2; ++it)
-					solveFeatherstoneSelfLoops(dt, invDt, false);
-			}
-		}
-
-		// Re-floor contact penalties on rows incident to boosted RC links so
-		// AVBD contacts remain stiff against high-stiffness animation drives.
-		if(anyScaleBoosted && mContactRowCount > 0)
-		{
-			for(PxU32 ri = 0; ri < records.size(); ++ri)
-				if(articApplied[records[ri].articIndex])
-					avbdRefreshArticMetric(mBodies[records[ri].bodyIndex], invDt2);
-			for(PxU32 rowIdx = 0; rowIdx < mContactRowCount; ++rowIdx)
-			{
-				const auto& hdr = mRows[rowIdx].header();
-				const bool hasArtic =
-					(hdr.bodyA < mBodies.size() && mBodies[hdr.bodyA].hasArticEffMass) ||
-					(hdr.bodyB < mBodies.size() && mBodies[hdr.bodyB].hasArticEffMass);
-				if(hasArtic)
-				{
-					avbdFloorContactRho(mRows[rowIdx], mBodies, dt);
-					if(mRows[rowIdx].scalar().lambda < 0.0f)
-						avbdFloorLoadedContactTangentRho(mRows[rowIdx], mBodies, dt);
 				}
 			}
 		}
 	}
+}
 
+void AvbdDynamicsContext::reFloorBoostedFeatherstoneContacts(PxReal dt, PxReal invDt2)
+{
+	// Re-floor contact penalties on rows incident to boosted RC links so
+	// AVBD contacts remain stiff against high-stiffness animation drives.
+	const AvbdFeatherstoneCouplingScratch& sc = mFeatherstoneScratch;
+	for(PxU32 ri = 0; ri < sc.records.size(); ++ri)
+		if(sc.articApplied[sc.records[ri].articIndex])
+			avbdRefreshArticMetric(mBodies[sc.records[ri].bodyIndex], invDt2);
+	for(PxU32 rowIdx = 0; rowIdx < mContactRowCount; ++rowIdx)
+	{
+		const auto& hdr = mRows[rowIdx].header();
+		const bool hasArtic =
+			(hdr.bodyA < mBodies.size() && mBodies[hdr.bodyA].hasArticEffMass) ||
+			(hdr.bodyB < mBodies.size() && mBodies[hdr.bodyB].hasArticEffMass);
+		if(hasArtic)
+		{
+			avbdFloorContactRho(mRows[rowIdx], mBodies, dt);
+			if(mRows[rowIdx].scalar().lambda < 0.0f)
+				avbdFloorLoadedContactTangentRho(mRows[rowIdx], mBodies, dt);
+		}
+	}
+}
+
+bool AvbdDynamicsContext::syncFeatherstoneConsensusPoses(PxReal dt, PxReal invDt, PxReal invDt2, bool allowPoseSnap)
+{
 	// Sync consensus poses and update exact linear-term ADMM force bias:
 	//   E_proxy(dx) = 0.5 * dx^T (scale * M0 / dt^2) dx + (J_applied / dt)^T dx
 	//   pHat == pFs, qHat == qFs (NO quaternion shift -> zero SO(3) wrap-around!).
 	// At fixed point p == pFs, q == qFs, g_proxy == +J_applied / dt == -grad E_avbd.
+	const AvbdFeatherstoneCouplingScratch& sc = mFeatherstoneScratch;
 	bool anyPoseMoved = false;
-	for(PxU32 ri = 0; ri < records.size(); ++ri)
+	for(PxU32 ri = 0; ri < sc.records.size(); ++ri)
 	{
-		const PxU32 aIdx = records[ri].articIndex;
-		if(!articApplied[aIdx] && !articHasSelf[aIdx])
+		const PxU32 aIdx = sc.records[ri].articIndex;
+		if(!sc.articApplied[aIdx] && !sc.articHasSelf[aIdx])
 			continue;
-		AvbdSolverBody& b = mBodies[records[ri].bodyIndex];
+		AvbdSolverBody& b = mBodies[sc.records[ri].bodyIndex];
 		avbdRefreshArticMetric(b, invDt2);
 
 		avbdReadFsVelocity(*b.artic, b.linkIndex, b.linVel, b.angVel);
@@ -1043,7 +1058,368 @@ bool AvbdDynamicsContext::stepFeatherstoneCoupling(bool allowPoseSnap)
 			anyPoseMoved = true;
 		}
 	}
+	return anyPoseMoved;
+}
 
+void AvbdDynamicsContext::stepSingleFeatherstoneArticulation(PxU32 a, bool allowPoseSnap,
+	bool& outApplied, bool& outPoseMoved, bool& outScaleBoosted)
+{
+	FeatherstoneArticulation* artic = mArticulationArray[a];
+	if(!artic)
+		return;
+	if(mStep.particlesRetired && a < mRetiredArticMask.size() && mRetiredArticMask[a])
+		return;
+
+	const AvbdFeatherstoneCouplingScratch& sc = mFeatherstoneScratch;
+	const PxU32 bBegin = sc.articBodyOffsets[a];
+	const PxU32 bEnd = sc.articBodyOffsets[a + 1u];
+	const PxU32 nLinks = bEnd - bBegin;
+	if(nLinks == 0u)
+		return;
+
+	const PxReal dt = mDt;
+	const PxReal invDt = 1.0f / dt;
+	const PxReal invDt2 = invDt * invDt;
+	const PxReal lenScaleSq = PxMax(mLengthScale * mLengthScale, 1.0e-4f);
+	const PxU32* indices = sc.articBodyIndices.begin();
+
+	AvbdFeatherstoneLinkRecord stackRecs[64];
+	PxArray<AvbdFeatherstoneLinkRecord> heapRecs;
+	AvbdFeatherstoneLinkRecord* recs = stackRecs;
+	if(nLinks > 64u)
+	{
+		heapRecs.resizeUninitialized(nLinks);
+		recs = heapRecs.begin();
+	}
+
+	const PxReal omega = mFeatherstoneTreeOmega[a];
+	bool treeApplied = false;
+	for(PxU32 k = 0; k < nLinks; ++k)
+	{
+		const PxU32 bodyIdx = indices[bBegin + k];
+		AvbdSolverBody& b = mBodies[bodyIdx];
+		const PxVec3 dp = b.p - b.articFsPos;
+		const PxVec3 dth = avbdQuatLogWorld(b.articFsRot, b.q);
+		const PxReal dx[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+
+		PxReal dJ[6];
+		const double coeff = double(omega * b.articEffScale * invDt);
+		for(PxU32 r = 0; r < 6; ++r)
+		{
+			double sum = 0.0;
+			for(PxU32 c = 0; c < 6; ++c)
+				sum += double(b.articMovEffMass[r][c]) * double(dx[c]);
+			dJ[r] = PxReal(sum * coeff);
+		}
+
+		const PxVec3 dJLin(dJ[0], dJ[1], dJ[2]);
+		const PxVec3 dJAng(dJ[3], dJ[4], dJ[5]);
+		const bool finite = dJLin.isFinite() && dJAng.isFinite();
+		const bool nonZero = finite && (dJLin.magnitudeSquared() + dJAng.magnitudeSquared() > 1.0e-18f);
+
+		AvbdFeatherstoneLinkRecord& rec = recs[k];
+		rec.bodyIndex = bodyIdx;
+		rec.articIndex = a;
+		rec.prevFsPos = b.articFsPos;
+		rec.prevFsRot = b.articFsRot;
+		rec.reqDp = dp;
+		rec.reqDth = dth;
+		rec.dJLin = nonZero ? dJLin : PxVec3(0.0f);
+		rec.dJAng = nonZero ? dJAng : PxVec3(0.0f);
+		rec.reqWork = 0.0;
+		rec.actWork = 0.0;
+		rec.reqGeomSq = 0.0;
+		rec.actGeomSq = 0.0;
+		rec.applied = nonZero;
+
+		if(nonZero)
+		{
+			b.articImpLin += dJLin;
+			b.articImpAng += dJAng;
+			artic->pxcFsApplyImpulse(
+				b.linkIndex,
+				aos::V3LoadU(dJLin),
+				aos::V3LoadU(dJAng));
+			treeApplied = true;
+		}
+	}
+
+	if(!treeApplied)
+		return;
+	outApplied = true;
+
+	for(PxU32 it = 0; it < 2; ++it)
+	{
+		avbdSolveArticulationSweep(*artic, dt, invDt, false, mStep.featherstoneBiasCoeff);
+	}
+
+	AvbdFeatherstoneTreeStats ts = {};
+	const double treeOmega = double(mFeatherstoneTreeOmega[a]);
+	for(PxU32 k = 0; k < nLinks; ++k)
+	{
+		AvbdFeatherstoneLinkRecord& rec = recs[k];
+		if(!rec.applied)
+			continue;
+		AvbdSolverBody& b = mBodies[rec.bodyIndex];
+
+		PxVec3 vLin, vAng;
+		avbdReadFsVelocity(*artic, b.linkIndex, vLin, vAng);
+		const PxVec3 newFsPos = b.pStart + vLin * dt;
+		const PxQuat newFsRot = (avbdExpWorldQuat(vAng * dt) * b.qStart).getNormalized();
+		const PxVec3 actDp = newFsPos - rec.prevFsPos;
+		const PxVec3 actDth = avbdQuatLogWorld(rec.prevFsRot, newFsRot);
+
+		const double reqWork =
+			double(rec.dJLin.x) * double(rec.reqDp.x) + double(rec.dJLin.y) * double(rec.reqDp.y) + double(rec.dJLin.z) * double(rec.reqDp.z) +
+			double(rec.dJAng.x) * double(rec.reqDth.x) + double(rec.dJAng.y) * double(rec.reqDth.y) + double(rec.dJAng.z) * double(rec.reqDth.z);
+		const double actWork =
+			double(rec.dJLin.x) * double(actDp.x) + double(rec.dJLin.y) * double(actDp.y) + double(rec.dJLin.z) * double(actDp.z) +
+			double(rec.dJAng.x) * double(actDth.x) + double(rec.dJAng.y) * double(actDth.y) + double(rec.dJAng.z) * double(actDth.z);
+
+		rec.reqWork = treeOmega * reqWork;
+		rec.actWork = actWork;
+		rec.reqGeomSq = double(rec.reqDp.magnitudeSquared()) + double(rec.reqDth.magnitudeSquared()) * double(lenScaleSq);
+		rec.actGeomSq = double(actDp.magnitudeSquared()) + double(actDth.magnitudeSquared()) * double(lenScaleSq);
+
+		ts.activeCount += 1u;
+		ts.reqWork += rec.reqWork;
+		ts.actWork += rec.actWork;
+		ts.reqGeomSq += rec.reqGeomSq;
+		ts.actGeomSq += rec.actGeomSq;
+	}
+
+	bool treeNeedResync = false;
+	if(ts.activeCount > 1u)
+	{
+		const double treeRatio = (ts.reqWork > 1.0e-12) ? (ts.actWork / ts.reqWork) : 0.0;
+		const bool treeGeomOvershoot = (ts.reqGeomSq > 1.0e-12) && (ts.actGeomSq > 2.25 * ts.reqGeomSq);
+		const bool treeOvershoot = (ts.reqWork > 1.0e-12 && treeRatio > 1.25) || treeGeomOvershoot;
+		if(treeOvershoot)
+		{
+			const double geomRatio = treeGeomOvershoot ? PxSqrt(ts.actGeomSq / PxMax(ts.reqGeomSq, 1.0e-12)) : 1.0;
+			const double effectiveRatio = PxMax(treeRatio, geomRatio);
+			const PxReal keep = PxClamp(PxReal(0.80 / PxMax(effectiveRatio, 1.25)), 0.005f, 0.80f);
+			const PxReal beta = 1.0f - keep;
+			for(PxU32 k = 0; k < nLinks; ++k)
+			{
+				const AvbdFeatherstoneLinkRecord& rec = recs[k];
+				if(!rec.applied) continue;
+				AvbdSolverBody& b = mBodies[rec.bodyIndex];
+				const PxVec3 undoLin = -rec.dJLin * beta;
+				const PxVec3 undoAng = -rec.dJAng * beta;
+				b.articImpLin += undoLin;
+				b.articImpAng += undoAng;
+				artic->pxcFsApplyImpulse(b.linkIndex, aos::V3LoadU(undoLin), aos::V3LoadU(undoAng));
+				if(b.articEffScale > 1.0f)
+					b.articEffScale = PxMax(1.0f, b.articEffScale * keep);
+			}
+			mFeatherstoneTreeOmega[a] = PxClamp(mFeatherstoneTreeOmega[a] * keep, 0.02f, 0.75f);
+			treeNeedResync = true;
+		}
+		else
+		{
+			if(ts.reqWork > 1.0e-12 && treeRatio > 0.0 && treeRatio < 0.75)
+				mFeatherstoneTreeOmega[a] = PxMin(0.75f, mFeatherstoneTreeOmega[a] * 1.10f);
+			if(ts.reqWork > 1.0e-12 && treeRatio > 0.0 && treeRatio < 0.45)
+			{
+				for(PxU32 k = 0; k < nLinks; ++k)
+				{
+					const AvbdFeatherstoneLinkRecord& rec = recs[k];
+					if(!rec.applied || rec.reqWork <= 1.0e-12) continue;
+					const double linkRatio = rec.actWork / rec.reqWork;
+					if(linkRatio > 0.0 && linkRatio < 0.45)
+					{
+						AvbdSolverBody& b = mBodies[rec.bodyIndex];
+						const double denom = PxMax(PxMax(linkRatio, treeRatio), 0.25);
+						const PxReal boost = PxClamp(PxReal(1.0 / denom), 1.0f, 2.5f);
+						const PxReal newScale = PxMin(128.0f, b.articEffScale * boost);
+						if(newScale > b.articEffScale * 1.05f)
+							outScaleBoosted = true;
+						b.articEffScale = newScale;
+					}
+				}
+			}
+		}
+	}
+	else if(ts.activeCount == 1u)
+	{
+		for(PxU32 k = 0; k < nLinks; ++k)
+		{
+			const AvbdFeatherstoneLinkRecord& rec = recs[k];
+			if(!rec.applied) continue;
+			AvbdSolverBody& b = mBodies[rec.bodyIndex];
+			const bool geomOvershoot = (rec.reqGeomSq > 1.0e-12) && (rec.actGeomSq > 2.25 * rec.reqGeomSq);
+			if(rec.reqWork > 1.0e-12 || geomOvershoot)
+			{
+				const double ratio = (rec.reqWork > 1.0e-12) ? (rec.actWork / rec.reqWork) : 0.0;
+				if(ratio > 1.25 || geomOvershoot)
+				{
+					const double effectiveRatio = PxMax(ratio, geomOvershoot ? PxSqrt(rec.actGeomSq / PxMax(rec.reqGeomSq, 1.0e-12)) : 1.0);
+					const PxReal keep = PxClamp(PxReal(0.85 / PxMax(effectiveRatio, 1.25)), 0.02f, 0.80f);
+					const PxReal beta = 1.0f - keep;
+					const PxVec3 undoLin = -rec.dJLin * beta;
+					const PxVec3 undoAng = -rec.dJAng * beta;
+					b.articImpLin += undoLin;
+					b.articImpAng += undoAng;
+					artic->pxcFsApplyImpulse(b.linkIndex, aos::V3LoadU(undoLin), aos::V3LoadU(undoAng));
+					treeNeedResync = true;
+					b.articEffScale = PxMax(0.25f, b.articEffScale * keep);
+				}
+				else if(ratio > 0.0 && ratio < 0.45)
+				{
+					const double denom = PxMax(ratio, 0.25);
+					const PxReal boost = PxClamp(PxReal(1.0 / denom), 1.0f, 2.5f);
+					const PxReal newScale = PxMin(128.0f, b.articEffScale * boost);
+					if(newScale > b.articEffScale * 1.05f)
+						outScaleBoosted = true;
+					b.articEffScale = newScale;
+				}
+			}
+			break;
+		}
+	}
+
+	if(treeNeedResync)
+	{
+		for(PxU32 it = 0; it < 2; ++it)
+		{
+			avbdSolveArticulationSweep(*artic, dt, invDt, false, mStep.featherstoneBiasCoeff);
+		}
+	}
+
+	for(PxU32 k = 0; k < nLinks; ++k)
+	{
+		AvbdSolverBody& b = mBodies[recs[k].bodyIndex];
+		avbdRefreshArticMetric(b, invDt2);
+
+		avbdReadFsVelocity(*artic, b.linkIndex, b.linVel, b.angVel);
+		b.articFsPos = b.pStart + b.linVel * dt;
+		b.articFsRot = (avbdExpWorldQuat(b.angVel * dt) * b.qStart).getNormalized();
+		b.pHat = b.articFsPos;
+		b.qHat = b.articFsRot;
+
+		b.articForceBias[0] = b.articImpLin.x * invDt;
+		b.articForceBias[1] = b.articImpLin.y * invDt;
+		b.articForceBias[2] = b.articImpLin.z * invDt;
+		b.articForceBias[3] = b.articImpAng.x * invDt;
+		b.articForceBias[4] = b.articImpAng.y * invDt;
+		b.articForceBias[5] = b.articImpAng.z * invDt;
+
+		if(allowPoseSnap)
+		{
+			b.p = b.articFsPos;
+			b.q = b.articFsRot;
+			outPoseMoved = true;
+		}
+	}
+}
+
+void AvbdDynamicsContext::stepFeatherstoneArticulationRange(PxU32 begin, PxU32 end, bool allowPoseSnap)
+{
+	AvbdFeatherstoneCouplingScratch& sc = mFeatherstoneScratch;
+	const bool skipSmall = mStep.smallIslandsActive && !mSmallIslandRcArticMask.empty();
+	bool localApplied = false;
+	bool localPoseMoved = false;
+	bool localScaleBoosted = false;
+	for(PxU32 a = begin; a < end; ++a)
+	{
+		if(skipSmall && a < mSmallIslandRcArticMask.size() && mSmallIslandRcArticMask[a])
+			continue;
+		stepSingleFeatherstoneArticulation(a, allowPoseSnap, localApplied, localPoseMoved, localScaleBoosted);
+	}
+	if(localApplied)
+		PxAtomicExchange(&sc.stepAnyApplied, 1);
+	if(localPoseMoved)
+		PxAtomicExchange(&sc.stepAnyPoseMoved, 1);
+	if(localScaleBoosted)
+		PxAtomicExchange(&sc.stepAnyScaleBoosted, 1);
+}
+
+bool AvbdDynamicsContext::finishFeatherstoneCouplingStep()
+{
+	const AvbdFeatherstoneCouplingScratch& sc = mFeatherstoneScratch;
+	const bool anyApplied = (sc.stepAnyApplied != 0);
+	const bool anyPoseMoved = (sc.stepAnyPoseMoved != 0);
+	const bool anyScaleBoosted = (sc.stepAnyScaleBoosted != 0);
+	if(anyScaleBoosted && mContactRowCount > 0)
+	{
+		for(PxU32 rowIdx = 0; rowIdx < mContactRowCount; ++rowIdx)
+		{
+			const auto& hdr = mRows[rowIdx].header();
+			const bool hasArtic =
+				(hdr.bodyA < mBodies.size() && mBodies[hdr.bodyA].hasArticEffMass) ||
+				(hdr.bodyB < mBodies.size() && mBodies[hdr.bodyB].hasArticEffMass);
+			if(hasArtic)
+			{
+				avbdFloorContactRho(mRows[rowIdx], mBodies, mDt);
+				if(mRows[rowIdx].scalar().lambda < 0.0f)
+					avbdFloorLoadedContactTangentRho(mRows[rowIdx], mBodies, mDt);
+			}
+		}
+	}
+	if(anyApplied || anyPoseMoved)
+	{
+		for(PxU32 k = 0; k < mPrimalIdleIteration.size(); ++k)
+			mPrimalIdleIteration[k] = 0;
+		for(PxU32 k = 0; k < mPrimalIdleSkips.size(); ++k)
+			mPrimalIdleSkips[k] = 0;
+	}
+	return anyPoseMoved;
+}
+
+bool AvbdDynamicsContext::stepFeatherstoneCoupling(bool allowPoseSnap)
+{
+	const PxU32 nbArtics = mArticulationArray.size();
+	if(nbArtics == 0 || mDt <= 0.0f)
+		return false;
+
+	const PxReal dt = mDt;
+	const PxReal invDt = 1.0f / dt;
+	const PxReal invDt2 = invDt * invDt;
+	if(mFeatherstoneTreeOmega.size() < nbArtics)
+	{
+		mFeatherstoneTreeOmega.clear();
+		mFeatherstoneTreeOmega.resize(nbArtics, 0.75f);
+	}
+
+	if(mFeatherstoneSelfLoopRows.empty() && mFeatherstoneSelfContactRows.empty() &&
+		mFeatherstoneScratch.articBodyOffsets.size() == nbArtics + 1u)
+	{
+		mFeatherstoneScratch.stepAnyApplied = 0;
+		mFeatherstoneScratch.stepAnyPoseMoved = 0;
+		mFeatherstoneScratch.stepAnyScaleBoosted = 0;
+		stepFeatherstoneArticulationRange(0u, nbArtics, allowPoseSnap);
+		return finishFeatherstoneCouplingStep();
+	}
+
+	bool anyApplied = false;
+	if(!gatherAndApplyFeatherstoneLinkImpulses(invDt, nbArtics, anyApplied))
+		return false;
+
+	if(!anyApplied && !allowPoseSnap && mFeatherstoneSelfLoopRows.empty() && mFeatherstoneSelfContactRows.empty())
+		return false;
+
+	if(!anyApplied && (!mFeatherstoneSelfLoopRows.empty() || !mFeatherstoneSelfContactRows.empty()))
+	{
+		solveFeatherstoneInternalAndSelfSweeps(dt, invDt, nbArtics, mFeatherstoneScratch.articHasSelf.begin(), false);
+	}
+
+	if(anyApplied)
+	{
+		solveFeatherstoneInternalAndSelfSweeps(dt, invDt, nbArtics, mFeatherstoneScratch.articApplied.begin(), true);
+
+		bool needResync = false;
+		bool anyScaleBoosted = false;
+		evaluateAndAdaptFeatherstoneTrees(dt, nbArtics, needResync, anyScaleBoosted);
+
+		if(needResync)
+			solveFeatherstoneInternalAndSelfSweeps(dt, invDt, nbArtics, mFeatherstoneScratch.articResync.begin(), false);
+
+		if(anyScaleBoosted && mContactRowCount > 0)
+			reFloorBoostedFeatherstoneContacts(dt, invDt2);
+	}
+
+	const bool anyPoseMoved = syncFeatherstoneConsensusPoses(dt, invDt, invDt2, allowPoseSnap);
 	if(anyApplied || anyPoseMoved)
 	{
 		// Neighbor rigid bodies must re-evaluate against updated Featherstone poses.
@@ -1072,14 +1448,15 @@ void AvbdDynamicsContext::finalizeFeatherstoneCoupling()
 
 	const PxReal dt = mDt;
 	const PxReal invDt = 1.0f / dt;
-	const ArticulationConstraintProcessingConfigCPU config =
-		ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(false);
 
 	for(PxU32 a = 0; a < nbArtics; ++a)
 	{
 		FeatherstoneArticulation* artic = mArticulationArray[a];
 		if(!artic) continue;
 		FeatherstoneArticulation::saveVelocity(artic, mFeatherstoneDeltaVScratch.begin());
+		const PxU32 velocityIters = PxU32(artic->getIterationCounts() >> 8);
+		for(PxU32 it = 2; it < velocityIters; ++it)
+			avbdSolveArticulationSweep(*artic, dt, invDt, true, mStep.featherstoneBiasCoeff);
 	}
 
 	for(PxU32 it = 0; it < 2; ++it)
@@ -1087,8 +1464,7 @@ void AvbdDynamicsContext::finalizeFeatherstoneCoupling()
 		for(PxU32 a = 0; a < nbArtics; ++a)
 		{
 			if(mArticulationArray[a])
-				mArticulationArray[a]->solveInternalConstraints(
-					dt, dt, invDt, true, false, config, 0.0f, mStep.featherstoneBiasCoeff);
+				avbdSolveArticulationSweep(*mArticulationArray[a], dt, invDt, true, mStep.featherstoneBiasCoeff);
 		}
 		solveFeatherstoneSelfLoops(dt, invDt, true);
 	}
@@ -1104,19 +1480,22 @@ void AvbdDynamicsContext::finalizeFeatherstoneCoupling()
 	if(!mFeatherstoneSelfLoopSources.empty())
 	{
 		Cm::PinnableArray<ConstraintWriteback>& pool = getConstraintWriteBackPool();
-		PxArray<PxVec3> linImpulses;
-		PxArray<PxVec3> angImpulses;
-		linImpulses.resize(mFeatherstoneSelfLoopSources.size(), PxVec3(0.0f));
-		angImpulses.resize(mFeatherstoneSelfLoopSources.size(), PxVec3(0.0f));
+		const PxU32 nbSources = mFeatherstoneSelfLoopSources.size();
+		PxArray<PxVec3>& linImpulses = mFeatherstoneScratch.writebackLinImpulses;
+		PxArray<PxVec3>& angImpulses = mFeatherstoneScratch.writebackAngImpulses;
+		linImpulses.resize(nbSources);
+		angImpulses.resize(nbSources);
+		PxMemZero(linImpulses.begin(), nbSources * sizeof(PxVec3));
+		PxMemZero(angImpulses.begin(), nbSources * sizeof(PxVec3));
 		for(PxU32 ri = 0; ri < mFeatherstoneSelfLoopRows.size(); ++ri)
 		{
 			const AvbdFeatherstoneSelfLoopRow& row = mFeatherstoneSelfLoopRows[ri];
-			if(!row.outputForce || row.sourceIndex >= mFeatherstoneSelfLoopSources.size())
+			if(!row.outputForce || row.sourceIndex >= nbSources)
 				continue;
 			linImpulses[row.sourceIndex] += row.linA * row.appliedImpulse;
 			angImpulses[row.sourceIndex] += row.angA * row.appliedImpulse;
 		}
-		for(PxU32 si = 0; si < mFeatherstoneSelfLoopSources.size(); ++si)
+		for(PxU32 si = 0; si < nbSources; ++si)
 		{
 			Constraint* c = mFeatherstoneSelfLoopSources[si].constraint;
 			if(c && c->index < pool.size())

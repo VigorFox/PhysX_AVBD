@@ -6176,7 +6176,7 @@ void PxgGpuNarrowphaseCore::testSDKFemClothSphere(PxgGpuContactManagers& gpuMana
 
 	if (1)	//contact gen
 	{
-		const PxU32 sweptFaces = femClothCore->needsSweptSurfaceWitnesses() ? 1u : 0u;
+		const PxU32 sweptFaces = 0u;
 		CUfunction fcTriangleCollisionKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CLOTH_SPHERE_CG);
 
 		PxCudaKernelParam kernelParams[] =
@@ -8261,6 +8261,14 @@ PxU16 PxgGpuNarrowphaseCore::mapMaterialIndexInternal(PxU16 sdkMaterialIndex, Re
 		gpuIndex = (rec.idx == PX_INVALID_U32) ? PX_INVALID_U16 : PxTo16(rec.idx);
 	}
 	return gpuIndex;
+}
+
+PxU16 PxgGpuNarrowphaseCore::findFEMClothMaterialIndex(PxU16 sdkMaterialIndex) const
+{
+	const RefcountedRecordsMap::Entry* me = mFEMClothMaterialsMap ? mFEMClothMaterialsMap->find(sdkMaterialIndex) : NULL;
+	if (!me || me->second.idx == PX_INVALID_U32)
+		return PX_INVALID_U16;
+	return PxTo16(me->second.idx);
 }
 
 //we expect no removals before adds, this should be handled at a higher level

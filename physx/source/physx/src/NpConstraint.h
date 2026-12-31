@@ -43,7 +43,7 @@ class NpConstraint : public PxConstraint, public NpBase
 {
 public:
 // PX_SERIALIZATION
-												NpConstraint(PxBaseFlags baseFlags) : PxConstraint(baseFlags), NpBase(PxEmpty), mCore(PxEmpty) { mExtraActors[0]=mExtraActors[1]=NULL; mMissingActorMask=0; }
+												NpConstraint(PxBaseFlags baseFlags) : PxConstraint(baseFlags), NpBase(PxEmpty), mCore(PxEmpty) {}
 	static			NpConstraint*				createObject(PxU8*& address, PxDeserializationContext& context);
 					void						preExportDataReset() {}
 					void						exportExtraData(PxSerializationContext&) {}
@@ -52,7 +52,7 @@ public:
 	virtual			void						requiresObjects(PxProcessPxBaseCallback&) {}
 	virtual		    bool						isSubordinate() const { return true; }  
 //~PX_SERIALIZATION
-												NpConstraint(PxRigidActor* actor0, PxRigidActor* actor1, PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize, PxRigidActor* actor2 = NULL, PxRigidActor* actor3 = NULL);
+												NpConstraint(PxRigidActor* actor0, PxRigidActor* actor1, PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize);
 	virtual										~NpConstraint();
 	// PxConstraint
 	virtual			void						release()	PX_OVERRIDE PX_FINAL;
@@ -72,11 +72,6 @@ public:
 	virtual			void*						getExternalReference(PxU32& typeID)	PX_OVERRIDE PX_FINAL;
 	virtual			void						setConstraintFunctions(PxConstraintConnector& n, const PxConstraintShaderTable& t)	PX_OVERRIDE PX_FINAL;
 	virtual			PxConstraintGPUIndex		getGPUIndex() const PX_OVERRIDE PX_FINAL;
-    virtual PxU32 getNbActors() const PX_OVERRIDE PX_FINAL;
-    virtual PxU32 getActors(PxRigidActor** actors, PxU32 capacity) const PX_OVERRIDE PX_FINAL;
-    virtual bool setActors(PxRigidActor* const* actors, PxU32 count) PX_OVERRIDE PX_FINAL;
-    static bool validateActors(PxRigidActor* const* actors, PxU32 count);
-    static bool validateMaterialFlags(PxConstraintFlags flags);
 	//~PxConstraint
 
 					void						updateConstants(PxsSimulationController& simController);
@@ -92,12 +87,9 @@ public:
 	PX_FORCE_INLINE	bool						isDirty() const		{ return mCore.isDirty(); }
 	PX_FORCE_INLINE	void						markClean()			{ mCore.clearDirty(); }
 private:
-	bool checkSupportWriteAllowed() const;
 					PxRigidActor*				mActor0;
 					PxRigidActor*				mActor1;
 					Sc::ConstraintCore			mCore;
-    PxRigidActor* mExtraActors[2];
-    PxU8 mMissingActorMask;
 
 					void						addConnectors(PxRigidActor* actor0, PxRigidActor* actor1);
 					void						removeConnectors(const char* errorMsg0, const char* errorMsg1);

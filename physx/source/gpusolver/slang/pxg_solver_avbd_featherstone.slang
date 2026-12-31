@@ -1095,6 +1095,8 @@ void avbdGpuFeatherstoneStepCoopLaunch(
                 for (uint k = cBegin + (isOverflow ? 0u : tid); k < cEnd; k += kStep)
                 {
                     const uint bodyId = isOverflow ? jobs.genOverflowBodies[k] : jobs.genColorBodies[k];
+                    if (iter.bodiesCold[bodyId].pairLane == 0u)
+                        continue;
                     if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
                         pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
                 }
@@ -1116,7 +1118,10 @@ void avbdGpuFeatherstoneStepCoopLaunch(
 
         for (uint r = tid; r < numRows; r += 128u)
         {
-            if ((iter.rowsPrimal[r].flags & AVBD_GPU_ROW_FS_SELF) == 0u)
+            const uint rFlags = iter.rowsPrimal[r].flags;
+            if ((rFlags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
+                continue;
+            if ((rFlags & AVBD_GPU_ROW_FS_SELF) == 0u)
                 avbdUpdateDualRowSpv(r, poses, iter, dt);
             else if (sw + 1u == sweeps)
                 avbdFsSolveSelfContactSpv(iter, r, dt, invDt);
@@ -1137,7 +1142,7 @@ void avbdGpuFeatherstoneStepCoopLaunch(
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+[numthreads(32, 1, 1)]
 void avbdGpuFeatherstoneHarvestLaunch(
     PxgSolverSharedDescAvbd* sharedDesc,
     uint3 dtid : SV_DispatchThreadID)
@@ -1241,7 +1246,7 @@ void avbdGpuFeatherstoneHarvestLaunch(
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+[numthreads(32, 1, 1)]
 void avbdGpuFeatherstoneAdaptLaunch(
     PxgSolverSharedDescAvbd* sharedDesc,
     uint3 dtid : SV_DispatchThreadID)
@@ -1268,16 +1273,20 @@ void avbdGpuFeatherstoneAdaptLaunch(
 
     bool needPullback = false;
     bool anyBoosted = false;
+    const float treeOmega = iter.artiProxies[linkBase].treeOmega;
     uint activeCount = 0u;
-    AvbdDf64 treeReqWork = avbdDf64(0.0f);
-    AvbdDf64 treeActWork = avbdDf64(0.0f);
-    AvbdDf64 treeReqGeomSq = avbdDf64(0.0f);
-    AvbdDf64 treeActGeomSq = avbdDf64(0.0f);
+    uint singleLinkIdx = 0u;
+    float singleLinkRatio = -1.0f;
+    float singleLinkGeom = 0.0f;
+    float treeReqWork = 0.0f;
+    float treeActWork = 0.0f;
+    float treeReqGeomSq = 0.0f;
+    float treeActGeomSq = 0.0f;
 
     for (uint l = 0u; l < numLinks; ++l)
     {
         AvbdGpuArtiProxy* proxy = &iter.artiProxies[linkBase + l];
-        if (proxy->hasEffMass == 0u || proxy->applied == 0u)
+        if (proxy->hasEffMass == 0u || (proxy->applied & 1u) == 0u)
             continue;
         const PxgTransform startPose = iter.bodiesCold[bodyBase + l].startPose;
         PxgVec3 vLin, vAng;
@@ -1288,53 +1297,48 @@ void avbdGpuFeatherstoneAdaptLaunch(
         const PxgVec3 actDp = newFsPos - proxy->prevFsPos;
         const PxgVec3 actDth = avbdGpuQuatLogWorld(proxy->prevFsRot, newFsRot);
 
-        const float dj[6] = { proxy->dJLin.x, proxy->dJLin.y, proxy->dJLin.z, proxy->dJAng.x, proxy->dJAng.y, proxy->dJAng.z };
-        const float act[6] = { actDp.x, actDp.y, actDp.z, actDth.x, actDth.y, actDth.z };
+        const PxgVec3 dJLin = proxy->dJLin;
+        const PxgVec3 dJAng = proxy->dJAng;
+        const PxgVec3 reqDp = proxy->reqDp;
+        const PxgVec3 reqDth = proxy->reqDth;
 
-        float freeWork = 0.0f;
-        float actWork = 0.0f;
-        for (uint r = 0u; r < 6u; ++r)
-        {
-            float wDj = 0.0f;
-            for (uint c = 0u; c < 6u; ++c)
-                wDj += proxy->respExact[r * 6u + c] * dj[c];
-            freeWork += dj[r] * wDj;
-            actWork += dj[r] * act[r];
-        }
-        freeWork *= dt;
-        const float reqWork = freeWork / proxy->effScale;
-        const float reqGeomSq = pxgDot(proxy->reqDp, proxy->reqDp) + pxgDot(proxy->reqDth, proxy->reqDth) * lenScaleSq;
+        const float reqWork = treeOmega * (pxgDot(dJLin, reqDp) + pxgDot(dJAng, reqDth));
+        const float actWork = pxgDot(dJLin, actDp) + pxgDot(dJAng, actDth);
+        const float reqGeomSq = pxgDot(reqDp, reqDp) + pxgDot(reqDth, reqDth) * lenScaleSq;
         const float actGeomSq = pxgDot(actDp, actDp) + pxgDot(actDth, actDth) * lenScaleSq;
 
-        proxy->pad1 = asuint((reqWork > 1.0e-12f) ? (actWork / reqWork) : -1.0f);
-        proxy->pad2 = asuint((reqGeomSq > 1.0e-12f && actGeomSq > 2.25f * reqGeomSq) ? sqrt(actGeomSq / reqGeomSq) : 0.0f);
+        const float linkRatio = (reqWork > 1.0e-12f) ? (actWork / reqWork) : -1.0f;
+        if (activeCount == 0u)
+        {
+            singleLinkIdx = l;
+            singleLinkRatio = linkRatio;
+            singleLinkGeom = (reqGeomSq > 1.0e-12f && actGeomSq > 2.25f * reqGeomSq)
+                ? sqrt(actGeomSq / reqGeomSq) : 0.0f;
+        }
+        proxy->pad1 = asuint(linkRatio);
 
         ++activeCount;
-        treeReqWork = avbdDf64Add(treeReqWork, avbdDf64(reqWork));
-        treeActWork = avbdDf64Add(treeActWork, avbdDf64(actWork));
-        treeReqGeomSq = avbdDf64Add(treeReqGeomSq, avbdDf64(reqGeomSq));
-        treeActGeomSq = avbdDf64Add(treeActGeomSq, avbdDf64(actGeomSq));
+        treeReqWork += reqWork;
+        treeActWork += actWork;
+        treeReqGeomSq += reqGeomSq;
+        treeActGeomSq += actGeomSq;
     }
 
     if (activeCount > 1u)
     {
-        const float trReq = avbdDf64ToFloat(treeReqWork);
-        const float trAct = avbdDf64ToFloat(treeActWork);
-        const float trReqG = avbdDf64ToFloat(treeReqGeomSq);
-        const float trActG = avbdDf64ToFloat(treeActGeomSq);
-        const float treeRatio = (trReq > 1.0e-12f) ? (trAct / trReq) : 0.0f;
-        const bool treeGeomOvershoot = (trReqG > 1.0e-12f) && (trActG > 2.25f * trReqG);
-        const bool treeOvershoot = (trReq > 1.0e-12f && treeRatio > 1.25f) || treeGeomOvershoot;
+        const float treeRatio = (treeReqWork > 1.0e-12f) ? (treeActWork / treeReqWork) : 0.0f;
+        const bool treeGeomOvershoot = (treeReqGeomSq > 1.0e-12f) && (treeActGeomSq > 2.25f * treeReqGeomSq);
+        const bool treeOvershoot = (treeReqWork > 1.0e-12f && treeRatio > 1.25f) || treeGeomOvershoot;
         if (treeOvershoot)
         {
-            const float geomRatio = treeGeomOvershoot ? sqrt(trActG / max(trReqG, 1.0e-12f)) : 1.0f;
+            const float geomRatio = treeGeomOvershoot ? sqrt(treeActGeomSq / max(treeReqGeomSq, 1.0e-12f)) : 1.0f;
             const float effectiveRatio = max(treeRatio, geomRatio);
             const float keep = clamp(0.80f / max(effectiveRatio, 1.25f), 0.005f, 0.80f);
             const float beta = 1.0f - keep;
             for (uint l = 0u; l < numLinks; ++l)
             {
                 AvbdGpuArtiProxy* proxy = &iter.artiProxies[linkBase + l];
-                if (proxy->hasEffMass == 0u || proxy->applied == 0u)
+                if (proxy->hasEffMass == 0u || (proxy->applied & 1u) == 0u)
                     continue;
                 const PxgVec3 undoLin = -proxy->dJLin * beta;
                 const PxgVec3 undoAng = -proxy->dJAng * beta;
@@ -1344,31 +1348,38 @@ void avbdGpuFeatherstoneAdaptLaunch(
                 avbdFsAddSpatialImpulseSpv(linkPtr, 11776u, lane, -undoLin, -undoAng);
                 avbdFsAddSpatialImpulseSpv(linkPtr, 14080u, lane, -undoLin, -undoAng);
                 if (proxy->effScale > 1.0f)
+                {
                     proxy->effScale = max(1.0f, proxy->effScale * keep);
+                    proxy->applied |= 2u;
+                }
             }
             iter.artiProxies[linkBase].treeOmega = clamp(iter.artiProxies[linkBase].treeOmega * keep, 0.02f, 0.75f);
             needPullback = true;
         }
         else
         {
-            if (trReq > 1.0e-12f && treeRatio > 0.0f && treeRatio < 0.75f)
+            if (treeReqWork > 1.0e-12f && treeRatio > 0.0f && treeRatio < 0.75f)
                 iter.artiProxies[linkBase].treeOmega = min(0.75f, iter.artiProxies[linkBase].treeOmega * 1.10f);
-            if (trReq > 1.0e-12f && treeRatio > 0.0f && treeRatio < 0.45f)
+            if (treeReqWork > 1.0e-12f && treeRatio > 0.0f && treeRatio < 0.45f)
             {
                 for (uint l = 0u; l < numLinks; ++l)
                 {
                     AvbdGpuArtiProxy* proxy = &iter.artiProxies[linkBase + l];
-                    if (proxy->hasEffMass == 0u || proxy->applied == 0u)
+                    if (proxy->hasEffMass == 0u || (proxy->applied & 1u) == 0u)
                         continue;
                     const float linkRatio = asfloat(proxy->pad1);
                     if (linkRatio > 0.0f && linkRatio < 0.45f)
                     {
                         const float denom = max(max(linkRatio, treeRatio), 0.25f);
-                        const float boost = clamp(1.0f / denom, 1.0f, 2.5f);
+                        const float boost = clamp(1.0f / denom, 1.0f, 4.0f);
                         const float newScale = min(128.0f, proxy->effScale * boost);
                         if (newScale > proxy->effScale * 1.05f)
                             anyBoosted = true;
-                        proxy->effScale = newScale;
+                        if (newScale != proxy->effScale)
+                        {
+                            proxy->effScale = newScale;
+                            proxy->applied |= 2u;
+                        }
                     }
                 }
             }
@@ -1376,41 +1387,44 @@ void avbdGpuFeatherstoneAdaptLaunch(
     }
     else if (activeCount == 1u)
     {
-        for (uint l = 0u; l < numLinks; ++l)
+        const uint l = singleLinkIdx;
+        AvbdGpuArtiProxy* proxy = &iter.artiProxies[linkBase + l];
+        const bool hasWork = (singleLinkRatio >= -0.5f);
+        const bool geomOvershoot = (singleLinkGeom > 0.0f);
+        if (hasWork || geomOvershoot)
         {
-            AvbdGpuArtiProxy* proxy = &iter.artiProxies[linkBase + l];
-            if (proxy->hasEffMass == 0u || proxy->applied == 0u)
-                continue;
-            const float rawRatio = asfloat(proxy->pad1);
-            const float rawGeom = asfloat(proxy->pad2);
-            const bool hasWork = (rawRatio >= -0.5f);
-            const bool geomOvershoot = (rawGeom > 0.0f);
-            if (hasWork || geomOvershoot)
+            const float ratio = hasWork ? singleLinkRatio : 0.0f;
+            if (ratio > 1.25f || geomOvershoot)
             {
-                const float ratio = hasWork ? rawRatio : 0.0f;
-                if (ratio > 1.25f || geomOvershoot)
+                const float effectiveRatio = max(ratio, geomOvershoot ? singleLinkGeom : 1.0f);
+                const float keep = clamp(0.85f / max(effectiveRatio, 1.25f), 0.02f, 0.80f);
+                const float beta = 1.0f - keep;
+                const PxgVec3 undoLin = -proxy->dJLin * beta;
+                const PxgVec3 undoAng = -proxy->dJAng * beta;
+                proxy->impLin = proxy->impLin + undoLin;
+                proxy->impAng = proxy->impAng + undoAng;
+                uint8_t* linkPtr = artiLinksBase + l * 29184u;
+                avbdFsAddSpatialImpulseSpv(linkPtr, 11776u, lane, -undoLin, -undoAng);
+                avbdFsAddSpatialImpulseSpv(linkPtr, 14080u, lane, -undoLin, -undoAng);
+                needPullback = true;
+                const float newScale = max(0.25f, proxy->effScale * keep);
+                if (newScale != proxy->effScale)
                 {
-                    const float effectiveRatio = max(ratio, geomOvershoot ? rawGeom : 1.0f);
-                    const float keep = clamp(0.85f / max(effectiveRatio, 1.25f), 0.02f, 0.80f);
-                    const float beta = 1.0f - keep;
-                    const PxgVec3 undoLin = -proxy->dJLin * beta;
-                    const PxgVec3 undoAng = -proxy->dJAng * beta;
-                    proxy->impLin = proxy->impLin + undoLin;
-                    proxy->impAng = proxy->impAng + undoAng;
-                    uint8_t* linkPtr = artiLinksBase + l * 29184u;
-                    avbdFsAddSpatialImpulseSpv(linkPtr, 11776u, lane, -undoLin, -undoAng);
-                    avbdFsAddSpatialImpulseSpv(linkPtr, 14080u, lane, -undoLin, -undoAng);
-                    needPullback = true;
-                    proxy->effScale = max(0.25f, proxy->effScale * keep);
-                }
-                else if (ratio > 0.0f && ratio < 0.45f)
-                {
-                    const float denom = max(ratio, 0.25f);
-                    const float boost = clamp(1.0f / denom, 1.0f, 2.5f);
-                    const float newScale = min(128.0f, proxy->effScale * boost);
-                    if (newScale > proxy->effScale * 1.05f)
-                        anyBoosted = true;
                     proxy->effScale = newScale;
+                    proxy->applied |= 2u;
+                }
+            }
+            else if (ratio > 0.0f && ratio < 0.45f)
+            {
+                const float denom = max(ratio, 0.25f);
+                const float boost = clamp(1.0f / denom, 1.0f, 4.0f);
+                const float newScale = min(128.0f, proxy->effScale * boost);
+                if (newScale > proxy->effScale * 1.05f)
+                    anyBoosted = true;
+                if (newScale != proxy->effScale)
+                {
+                    proxy->effScale = newScale;
+                    proxy->applied |= 2u;
                 }
             }
         }
@@ -1423,7 +1437,7 @@ void avbdGpuFeatherstoneAdaptLaunch(
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+[numthreads(128, 1, 1)]
 void avbdGpuFeatherstoneSyncLaunch(
     PxgSolverSharedDescAvbd* sharedDesc,
     uint allowPoseSnap,
@@ -1433,106 +1447,61 @@ void avbdGpuFeatherstoneSyncLaunch(
     if (iter.counters->words[AVBD_CTR_INVALID] != 0u)
         return;
 
-    const uint a = dtid.x;
-    if (a >= iter.nbActiveArticulations)
+    const uint linkSlot = dtid.x;
+    if (linkSlot >= iter.totalArtiLinks)
         return;
 
+    AvbdGpuArtiProxy* proxy = &iter.artiProxies[linkSlot];
+    if (proxy->hasEffMass == 0u)
+        return;
+
+    const uint a = proxy->artiIndex;
+    const uint l = proxy->linkIndex;
     PxgArticulationCoreDesc* artiDesc = iter.artiCoreDesc;
     const uint blockIdxArti = a >> 5u;
     const uint lane = a & 31u;
     const uint maxLinks = artiDesc->mMaxLinksPerArticulation;
-    uint8_t* artiBlockPtr = ((uint8_t*)artiDesc->mArticulationBlocks) + blockIdxArti * 7168u;
-    uint8_t* artiLinksBase = ((uint8_t*)artiDesc->mArticulationLinkBlocks) + blockIdxArti * maxLinks * 29184u;
-    const uint numLinks = avbdSpvLdU32(artiBlockPtr, 3712u + lane * 4u);
-    const uint linkBase = iter.artiActiveLinkOffsets[a];
-    const uint bodyBase = iter.numRigidBodies + linkBase;
+    uint8_t* linkPtr = ((uint8_t*)artiDesc->mArticulationLinkBlocks) + (blockIdxArti * maxLinks + l) * 29184u;
+    const uint b = iter.numRigidBodies + linkSlot;
     const float dt = sharedDesc->dt;
     const float invDt = sharedDesc->invDtF32;
     const float invDt2 = invDt * invDt;
 
-    for (uint l = 0u; l < numLinks; ++l)
+    AvbdGpuBodyPrimal bp = iter.bodiesPrimal[b];
+    AvbdGpuBodyCold bc = iter.bodiesCold[b];
+    if (allowPoseSnap == 2u)
     {
-        AvbdGpuArtiProxy* proxy = &iter.artiProxies[linkBase + l];
-        if (proxy->hasEffMass == 0u)
-            continue;
-        const uint b = bodyBase + l;
-        AvbdGpuBodyPrimal bp = iter.bodiesPrimal[b];
-        AvbdGpuBodyCold bc = iter.bodiesCold[b];
-        if (allowPoseSnap == 2u)
-        {
-            proxy->effScale = 1.0f;
-            proxy->impLin = pxgVec3Zero();
-            proxy->impAng = pxgVec3Zero();
-        }
-        avbdFsRefreshProxyMetricSpv(proxy, bp, bc, invDt2);
-
-        PxgVec3 vLin, vAng;
-        if (!avbdFsReadLinkVelSpv(artiLinksBase + l * 29184u, lane, vLin, vAng))
-            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
-        bc.velocity = vLin;
-        bc.angularVelocity = vAng;
-
-        proxy->fsPos = bc.startPose.p + vLin * dt;
-        proxy->fsRot = avbdQuatNormalized(avbdGpuExpWorldQuat(vAng * dt) * bc.startPose.q);
-        bp.target = proxy->fsPos;
-        bp.rotationTarget = proxy->fsRot;
-        iter.bodiesPrimal[b] = bp;
-        iter.bodiesCold[b] = bc;
-
-        proxy->forceBias[0] = proxy->impLin.x * invDt;
-        proxy->forceBias[1] = proxy->impLin.y * invDt;
-        proxy->forceBias[2] = proxy->impLin.z * invDt;
-        proxy->forceBias[3] = proxy->impAng.x * invDt;
-        proxy->forceBias[4] = proxy->impAng.y * invDt;
-        proxy->forceBias[5] = proxy->impAng.z * invDt;
-
-        if (allowPoseSnap != 0u)
-        {
-            iter.livePoses[b].p = proxy->fsPos;
-            iter.livePoses[b].q = proxy->fsRot;
-        }
+        proxy->effScale = 1.0f;
+        proxy->impLin = pxgVec3Zero();
+        proxy->impAng = pxgVec3Zero();
     }
-}
+    avbdFsRefreshProxyMetricSpv(proxy, bp, bc, invDt2);
 
-[shader("compute")]
-[numthreads(128, 1, 1)]
-void avbdGpuFeatherstoneRefloorLaunch(
-    PxgSolverSharedDescAvbd* sharedDesc,
-    uint3 dtid : SV_DispatchThreadID)
-{
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (iter.counters->words[AVBD_CTR_INVALID] != 0u)
-        return;
-    if (uint64_t(iter.artiAnyScaleBoosted) == 0ull || (*iter.artiAnyScaleBoosted) == 0u)
-        return;
+    PxgVec3 vLin, vAng;
+    if (!avbdFsReadLinkVelSpv(linkPtr, lane, vLin, vAng))
+        pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+    bc.velocity = vLin;
+    bc.angularVelocity = vAng;
 
-    const uint numRows = iter.counters->words[0];
-    const float dt = sharedDesc->dt;
-    const uint r = dtid.x;
-    if (r >= numRows)
-        return;
+    proxy->fsPos = bc.startPose.p + vLin * dt;
+    proxy->fsRot = avbdQuatNormalized(avbdGpuExpWorldQuat(vAng * dt) * bc.startPose.q);
+    bp.target = proxy->fsPos;
+    bp.rotationTarget = proxy->fsRot;
+    iter.bodiesPrimal[b] = bp;
+    iter.bodiesCold[b] = bc;
 
-    const AvbdGpuRowPrimal rowP = iter.rowsPrimal[r];
-    if ((rowP.flags & AVBD_GPU_ROW_FS_SELF) != 0u)
-        return;
-    const uint bA = rowP.bodyA;
-    const uint bB = rowP.bodyB;
-    const bool aArtic = (bA != PXG_MAX_U32 && bA >= iter.numRigidBodies &&
-        (bA - iter.numRigidBodies) < iter.totalArtiLinks &&
-        iter.artiProxies[bA - iter.numRigidBodies].hasEffMass != 0u);
-    const bool bArtic = (bB != PXG_MAX_U32 && bB >= iter.numRigidBodies &&
-        (bB - iter.numRigidBodies) < iter.totalArtiLinks &&
-        iter.artiProxies[bB - iter.numRigidBodies].hasEffMass != 0u);
-    if (!aArtic && !bArtic)
-        return;
+    proxy->forceBias[0] = proxy->impLin.x * invDt;
+    proxy->forceBias[1] = proxy->impLin.y * invDt;
+    proxy->forceBias[2] = proxy->impLin.z * invDt;
+    proxy->forceBias[3] = proxy->impAng.x * invDt;
+    proxy->forceBias[4] = proxy->impAng.y * invDt;
+    proxy->forceBias[5] = proxy->impAng.z * invDt;
 
-    AvbdGpuDual dual = iter.duals[r];
-    const float wN = avbdRowMobilityColdSpv(iter.bodiesCold, iter.livePoses, rowP, rowP.n, false);
-    if (wN > 0.0f && dt > 0.0f)
-        avbdApplyContactPenaltyFloor(dual.penalty.x, AVBD_CONTACT_CONDITIONING / (wN * dt * dt));
-    if (dual.force.x < 0.0f)
-        avbdConditionRowTangentsSpv(iter.bodiesCold, iter.livePoses, rowP, pxgCross(rowP.n, rowP.t0), dt, dual);
-    iter.duals[r] = dual;
+    if (allowPoseSnap != 0u)
+    {
+        iter.livePoses[b].p = proxy->fsPos;
+        iter.livePoses[b].q = proxy->fsRot;
+    }
 }
 
 [shader("compute")]
@@ -1547,13 +1516,16 @@ void avbdGpuFeatherstoneCommitLaunch(
     const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
     if (iter.counters->words[AVBD_CTR_INVALID] != 0u)
         return;
+    if (jobs.count == 0u && iter.nbActiveArticulations == 0u && jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED)
+        return;
 
     const float dt = sharedDesc->dt;
     const float invDt = sharedDesc->invDtF32;
     const uint tid = dtid.x;
-    const uint maxWork = max(iter.totalBodies, jobs.count);
-    const uint stride = min(64u, (maxWork + 127u) / 128u) * 128u;
-    const uint effStride = max(128u, stride);
+    const uint effStride = max(128u, pxgGridDimX() * 128u);
+
+    PxgArticulationCoreDesc* artiDesc = iter.artiCoreDesc;
+    const uint maxLinks = (uint64_t(artiDesc) != 0ull) ? artiDesc->mMaxLinksPerArticulation : 0u;
 
     for (uint b = tid; b < iter.totalBodies; b += effStride)
     {
@@ -1564,15 +1536,615 @@ void avbdGpuFeatherstoneCommitLaunch(
         }
         else
         {
-            const AvbdGpuBodyCold bc = iter.bodiesCold[b];
-            AvbdVelocityPair vp;
-            vp.linear = bc.velocity;
-            vp.angular = bc.angularVelocity;
-            iter.velocities[b] = vp;
+            const uint linkSlot = b - iter.numRigidBodies;
+            const AvbdGpuArtiProxy proxy = iter.artiProxies[linkSlot];
+            if (proxy.hasEffMass != 0u && uint64_t(artiDesc) != 0ull)
+            {
+                const uint a = proxy.artiIndex;
+                const uint l = proxy.linkIndex;
+                uint8_t* linkPtr = ((uint8_t*)artiDesc->mArticulationLinkBlocks) + ((a >> 5u) * maxLinks + l) * 29184u;
+                PxgVec3 vLin, vAng;
+                if (!avbdFsReadLinkVelSpv(linkPtr, a & 31u, vLin, vAng))
+                    pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+                iter.bodiesCold[b].velocity = vLin;
+                iter.bodiesCold[b].angularVelocity = vAng;
+                AvbdVelocityPair vp;
+                vp.linear = vLin;
+                vp.angular = vAng;
+                iter.velocities[b] = vp;
+            }
+            else
+            {
+                const AvbdGpuBodyCold bc = iter.bodiesCold[b];
+                AvbdVelocityPair vp;
+                vp.linear = bc.velocity;
+                vp.angular = bc.angularVelocity;
+                iter.velocities[b] = vp;
+            }
         }
     }
     for (uint jid = tid; jid < jobs.count; jid += effStride)
         avbdGenCommitJointWritebackSpv(jobs, solverCoreDesc, iter, jid, dt);
+}
+
+// Non-cooperative Featherstone step kernels (SPIR-V 1.2)
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStepRefloorLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (uint64_t(iter.artiAnyScaleBoosted) == 0ull || (*iter.artiAnyScaleBoosted) == 0u ||
+        jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+
+    const uint numRows = iter.counters->words[0];
+    const float dt = sharedDesc->dt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    AvbdGpuLivePose* poses = iter.livePoses;
+
+    for (uint r = tid; r < numRows; r += stride)
+    {
+        const AvbdGpuRowPrimal rowP = iter.rowsPrimal[r];
+        if ((rowP.flags & AVBD_GPU_ROW_FS_SELF) != 0u)
+            continue;
+        const uint bA = rowP.bodyA;
+        const uint bB = rowP.bodyB;
+        const bool aArtic = (bA != PXG_MAX_U32 && bA >= iter.numRigidBodies &&
+            (bA - iter.numRigidBodies) < iter.totalArtiLinks &&
+            iter.artiProxies[bA - iter.numRigidBodies].hasEffMass != 0u);
+        const bool bArtic = (bB != PXG_MAX_U32 && bB >= iter.numRigidBodies &&
+            (bB - iter.numRigidBodies) < iter.totalArtiLinks &&
+            iter.artiProxies[bB - iter.numRigidBodies].hasEffMass != 0u);
+        if (!aArtic && !bArtic)
+            continue;
+
+        AvbdGpuDual dual = iter.duals[r];
+        const float wN = avbdRowMobilityColdSpv(iter.bodiesCold, poses, rowP, rowP.n, false);
+        if (wN > 0.0f && dt > 0.0f)
+            avbdApplyContactPenaltyFloor(dual.penalty.x, AVBD_CONTACT_CONDITIONING / (wN * dt * dt));
+        if (dual.force.x < 0.0f)
+            avbdConditionRowTangentsSpv(iter.bodiesCold, poses, rowP, pxgCross(rowP.n, rowP.t0), dt, dual);
+        iter.duals[r] = dual;
+    }
+    if (tid == 0u)
+        *iter.artiAnyScaleBoosted = 0u;
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStepPrimalColorLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint colorIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+    if (colorIdx >= jobs.state->numGenColors)
+        return;
+
+    const float invDt = sharedDesc->invDtF32;
+    const float invH2 = invDt * invDt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    const uint cBegin = jobs.genColorOffsets[colorIdx];
+    const uint cEnd = jobs.genColorOffsets[colorIdx + 1u];
+    AvbdGpuLivePose* poses = iter.livePoses;
+
+    for (uint k = cBegin + tid; k < cEnd; k += stride)
+    {
+        const uint bodyId = jobs.genColorBodies[k];
+        if (iter.bodiesCold[bodyId].pairLane == 0u)
+            continue;
+        if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
+            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStepPrimalTailLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint startColor,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+
+    const uint numColors = jobs.state->numGenColors;
+    const uint overflowCount = jobs.state->genOverflowCount;
+    if (startColor >= numColors && overflowCount == 0u)
+        return;
+
+    const float invDt = sharedDesc->invDtF32;
+    const float invH2 = invDt * invDt;
+    const uint tid = gtid.x;
+    AvbdGpuLivePose* poses = iter.livePoses;
+
+    for (uint c = startColor; c < numColors; ++c)
+    {
+        const uint cBegin = jobs.genColorOffsets[c];
+        const uint cEnd = jobs.genColorOffsets[c + 1u];
+        for (uint k = cBegin + tid; k < cEnd; k += 128u)
+        {
+            const uint bodyId = jobs.genColorBodies[k];
+            if (iter.bodiesCold[bodyId].pairLane == 0u)
+                continue;
+            if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
+                pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (overflowCount > 0u && tid == 0u)
+    {
+        for (uint k = 0u; k < overflowCount; ++k)
+        {
+            const uint bodyId = jobs.genOverflowBodies[k];
+            if (iter.bodiesCold[bodyId].pairLane == 0u)
+                continue;
+            if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
+                pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStepRefreshLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+
+    const float dt = sharedDesc->dt;
+    const float invDt = sharedDesc->invDtF32;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    for (uint jid = tid; jid < jobs.count; jid += stride)
+    {
+        if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u &&
+            !avbdGenRefreshJointSpv(jobs, iter, jid, false, dt, invDt))
+            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStepDualLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdJointProgram* jobsPtr,
+    uint isLastSweep,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdJointProgram jobs = *jobsPtr;
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+
+    const uint numRows = iter.counters->words[0];
+    const float dt = sharedDesc->dt;
+    const float invDt = sharedDesc->invDtF32;
+    const float invH2 = invDt * invDt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    AvbdGpuLivePose* poses = iter.livePoses;
+
+    for (uint r = tid; r < numRows; r += stride)
+    {
+        const uint rFlags = iter.rowsPrimal[r].flags;
+        if ((rFlags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
+            continue;
+        if ((rFlags & AVBD_GPU_ROW_FS_SELF) == 0u)
+            avbdUpdateDualRowSpv(r, poses, iter, dt);
+        else if (isLastSweep != 0u)
+            avbdFsSolveSelfContactSpv(iter, r, dt, invDt);
+    }
+    for (uint jid = tid; jid < jobs.count; jid += stride)
+    {
+        if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u &&
+            !avbdGenUpdateJointDualSpv(jobs, iter, jid, invH2))
+            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+    }
+}
+
+void avbdFsRunStaticArtiLineSearchSpv(
+    uint b, AvbdGpuArtiProxy* proxy, PxgVec3 targetP, PxgQuat targetQ,
+    uint cBegin, uint cEnd, PxgTransform pose, PxgVec3 dp, PxgVec3 dth,
+    PxgVec3 gradLin, PxgVec3 gradAng, float initialEnergy,
+    AvbdGpuLivePose* poses, AvbdIterativeSolveData iter)
+{
+    float fraction = 1.0f;
+    for (uint search = 0u; search < 4u; ++search)
+    {
+        PxgTransform cand = pose;
+        avbdEmbedApplyDelta(cand, dp * fraction, dth * fraction);
+        if (avbdTransformIsFinite(cand))
+        {
+            const PxgVec3 accDp = cand.p - pose.p;
+            const PxgVec3 accDth = avbdEmbedAcceptedRotDisp(pose.q, cand.q);
+            const float slope = pxgDot(gradLin, accDp) + pxgDot(gradAng, accDth);
+            const PxgVec3 dpC = cand.p - targetP;
+            const PxgVec3 dthC = avbdGpuQuatLogWorld(targetQ, cand.q);
+            const float xc[6] = { dpC.x, dpC.y, dpC.z, dthC.x, dthC.y, dthC.z };
+            float trialEnergy = 0.0f;
+            for (uint rr = 0u; rr < 6u; ++rr)
+            {
+                float rs = 0.0f;
+                for (uint cc = 0u; cc < 6u; ++cc)
+                    rs += proxy->effMassInvH2[rr * 6u + cc] * xc[cc];
+                trialEnergy += 0.5f * xc[rr] * rs + xc[rr] * proxy->forceBias[rr];
+            }
+            for (uint slot = cBegin; slot < cEnd; ++slot)
+            {
+                const uint rowIdx = iter.bodyRowIndices[slot];
+                const AvbdGpuRowPrimal row = iter.rowsPrimal[rowIdx];
+                const AvbdGpuDual dual = iter.duals[rowIdx];
+                const bool side = (row.bodyB == b);
+                const PxgVec3 p0 = (!side)
+                    ? (((row.flags & AVBD_GPU_ROW_ZERO_NORMAL_ARMS) != 0u) ? cand.p : (cand.p + pxgQuatRotate(cand.q, row.normalArmA)))
+                    : row.normalArmA;
+                const PxgVec3 p1 = side
+                    ? (((row.flags & AVBD_GPU_ROW_ZERO_NORMAL_ARMS) != 0u) ? cand.p : (cand.p + pxgQuatRotate(cand.q, row.normalArmB)))
+                    : row.normalArmB;
+                const float cx = pxgDot(row.n, p0 - p1) + row.normalBias;
+                trialEnergy += avbdEmbedBoundedRowEnergy(cx, dual.penalty.x, dual.force.x, row.minForce, 0.0f);
+            }
+            if (avbdIsFiniteF(trialEnergy) && (trialEnergy <= initialEnergy + 1.0e-4f * slope || trialEnergy <= initialEnergy))
+            {
+                poses[b].p = cand.p;
+                poses[b].q = cand.q;
+                return;
+            }
+        }
+        fraction *= 0.5f;
+    }
+}
+
+bool avbdFsSolveStaticArtiContactPrimalSpv(
+    uint b, AvbdGpuArtiProxy* proxy, PxgVec3 targetP, PxgQuat targetQ, bool poseAtTarget,
+    uint cBegin, uint cEnd, AvbdGpuLivePose* poses, AvbdIterativeSolveData iter)
+{
+    PxgTransform pose;
+    if (poseAtTarget)
+    {
+        pose.p = targetP;
+        pose.q = targetQ;
+    }
+    else
+    {
+        const AvbdGpuLivePose lp = poses[b];
+        pose.p = lp.p;
+        pose.q = lp.q;
+    }
+
+    float h[21];
+    float rhs[6];
+    float initialEnergy = 0.0f;
+    if (poseAtTarget)
+    {
+        for (uint rr = 0u; rr < 6u; ++rr)
+        {
+            for (uint cc = rr; cc < 6u; ++cc)
+                h[avbdSymIdx(rr, cc)] = proxy->effMassInvH2[rr * 6u + cc];
+            rhs[rr] = -proxy->forceBias[rr];
+        }
+    }
+    else
+    {
+        const PxgVec3 dp0 = pose.p - targetP;
+        const PxgVec3 dth0 = avbdGpuQuatLogWorld(targetQ, pose.q);
+        const float x0[6] = { dp0.x, dp0.y, dp0.z, dth0.x, dth0.y, dth0.z };
+        for (uint rr = 0u; rr < 6u; ++rr)
+        {
+            float rowSum = 0.0f;
+            for (uint cc = 0u; cc < 6u; ++cc)
+            {
+                const float mrc = proxy->effMassInvH2[rr * 6u + cc];
+                rowSum += mrc * x0[cc];
+                if (cc >= rr)
+                    h[avbdSymIdx(rr, cc)] = mrc;
+            }
+            rhs[rr] = -(proxy->forceBias[rr] + rowSum);
+            initialEnergy += 0.5f * x0[rr] * rowSum + x0[rr] * proxy->forceBias[rr];
+        }
+    }
+
+    bool scalarObjective = true;
+    for (uint slot = cBegin; slot < cEnd; ++slot)
+    {
+        const uint rowIdx = iter.bodyRowIndices[slot];
+        const AvbdGpuRowPrimal row = iter.rowsPrimal[rowIdx];
+        const AvbdGpuDual dual = iter.duals[rowIdx];
+        const bool side = (row.bodyB == b);
+        const uint other = side ? row.bodyA : row.bodyB;
+        const bool zeroNArms = (row.flags & AVBD_GPU_ROW_ZERO_NORMAL_ARMS) != 0u;
+        const bool sameArms = (row.flags & AVBD_GPU_ROW_SAME_ARMS) != 0u;
+        const bool hasFriction = (row.friction > 0.0f);
+        const PxgVec3 t1 = hasFriction ? pxgCross(row.n, row.t0) : pxgVec3Zero();
+
+        AvbdGpuLivePose otherPose;
+        otherPose.p = pxgVec3Zero(); otherPose.isDynamic = 0u; otherPose.q = pxgQuat(0.0f, 0.0f, 0.0f, 1.0f);
+        const bool hasOther = (other != PXG_MAX_U32);
+        if (hasOther)
+            otherPose = poses[other];
+
+        PxgVec3 normalArm = pxgVec3Zero();
+        PxgVec3 myNormalPt = pose.p;
+        PxgVec3 otherNormalPt;
+        if (zeroNArms)
+        {
+            otherNormalPt = (hasOther && other != 0u) ? otherPose.p : (side ? row.normalArmA : row.normalArmB);
+        }
+        else
+        {
+            normalArm = pxgQuatRotate(pose.q, side ? row.normalArmB : row.normalArmA);
+            myNormalPt = pose.p + normalArm;
+            const PxgVec3 otherLocalNArm = side ? row.normalArmA : row.normalArmB;
+            otherNormalPt = hasOther ? (otherPose.p + pxgQuatRotate(otherPose.q, otherLocalNArm)) : otherLocalNArm;
+        }
+
+        const PxgVec3 nDiff = side ? (otherNormalPt - myNormalPt) : (myNormalPt - otherNormalPt);
+        PxgVec3 tangentArm = normalArm;
+        PxgVec3 coord = pxgVec3(pxgDot(row.n, nDiff) + row.normalBias, 0.0f, 0.0f);
+        if (hasFriction)
+        {
+            scalarObjective = false;
+            if (sameArms)
+            {
+                coord.y = pxgDot(row.t0, nDiff) + row.tangentBias0;
+                coord.z = pxgDot(t1, nDiff) + row.tangentBias1;
+            }
+            else
+            {
+                tangentArm = pxgQuatRotate(pose.q, side ? row.tangentArmB : row.tangentArmA);
+                const PxgVec3 myTPt = pose.p + tangentArm;
+                const PxgVec3 otherLocalTArm = side ? row.tangentArmA : row.tangentArmB;
+                const PxgVec3 otherTPt = hasOther ? (otherPose.p + pxgQuatRotate(otherPose.q, otherLocalTArm)) : otherLocalTArm;
+                const PxgVec3 tDiff = side ? (otherTPt - myTPt) : (myTPt - otherTPt);
+                coord.y = pxgDot(row.t0, tDiff) + row.tangentBias0;
+                coord.z = pxgDot(t1, tDiff) + row.tangentBias1;
+            }
+        }
+        else if (scalarObjective)
+        {
+            initialEnergy += avbdEmbedBoundedRowEnergy(coord.x, dual.penalty.x, dual.force.x, row.minForce, 0.0f);
+        }
+
+        bool stick = false;
+        const PxgVec3 f = avbdRowForceSpv(row, dual, coord, stick);
+        const PxgVec3 vn = side ? -row.n : row.n;
+        if (!(f.x < 0.0f))
+        {
+            if (zeroNArms)
+                avbdAccumPrimalRow3Spv(h, rhs, vn, dual.penalty.x, 0.0f);
+            else
+                avbdAccumPrimalRow6Spv(h, rhs, vn, normalArm, dual.penalty.x, 0.0f);
+            continue;
+        }
+        if (zeroNArms)
+            avbdAccumPrimalRow3Spv(h, rhs, vn, dual.penalty.x, f.x);
+        else
+            avbdAccumPrimalRow6Spv(h, rhs, vn, normalArm, dual.penalty.x, f.x);
+
+        if (hasFriction)
+        {
+            const PxgVec3 vt0 = side ? -row.t0 : row.t0;
+            const PxgVec3 vt1 = side ? -t1 : t1;
+            avbdAccumPrimalRow6Spv(h, rhs, vt0, tangentArm, dual.penalty.y, f.y);
+            avbdAccumPrimalRow6Spv(h, rhs, vt1, tangentArm, dual.penalty.z, f.z);
+        }
+    }
+
+    const PxgVec3 gradLin = pxgVec3(-rhs[0], -rhs[1], -rhs[2]);
+    const PxgVec3 gradAng = pxgVec3(-rhs[3], -rhs[4], -rhs[5]);
+    float x[6];
+    if (!avbdEmbedLdlt6(h, rhs, 0u, x))
+        return false;
+
+    PxgVec3 dp = pxgVec3(x[0], x[1], x[2]);
+    PxgVec3 dth = pxgVec3(x[3], x[4], x[5]);
+    const float angMag = sqrt(pxgDot(dth, dth));
+    if (angMag > AVBD_EMBED_MAX_ROT_STEP)
+    {
+        const float sc = AVBD_EMBED_MAX_ROT_STEP / angMag;
+        dp = dp * sc;
+        dth = dth * sc;
+    }
+
+    if (scalarObjective)
+    {
+        avbdFsRunStaticArtiLineSearchSpv(b, proxy, targetP, targetQ, cBegin, cEnd, pose, dp, dth, gradLin, gradAng, initialEnergy, poses, iter);
+        return true;
+    }
+
+    avbdEmbedApplyDelta(pose, dp, dth);
+    if (!avbdTransformIsFinite(pose))
+        return false;
+    poses[b].p = pose.p;
+    poses[b].q = pose.q;
+    return true;
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStaticStepHarvestLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    uint doSyncFirst,
+    uint3 dtid : SV_DispatchThreadID)
+{
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
+    if (iter.counters->words[AVBD_CTR_INVALID] != 0u)
+        return;
+
+    const uint linkSlot = dtid.x;
+    if (linkSlot == 0u && uint64_t(iter.artiAnyScaleBoosted) != 0ull)
+        *iter.artiAnyScaleBoosted = 0u;
+    if (linkSlot >= iter.totalArtiLinks)
+        return;
+
+    const uint b = iter.numRigidBodies + linkSlot;
+    const uint cBegin = iter.bodyOffsets[b];
+    const uint cEnd = iter.bodyOffsets[b + 1u];
+    AvbdGpuArtiProxy* proxy = &iter.artiProxies[linkSlot];
+
+    if (doSyncFirst == 0u && cBegin < cEnd)
+    {
+        for (uint s = cBegin; s < cEnd; ++s)
+            iter.rowsPrimal[iter.bodyRowIndices[s]].flags |= AVBD_GPU_ROW_COUPLED_JOINT;
+    }
+
+    if (cBegin == cEnd || proxy->hasEffMass == 0u)
+    {
+        proxy->applied = 0u;
+        return;
+    }
+
+    const uint a = proxy->artiIndex;
+    const uint l = proxy->linkIndex;
+    PxgArticulationCoreDesc* artiDesc = iter.artiCoreDesc;
+    const uint blockIdxArti = a >> 5u;
+    const uint lane = a & 31u;
+    const uint maxLinks = artiDesc->mMaxLinksPerArticulation;
+    uint8_t* artiBlockPtr = ((uint8_t*)artiDesc->mArticulationBlocks) + blockIdxArti * 7168u;
+    uint8_t* linkPtr = ((uint8_t*)artiDesc->mArticulationLinkBlocks) + (blockIdxArti * maxLinks + l) * 29184u;
+    const uint linkBase = iter.artiActiveLinkOffsets[a];
+    const float dt = sharedDesc->dt;
+    const float invDt = sharedDesc->invDtF32;
+    const float invH2 = invDt * invDt;
+    const float omega = iter.artiProxies[linkBase].treeOmega;
+    AvbdGpuLivePose* poses = iter.livePoses;
+
+    PxgVec3 targetP;
+    PxgQuat targetQ;
+    if (doSyncFirst != 0u)
+    {
+        const bool scaleChanged = (proxy->applied & 2u) != 0u;
+        AvbdGpuBodyCold bc = iter.bodiesCold[b];
+        PxgVec3 vLin, vAng;
+        if (!avbdFsReadLinkVelSpv(linkPtr, lane, vLin, vAng))
+            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+        bc.velocity = vLin;
+        bc.angularVelocity = vAng;
+
+        targetP = bc.startPose.p + vLin * dt;
+        targetQ = avbdQuatNormalized(avbdGpuExpWorldQuat(vAng * dt) * bc.startPose.q);
+        proxy->fsPos = targetP;
+        proxy->fsRot = targetQ;
+
+        if (scaleChanged)
+        {
+            AvbdGpuBodyPrimal bp = iter.bodiesPrimal[b];
+            avbdFsRefreshProxyMetricSpv(proxy, bp, bc, invH2);
+            bp.target = targetP;
+            bp.rotationTarget = targetQ;
+            iter.bodiesPrimal[b] = bp;
+        }
+        else
+        {
+            iter.bodiesPrimal[b].target = targetP;
+            iter.bodiesPrimal[b].rotationTarget = targetQ;
+        }
+        iter.bodiesCold[b] = bc;
+
+        proxy->forceBias[0] = proxy->impLin.x * invDt;
+        proxy->forceBias[1] = proxy->impLin.y * invDt;
+        proxy->forceBias[2] = proxy->impLin.z * invDt;
+        proxy->forceBias[3] = proxy->impAng.x * invDt;
+        proxy->forceBias[4] = proxy->impAng.y * invDt;
+        proxy->forceBias[5] = proxy->impAng.z * invDt;
+
+        poses[b].p = targetP;
+        poses[b].q = targetQ;
+
+        if (scaleChanged)
+        {
+            for (uint s = cBegin; s < cEnd; ++s)
+            {
+                const uint r = iter.bodyRowIndices[s];
+                const AvbdGpuRowPrimal rowP = iter.rowsPrimal[r];
+                AvbdGpuDual dual = iter.duals[r];
+                const float wN = avbdRowMobilityColdSpv(iter.bodiesCold, poses, rowP, rowP.n, false);
+                if (wN > 0.0f && dt > 0.0f)
+                    avbdApplyContactPenaltyFloor(dual.penalty.x, AVBD_CONTACT_CONDITIONING / (wN * dt * dt));
+                if (dual.force.x < 0.0f)
+                    avbdConditionRowTangentsSpv(iter.bodiesCold, poses, rowP, pxgCross(rowP.n, rowP.t0), dt, dual);
+                iter.duals[r] = dual;
+            }
+        }
+    }
+    else
+    {
+        targetP = proxy->fsPos;
+        targetQ = proxy->fsRot;
+    }
+
+    if (!avbdFsSolveStaticArtiContactPrimalSpv(b, proxy, targetP, targetQ, doSyncFirst != 0u, cBegin, cEnd, poses, iter))
+    {
+        pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+        return;
+    }
+    for (uint s = cBegin; s < cEnd; ++s)
+        avbdUpdateDualRowSpv(iter.bodyRowIndices[s], poses, iter, dt);
+
+    const AvbdGpuLivePose lp = poses[b];
+    const PxgVec3 dp = lp.p - proxy->fsPos;
+    const PxgVec3 dth = avbdGpuQuatLogWorld(proxy->fsRot, lp.q);
+    const float dx[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+    const float coeff = omega * proxy->effScale * invDt;
+    float dJ[6];
+    for (uint r = 0u; r < 6u; ++r)
+    {
+        float sum = 0.0f;
+        for (uint c = 0u; c < 6u; ++c)
+            sum += proxy->movEffMass[r * 6u + c] * dx[c];
+        dJ[r] = sum * coeff;
+    }
+
+    const PxgVec3 dJLin = pxgVec3(dJ[0], dJ[1], dJ[2]);
+    const PxgVec3 dJAng = pxgVec3(dJ[3], dJ[4], dJ[5]);
+    const bool nonZero = avbdIsFiniteV3(dJLin) && avbdIsFiniteV3(dJAng) &&
+        (pxgDot(dJLin, dJLin) + pxgDot(dJAng, dJAng) > 1.0e-18f);
+
+    proxy->prevFsPos = proxy->fsPos;
+    proxy->prevFsRot = proxy->fsRot;
+    proxy->reqDp = dp;
+    proxy->reqDth = dth;
+    proxy->dJLin = nonZero ? dJLin : pxgVec3Zero();
+    proxy->dJAng = nonZero ? dJAng : pxgVec3Zero();
+    proxy->applied = nonZero ? 1u : 0u;
+
+    if (nonZero)
+    {
+        proxy->impLin = proxy->impLin + dJLin;
+        proxy->impAng = proxy->impAng + dJAng;
+        avbdFsAddSpatialImpulseSpv(linkPtr, 11776u, lane, -dJLin, -dJAng);
+        avbdFsAddSpatialImpulseSpv(linkPtr, 14080u, lane, -dJLin, -dJAng);
+        uint* dirtyWords = (uint*)(artiBlockPtr + 7040u);
+        pxgAtomicOr(&dirtyWords[lane >> 2u], AVBD_ARTI_STATE_HAS_IMPULSES << ((lane & 3u) * 8u));
+    }
 }
 
 void avbdFsSelfLoopsSpv(
@@ -1718,7 +2290,10 @@ void avbdGpuFsUpdateDualsLaunch(
     const float invH2 = invDt * invDt;
     for (uint r = gIdx; r < numRows; r += totalThreads)
     {
-        if ((iter.rowsPrimal[r].flags & AVBD_GPU_ROW_FS_SELF) == 0u)
+        const uint rFlags = iter.rowsPrimal[r].flags;
+        if ((rFlags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
+            continue;
+        if ((rFlags & AVBD_GPU_ROW_FS_SELF) == 0u)
             avbdUpdateDualRowSpv(r, iter.livePoses, iter, dt);
         else if (isLastSweep != 0u)
             avbdFsSolveSelfContactSpv(iter, r, dt, invDt);
@@ -2712,6 +3287,8 @@ void avbdGpuFeatherstoneStepCoopLaunch(
                 for (uint k = cBegin + (isOverflow ? 0u : tid); k < cEnd; k += kStep)
                 {
                     const uint bodyId = isOverflow ? pxgArenaU(jobs.genOverflowBodies + k * 4u) : pxgArenaU(jobs.genColorBodies + k * 4u);
+                    if (pxgArenaU(iter.bodiesCold + bodyId * 112u + 104u) == 0u)
+                        continue;
                     if (!avbdGenSolvePrimalBodyWgsl<false>(jobs, iter, bodyId, invH2))
                         avbdWgFaultOr(AVBD_FAULT_NUMERICAL);
                 }
@@ -2735,7 +3312,10 @@ void avbdGpuFeatherstoneStepCoopLaunch(
 
         for (uint r = tid; r < numRows; r += 128u)
         {
-            if ((pxgArenaU(iter.rowsPrimal + r * 128u + 72u) & AVBD_GPU_ROW_FS_SELF) == 0u)
+            const uint rFlags = pxgArenaU(iter.rowsPrimal + r * 128u + 72u);
+            if ((rFlags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
+                continue;
+            if ((rFlags & AVBD_GPU_ROW_FS_SELF) == 0u)
                 avbdUpdateDualRowWgsl(r, iter, dt);
             else if (sw + 1u == sweeps)
                 avbdFsSolveSelfContactWgsl(iter, r, dt, invDt);
@@ -2757,7 +3337,7 @@ void avbdGpuFeatherstoneStepCoopLaunch(
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+[numthreads(32, 1, 1)]
 void avbdGpuFeatherstoneHarvestLaunch(
     uint sharedDesc,
     uint3 dtid : SV_DispatchThreadID)
@@ -2870,7 +3450,7 @@ void avbdGpuFeatherstoneHarvestLaunch(
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+[numthreads(32, 1, 1)]
 void avbdGpuFeatherstoneAdaptLaunch(
     uint sharedDesc,
     uint3 dtid : SV_DispatchThreadID)
@@ -2897,16 +3477,21 @@ void avbdGpuFeatherstoneAdaptLaunch(
 
     bool needPullback = false;
     bool anyBoosted = false;
+    const uint rootProxyBase = iter.artiProxies + linkBase * 784u;
+    const float treeOmega = pxgArenaF(rootProxyBase + 700u);
     uint activeCount = 0u;
-    AvbdDf64 treeReqWork = avbdDf64(0.0f);
-    AvbdDf64 treeActWork = avbdDf64(0.0f);
-    AvbdDf64 treeReqGeomSq = avbdDf64(0.0f);
-    AvbdDf64 treeActGeomSq = avbdDf64(0.0f);
+    uint singleLinkIdx = 0u;
+    float singleLinkRatio = -1.0f;
+    float singleLinkGeom = 0.0f;
+    float treeReqWork = 0.0f;
+    float treeActWork = 0.0f;
+    float treeReqGeomSq = 0.0f;
+    float treeActGeomSq = 0.0f;
 
     for (uint l = 0u; l < numLinks; ++l)
     {
         const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
-        if (pxgArenaU(pBase + 620u) == 0u || pxgArenaU(pBase + 636u) == 0u)
+        if (pxgArenaU(pBase + 620u) == 0u || (pxgArenaU(pBase + 636u) & 1u) == 0u)
             continue;
         const PxgTransform startPose = pxgArenaLdTransform(iter.bodiesCold + (bodyBase + l) * 112u);
         PxgVec3 vLin, vAng;
@@ -2918,56 +3503,47 @@ void avbdGpuFeatherstoneAdaptLaunch(
 
         const PxgVec3 dJL = pxgArenaLdVec3(pBase + 752u);
         const PxgVec3 dJA = pxgArenaLdVec3(pBase + 768u);
-        const float dj[6] = { dJL.x, dJL.y, dJL.z, dJA.x, dJA.y, dJA.z };
-        const float act[6] = { actDp.x, actDp.y, actDp.z, actDth.x, actDth.y, actDth.z };
-
-        float freeWork = 0.0f;
-        float actWork = 0.0f;
-        for (uint r = 0u; r < 6u; ++r)
-        {
-            float wDj = 0.0f;
-            for (uint c = 0u; c < 6u; ++c)
-                wDj += pxgArenaF(pBase + 0u + (r * 6u + c) * 4u) * dj[c];
-            freeWork += dj[r] * wDj;
-            actWork += dj[r] * act[r];
-        }
-        freeWork *= dt;
-        const float reqWork = freeWork / pxgArenaF(pBase + 600u);
         const PxgVec3 rDp = pxgArenaLdVec3(pBase + 720u);
         const PxgVec3 rDth = pxgArenaLdVec3(pBase + 736u);
+
+        const float reqWork = treeOmega * (pxgDot(dJL, rDp) + pxgDot(dJA, rDth));
+        const float actWork = pxgDot(dJL, actDp) + pxgDot(dJA, actDth);
         const float reqGeomSq = pxgDot(rDp, rDp) + pxgDot(rDth, rDth) * lenScaleSq;
         const float actGeomSq = pxgDot(actDp, actDp) + pxgDot(actDth, actDth) * lenScaleSq;
 
-        pxgArenaSetU(pBase + 732u, asuint((reqWork > 1.0e-12f) ? (actWork / reqWork) : -1.0f));
-        pxgArenaSetU(pBase + 748u, asuint((reqGeomSq > 1.0e-12f && actGeomSq > 2.25f * reqGeomSq) ? sqrt(actGeomSq / reqGeomSq) : 0.0f));
+        const float linkRatio = (reqWork > 1.0e-12f) ? (actWork / reqWork) : -1.0f;
+        if (activeCount == 0u)
+        {
+            singleLinkIdx = l;
+            singleLinkRatio = linkRatio;
+            singleLinkGeom = (reqGeomSq > 1.0e-12f && actGeomSq > 2.25f * reqGeomSq)
+                ? sqrt(actGeomSq / reqGeomSq) : 0.0f;
+        }
+        pxgArenaSetU(pBase + 732u, asuint(linkRatio));
 
         ++activeCount;
-        treeReqWork = avbdDf64Add(treeReqWork, avbdDf64(reqWork));
-        treeActWork = avbdDf64Add(treeActWork, avbdDf64(actWork));
-        treeReqGeomSq = avbdDf64Add(treeReqGeomSq, avbdDf64(reqGeomSq));
-        treeActGeomSq = avbdDf64Add(treeActGeomSq, avbdDf64(actGeomSq));
+        treeReqWork += reqWork;
+        treeActWork += actWork;
+        treeReqGeomSq += reqGeomSq;
+        treeActGeomSq += actGeomSq;
     }
 
-    const uint rootProxyBase = iter.artiProxies + linkBase * 784u;
     if (activeCount > 1u)
     {
-        const float trReq = avbdDf64ToFloat(treeReqWork);
-        const float trAct = avbdDf64ToFloat(treeActWork);
-        const float trReqG = avbdDf64ToFloat(treeReqGeomSq);
-        const float trActG = avbdDf64ToFloat(treeActGeomSq);
-        const float treeRatio = (trReq > 1.0e-12f) ? (trAct / trReq) : 0.0f;
-        const bool treeGeomOvershoot = (trReqG > 1.0e-12f) && (trActG > 2.25f * trReqG);
-        const bool treeOvershoot = (trReq > 1.0e-12f && treeRatio > 1.25f) || treeGeomOvershoot;
+        const float treeRatio = (treeReqWork > 1.0e-12f) ? (treeActWork / treeReqWork) : 0.0f;
+        const bool treeGeomOvershoot = (treeReqGeomSq > 1.0e-12f) && (treeActGeomSq > 2.25f * treeReqGeomSq);
+        const bool treeOvershoot = (treeReqWork > 1.0e-12f && treeRatio > 1.25f) || treeGeomOvershoot;
         if (treeOvershoot)
         {
-            const float geomRatio = treeGeomOvershoot ? sqrt(trActG / max(trReqG, 1.0e-12f)) : 1.0f;
+            const float geomRatio = treeGeomOvershoot ? sqrt(treeActGeomSq / max(treeReqGeomSq, 1.0e-12f)) : 1.0f;
             const float effectiveRatio = max(treeRatio, geomRatio);
             const float keep = clamp(0.80f / max(effectiveRatio, 1.25f), 0.005f, 0.80f);
             const float beta = 1.0f - keep;
             for (uint l = 0u; l < numLinks; ++l)
             {
                 const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
-                if (pxgArenaU(pBase + 620u) == 0u || pxgArenaU(pBase + 636u) == 0u)
+                const uint curApp = pxgArenaU(pBase + 636u);
+                if (pxgArenaU(pBase + 620u) == 0u || (curApp & 1u) == 0u)
                     continue;
                 const PxgVec3 undoLin = -pxgArenaLdVec3(pBase + 752u) * beta;
                 const PxgVec3 undoAng = -pxgArenaLdVec3(pBase + 768u) * beta;
@@ -2977,31 +3553,41 @@ void avbdGpuFeatherstoneAdaptLaunch(
                 avbdFsAddSpatialImpulseWgsl(linkPtr, 11776u, lane, -undoLin, -undoAng);
                 avbdFsAddSpatialImpulseWgsl(linkPtr, 14080u, lane, -undoLin, -undoAng);
                 const float curSc = pxgArenaF(pBase + 600u);
-                if (curSc > 1.0f) pxgArenaSetF(pBase + 600u, max(1.0f, curSc * keep));
+                if (curSc > 1.0f)
+                {
+                    pxgArenaSetF(pBase + 600u, max(1.0f, curSc * keep));
+                    pxgArenaSetU(pBase + 636u, curApp | 2u);
+                }
             }
             pxgArenaSetF(rootProxyBase + 700u, clamp(pxgArenaF(rootProxyBase + 700u) * keep, 0.02f, 0.75f));
             needPullback = true;
         }
         else
         {
-            if (trReq > 1.0e-12f && treeRatio > 0.0f && treeRatio < 0.75f)
+            if (treeReqWork > 1.0e-12f && treeRatio > 0.0f && treeRatio < 0.75f)
                 pxgArenaSetF(rootProxyBase + 700u, min(0.75f, pxgArenaF(rootProxyBase + 700u) * 1.10f));
-            if (trReq > 1.0e-12f && treeRatio > 0.0f && treeRatio < 0.45f)
+            if (treeReqWork > 1.0e-12f && treeRatio > 0.0f && treeRatio < 0.45f)
             {
                 for (uint l = 0u; l < numLinks; ++l)
                 {
                     const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
-                    if (pxgArenaU(pBase + 620u) == 0u || pxgArenaU(pBase + 636u) == 0u)
+                    const uint curApp = pxgArenaU(pBase + 636u);
+                    if (pxgArenaU(pBase + 620u) == 0u || (curApp & 1u) == 0u)
                         continue;
                     const float linkRatio = asfloat(pxgArenaU(pBase + 732u));
                     if (linkRatio > 0.0f && linkRatio < 0.45f)
                     {
                         const float denom = max(max(linkRatio, treeRatio), 0.25f);
-                        const float boost = clamp(1.0f / denom, 1.0f, 2.5f);
+                        const float boost = clamp(1.0f / denom, 1.0f, 4.0f);
                         const float curSc = pxgArenaF(pBase + 600u);
                         const float newScale = min(128.0f, curSc * boost);
-                        if (newScale > curSc * 1.05f) anyBoosted = true;
-                        pxgArenaSetF(pBase + 600u, newScale);
+                        if (newScale > curSc * 1.05f)
+                            anyBoosted = true;
+                        if (newScale != curSc)
+                        {
+                            pxgArenaSetF(pBase + 600u, newScale);
+                            pxgArenaSetU(pBase + 636u, curApp | 2u);
+                        }
                     }
                 }
             }
@@ -3009,41 +3595,46 @@ void avbdGpuFeatherstoneAdaptLaunch(
     }
     else if (activeCount == 1u)
     {
-        for (uint l = 0u; l < numLinks; ++l)
+        const uint l = singleLinkIdx;
+        const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
+        const uint curApp = pxgArenaU(pBase + 636u);
+        const bool hasWork = (singleLinkRatio >= -0.5f);
+        const bool geomOvershoot = (singleLinkGeom > 0.0f);
+        if (hasWork || geomOvershoot)
         {
-            const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
-            if (pxgArenaU(pBase + 620u) == 0u || pxgArenaU(pBase + 636u) == 0u)
-                continue;
-            const float rawRatio = asfloat(pxgArenaU(pBase + 732u));
-            const float rawGeom = asfloat(pxgArenaU(pBase + 748u));
-            const bool hasWork = (rawRatio >= -0.5f);
-            const bool geomOvershoot = (rawGeom > 0.0f);
-            if (hasWork || geomOvershoot)
+            const float ratio = hasWork ? singleLinkRatio : 0.0f;
+            const float curSc = pxgArenaF(pBase + 600u);
+            if (ratio > 1.25f || geomOvershoot)
             {
-                const float ratio = hasWork ? rawRatio : 0.0f;
-                const float curSc = pxgArenaF(pBase + 600u);
-                if (ratio > 1.25f || geomOvershoot)
+                const float effectiveRatio = max(ratio, geomOvershoot ? singleLinkGeom : 1.0f);
+                const float keep = clamp(0.85f / max(effectiveRatio, 1.25f), 0.02f, 0.80f);
+                const float beta = 1.0f - keep;
+                const PxgVec3 undoLin = -pxgArenaLdVec3(pBase + 752u) * beta;
+                const PxgVec3 undoAng = -pxgArenaLdVec3(pBase + 768u) * beta;
+                pxgArenaStVec3(pBase + 656u, pxgArenaLdVec3(pBase + 656u) + undoLin);
+                pxgArenaStVec3(pBase + 672u, pxgArenaLdVec3(pBase + 672u) + undoAng);
+                const uint linkPtr = artiLinksBase + l * 29184u;
+                avbdFsAddSpatialImpulseWgsl(linkPtr, 11776u, lane, -undoLin, -undoAng);
+                avbdFsAddSpatialImpulseWgsl(linkPtr, 14080u, lane, -undoLin, -undoAng);
+                needPullback = true;
+                const float newScale = max(0.25f, curSc * keep);
+                if (newScale != curSc)
                 {
-                    const float effectiveRatio = max(ratio, geomOvershoot ? rawGeom : 1.0f);
-                    const float keep = clamp(0.85f / max(effectiveRatio, 1.25f), 0.02f, 0.80f);
-                    const float beta = 1.0f - keep;
-                    const PxgVec3 undoLin = -pxgArenaLdVec3(pBase + 752u) * beta;
-                    const PxgVec3 undoAng = -pxgArenaLdVec3(pBase + 768u) * beta;
-                    pxgArenaStVec3(pBase + 656u, pxgArenaLdVec3(pBase + 656u) + undoLin);
-                    pxgArenaStVec3(pBase + 672u, pxgArenaLdVec3(pBase + 672u) + undoAng);
-                    const uint linkPtr = artiLinksBase + l * 29184u;
-                    avbdFsAddSpatialImpulseWgsl(linkPtr, 11776u, lane, -undoLin, -undoAng);
-                    avbdFsAddSpatialImpulseWgsl(linkPtr, 14080u, lane, -undoLin, -undoAng);
-                    needPullback = true;
-                    pxgArenaSetF(pBase + 600u, max(0.25f, curSc * keep));
-                }
-                else if (ratio > 0.0f && ratio < 0.45f)
-                {
-                    const float denom = max(ratio, 0.25f);
-                    const float boost = clamp(1.0f / denom, 1.0f, 2.5f);
-                    const float newScale = min(128.0f, curSc * boost);
-                    if (newScale > curSc * 1.05f) anyBoosted = true;
                     pxgArenaSetF(pBase + 600u, newScale);
+                    pxgArenaSetU(pBase + 636u, curApp | 2u);
+                }
+            }
+            else if (ratio > 0.0f && ratio < 0.45f)
+            {
+                const float denom = max(ratio, 0.25f);
+                const float boost = clamp(1.0f / denom, 1.0f, 4.0f);
+                const float newScale = min(128.0f, curSc * boost);
+                if (newScale > curSc * 1.05f)
+                    anyBoosted = true;
+                if (newScale != curSc)
+                {
+                    pxgArenaSetF(pBase + 600u, newScale);
+                    pxgArenaSetU(pBase + 636u, curApp | 2u);
                 }
             }
         }
@@ -3056,7 +3647,7 @@ void avbdGpuFeatherstoneAdaptLaunch(
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+[numthreads(128, 1, 1)]
 void avbdGpuFeatherstoneSyncLaunch(
     uint sharedDesc,
     uint allowPoseSnap,
@@ -3066,111 +3657,66 @@ void avbdGpuFeatherstoneSyncLaunch(
     if (pxgArenaU(iter.counters + 60u) != 0u)
         return;
 
-    const uint a = dtid.x;
-    if (a >= iter.nbActiveArticulations)
+    const uint linkSlot = dtid.x;
+    if (linkSlot >= iter.totalArtiLinks)
         return;
 
+    const uint pBase = iter.artiProxies + linkSlot * 784u;
+    if (pxgArenaU(pBase + 620u) == 0u)
+        return;
+
+    const uint a = pxgArenaU(pBase + 668u);
+    const uint l = pxgArenaU(pBase + 684u);
     const uint artiDesc = iter.artiCoreDesc;
     const uint blockIdxArti = a >> 5u;
     const uint lane = a & 31u;
     const uint maxLinks = pxgArenaU(artiDesc + 248u);
-    const uint artiBlockBase = pxgArenaU(artiDesc + 128u) + blockIdxArti * 7168u;
-    const uint artiLinksBase = pxgArenaU(artiDesc + 136u) + blockIdxArti * maxLinks * 29184u;
-    const uint numLinks = pxgArenaU(artiBlockBase + 3712u + lane * 4u);
-    const uint linkBase = pxgArenaU(iter.artiActiveLinkOffsets + a * 4u);
-    const uint bodyBase = iter.numRigidBodies + linkBase;
+    const uint linkPtr = pxgArenaU(artiDesc + 136u) + (blockIdxArti * maxLinks + l) * 29184u;
+    const uint b = iter.numRigidBodies + linkSlot;
     const float dt = iter.dt;
     const float invDt = iter.invDtF32;
     const float invDt2 = invDt * invDt;
 
-    for (uint l = 0u; l < numLinks; ++l)
+    const uint bpBase = iter.bodiesPrimal + b * 64u;
+    const uint bcBase = iter.bodiesCold + b * 112u;
+    AvbdBodyPrimalWgsl bp = avbdLdBodyPrimalWgsl(bpBase);
+    if (allowPoseSnap == 2u)
     {
-        const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
-        if (pxgArenaU(pBase + 620u) == 0u)
-            continue;
-        const uint b = bodyBase + l;
-        const uint bpBase = iter.bodiesPrimal + b * 64u;
-        const uint bcBase = iter.bodiesCold + b * 112u;
-        AvbdBodyPrimalWgsl bp = avbdLdBodyPrimalWgsl(bpBase);
-        if (allowPoseSnap == 2u)
-        {
-            pxgArenaSetF(pBase + 600u, 1.0f);
-            pxgArenaStVec3(pBase + 656u, pxgVec3Zero());
-            pxgArenaStVec3(pBase + 672u, pxgVec3Zero());
-        }
-        avbdFsRefreshProxyMetricWgsl(pBase, bp, bcBase, invDt2);
-
-        PxgVec3 vLin, vAng;
-        avbdFsReadLinkVelWgsl(artiLinksBase + l * 29184u, lane, vLin, vAng, iter.counters);
-        pxgArenaStVec3(bcBase + 28u, vLin);
-        pxgArenaStVec3(bcBase + 44u, vAng);
-
-        const PxgTransform startPose = pxgArenaLdTransform(bcBase + 0u);
-        const PxgVec3 fsPos = startPose.p + vLin * dt;
-        const PxgQuat fsRot = avbdQuatNormalized(avbdGpuExpWorldQuat(vAng * dt) * startPose.q);
-        pxgArenaStVec3(pBase + 624u, fsPos);
-        pxgArenaStQuat(pBase + 640u, fsRot);
-        bp.target = fsPos;
-        bp.rotationTarget = fsRot;
-        avbdStBodyPrimalWgsl(bpBase, bp);
-
-        const PxgVec3 impL = pxgArenaLdVec3(pBase + 656u);
-        const PxgVec3 impA = pxgArenaLdVec3(pBase + 672u);
-        pxgArenaSetF(pBase + 576u, impL.x * invDt);
-        pxgArenaSetF(pBase + 580u, impL.y * invDt);
-        pxgArenaSetF(pBase + 584u, impL.z * invDt);
-        pxgArenaSetF(pBase + 588u, impA.x * invDt);
-        pxgArenaSetF(pBase + 592u, impA.y * invDt);
-        pxgArenaSetF(pBase + 596u, impA.z * invDt);
-
-        if (allowPoseSnap != 0u)
-        {
-            const uint lpBase = iter.livePoses + b * 32u;
-            pxgArenaStVec3(lpBase + 0u, fsPos);
-            pxgArenaStQuat(lpBase + 16u, fsRot);
-        }
+        pxgArenaSetF(pBase + 600u, 1.0f);
+        pxgArenaStVec3(pBase + 656u, pxgVec3Zero());
+        pxgArenaStVec3(pBase + 672u, pxgVec3Zero());
     }
-}
+    avbdFsRefreshProxyMetricWgsl(pBase, bp, bcBase, invDt2);
 
-[shader("compute")]
-[numthreads(128, 1, 1)]
-void avbdGpuFeatherstoneRefloorLaunch(
-    uint sharedDesc,
-    uint3 dtid : SV_DispatchThreadID)
-{
-    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
-    if (pxgArenaU(iter.counters + 60u) != 0u)
-        return;
-    if (iter.artiAnyScaleBoosted == 0u || pxgArenaU(iter.artiAnyScaleBoosted) == 0u)
-        return;
+    PxgVec3 vLin, vAng;
+    avbdFsReadLinkVelWgsl(linkPtr, lane, vLin, vAng, iter.counters);
+    pxgArenaStVec3(bcBase + 28u, vLin);
+    pxgArenaStVec3(bcBase + 44u, vAng);
 
-    const uint numRows = pxgArenaU(iter.counters + 0u);
-    const float dt = iter.dt;
-    const uint r = dtid.x;
-    if (r >= numRows)
-        return;
+    const PxgTransform startPose = pxgArenaLdTransform(bcBase + 0u);
+    const PxgVec3 fsPos = startPose.p + vLin * dt;
+    const PxgQuat fsRot = avbdQuatNormalized(avbdGpuExpWorldQuat(vAng * dt) * startPose.q);
+    pxgArenaStVec3(pBase + 624u, fsPos);
+    pxgArenaStQuat(pBase + 640u, fsRot);
+    bp.target = fsPos;
+    bp.rotationTarget = fsRot;
+    avbdStBodyPrimalWgsl(bpBase, bp);
 
-    const AvbdRowPrimalVal rowP = avbdLdRowPrimalWgsl(iter.rowsPrimal + r * 128u);
-    if ((rowP.flags & AVBD_GPU_ROW_FS_SELF) != 0u)
-        return;
-    const uint bA = rowP.bodyA;
-    const uint bB = rowP.bodyB;
-    const bool aArtic = (bA != PXG_MAX_U32 && bA >= iter.numRigidBodies &&
-        (bA - iter.numRigidBodies) < iter.totalArtiLinks &&
-        pxgArenaU(iter.artiProxies + (bA - iter.numRigidBodies) * 784u + 620u) != 0u);
-    const bool bArtic = (bB != PXG_MAX_U32 && bB >= iter.numRigidBodies &&
-        (bB - iter.numRigidBodies) < iter.totalArtiLinks &&
-        pxgArenaU(iter.artiProxies + (bB - iter.numRigidBodies) * 784u + 620u) != 0u);
-    if (!aArtic && !bArtic)
-        return;
+    const PxgVec3 impL = pxgArenaLdVec3(pBase + 656u);
+    const PxgVec3 impA = pxgArenaLdVec3(pBase + 672u);
+    pxgArenaSetF(pBase + 576u, impL.x * invDt);
+    pxgArenaSetF(pBase + 580u, impL.y * invDt);
+    pxgArenaSetF(pBase + 584u, impL.z * invDt);
+    pxgArenaSetF(pBase + 588u, impA.x * invDt);
+    pxgArenaSetF(pBase + 592u, impA.y * invDt);
+    pxgArenaSetF(pBase + 596u, impA.z * invDt);
 
-    AvbdDualVal dual = avbdLdDualWgsl(iter.duals + r * 32u);
-    const float wN = avbdRowMobilityColdWgsl(iter.bodiesCold, iter.livePoses, rowP, rowP.n, false);
-    if (wN > 0.0f && dt > 0.0f)
-        avbdApplyContactPenaltyFloor(dual.penalty.x, AVBD_CONTACT_CONDITIONING / (wN * dt * dt));
-    if (dual.force.x < 0.0f)
-        avbdConditionRowTangentsWgsl(iter.bodiesCold, iter.livePoses, rowP, pxgCross(rowP.n, rowP.t0), dt, dual);
-    avbdStDualWgsl(iter.duals + r * 32u, dual);
+    if (allowPoseSnap != 0u)
+    {
+        const uint lpBase = iter.livePoses + b * 32u;
+        pxgArenaStVec3(lpBase + 0u, fsPos);
+        pxgArenaStQuat(lpBase + 16u, fsRot);
+    }
 }
 
 [shader("compute")]
@@ -3185,12 +3731,18 @@ void avbdGpuFeatherstoneCommitLaunch(
     const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
     if (pxgArenaU(iter.counters + 60u) != 0u)
         return;
+    if (jobs.count == 0u && iter.nbActiveArticulations == 0u &&
+        pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED)
+        return;
 
     const float dt = iter.dt;
     const float invDt = iter.invDtF32;
     const uint tid = dtid.x;
-    const uint maxWork = max(iter.totalBodies, jobs.count);
-    const uint effStride = max(128u, min(64u, (maxWork + 127u) / 128u) * 128u);
+    const uint effStride = max(128u, pxgGridDimX() * 128u);
+
+    const uint artiDesc = iter.artiCoreDesc;
+    const uint maxLinks = (artiDesc != 0u) ? pxgArenaU(artiDesc + 248u) : 0u;
+    const uint linkBlocksBase = (artiDesc != 0u) ? pxgArenaU(artiDesc + 136u) : 0u;
 
     for (uint b = tid; b < iter.totalBodies; b += effStride)
     {
@@ -3201,14 +3753,625 @@ void avbdGpuFeatherstoneCommitLaunch(
         }
         else
         {
+            const uint linkSlot = b - iter.numRigidBodies;
+            const uint pBase = iter.artiProxies + linkSlot * 784u;
             const uint bcBase = iter.bodiesCold + b * 112u;
             const uint vBase = iter.velocities + b * 24u;
-            pxgArenaStVec3(vBase + 0u, pxgArenaLdVec3(bcBase + 28u));
-            pxgArenaStVec3(vBase + 12u, pxgArenaLdVec3(bcBase + 44u));
+            if (pxgArenaU(pBase + 620u) != 0u && artiDesc != 0u)
+            {
+                const uint a = pxgArenaU(pBase + 668u);
+                const uint l = pxgArenaU(pBase + 684u);
+                const uint linkPtr = linkBlocksBase + ((a >> 5u) * maxLinks + l) * 29184u;
+                PxgVec3 vLin, vAng;
+                avbdFsReadLinkVelWgsl(linkPtr, a & 31u, vLin, vAng, iter.counters);
+                pxgArenaStVec3(bcBase + 28u, vLin);
+                pxgArenaStVec3(bcBase + 44u, vAng);
+                pxgArenaStVec3(vBase + 0u, vLin);
+                pxgArenaStVec3(vBase + 12u, vAng);
+            }
+            else
+            {
+                pxgArenaStVec3(vBase + 0u, pxgArenaLdVec3(bcBase + 28u));
+                pxgArenaStVec3(vBase + 12u, pxgArenaLdVec3(bcBase + 44u));
+            }
         }
     }
     for (uint jid = tid; jid < jobs.count; jid += effStride)
         avbdGenCommitJointWritebackWgsl(jobs, solverCoreDesc, iter, jid, dt);
+}
+
+// Non-cooperative Featherstone step kernels (WGSL)
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStepRefloorLaunch(
+    uint sharedDesc,
+    uint jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (iter.artiAnyScaleBoosted == 0u || pxgArenaU(iter.artiAnyScaleBoosted) == 0u ||
+        pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        pxgArenaU(iter.counters + 60u) != 0u)
+        return;
+
+    const uint numRows = pxgArenaU(iter.counters + 0u);
+    const float dt = iter.dt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+
+    for (uint r = tid; r < numRows; r += stride)
+    {
+        const AvbdRowPrimalVal rowP = avbdLdRowPrimalWgsl(iter.rowsPrimal + r * 128u);
+        if ((rowP.flags & AVBD_GPU_ROW_FS_SELF) != 0u)
+            continue;
+        const uint bA = rowP.bodyA;
+        const uint bB = rowP.bodyB;
+        const bool aArtic = (bA != PXG_MAX_U32 && bA >= iter.numRigidBodies &&
+            (bA - iter.numRigidBodies) < iter.totalArtiLinks &&
+            pxgArenaU(iter.artiProxies + (bA - iter.numRigidBodies) * 784u + 620u) != 0u);
+        const bool bArtic = (bB != PXG_MAX_U32 && bB >= iter.numRigidBodies &&
+            (bB - iter.numRigidBodies) < iter.totalArtiLinks &&
+            pxgArenaU(iter.artiProxies + (bB - iter.numRigidBodies) * 784u + 620u) != 0u);
+        if (!aArtic && !bArtic)
+            continue;
+
+        AvbdDualVal dual = avbdLdDualWgsl(iter.duals + r * 32u);
+        const float wN = avbdRowMobilityColdWgsl(iter.bodiesCold, iter.livePoses, rowP, rowP.n, false);
+        if (wN > 0.0f && dt > 0.0f)
+            avbdApplyContactPenaltyFloor(dual.penalty.x, AVBD_CONTACT_CONDITIONING / (wN * dt * dt));
+        if (dual.force.x < 0.0f)
+            avbdConditionRowTangentsWgsl(iter.bodiesCold, iter.livePoses, rowP, pxgCross(rowP.n, rowP.t0), dt, dual);
+        avbdStDualWgsl(iter.duals + r * 32u, dual);
+    }
+    if (tid == 0u)
+        pxgArenaSetU(iter.artiAnyScaleBoosted, 0u);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStepPrimalColorLaunch(
+    uint sharedDesc,
+    uint jobsPtr,
+    uint colorIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        pxgArenaU(iter.counters + 60u) != 0u)
+        return;
+    if (colorIdx >= pxgArenaU(jobs.state + 44u))
+        return;
+
+    const float invDt = iter.invDtF32;
+    const float invH2 = invDt * invDt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    const uint cBegin = pxgArenaU(jobs.genColorOffsets + colorIdx * 4u);
+    const uint cEnd = pxgArenaU(jobs.genColorOffsets + (colorIdx + 1u) * 4u);
+
+    for (uint k = cBegin + tid; k < cEnd; k += stride)
+    {
+        const uint bodyId = pxgArenaU(jobs.genColorBodies + k * 4u);
+        if (pxgArenaU(iter.bodiesCold + bodyId * 112u + 104u) == 0u)
+            continue;
+        if (!avbdGenSolvePrimalBodyWgsl<false>(jobs, iter, bodyId, invH2))
+            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_NUMERICAL);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStepPrimalTailLaunch(
+    uint sharedDesc,
+    uint jobsPtr,
+    uint startColor,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgWgUniformB(pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        pxgArenaU(iter.counters + 60u) != 0u))
+        return;
+
+    const uint numColors = pxgWgUniform(pxgArenaU(jobs.state + 44u));
+    const uint overflowCount = pxgWgUniform(pxgArenaU(jobs.state + 48u));
+    if (pxgWgUniformB(startColor >= numColors && overflowCount == 0u))
+        return;
+
+    const float invDt = iter.invDtF32;
+    const float invH2 = invDt * invDt;
+    const uint tid = gtid.x;
+    avbdWgFaultReset(tid);
+    pxgStorageGroupBarrier();
+
+    for (uint c = startColor; c < numColors; ++c)
+    {
+        const uint cBegin = pxgArenaU(jobs.genColorOffsets + c * 4u);
+        const uint cEnd = pxgArenaU(jobs.genColorOffsets + (c + 1u) * 4u);
+        for (uint k = cBegin + tid; k < cEnd; k += 128u)
+        {
+            const uint bodyId = pxgArenaU(jobs.genColorBodies + k * 4u);
+            if (pxgArenaU(iter.bodiesCold + bodyId * 112u + 104u) == 0u)
+                continue;
+            if (!avbdGenSolvePrimalBodyWgsl<false>(jobs, iter, bodyId, invH2))
+                avbdWgFaultOr(AVBD_FAULT_NUMERICAL);
+        }
+        pxgStorageGroupBarrier();
+    }
+    if (overflowCount > 0u && tid == 0u)
+    {
+        for (uint k = 0u; k < overflowCount; ++k)
+        {
+            const uint bodyId = pxgArenaU(jobs.genOverflowBodies + k * 4u);
+            if (pxgArenaU(iter.bodiesCold + bodyId * 112u + 104u) == 0u)
+                continue;
+            if (!avbdGenSolvePrimalBodyWgsl<false>(jobs, iter, bodyId, invH2))
+                avbdWgFaultOr(AVBD_FAULT_NUMERICAL);
+        }
+    }
+    avbdWgFaultFlush(iter.counters, tid);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStepRefreshLaunch(
+    uint sharedDesc,
+    uint jobsPtr,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        pxgArenaU(iter.counters + 60u) != 0u)
+        return;
+
+    const float dt = iter.dt;
+    const float invDt = iter.invDtF32;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    for (uint jid = tid; jid < jobs.count; jid += stride)
+    {
+        if ((pxgArenaU(jobs.work + jid * 328u + 20u) & AVBD_WORK_FS_LOOP) == 0u &&
+            !avbdGenRefreshJointWgsl<false, false>(jobs, iter, jid, dt, invDt))
+            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_NUMERICAL);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStepDualLaunch(
+    uint sharedDesc,
+    uint jobsPtr,
+    uint isLastSweep,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdProgramWgsl jobs = avbdLdProgramWgsl(jobsPtr);
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(jobs.state + 0u) != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        pxgArenaU(iter.counters + 60u) != 0u)
+        return;
+
+    const uint numRows = pxgArenaU(iter.counters + 0u);
+    const float dt = iter.dt;
+    const float invDt = iter.invDtF32;
+    const float invH2 = invDt * invDt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+
+    for (uint r = tid; r < numRows; r += stride)
+    {
+        const uint rFlags = pxgArenaU(iter.rowsPrimal + r * 128u + 72u);
+        if ((rFlags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
+            continue;
+        if ((rFlags & AVBD_GPU_ROW_FS_SELF) == 0u)
+            avbdUpdateDualRowWgsl(r, iter, dt);
+        else if (isLastSweep != 0u)
+            avbdFsSolveSelfContactWgsl(iter, r, dt, invDt);
+    }
+    for (uint jid = tid; jid < jobs.count; jid += stride)
+    {
+        if ((pxgArenaU(jobs.work + jid * 328u + 20u) & AVBD_WORK_FS_LOOP) == 0u &&
+            !avbdGenUpdateJointDualWgsl<false>(jobs, iter, jid, invH2))
+            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_NUMERICAL);
+    }
+}
+
+void avbdFsRunStaticArtiLineSearchWgsl(
+    uint b, uint pBase, PxgVec3 targetP, PxgQuat targetQ,
+    uint cBegin, uint cEnd, PxgTransform pose, PxgVec3 dp, PxgVec3 dth,
+    PxgVec3 gradLin, PxgVec3 gradAng, float initialEnergy,
+    AvbdFullIterWgsl iter)
+{
+    float fraction = 1.0f;
+    for (uint search = 0u; search < 4u; ++search)
+    {
+        PxgTransform cand = pose;
+        avbdEmbedApplyDelta(cand, dp * fraction, dth * fraction);
+        if (avbdTransformIsFinite(cand))
+        {
+            const PxgVec3 accDp = cand.p - pose.p;
+            const PxgVec3 accDth = avbdEmbedAcceptedRotDisp(pose.q, cand.q);
+            const float slope = pxgDot(gradLin, accDp) + pxgDot(gradAng, accDth);
+            const PxgVec3 dpC = cand.p - targetP;
+            const PxgVec3 dthC = avbdGpuQuatLogWorld(targetQ, cand.q);
+            const float xc[6] = { dpC.x, dpC.y, dpC.z, dthC.x, dthC.y, dthC.z };
+            float trialEnergy = 0.0f;
+            for (uint rr = 0u; rr < 6u; ++rr)
+            {
+                float rs = 0.0f;
+                for (uint cc = 0u; cc < 6u; ++cc)
+                    rs += pxgArenaF(pBase + 432u + (rr * 6u + cc) * 4u) * xc[cc];
+                trialEnergy += 0.5f * xc[rr] * rs + xc[rr] * pxgArenaF(pBase + 576u + rr * 4u);
+            }
+            for (uint slot = cBegin; slot < cEnd; ++slot)
+            {
+                const uint rowIdx = pxgArenaU(iter.bodyRowIndices + slot * 4u);
+                const AvbdRowPrimalVal row = avbdLdRowPrimalWgsl(iter.rowsPrimal + rowIdx * 128u);
+                const AvbdDualVal dual = avbdLdDualWgsl(iter.duals + rowIdx * 32u);
+                const bool side = (row.bodyB == b);
+                const PxgVec3 p0 = (!side)
+                    ? (((row.flags & AVBD_GPU_ROW_ZERO_NORMAL_ARMS) != 0u) ? cand.p : (cand.p + pxgQuatRotate(cand.q, row.normalArmA)))
+                    : row.normalArmA;
+                const PxgVec3 p1 = side
+                    ? (((row.flags & AVBD_GPU_ROW_ZERO_NORMAL_ARMS) != 0u) ? cand.p : (cand.p + pxgQuatRotate(cand.q, row.normalArmB)))
+                    : row.normalArmB;
+                const float cx = pxgDot(row.n, p0 - p1) + row.normalBias;
+                trialEnergy += avbdEmbedBoundedRowEnergy(cx, dual.penalty.x, dual.force.x, row.minForce, 0.0f);
+            }
+            if (avbdIsFiniteF(trialEnergy) && (trialEnergy <= initialEnergy + 1.0e-4f * slope || trialEnergy <= initialEnergy))
+            {
+                const uint lpBase = iter.livePoses + b * 32u;
+                pxgArenaStVec3(lpBase + 0u, cand.p);
+                pxgArenaStQuat(lpBase + 16u, cand.q);
+                return;
+            }
+        }
+        fraction *= 0.5f;
+    }
+}
+
+bool avbdFsSolveStaticArtiContactPrimalWgsl(
+    uint b, uint pBase, PxgVec3 targetP, PxgQuat targetQ, bool poseAtTarget,
+    uint cBegin, uint cEnd, AvbdFullIterWgsl iter)
+{
+    PxgTransform pose;
+    if (poseAtTarget)
+    {
+        pose.p = targetP;
+        pose.q = targetQ;
+    }
+    else
+    {
+        const uint lpBase = iter.livePoses + b * 32u;
+        pose.p = pxgArenaLdVec3(lpBase + 0u);
+        pose.q = pxgArenaLdQuat(lpBase + 16u);
+    }
+
+    float h[21];
+    float rhs[6];
+    float initialEnergy = 0.0f;
+    if (poseAtTarget)
+    {
+        for (uint rr = 0u; rr < 6u; ++rr)
+        {
+            for (uint cc = rr; cc < 6u; ++cc)
+                h[avbdSymIdx(rr, cc)] = pxgArenaF(pBase + 432u + (rr * 6u + cc) * 4u);
+            rhs[rr] = -pxgArenaF(pBase + 576u + rr * 4u);
+        }
+    }
+    else
+    {
+        const PxgVec3 dp0 = pose.p - targetP;
+        const PxgVec3 dth0 = avbdGpuQuatLogWorld(targetQ, pose.q);
+        const float x0[6] = { dp0.x, dp0.y, dp0.z, dth0.x, dth0.y, dth0.z };
+        for (uint rr = 0u; rr < 6u; ++rr)
+        {
+            float rowSum = 0.0f;
+            for (uint cc = 0u; cc < 6u; ++cc)
+            {
+                const float mrc = pxgArenaF(pBase + 432u + (rr * 6u + cc) * 4u);
+                rowSum += mrc * x0[cc];
+                if (cc >= rr)
+                    h[avbdSymIdx(rr, cc)] = mrc;
+            }
+            const float fb = pxgArenaF(pBase + 576u + rr * 4u);
+            rhs[rr] = -(fb + rowSum);
+            initialEnergy += 0.5f * x0[rr] * rowSum + x0[rr] * fb;
+        }
+    }
+
+    bool scalarObjective = true;
+    for (uint slot = cBegin; slot < cEnd; ++slot)
+    {
+        const uint rowIdx = pxgArenaU(iter.bodyRowIndices + slot * 4u);
+        const AvbdRowPrimalVal row = avbdLdRowPrimalWgsl(iter.rowsPrimal + rowIdx * 128u);
+        const AvbdDualVal dual = avbdLdDualWgsl(iter.duals + rowIdx * 32u);
+        const bool side = (row.bodyB == b);
+        const uint other = side ? row.bodyA : row.bodyB;
+        const bool zeroNArms = (row.flags & AVBD_GPU_ROW_ZERO_NORMAL_ARMS) != 0u;
+        const bool sameArms = (row.flags & AVBD_GPU_ROW_SAME_ARMS) != 0u;
+        const bool hasFriction = (row.friction > 0.0f);
+        const PxgVec3 t1 = hasFriction ? pxgCross(row.n, row.t0) : pxgVec3Zero();
+
+        PxgVec3 otherP = pxgVec3Zero();
+        PxgQuat otherQ = pxgQuat(0.0f, 0.0f, 0.0f, 1.0f);
+        const bool hasOther = (other != PXG_MAX_U32);
+        if (hasOther)
+        {
+            const uint opBase = iter.livePoses + other * 32u;
+            otherP = pxgArenaLdVec3(opBase + 0u);
+            otherQ = pxgArenaLdQuat(opBase + 16u);
+        }
+
+        PxgVec3 normalArm = pxgVec3Zero();
+        PxgVec3 myNormalPt = pose.p;
+        PxgVec3 otherNormalPt;
+        if (zeroNArms)
+        {
+            otherNormalPt = (hasOther && other != 0u) ? otherP : (side ? row.normalArmA : row.normalArmB);
+        }
+        else
+        {
+            normalArm = pxgQuatRotate(pose.q, side ? row.normalArmB : row.normalArmA);
+            myNormalPt = pose.p + normalArm;
+            const PxgVec3 otherLocalNArm = side ? row.normalArmA : row.normalArmB;
+            otherNormalPt = hasOther ? (otherP + pxgQuatRotate(otherQ, otherLocalNArm)) : otherLocalNArm;
+        }
+
+        const PxgVec3 nDiff = side ? (otherNormalPt - myNormalPt) : (myNormalPt - otherNormalPt);
+        PxgVec3 tangentArm = normalArm;
+        PxgVec3 coord = pxgVec3(pxgDot(row.n, nDiff) + row.normalBias, 0.0f, 0.0f);
+        if (hasFriction)
+        {
+            scalarObjective = false;
+            if (sameArms)
+            {
+                coord.y = pxgDot(row.t0, nDiff) + row.tangentBias0;
+                coord.z = pxgDot(t1, nDiff) + row.tangentBias1;
+            }
+            else
+            {
+                tangentArm = pxgQuatRotate(pose.q, side ? row.tangentArmB : row.tangentArmA);
+                const PxgVec3 myTPt = pose.p + tangentArm;
+                const PxgVec3 otherLocalTArm = side ? row.tangentArmA : row.tangentArmB;
+                const PxgVec3 otherTPt = hasOther ? (otherP + pxgQuatRotate(otherQ, otherLocalTArm)) : otherLocalTArm;
+                const PxgVec3 tDiff = side ? (otherTPt - myTPt) : (myTPt - otherTPt);
+                coord.y = pxgDot(row.t0, tDiff) + row.tangentBias0;
+                coord.z = pxgDot(t1, tDiff) + row.tangentBias1;
+            }
+        }
+        else if (scalarObjective)
+        {
+            initialEnergy += avbdEmbedBoundedRowEnergy(coord.x, dual.penalty.x, dual.force.x, row.minForce, 0.0f);
+        }
+
+        bool stick = false;
+        const PxgVec3 f = avbdRowForceWgsl(row, dual, coord, stick);
+        const PxgVec3 vn = side ? -row.n : row.n;
+        if (!(f.x < 0.0f))
+        {
+            if (zeroNArms)
+                avbdAccumPrimalRow3Wgsl(h, rhs, vn, dual.penalty.x, 0.0f);
+            else
+                avbdAccumPrimalRow6Wgsl(h, rhs, vn, normalArm, dual.penalty.x, 0.0f);
+            continue;
+        }
+        if (zeroNArms)
+            avbdAccumPrimalRow3Wgsl(h, rhs, vn, dual.penalty.x, f.x);
+        else
+            avbdAccumPrimalRow6Wgsl(h, rhs, vn, normalArm, dual.penalty.x, f.x);
+
+        if (hasFriction)
+        {
+            const PxgVec3 vt0 = side ? -row.t0 : row.t0;
+            const PxgVec3 vt1 = side ? -t1 : t1;
+            avbdAccumPrimalRow6Wgsl(h, rhs, vt0, tangentArm, dual.penalty.y, f.y);
+            avbdAccumPrimalRow6Wgsl(h, rhs, vt1, tangentArm, dual.penalty.z, f.z);
+        }
+    }
+
+    const PxgVec3 gradLin = pxgVec3(-rhs[0], -rhs[1], -rhs[2]);
+    const PxgVec3 gradAng = pxgVec3(-rhs[3], -rhs[4], -rhs[5]);
+    float x[6];
+    if (!avbdEmbedLdlt6(h, rhs, 0u, x))
+        return false;
+
+    PxgVec3 dp = pxgVec3(x[0], x[1], x[2]);
+    PxgVec3 dth = pxgVec3(x[3], x[4], x[5]);
+    const float angMag = sqrt(pxgDot(dth, dth));
+    if (angMag > AVBD_EMBED_MAX_ROT_STEP)
+    {
+        const float sc = AVBD_EMBED_MAX_ROT_STEP / angMag;
+        dp = dp * sc;
+        dth = dth * sc;
+    }
+
+    if (scalarObjective)
+    {
+        avbdFsRunStaticArtiLineSearchWgsl(b, pBase, targetP, targetQ, cBegin, cEnd, pose, dp, dth, gradLin, gradAng, initialEnergy, iter);
+        return true;
+    }
+
+    avbdEmbedApplyDelta(pose, dp, dth);
+    if (!avbdTransformIsFinite(pose))
+        return false;
+    const uint lpBase = iter.livePoses + b * 32u;
+    pxgArenaStVec3(lpBase + 0u, pose.p);
+    pxgArenaStQuat(lpBase + 16u, pose.q);
+    return true;
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuFeatherstoneStaticStepHarvestLaunch(
+    uint sharedDesc,
+    uint doSyncFirst,
+    uint3 dtid : SV_DispatchThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    if (pxgArenaU(iter.counters + 60u) != 0u)
+        return;
+
+    const uint linkSlot = dtid.x;
+    if (linkSlot == 0u && iter.artiAnyScaleBoosted != 0u)
+        pxgArenaSetU(iter.artiAnyScaleBoosted, 0u);
+    if (linkSlot >= iter.totalArtiLinks)
+        return;
+
+    const uint b = iter.numRigidBodies + linkSlot;
+    const uint cBegin = pxgArenaU(iter.bodyOffsets + b * 4u);
+    const uint cEnd = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
+    const uint pBase = iter.artiProxies + linkSlot * 784u;
+
+    if (doSyncFirst == 0u && cBegin < cEnd)
+    {
+        for (uint s = cBegin; s < cEnd; ++s)
+        {
+            const uint r = pxgArenaU(iter.bodyRowIndices + s * 4u);
+            pxgArenaAtomicOr(iter.rowsPrimal + r * 128u + 72u, AVBD_GPU_ROW_COUPLED_JOINT);
+        }
+    }
+
+    if (cBegin == cEnd || pxgArenaU(pBase + 620u) == 0u)
+    {
+        pxgArenaSetU(pBase + 636u, 0u);
+        return;
+    }
+
+    const uint a = pxgArenaU(pBase + 668u);
+    const uint l = pxgArenaU(pBase + 684u);
+    const uint artiDesc = iter.artiCoreDesc;
+    const uint blockIdxArti = a >> 5u;
+    const uint lane = a & 31u;
+    const uint maxLinks = pxgArenaU(artiDesc + 248u);
+    const uint artiBlockBase = pxgArenaU(artiDesc + 128u) + blockIdxArti * 7168u;
+    const uint linkPtr = pxgArenaU(artiDesc + 136u) + (blockIdxArti * maxLinks + l) * 29184u;
+    const uint linkBase = pxgArenaU(iter.artiActiveLinkOffsets + a * 4u);
+    const float dt = iter.dt;
+    const float invDt = iter.invDtF32;
+    const float invH2 = invDt * invDt;
+    const float omega = pxgArenaF(iter.artiProxies + linkBase * 784u + 700u);
+
+    PxgVec3 targetP;
+    PxgQuat targetQ;
+    if (doSyncFirst != 0u)
+    {
+        const bool scaleChanged = (pxgArenaU(pBase + 636u) & 2u) != 0u;
+        const uint bcBase = iter.bodiesCold + b * 112u;
+        const uint bpBase = iter.bodiesPrimal + b * 64u;
+        PxgVec3 vLin, vAng;
+        avbdFsReadLinkVelWgsl(linkPtr, lane, vLin, vAng, iter.counters);
+        pxgArenaStVec3(bcBase + 28u, vLin);
+        pxgArenaStVec3(bcBase + 44u, vAng);
+
+        const PxgTransform startPose = pxgArenaLdTransform(bcBase + 0u);
+        targetP = startPose.p + vLin * dt;
+        targetQ = avbdQuatNormalized(avbdGpuExpWorldQuat(vAng * dt) * startPose.q);
+        pxgArenaStVec3(pBase + 624u, targetP);
+        pxgArenaStQuat(pBase + 640u, targetQ);
+
+        if (scaleChanged)
+        {
+            AvbdBodyPrimalWgsl bp = avbdLdBodyPrimalWgsl(bpBase);
+            avbdFsRefreshProxyMetricWgsl(pBase, bp, bcBase, invH2);
+            bp.target = targetP;
+            bp.rotationTarget = targetQ;
+            avbdStBodyPrimalWgsl(bpBase, bp);
+        }
+        else
+        {
+            pxgArenaStVec3(bpBase + 0u, targetP);
+            pxgArenaStQuat(bpBase + 16u, targetQ);
+        }
+
+        const PxgVec3 impL = pxgArenaLdVec3(pBase + 656u);
+        const PxgVec3 impA = pxgArenaLdVec3(pBase + 672u);
+        pxgArenaSetF(pBase + 576u, impL.x * invDt);
+        pxgArenaSetF(pBase + 580u, impL.y * invDt);
+        pxgArenaSetF(pBase + 584u, impL.z * invDt);
+        pxgArenaSetF(pBase + 588u, impA.x * invDt);
+        pxgArenaSetF(pBase + 592u, impA.y * invDt);
+        pxgArenaSetF(pBase + 596u, impA.z * invDt);
+
+        const uint lpBase = iter.livePoses + b * 32u;
+        pxgArenaStVec3(lpBase + 0u, targetP);
+        pxgArenaStQuat(lpBase + 16u, targetQ);
+
+        if (scaleChanged)
+        {
+            for (uint s = cBegin; s < cEnd; ++s)
+            {
+                const uint r = pxgArenaU(iter.bodyRowIndices + s * 4u);
+                const AvbdRowPrimalVal rowP = avbdLdRowPrimalWgsl(iter.rowsPrimal + r * 128u);
+                AvbdDualVal dual = avbdLdDualWgsl(iter.duals + r * 32u);
+                const float wN = avbdRowMobilityColdWgsl(iter.bodiesCold, iter.livePoses, rowP, rowP.n, false);
+                if (wN > 0.0f && dt > 0.0f)
+                    avbdApplyContactPenaltyFloor(dual.penalty.x, AVBD_CONTACT_CONDITIONING / (wN * dt * dt));
+                if (dual.force.x < 0.0f)
+                    avbdConditionRowTangentsWgsl(iter.bodiesCold, iter.livePoses, rowP, pxgCross(rowP.n, rowP.t0), dt, dual);
+                avbdStDualWgsl(iter.duals + r * 32u, dual);
+            }
+        }
+    }
+    else
+    {
+        targetP = pxgArenaLdVec3(pBase + 624u);
+        targetQ = pxgArenaLdQuat(pBase + 640u);
+    }
+
+    if (!avbdFsSolveStaticArtiContactPrimalWgsl(b, pBase, targetP, targetQ, doSyncFirst != 0u, cBegin, cEnd, iter))
+    {
+        pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_NUMERICAL);
+        return;
+    }
+    for (uint s = cBegin; s < cEnd; ++s)
+        avbdUpdateDualRowWgsl(pxgArenaU(iter.bodyRowIndices + s * 4u), iter, dt);
+
+    const uint lpBase = iter.livePoses + b * 32u;
+    const PxgVec3 lpP = pxgArenaLdVec3(lpBase + 0u);
+    const PxgQuat lpQ = pxgArenaLdQuat(lpBase + 16u);
+    const PxgVec3 fsPos = pxgArenaLdVec3(pBase + 624u);
+    const PxgQuat fsRot = pxgArenaLdQuat(pBase + 640u);
+    const PxgVec3 dp = lpP - fsPos;
+    const PxgVec3 dth = avbdGpuQuatLogWorld(fsRot, lpQ);
+    const float dx[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+    const float coeff = omega * pxgArenaF(pBase + 600u) * invDt;
+    float dJ[6];
+    for (uint r = 0u; r < 6u; ++r)
+    {
+        float sum = 0.0f;
+        for (uint c = 0u; c < 6u; ++c)
+            sum += pxgArenaF(pBase + 288u + (r * 6u + c) * 4u) * dx[c];
+        dJ[r] = sum * coeff;
+    }
+
+    const PxgVec3 dJLin = pxgVec3(dJ[0], dJ[1], dJ[2]);
+    const PxgVec3 dJAng = pxgVec3(dJ[3], dJ[4], dJ[5]);
+    const bool nonZero = avbdIsFiniteV3(dJLin) && avbdIsFiniteV3(dJAng) &&
+        (pxgDot(dJLin, dJLin) + pxgDot(dJAng, dJAng) > 1.0e-18f);
+
+    pxgArenaStVec3(pBase + 688u, fsPos);
+    pxgArenaStQuat(pBase + 704u, fsRot);
+    pxgArenaStVec3(pBase + 720u, dp);
+    pxgArenaStVec3(pBase + 736u, dth);
+    pxgArenaStVec3(pBase + 752u, nonZero ? dJLin : pxgVec3Zero());
+    pxgArenaStVec3(pBase + 768u, nonZero ? dJAng : pxgVec3Zero());
+    pxgArenaSetU(pBase + 636u, nonZero ? 1u : 0u);
+
+    if (nonZero)
+    {
+        pxgArenaStVec3(pBase + 656u, pxgArenaLdVec3(pBase + 656u) + dJLin);
+        pxgArenaStVec3(pBase + 672u, pxgArenaLdVec3(pBase + 672u) + dJAng);
+        avbdFsAddSpatialImpulseWgsl(linkPtr, 11776u, lane, -dJLin, -dJAng);
+        avbdFsAddSpatialImpulseWgsl(linkPtr, 14080u, lane, -dJLin, -dJAng);
+        pxgArenaAtomicOr(artiBlockBase + 7040u + (lane & ~3u), AVBD_ARTI_STATE_HAS_IMPULSES << ((lane & 3u) * 8u));
+    }
 }
 
 void avbdFsSelfLoopsWgsl<let kPrepare : bool>(
@@ -3365,7 +4528,10 @@ void avbdGpuFsUpdateDualsLaunch(
     const float invH2 = iter.invDtF32 * iter.invDtF32;
     for (uint r = gIdx; r < numRows; r += totalThreads)
     {
-        if ((pxgArenaU(iter.rowsPrimal + r * 128u + 72u) & AVBD_GPU_ROW_FS_SELF) == 0u)
+        const uint rFlags = pxgArenaU(iter.rowsPrimal + r * 128u + 72u);
+        if ((rFlags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
+            continue;
+        if ((rFlags & AVBD_GPU_ROW_FS_SELF) == 0u)
             avbdUpdateDualRowWgsl(r, iter, iter.dt);
         else if (isLastSweep != 0u)
             avbdFsSolveSelfContactWgsl(iter, r, iter.dt, iter.invDtF32);

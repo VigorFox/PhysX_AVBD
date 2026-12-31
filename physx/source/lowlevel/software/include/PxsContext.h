@@ -158,6 +158,8 @@ public:
 	PX_FORCE_INLINE	bool						getPCM()					const	{ return mPCM;					}
 	PX_FORCE_INLINE	bool						getContactCacheFlag()		const	{ return mContactCache;			}
 	PX_FORCE_INLINE	bool						getCreateAveragePoint()		const	{ return mCreateAveragePoint;	}
+	PX_FORCE_INLINE	bool						getEnablePvdContactReadback() const	{ return mEnablePvdContactReadback; }
+	PX_FORCE_INLINE	void						setEnablePvdContactReadback(bool v)	{ mEnablePvdContactReadback = v; }
 	PX_FORCE_INLINE	bool						getCCDFlag()				const	{ return mCCD;					}
 
 	// general stuff
@@ -272,6 +274,7 @@ private:
 					PxvSimStats					mSimStats;
 					bool						mPCM;
 					bool						mContactCache;
+					bool						mEnablePvdContactReadback;
 					const bool					mCreateAveragePoint;
 					const bool					mCCD;
 

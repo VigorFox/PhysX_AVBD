@@ -93,7 +93,6 @@ namespace physx
 			PxgAllocatorDesc& allocDesc, const PxGpuDynamicsMemoryConfig& init,
 			const bool frictionEveryIteration);
 		~PxgCudaSolverCore();
-		virtual CUdeviceptr surfaceContactDistances(CUdeviceptr distances, size_t bytes, CUstream stream) PX_OVERRIDE;
 
 		void constructSolverSharedDesc(PxgSolverSharedDesc<IterativeSolveData>& desc, 
 			const PxgConstantData& cData, Cm::UnAlignedSpatialVector* deferredZ, PxU32* articulationDirty, uint4* articulationSlabMask);

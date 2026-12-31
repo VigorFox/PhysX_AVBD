@@ -111,13 +111,6 @@ namespace
 
 bool PxSerialization::isSerializable(PxCollection& collection, PxSerializationRegistry& sr, const PxCollection* externalReferences)
 {
-    for(PxU32 i=0; i<collection.getNbObjects(); ++i)
-    {
-        const PxConstraint* c=collection.getObject(i).is<PxConstraint>();
-        if(c && c->getNbActors()>2)
-            return PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
-                "Four-body material constraint serialization is not supported.");
-    }
 	PxCollection* subordinateCollection = PxCreateCollection();
 	PX_ASSERT(subordinateCollection);
 

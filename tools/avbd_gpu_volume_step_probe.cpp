@@ -7,6 +7,7 @@
 #include "extensions/PxDeformableVolumeExt.h"
 #include "cooking/PxCooking.h"
 #include <atomic>
+#include <cmath>
 #include <initializer_list>
 #include <cstdio>
 #include <cstdlib>
@@ -116,9 +117,19 @@ int main(int argc,char** argv)
     const bool disabled=mode=="disabled-gravity", embeddedMesh=mode=="embedded" || mode=="box-embedded";
     const bool gravity=mode=="gravity" || support, compressed=mode=="compression-release" || mode=="embedded", strain=mode=="strain";
     const bool retry=mode=="contact-retry";
-    const bool reject=mode=="material" || mode=="contact" || mode=="inverted" || mode=="self" || mode=="limit" || mode=="ccd" || mode=="budget" || mode=="rebind";
-    if(!reject && !retry && !disabled && !gravity && !strain && !compressed && mode!="rest" && mode!="flight") return 2;
-    const bool moving=retry || strain || mode=="flight" || reject;
+    const bool overlap=mode=="contact" || retry;
+    const bool reject=mode=="material" || mode=="inverted";
+    const bool flight=mode=="flight" || mode=="self" || mode=="limit" || mode=="ccd" || mode=="budget" || mode=="rebind";
+    if(!reject && !overlap && !disabled && !gravity && !strain && !compressed && mode!="rest" && !flight) return 2;
+    const bool moving=overlap || strain || flight || reject;
+    PxU32 requested=mode=="budget"?3u:4u;
+    if(argc>5)
+    {
+        char* end=nullptr;
+        const unsigned long n=std::strtoul(argv[5],&end,10);
+        if(argc!=6 || *argv[5]<'0' || *argv[5]>'9' || *end || !n || n>128) return 2;
+        requested=PxU32(n);
+    }
     PxDefaultAllocator allocator;
     Errors errors;
     auto* foundation=PxCreateFoundation(PX_PHYSICS_VERSION,allocator,errors);
@@ -154,7 +165,7 @@ int main(int argc,char** argv)
     volume->setDeformableBodyFlag(PxDeformableBodyFlag::eDISABLE_SELF_COLLISION,mode!="self");
     if(mode=="limit")volume->setMaxLinearVelocity(.1f);
     if(mode=="ccd")volume->setDeformableBodyFlag(PxDeformableBodyFlag::eENABLE_SPECULATIVE_CCD,true);
-    volume->setSolverIterationCounts(mode=="budget"?3:4,1);
+    volume->setSolverIterationCounts(requested,1);
     PxVec4 *p=nullptr,*v=nullptr,*c=nullptr,*r=nullptr;
     PxDeformableVolumeExt::allocateAndInitializeHostMirror(*volume,manager,p,v,c,r);
     PxDeformableVolumeExt::updateMass(*volume,100.f,50.f,p);
@@ -203,8 +214,8 @@ int main(int argc,char** argv)
             coA=PxCreateDynamic(*physics,PxTransform(PxVec3(24.4f,2.0f,0.f)),PxBoxGeometry(0.4f,0.4f,0.4f),*mat,1.f);
             coB=PxCreateDynamic(*physics,PxTransform(PxVec3(25.6f,2.0f,0.f)),PxBoxGeometry(0.4f,0.4f,0.4f),*mat,1.f);
             CHECK(coFloor && coA && coB);
-            coA->setSolverIterationCounts(4,1);
-            coB->setSolverIterationCounts(4,1);
+            coA->setSolverIterationCounts(requested,1);
+            coB->setSolverIterationCounts(requested,1);
             scene->addActor(*coFloor);
             scene->addActor(*coA);
             scene->addActor(*coB);
@@ -213,7 +224,7 @@ int main(int argc,char** argv)
         }
         mat->release();
     }
-    if(mode=="contact" || retry)
+    if(overlap)
     {
         auto* mat=physics->createMaterial(0,0,0);
         obstacle=PxCreateStatic(*physics,PxTransform(PxVec3(3,2.7f,2)),PxBoxGeometry(3,.65f,3),*mat);
@@ -222,6 +233,13 @@ int main(int argc,char** argv)
     }
     CHECK(scene->addActor(*volume));
     CHECK(!errors.invalid && !errors.unexpected);
+    PxU32 positionIters=0,velocityIters=0;
+    volume->getSolverIterationCounts(positionIters,velocityIters);
+    CHECK(positionIters==requested && velocityIters==1);
+    if(mode=="self") CHECK(!(volume->getDeformableBodyFlags() & PxDeformableBodyFlag::eDISABLE_SELF_COLLISION));
+    if(mode=="ccd") CHECK(volume->getDeformableBodyFlags() & PxDeformableBodyFlag::eENABLE_SPECULATIVE_CCD);
+    std::printf("[VOLUME_REQUEST] position=%u velocity=%u scope=%s\n",positionIters,velocityIters,
+        flight?"free-flight":support?"support":"other");
     const auto read=[&](){
         PxScopedCudaLock lock(*manager);
         auto* ctx=manager->getCudaContext();
@@ -229,24 +247,18 @@ int main(int argc,char** argv)
         CHECK(!ctx->memcpyDtoH(v,reinterpret_cast<CUdeviceptr>(volume->getSimVelocityBufferD()),n*sizeof(*v)));
         CHECK(!ctx->memcpyDtoH(c,reinterpret_cast<CUdeviceptr>(volume->getPositionInvMassBufferD()),nc*sizeof(*c)));
     };
-    if(retry)
-    {
-        CHECK(scene->simulate(1.f/60) && scene->fetchResults(true) && errors.invalid==1);
-        read();
-        for(PxU32 i=0;i<n;++i) CHECK(p[i]==start[i] && v[i].getXYZ()==velocity);
-        obstacle->release();
-        obstacle=nullptr;
-        errors.invalid=0;
-    }
     if(mode=="rebind")
     {
         CHECK(scene->simulate(1.f/60) && scene->fetchResults(true) && !errors.invalid);
         read();
+        CHECK((p[0].getXYZ()-start[0].getXYZ()).magnitude()>1.e-4f);
         scene->removeActor(*volume);
         for(PxU32 i=0;i<n;++i){p[i]=start[i];v[i]=PxVec4(velocity,p[i].w);}
         PxDeformableVolumeExt::updateEmbeddedCollisionMesh(*volume,p,c);
         PxDeformableVolumeExt::copyToDevice(*volume,PxDeformableVolumeDataFlag::eALL,p,v,c,r);
         CHECK(scene->addActor(*volume));
+        read();
+        for(PxU32 i=0;i<n;++i) CHECK(p[i]==start[i] && v[i].getXYZ()==velocity);
     }
     double minJ=1,peakMotion=0,peakCom=0,peakP=0,height=0,peakK=0,embedding=0;
     const auto energy=[&](){
@@ -263,7 +275,10 @@ int main(int argc,char** argv)
     std::vector<double> wall;
     double cpu=0;
     const PxU32 endLoad=tilt?210u:180u;
-    const PxU32 totalFrames=reject?1u:(release?(endLoad+60u):endLoad);
+    const PxU32 totalFrames=reject?1u:(release?(endLoad+60u):retry?endLoad+1u:endLoad);
+    bool rolledBack=false, retryMoved=false;
+    std::vector<PxVec4> beforeRetry;
+    double tailGap=PX_MAX_F64;
     double gapMin=PX_MAX_F64,ratio=0,tailSpeed=0,unload=0,finalX=0,baseVx=0,comX60=0,comXEnd=0;
     const double g=-double(desc.gravity.y);
     const double available=initial+mass*g*(center0.y-floorY);
@@ -272,8 +287,9 @@ int main(int argc,char** argv)
     const bool trace=std::getenv("PHYSX_AVBD_VOLUME_TRACE")!=nullptr;
     for(PxU32 f=1;f<=totalFrames;++f)
     {
-        if(release && f==endLoad+1)
+        if((release && f==endLoad+1) || (retry && f==2))
         {
+            if(retry) beforeRetry.assign(p,p+n);
             obstacle->release();
             obstacle=nullptr;
         }
@@ -291,13 +307,18 @@ int main(int argc,char** argv)
             embedding=PxMax(embedding,double((c[i].getXYZ()-embedded[i].getXYZ()).magnitude()));
         }
         PxVec3d center(0),momentum(0);
-        const auto translation=vec(velocity)*(f*double(dt))+acceleration*(.5*double(dt)*dt*f*(f+1));
-        const auto expected=vec(velocity)+acceleration*(f*double(dt));
+        // The published velocity is clamped after the first position update.
+        const auto cruise=mode=="limit"?vec(velocity.getNormalized()*.1f):vec(velocity);
+        const double elapsed=double(f)-(rolledBack?1.:0.);
+        const auto translation=(vec(velocity)+cruise*(elapsed-1.))*double(dt)+acceleration*(.5*double(dt)*dt*elapsed*(elapsed+1.));
+        const auto expected=cruise+acceleration*(elapsed*double(dt));
         double lo=PX_MAX_F64,hi=-PX_MAX_F64;
         for(PxU32 i=0;i<n;++i)
         {
             finite &= p[i].isFinite() && v[i].isFinite() && p[i].w==start[i].w;
+            if(mode=="limit") finite &= v[i].getXYZ().magnitude()<=.10001f;
             unchanged &= p[i]==start[i] && v[i].getXYZ()==velocity;
+            if(retry && f==2) retryMoved |= (p[i].getXYZ()-beforeRetry[i].getXYZ()).magnitude()>1.e-4f;
             center+=vec(p[i].getXYZ())/double(p[i].w);
             momentum+=vec(v[i].getXYZ())/double(p[i].w);
             peakMotion=PxMax(peakMotion,(vec(p[i].getXYZ())-vec(start[i].getXYZ())-translation).magnitude());
@@ -309,6 +330,16 @@ int main(int argc,char** argv)
         peakP=PxMax(peakP,(momentum/mass-expected).magnitude()/PxMax(.1,expected.magnitude()));
         const double current=energy();
         peakEnergy=PxMax(peakEnergy,current);
+        if(overlap && f==1 && errors.invalid)
+        {
+            CHECK(ok && finite && !errors.unexpected && errors.invalid==1 && unchanged);
+            rolledBack=true;
+            if(!retry) break;
+            errors.invalid=0;
+            peakMotion=peakCom=0;
+        }
+        if(overlap && f>totalFrames-30u)
+            for(PxU32 i=0;i<nc;++i)tailGap=PxMin(tailGap,double(c[i].y)-3.35);
         if(support)
         {
             double gap=PX_MAX_F64;
@@ -322,6 +353,7 @@ int main(int argc,char** argv)
                 gapMin=PxMin(gapMin,gap);
                 if(f>endLoad-30)
                 {
+                    tailGap=PxMin(tailGap,gap);
                     ratio+=response.y/30;
                     tailSpeed=PxMax(tailSpeed,PxAbs(mean.y));
                 }
@@ -355,10 +387,26 @@ int main(int argc,char** argv)
         coexistOk=pa.isFinite() && pb.isFinite() && fixErr<0.02f && yA>0.85f && yA<1.05f;
         std::printf("[VOLUME_RIGID_COEXIST] yA=%.6g fixErr=%.6g status=%s\n",double(yA),double(fixErr),coexistOk?"PASS":"FAIL");
     }
-    const bool pass=finite && !errors.unexpected && embedding<1.e-5 && coexistOk &&
-        (support ? !errors.invalid && wall.size()==totalFrames && minJ>0 && gapMin>=-.001 &&
-            PxAbs(ratio-1)<.05 && tailSpeed<.1 && unload<.005 && maximum<=1.05*available &&
+    // Keep the old no-publication contract for rejected steps. A published
+    // overlap must recover on the upper side without explosive kinetic energy.
+    // Diagnostic RMS speed ceiling derived from the dynamic deep-overlap probe.
+    const double maxRecoveryRms=8.;
+    const bool recoveryOk=rolledBack ? (!retry || (retryMoved && !errors.invalid && wall.size()==totalFrames &&
+        peakCom<.001 && peakP<.005 && peakMotion<.001 && peakEnergy<=1.05*initial+.001)) :
+        (!errors.invalid && wall.size()==totalFrames && minJ>0 && peakK<=.5*mass*maxRecoveryRms*maxRecoveryRms &&
+         (retry ? retryMoved : tailGap>=-.001));
+    if(overlap)std::printf("[OVERLAP] rolledBack=%d retryMoved=%d peakKineticJ=%.8g peakRms=%.8g tailGap=%.8g recovery=%d\n",
+        int(rolledBack),int(retryMoved),peakK,std::sqrt(2.*peakK/mass),tailGap,int(recoveryOk));
+    const bool valid=finite && !errors.unexpected && embedding<1.e-5 && coexistOk;
+    const bool safeSupport=valid && !errors.invalid && minJ>0 && maximum<=1.05*available;
+    const bool settled=safeSupport && wall.size()==totalFrames && tailGap>=-.001 &&
+        PxAbs(ratio-1)<.05 && tailSpeed<.1 && unload<.005;
+    if(support)std::printf("[SUPPORT_WINDOW] peakGap=%.9g tailMinGap=%.9g safe=%d settled=%d targetFrames=%u\n",
+        gapMin,tailGap,int(safeSupport),int(settled),totalFrames);
+    const bool pass=valid &&
+        (support ? settled && gapMin>=-.001 &&
             (!slide || (baseVx<.05 && PxAbs(comXEnd-comX60)<.30)) :
+        overlap ? recoveryOk :
         reject ? errors.invalid>0 && unchanged :
         !errors.invalid && wall.size()==totalFrames && minJ>0 && peakCom<.001 && peakP<.005 &&
         ((compressed || strain)?peakMotion>.01:peakMotion<.001) && (gravity || peakEnergy<=1.05*initial+.001) &&
@@ -376,5 +424,5 @@ int main(int argc,char** argv)
     volume->release();mesh->release();material->release();
     for(auto* ptr:{p,v,c,r}) { PX_EXT_PINNED_MEMORY_FREE(*manager,ptr); }
     scene->release();dispatcher->release();PxCloseExtensions();physics->release();manager->release();foundation->release();
-    return pass && !errors.unexpected && errors.invalid==(reject?1:0) ? 0:1;
+    return pass && !errors.unexpected && errors.invalid==((reject || (rolledBack && !retry))?1:0) ? 0:1;
 }

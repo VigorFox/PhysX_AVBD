@@ -74,15 +74,16 @@ void exitCallback()
 }
 }
 
-int renderLoop()
+int renderLoop(bool rotatingSphere)
 {
 	if(!initPhysics(true))
 	{
 		cleanupPhysics(true);
 		return 1;
 	}
-	gCamera = new Snippets::Camera(PxVec3(15.0f, 10.0f, 15.0f),
-		PxVec3(-0.6f, -0.2f, -0.6f));
+	gCamera = rotatingSphere
+		? new Snippets::Camera(PxVec3(15.0f, 10.0f, 15.0f), PxVec3(-0.6f, -0.2f, -0.6f))
+		: new Snippets::Camera(PxVec3(7.5f, 5.5f, 8.0f), PxVec3(-0.62f, -0.28f, -0.73f));
 	gFrameCount = 0;
 	const char* frameLimit = std::getenv("PHYSX_AVBD_VISUAL_MAX_FRAMES");
 	gFrameLimit = frameLimit ? PxU32(std::strtoul(frameLimit, NULL, 10)) : 0;

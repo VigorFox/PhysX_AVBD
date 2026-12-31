@@ -29,7 +29,9 @@ struct PxsDeformableQueryWork
     PxsDeformableQuery cursor;
     PxBounds3 bounds;
     PxU32 feature,root,count,offset,written;
-    enum { InlineCapacity=8 };
+    // Keep typical folded sheet queries in the first traversal. Overflow
+    // still replays the tree and emits every candidate in the original order.
+    enum { InlineCapacity=16 };
     PxU32 hits[InlineCapacity];
 };
 struct PxsDeformableContactOutput : public PxUserAllocated

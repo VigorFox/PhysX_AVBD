@@ -72,14 +72,6 @@
 
 using namespace physx;
 
-CUdeviceptr PxgCudaSolverCore::surfaceContactDistances(CUdeviceptr distances, size_t bytes, CUstream stream)
-{
-	PxgFEMClothCore* cloth = mGpuContext->mGpuFEMClothCore;
-	if (!cloth || mGpuContext->getSolverType() != PxSolverType::eAVBD)
-		return distances;
-	return cloth->surfaceQueryDistances(distances, bytes, stream);
-}
-
 PxgCudaSolverCore::PxgCudaSolverCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, PxCudaContextManager* cudaContextManager, 
 	PxgGpuContext* dynamicContext, PxgAllocatorDesc& allocDesc, const PxGpuDynamicsMemoryConfig& init, const bool frictionEveryIteration) :
 	PxgSolverCore(gpuKernelWrangler, cudaContextManager, dynamicContext, allocDesc),
@@ -792,12 +784,13 @@ void PxgCudaSolverCore::gpuMemDMAbackSolverData(PxU8* forceBufferPool, PxU32 for
 			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU constraintPartition fail to launch kernel!!\n");
 	}
 
-	if (copyStreamsToHost)
+	if (copyAllToHost)
 	{
 		PxcDataStreamPool& frictionPatchesStreamPool = mGpuContext->getFrictionPatchStreamPool();
-		if (frictionPatchesStreamPool.mSharedDataIndexGPU > 0)
+		if (copyStreamsToHost && frictionPatchesStreamPool.mSharedDataIndexGPU > 0)
 			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mHostDataStream, mFrictionPatches.getDevicePtr(),
 				frictionPatchesStreamPool.mSharedDataIndexGPU, mStream2);
+		// CPU fallback narrowphase reads back its upper-region friction patches next frame.
 		if (frictionPatchesStreamPool.mSharedDataIndex > 0)
 			mCudaContext->memcpyDtoHAsync(frictionPatchesStreamPool.mHostDataStream + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,
 				mFrictionPatches.getDevicePtr() + frictionPatchesStreamPool.mDataStreamSize - frictionPatchesStreamPool.mSharedDataIndex,
@@ -1458,11 +1451,6 @@ void PxgCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandC
 
 		}//end of mNumPositionIterations
 
-		if (isAVBD && femClothCore && a == 0)
-		{
-			femClothCore->solveAVBD(mPrePrepDescd, mSolverCoreDescd, mSharedDescd, artiDescd, dt, mStream, gravity);
-		}
-
 		{
 			PxCudaKernelParam kernelParams[] =
 			{
@@ -1647,10 +1635,7 @@ void PxgCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* islandC
 		if (femClothCore)
 		{
 			femClothCore->copyContactCountsToHost();
-			if (isAVBD)
-				femClothCore->finalizeVelocitiesAVBD(mSharedDesc->dt);
-			else
-				femClothCore->finalizeVelocities(mSharedDesc->dt);
+			femClothCore->finalizeVelocities(mSharedDesc->dt);
 		}
 	}
 

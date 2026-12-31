@@ -1,5 +1,28 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
 
 #ifndef DY_AVBD_INTERNAL_H
 #define DY_AVBD_INTERNAL_H
@@ -8,6 +31,7 @@
 #include "avbd/DyAvbdContactPotential.h"
 #include "avbd/DyAvbdOgcActivation.h"
 #include "avbd/DyAvbdRigidMetric.h"
+#include "avbd/DyAvbdRigidPrediction.h"
 #include "avbd/DyAvbdVbd.h"
 #include "CmSpatialVector.h"
 #include "DyArticulationJointCore.h"
@@ -23,6 +47,28 @@ namespace physx
 {
 namespace Dy
 {
+
+inline AvbdPredictionInput avbdPredictionInput(const AvbdSolverBody& b)
+{
+	const PxReal scale = b.disableGravity ? 0.f : (b.rigid ? b.rigid->mAccelScale : 1.f);
+	return { b.p, b.q, b.linVel, b.angVel, b.invInertia, b.invMass, scale };
+}
+
+inline void avbdApplyInertialMotion(AvbdSolverBody& b, const AvbdInertialMotion& r)
+{
+	b.pHat = r.target;
+	b.qHat = r.rotationTarget;
+	b.linVel = r.velocity;
+	b.angVel = r.angularVelocity;
+}
+
+inline void avbdApplyPrediction(AvbdSolverBody& b, const AvbdPredictionResult& r)
+{
+	avbdApplyInertialMotion(b, r.motion);
+	b.massInvH2 = r.metric.massInvH2;
+	b.inertiaWorldInvH2 = r.metric.inertiaWorldInvH2;
+	b.invInertiaWorld = r.metric.invInertiaWorld;
+}
 
 inline void avbdRestoreHostContactDual(AvbdScalarRowPayload& s, const AvbdContactWarm& old)
 {
@@ -60,11 +106,17 @@ PX_INLINE bool avbdNpCandidateAdmissible(const AvbdRowConstRef& row,
 PX_INLINE AvbdContactPotential avbdNpContactPotential(const AvbdRowConstRef& row,PxReal gap)
 {
     if(row.scalar().contactRadius<=0)
+    {
+        // A compliant contact stores its finite spring force for reporting
+        // and friction. Accumulating it as a dual would stiffen each sweep.
+        if(row.scalar().restitution < 0.0f)
+            return avbdUnilateralContactPotential(gap,row.scalar().contactStiffness,0.f,row.scalar().minLambda);
         return avbdUnilateralContactPotential(gap,row.scalar().rho,row.scalar().lambda,row.scalar().minLambda);
+    }
     if(row.header().kernelId==eAVBD_ROW_KERNEL_NODAL_CONTACT)
     {
-        const auto value=avbdOGCNormalEnvelope(AvbdNodalReal(gap),AvbdNodalReal(row.scalar().lambda),AvbdNodalReal(row.scalar().rho),
-            AvbdNodalReal(row.scalar().contactRadius),AvbdNodalReal(row.scalar().contactStiffness));
+        const auto value=avbdBoundedNormalEnvelope(AvbdNodalReal(gap),AvbdNodalReal(row.scalar().lambda),AvbdNodalReal(row.scalar().rho),
+            AvbdNodalReal(row.scalar().contactRadius),AvbdNodalReal(row.scalar().contactStiffness),AvbdNodalReal(-row.scalar().minLambda));
         return {PxReal(value.energy),-PxReal(value.force),PxReal(value.hessian)};
     }
     const auto value=avbdOGCNormalEnvelope(double(gap),double(row.scalar().lambda),double(row.scalar().rho),
@@ -505,10 +557,7 @@ PX_FORCE_INLINE PxReal avbdContactVn(const AvbdRowConstRef& row, const PxArray<A
 PX_FORCE_INLINE PxVec3 avbdWorldInvInertiaMul(const AvbdSolverBody& b,
 	const PxVec3& torqueWorld)
 {
-	const PxVec3 tLocal = b.qStart.rotateInv(torqueWorld);
-	const PxVec3 aLocal(tLocal.x * b.invInertia.x,
-		tLocal.y * b.invInertia.y, tLocal.z * b.invInertia.z);
-	return b.qStart.rotate(aLocal);
+	return b.invInertiaWorld.transform(torqueWorld);
 }
 
 PX_FORCE_INLINE PxReal avbdEndpointAxisResponse(const AvbdSolverBody& b,
@@ -516,6 +565,12 @@ PX_FORCE_INLINE PxReal avbdEndpointAxisResponse(const AvbdSolverBody& b,
 {
 	if(!avbdBodyResponds(b))
 		return 0.0f;
+	if(b.motion.kind)
+	{
+		const PxVec3 torque = b.q.rotate(rLocal).cross(axis);
+		return b.invMass * b.motion.linear(axis).magnitudeSquared() +
+			b.motion.inverseInertia * b.motion.angular(torque).magnitudeSquared();
+	}
 	return avbdLiveAxisResponse(b.invMass,b.invInertia,b.qStart,b.q,axis,rLocal);
 }
 
@@ -591,6 +646,78 @@ PX_FORCE_INLINE void avbdFloorLoadedContactTangentRho(AvbdRowRef row,
 	const PxReal floor1 = AVBD_CONTACT_CONDITIONING * invH2 / w1;
 	avbdApplyContactPenaltyFloor(row.scalar().rhoT0, floor0);
 	avbdApplyContactPenaltyFloor(row.scalar().rhoT1, floor1);
+}
+
+PX_FORCE_INLINE void avbdFloorContactRowFused(AvbdRowRef row,
+	const PxArray<AvbdSolverBody>& bodies, PxReal invH2)
+{
+	const AvbdRow& hdr = row.header();
+	if((hdr.flags & eAVBD_ROW_CONTACT) == 0 ||
+		(hdr.flags & (eAVBD_ROW_INACTIVE | eAVBD_ROW_SOFT_PAIR)) || invH2 <= 0.0f)
+		return;
+	AvbdScalarRowPayload& s = row.scalar();
+	const PxU32 bodyA = hdr.bodyA, bodyB = hdr.bodyB;
+	const bool respA = bodyA != PX_MAX_U32 && bodyA < bodies.size() && avbdBodyResponds(bodies[bodyA]);
+	const bool respB = bodyB != PX_MAX_U32 && bodyB < bodies.size() && avbdBodyResponds(bodies[bodyB]);
+	if(!respA && !respB)
+		return;
+
+	if((respA && bodies[bodyA].motion.kind) || (respB && bodies[bodyB].motion.kind))
+	{
+		const PxReal dt = 1 / PxSqrt(invH2);
+		avbdFloorContactRho(row, bodies, dt);
+		if(s.lambda < 0) avbdFloorLoadedContactTangentRho(row, bodies, dt);
+		return;
+	}
+	PxVec3 rWorldA(0.0f), rWorldB(0.0f);
+	PxReal wN = 0.0f;
+	if(respA)
+	{
+		const AvbdSolverBody& a = bodies[bodyA];
+		rWorldA = a.q.rotate(s.ogcRA);
+		const PxVec3 jLocal = a.qStart.rotateInv(rWorldA.cross(s.n));
+		wN += a.invMass + jLocal.x * jLocal.x * a.invInertia.x +
+			jLocal.y * jLocal.y * a.invInertia.y + jLocal.z * jLocal.z * a.invInertia.z;
+	}
+	if(respB)
+	{
+		const AvbdSolverBody& b = bodies[bodyB];
+		rWorldB = b.q.rotate(s.ogcRB);
+		const PxVec3 jLocal = b.qStart.rotateInv(rWorldB.cross(s.n));
+		wN += b.invMass + jLocal.x * jLocal.x * b.invInertia.x +
+			jLocal.y * jLocal.y * b.invInertia.y + jLocal.z * jLocal.z * b.invInertia.z;
+	}
+	if(PxIsFinite(wN) && wN > 1.0e-12f)
+		avbdApplyContactPenaltyFloor(s.rho, AVBD_CONTACT_CONDITIONING * invH2 / wN);
+
+	if(s.lambda < 0.0f && s.mu > 0.0f)
+	{
+		const bool sameAnchors = (s.startRelAnchorValid & 2u) != 0u;
+		PxReal w0 = 0.0f, w1 = 0.0f;
+		if(respA)
+		{
+			const AvbdSolverBody& a = bodies[bodyA];
+			const PxVec3 rTA = sameAnchors ? rWorldA : a.q.rotate(s.rA);
+			const PxVec3 j0 = a.qStart.rotateInv(rTA.cross(s.t0));
+			const PxVec3 j1 = a.qStart.rotateInv(rTA.cross(s.t1));
+			w0 += a.invMass + j0.x * j0.x * a.invInertia.x + j0.y * j0.y * a.invInertia.y + j0.z * j0.z * a.invInertia.z;
+			w1 += a.invMass + j1.x * j1.x * a.invInertia.x + j1.y * j1.y * a.invInertia.y + j1.z * j1.z * a.invInertia.z;
+		}
+		if(respB)
+		{
+			const AvbdSolverBody& b = bodies[bodyB];
+			const PxVec3 rTB = sameAnchors ? rWorldB : b.q.rotate(s.rB);
+			const PxVec3 j0 = b.qStart.rotateInv(rTB.cross(s.t0));
+			const PxVec3 j1 = b.qStart.rotateInv(rTB.cross(s.t1));
+			w0 += b.invMass + j0.x * j0.x * b.invInertia.x + j0.y * j0.y * b.invInertia.y + j0.z * j0.z * b.invInertia.z;
+			w1 += b.invMass + j1.x * j1.x * b.invInertia.x + j1.y * j1.y * b.invInertia.y + j1.z * j1.z * b.invInertia.z;
+		}
+		if(PxIsFinite(w0) && w0 > 1.0e-12f && PxIsFinite(w1) && w1 > 1.0e-12f)
+		{
+			avbdApplyContactPenaltyFloor(s.rhoT0, AVBD_CONTACT_CONDITIONING * invH2 / w0);
+			avbdApplyContactPenaltyFloor(s.rhoT1, AVBD_CONTACT_CONDITIONING * invH2 / w1);
+		}
+	}
 }
 
 PX_FORCE_INLINE void avbdApplyAxisImpulse(AvbdSolverBody& b, const PxVec3& axis,
@@ -671,17 +798,29 @@ template<class BodyView>
 PX_FORCE_INLINE PxVec3 avbdContactRelDisp(const AvbdRowConstRef& row,
 	const BodyView& bodies)
 {
+	const AvbdScalarRowPayload& s = row.scalar();
+	const PxU32 bodyA = row.header().bodyA;
+	const PxU32 bodyB = row.header().bodyB;
+	if(s.startRelAnchorValid & 1u)
+	{
+		PxVec3 curA(0.0f), curB(0.0f);
+		if(bodyA != PX_MAX_U32)
+			curA = avbdWorldPoint(bodies[bodyA], s.rA);
+		if(bodyB != PX_MAX_U32)
+			curB = avbdWorldPoint(bodies[bodyB], s.rB);
+		return (curA - curB) - s.startRelAnchor;
+	}
 	PxVec3 dA(0.0f);
 	PxVec3 dB(0.0f);
-	if(row.header().bodyA != PX_MAX_U32)
+	if(bodyA != PX_MAX_U32)
 	{
-		const auto& a = bodies[row.header().bodyA];
-		dA = avbdWorldPoint(a, row.scalar().rA) - (a.pStart + a.qStart.rotate(row.scalar().rA));
+		const auto& a = bodies[bodyA];
+		dA = avbdWorldPoint(a, s.rA) - (a.pStart + a.qStart.rotate(s.rA));
 	}
-	if(row.header().bodyB != PX_MAX_U32)
+	if(bodyB != PX_MAX_U32)
 	{
-		const auto& b = bodies[row.header().bodyB];
-		dB = avbdWorldPoint(b, row.scalar().rB) - (b.pStart + b.qStart.rotate(row.scalar().rB));
+		const auto& b = bodies[bodyB];
+		dB = avbdWorldPoint(b, s.rB) - (b.pStart + b.qStart.rotate(s.rB));
 	}
 	return dA - dB;
 }
@@ -887,15 +1026,21 @@ PX_FORCE_INLINE PxReal avbdEvalC(const AvbdRowConstRef& row, const BodyView& bod
 			(row.scalar().driveStiffness * positionC +
 			 row.scalar().driveDampingOverDt * velocityC) / total : 0.0f;
 	}
-	if(row.scalar().integratedAngular)
+	if(row.scalar().integratedMotion)
 	{
 		PxReal C = row.scalar().C0;
-		if(row.header().bodyA != PX_MAX_U32 && row.header().bodyA < bodies.size())
-			C += row.scalar().jAngA.dot(avbdQuatDeltaApply(
-				bodies[row.header().bodyA].qStart, bodies[row.header().bodyA].q));
-		if(row.header().bodyB != PX_MAX_U32 && row.header().bodyB < bodies.size())
-			C += row.scalar().jAngB.dot(avbdQuatDeltaApply(
-				bodies[row.header().bodyB].qStart, bodies[row.header().bodyB].q));
+		if(row.header().bodyA < bodies.size())
+		{
+			const auto& a = bodies[row.header().bodyA];
+			C += row.scalar().jLinA.dot(a.p - a.pStart);
+			C += row.scalar().jAngA.dot(avbdQuatDeltaApply(a.qStart, a.q));
+		}
+		if(row.header().bodyB < bodies.size())
+		{
+			const auto& b = bodies[row.header().bodyB];
+			C += row.scalar().jLinB.dot(b.p - b.pStart);
+			C += row.scalar().jAngB.dot(avbdQuatDeltaApply(b.qStart, b.q));
+		}
 		return C;
 	}
 	PxReal C = row.scalar().CLin;

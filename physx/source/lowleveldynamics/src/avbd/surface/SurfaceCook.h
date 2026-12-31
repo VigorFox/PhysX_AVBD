@@ -1,13 +1,41 @@
-#pragma once
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
+#ifndef DY_AVBD_SURFACE_COOK_H
+#define DY_AVBD_SURFACE_COOK_H
 #include "SurfaceTable.h"
 #include "geometry/PxTriangleMesh.h"
 #include "foundation/PxArray.h"
-#include <algorithm>
+#include "foundation/PxSort.h"
 namespace physx {
 struct SurfaceCook
 {
     PxArray<SurfaceElement> elements;
     PxArray<PxU32> offsets, refs, order, colorEnds, colors;
+    PxArray<float> vertStiff;
     float minEdge = PX_MAX_F32;
     struct Edge { PxU32 a,b,wing,face; };
     template<class Material>
@@ -43,7 +71,7 @@ struct SurfaceCook
                 edges.pushBack({PxMin(a0,b0),PxMax(a0,b0),e.node[(c+2)%3],i});
             }
         }
-        std::sort(edges.begin(),edges.end(),[](const Edge& x,const Edge& y)
+        PxSort(edges.begin(),edges.size(),[](const Edge& x,const Edge& y)
             {return x.a==y.a?x.b<y.b:x.a<y.a;});
         for(PxU32 i=0;i<edges.size();)
         {
@@ -98,7 +126,20 @@ struct SurfaceCook
         order.resize(n);
         cursor=colorEnds;
         for(PxU32 v=0;v<n;++v) order[cursor[colors[v]]++]=v;
+        vertStiff.resize(n, 0.f);
+        for(PxU32 i=0;i<faces;++i)
+        {
+            const SurfaceElement& e=elements[i];
+            const float mod=(2.f*e.mu+e.lambda)*e.rest.area;
+            for(PxU32 k=0;k<3;++k)
+            {
+                const float s2=e.rest.shape[k].x*e.rest.shape[k].x+e.rest.shape[k].y*e.rest.shape[k].y;
+                vertStiff[e.node[k]]+=mod*s2;
+            }
+        }
         return true;
     }
 };
 }
+
+#endif // DY_AVBD_SURFACE_COOK_H

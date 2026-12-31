@@ -1,5 +1,28 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
 
 #ifndef DY_AVBD_VBD_H
 #define DY_AVBD_VBD_H
@@ -96,9 +119,25 @@ PX_FORCE_INLINE bool avbdSoftBuildTri(AvbdSoftTri& tri, PxU32 i0, PxU32 i1,
 	return true;
 }
 
-PX_FORCE_INLINE void avbdSoftPredict(AvbdSoftParticle* particles, PxU32 nbParticles,
-	const PxVec3& gravity, PxReal dt)
+PX_FORCE_INLINE PxReal avbdSpeedLimitSq(PxReal limit)
 {
+	// The public default exceeds sqrt(FLT_MAX).
+	return limit >= PxSqrt(PX_MAX_F32) ? PX_MAX_F32 : PxSqr(PxMax(0.0f, limit));
+}
+
+PX_FORCE_INLINE void avbdLimitSoftVelocity(PxVec3& velocity, PxReal limitSq)
+{
+	if(limitSq == PX_MAX_F32)
+		return;
+	const PxReal speedSq = velocity.magnitudeSquared();
+	if(speedSq > limitSq)
+		velocity *= PxSqrt(limitSq / speedSq);
+}
+
+PX_FORCE_INLINE void avbdSoftPredict(AvbdSoftParticle* particles, PxU32 nbParticles,
+	const PxVec3& gravity, PxReal dt, PxReal maxSpeed)
+{
+	const PxReal limitSq = avbdSpeedLimitSq(maxSpeed);
 	for(PxU32 i = 0; i < nbParticles; ++i)
 	{
 		AvbdSoftParticle& sp = particles[i];
@@ -110,19 +149,34 @@ PX_FORCE_INLINE void avbdSoftPredict(AvbdSoftParticle* particles, PxU32 nbPartic
 			continue;
 		}
 		sp.vel += gravity * dt;
+		avbdLimitSoftVelocity(sp.vel, limitSq);
 		sp.pHat = sp.p + sp.vel * dt;
 	}
 }
 
-PX_FORCE_INLINE void avbdSoftWriteback(AvbdSoftParticle* particles, PxU32 nbParticles, PxReal dt)
+PX_FORCE_INLINE void avbdSoftWriteback(AvbdSoftParticle* particles, PxU32 nbParticles, PxReal dt,
+	PxReal linearDamping, PxReal settlingThreshold, PxReal settlingDamping)
 {
 	const PxReal invH = (dt > 0.0f) ? (1.0f / dt) : 0.0f;
+	PxReal peakSq = 0.0f;
 	for(PxU32 i = 0; i < nbParticles; ++i)
 	{
 		AvbdSoftParticle& sp = particles[i];
 		if(sp.invMass <= 0.0f)
 			continue;
 		sp.vel = (sp.p - sp.pStart) * invH;
+		peakSq = PxMax(peakSq, sp.vel.magnitudeSquared());
+	}
+	// Settling is an actor-wide condition. Do not damp individual slow
+	// vertices while the rest of a sheet or volume is still moving.
+	PxReal damping = PxMax(0.0f, linearDamping);
+	if(peakSq < avbdSpeedLimitSq(settlingThreshold))
+		damping += PxMax(0.0f, settlingDamping);
+	if(damping > 0.0f)
+	{
+		const PxReal scale = 1.0f / (1.0f + damping * dt);
+		for(PxU32 i = 0; i < nbParticles; ++i)
+			particles[i].vel *= scale;
 	}
 }
 

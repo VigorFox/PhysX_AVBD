@@ -93,7 +93,6 @@ namespace Sc
 						ConstraintCore&			mCore;
 						ConstraintInteraction*	mInteraction;	// PT: why do we have an interaction object here?
 						BodySim*				mBodies[2];
-                        ConstraintInteraction** mSupportInteractions;
 						PxU8					mFlags;
 	};
 } // namespace Sc

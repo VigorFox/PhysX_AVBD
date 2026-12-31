@@ -1,5 +1,29 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 void AvbdDynamicsContext::sampleLoopRows(PxU32 root, PxU32 idx)
 {
     const auto &group = mRigidGroups[root];
@@ -55,7 +79,7 @@ void AvbdDynamicsContext::sampleLoopRows(PxU32 root, PxU32 idx)
             accumulateRigidConstraintRow(member, r, invH2, a);
             if (!a.consistent)
             {
-                block.failed.store(true);
+                block.setFailed(true);
                 return;
             }
             auto *dest = member == id ? H : block.peerData[sample.edge].h;
@@ -129,7 +153,7 @@ void AvbdDynamicsContext::solveLoopGroup(PxU32 root, PxReal invH2)
     auto &group = mRigidGroups[root];
     ++group.attempts;
     auto &block = *mLoopScratch[group.loopSlot];
-    if (block.failed.load(std::memory_order_relaxed))
+    if (block.isFailed())
     {
         PxAtomicExchange(&mLocalDomainFailed, 1);
         return;
@@ -224,11 +248,7 @@ void AvbdDynamicsContext::solveLoopGroup(PxU32 root, PxReal invH2)
         for (PxU32 s = 0; valid && s < block.geometryRows.size(); ++s)
         {
             const auto &row = mRows[block.geometryRows[s]];
-            if (!(row.header().flags & eAVBD_ROW_INACTIVE) &&
-                row.header().kernelId == eAVBD_ROW_KERNEL_TETRAHEDRON)
-                valid = tetrahedronPath(row, mTetrahedronMaterials[row.header().geometryIndex - 1], mRowSupports,
-                                        mBodies, poses);
-            if (valid && row.header().kernelId == eAVBD_ROW_KERNEL_NP_CONTACT)
+            if (row.header().kernelId == eAVBD_ROW_KERNEL_NP_CONTACT)
                 valid = localNpCandidateAdmissible(row, poses);
         }
         if (mStep.profile)

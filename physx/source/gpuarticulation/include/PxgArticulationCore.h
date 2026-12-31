@@ -100,6 +100,7 @@ namespace physx
 		void pushImpulse(CUstream solverStream);
 		void solveAvbdInternalAndFlush(const PxReal dt, const PxReal invDt, const PxReal articulationBiasCoefficient,
 			CUdeviceptr sharedDesc, const PxU32 numSweeps, const bool onlyIfDirty, const bool velocityIteration);
+		bool hasAvbdTendonsOrMimics() const;
 
 		void stepArticulation(const PxReal stepDt);
 		void averageDeltaV(const PxU32 nbSlabs, CUstream stream, float4* velocities, const PxU32 partitionId,

@@ -1,5 +1,29 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 static bool isLoopEquality(const AvbdRowConstRef &row)
 {
     return row.header().kernelId == eAVBD_ROW_KERNEL_CONSTRAINT && !row.header().supportCount &&
@@ -33,7 +57,7 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
         for (unsigned j = 0; j < a.count; ++j)
         {
             const auto b = a.blocks[j];
-            if (b >= mBodies.size() || mBodies[b].hasArticEffMass || nodalTouched[b])
+            if (b >= mBodies.size() || mBodies[b].hasArticEffMass || mBodies[b].motion.kind || nodalTouched[b])
             {
                 excluded = true;
                 break;
@@ -59,7 +83,7 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
         if (u == v)
             continue;
         if (mRigidGroups[v].count > mRigidGroups[u].count)
-            std::swap(u, v);
+            PxSwap(u, v);
         auto &a = mRigidGroups[u];
         auto &b = mRigidGroups[v];
         if (!a.leafCount || !b.leafCount || a.leafCount + b.leafCount > AvbdRigidLoop::Leaves ||
@@ -146,7 +170,7 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
                         !(row.header().flags & eAVBD_ROW_CONTACT) || (row.header().flags & eAVBD_ROW_INACTIVE))
                         continue;
                     auto b = row.header().bodyA == id ? row.header().bodyB : row.header().bodyA;
-                    if (b >= mRigidGroupRoots.size() || !writable[b] || mBodies[b].hasArticEffMass || nodalTouched[b] ||
+                    if (b >= mRigidGroupRoots.size() || !writable[b] || mBodies[b].hasArticEffMass || mBodies[b].motion.kind || nodalTouched[b] ||
                         mRigidGroupRoots[b] != b || mRigidGroups[b].count != 1 || refs[b] + refs[root] > 1024)
                         continue;
                     if (!scores[b])
@@ -245,7 +269,7 @@ void AvbdDynamicsContext::bindRigidLoopRows(PxU32 root, const PxArray<PxU32> &me
         if (row.bodyB != row.bodyA && row.bodyB < mRigidGroupRoots.size() && mRigidGroupRoots[row.bodyB] == root)
             sample.ids[sample.n++] = memberIndex[row.bodyB];
         if (sample.n == 2 && sample.ids[1] < sample.ids[0])
-            std::swap(sample.ids[0], sample.ids[1]);
+            PxSwap(sample.ids[0], sample.ids[1]);
     }
     block.bake(group.count, samples);
     block.geometryRows.clear();
@@ -262,7 +286,7 @@ void AvbdDynamicsContext::bindRigidLoopRows(PxU32 root, const PxArray<PxU32> &me
         {
             auto j = block.perm[row.ids[1]];
             if (j < pivot)
-                std::swap(pivot, j);
+                PxSwap(pivot, j);
             unsigned edge = 0;
             while (edge < block.nb[pivot] && block.after[pivot][edge] != j)
                 ++edge;
@@ -276,7 +300,7 @@ void AvbdDynamicsContext::bindRigidLoopRows(PxU32 root, const PxArray<PxU32> &me
         block.incidence[pivot].pushBack(slot);
         const auto ri = mRigidGroupRows[group.rowStart + slot].row;
         const auto kernel = mRows[ri].header().kernelId;
-        if (kernel == eAVBD_ROW_KERNEL_NP_CONTACT || kernel == eAVBD_ROW_KERNEL_TETRAHEDRON)
+        if (kernel == eAVBD_ROW_KERNEL_NP_CONTACT)
             block.geometryRows.pushBack(ri);
     }
 }
@@ -418,7 +442,7 @@ bool AvbdDynamicsContext::dispatchReadyWave(const LoopWave &w)
         totalLoopBodies += grp.count;
         auto &b = *mLoopScratch[grp.loopSlot];
         if (b.wholeLoopJob)
-            b.failed.store(false, std::memory_order_relaxed);
+            b.setFailed(false);
         else
         {
             b.resetTasks();
@@ -472,18 +496,18 @@ void AvbdDynamicsContext::runReadySeed(unsigned first, unsigned end, bool parall
             {
                 const unsigned pivot = b.post[walk];
                 sampleLoopRows(job.root, pivot);
-                if (b.failed.load(std::memory_order_relaxed))
+                if (b.isFailed())
                     break;
                 AvbdLocalNonlinearGroupArgs args = {NULL, &b};
                 args.pivot = pivot;
                 mKernels.launch(AVBD_LOCAL_NONLINEAR_GROUP, &args);
                 if (!args.solved)
                 {
-                    b.failed.store(true, std::memory_order_relaxed);
+                    b.setFailed(true);
                     break;
                 }
             }
-            if (!b.failed.load(std::memory_order_relaxed))
+            if (!b.isFailed())
             {
                 for (unsigned pivot = 0; pivot < b.n; ++pivot)
                     if (b.parent[pivot] == AvbdRigidLoop::Bodies)
@@ -499,11 +523,11 @@ void AvbdDynamicsContext::runReadySeed(unsigned first, unsigned end, bool parall
         {
             AvbdLocalNonlinearGroupArgs args = {NULL, &b};
             args.pivot = i;
-            if (!b.failed.load(std::memory_order_relaxed))
+            if (!b.isFailed())
             {
                 mKernels.launch(AVBD_LOCAL_NONLINEAR_GROUP, &args);
                 if (!args.solved)
-                    b.failed.store(true, std::memory_order_relaxed);
+                    b.setFailed(true);
             }
             if (b.parent[i] == AvbdRigidLoop::Bodies)
             {
@@ -529,13 +553,13 @@ void AvbdDynamicsContext::runReadyBack(unsigned root, unsigned i, bool parallel)
     args.pivot = i;
     args.reverse = true;
     // Drain every reserved continuation even when an ancestor could not factor.
-    if (!b.failed.load(std::memory_order_relaxed))
+    if (!b.isFailed())
     {
         mKernels.launch(AVBD_LOCAL_NONLINEAR_GROUP, &args);
         if (args.solved)
             prepareBackTrial(root, i);
         else
-            b.failed.store(true, std::memory_order_relaxed);
+            b.setFailed(true);
     }
     const auto count = b.childCount[i];
     if (parallel && b.splitBack(i))

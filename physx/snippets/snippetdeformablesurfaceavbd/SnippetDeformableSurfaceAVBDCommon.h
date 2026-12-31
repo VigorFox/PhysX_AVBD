@@ -1,6 +1,7 @@
 #pragma once
 #include "PxPhysicsAPI.h"
 #include "extensions/PxDeformableSurfaceExt.h"
+#include <cstdlib>
 #if defined(SNIPPET_AVBD_NATIVE_CUDA)
 #include "extensions/PxCudaHelpersExt.h"
 #endif
@@ -520,7 +521,10 @@ inline physx::PxDeformableSurface* createRotatingSphereSurface(physx::PxPhysics&
 	}
 	PxDeformableSurfaceExt::distributeDensityToVertices(*surface, 500.0f, thickness, buffers.positions);
 	surface->setSelfCollisionFilterDistance(thickness * 2.5f);
-	surface->setSolverIterationCounts(4, 1);
+	// The CUDA scene reads the actor budget. The launch parser validates the override.
+	const char* budget = std::getenv("PHYSX_AVBD_LOCAL_ITERATIONS");
+	const int parsedBudget = budget ? std::atoi(budget) : 4;
+	surface->setSolverIterationCounts(parsedBudget > 0 ? physx::PxU32(parsedBudget) : 4u, 1);
 	surface->setLinearDamping(0.0f);
 	surface->setDeformableBodyFlag(PxDeformableBodyFlag::eDISABLE_SELF_COLLISION, !material.selfCollision);
 	surface->setMaxLinearVelocity(1000.0f);

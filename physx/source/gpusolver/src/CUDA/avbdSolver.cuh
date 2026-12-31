@@ -31,6 +31,7 @@
 #include "avbd/DyAvbdRigidPrediction.h"
 #include "avbd/DyAvbdRigidContactStep.h"
 #include "avbd/DyAvbdVelocityContact.h"
+#include "avbd/AvbdSoftRigidCoupling.h"
 
 namespace physx
 {
@@ -132,7 +133,11 @@ namespace physx
 		PxU32 isDynamic;
 		PxU32 hasContact;
 		PxU32 pairLane;
-		PxU32 reserved;
+		union
+		{
+			PxU32 reserved;
+			PxReal maxPenBias;
+		};
 	}
 	PX_ALIGN_SUFFIX(16);
 
@@ -155,7 +160,7 @@ namespace physx
 		PxU32 flags;            // AvbdGpuRowFlags bitmask
 		PxReal minForce;
 		PxVec3 tangentArmA;
-		PxReal pad0;
+		PxReal slidingFriction;
 		PxVec3 tangentArmB;
 		PxReal pad1;
 		PxVec3 fsSelfMass;       // self-contact diagonal preconditioner on looped trees
@@ -234,6 +239,8 @@ namespace physx
 		PxVec3 spin2A;
 		PxVec3 spin1B;
 		PxVec3 spin2B;
+		PxReal slidingFriction;
+		PxReal padT[3];
 	}
 	PX_ALIGN_SUFFIX(16);
 
@@ -468,6 +475,17 @@ namespace physx
 		PxReal beta;
 		PxReal bounceThreshold;
 		PxReal lengthScale;
+
+		// Unified soft-rigid coupling CSR (Route B).
+		AvbdGpuCouplingRow* softCouplingRows;
+		AvbdGpuFemAttachRow* softFemAttachRows;
+		AvbdCouplingCounters* softCouplingCounters;
+		PxU32* softCouplingCounts;
+		PxU32* softCouplingOffsets;
+		PxU32* softCouplingCursors;
+		PxU32* softCouplingRowIds;
+		PxU32 softCouplingCapacity;
+		PxU32 softFemAttachCapacity;
 	};
 
 	struct AvbdGpuPreIntDesc

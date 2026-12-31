@@ -1,13 +1,39 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
-#pragma once
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
+#ifndef DY_AVBD_RIGID_LOOP_H
+#define DY_AVBD_RIGID_LOOP_H
 #include <cmath>
 #include "foundation/PxUserAllocated.h"
 #include "foundation/PxTransform.h"
-#include <algorithm>
-#include <atomic>
+#include "foundation/PxAtomic.h"
 #include "foundation/PxArray.h"
-#include <cstdint>
+#include "foundation/PxMath.h"
+#include "foundation/PxMemory.h"
+#include "foundation/PxSort.h"
 
 // Eliminate six spatial coordinates at a time. The symbolic fill pattern is
 // baked from the same row endpoints, including inactive slots that may turn on.
@@ -17,6 +43,9 @@ namespace Dy
 {
 struct AvbdRigidLoop : PxUserAllocated
 {
+    PX_NOCOPY(AvbdRigidLoop)
+public:
+    AvbdRigidLoop() {}
     enum
     {
         Bodies = 32,
@@ -40,7 +69,7 @@ struct AvbdRigidLoop : PxUserAllocated
     }
     double g[Bodies][Width], v[Bodies][Width], step[Bodies][Width];
     unsigned savedCount = Bodies + 1;
-    uint32_t savedEdges[Bodies];
+    PxU32 savedEdges[Bodies];
     template <unsigned N> static bool factor(double (&a)[N][N], unsigned n)
     {
         for (unsigned i = 0; i < n; ++i)
@@ -80,7 +109,7 @@ struct AvbdRigidLoop : PxUserAllocated
     }
 
     unsigned n = 0, order[Bodies], perm[Bodies], nb[Bodies], after[Bodies][Bodies];
-    using Mask = uint32_t;
+    using Mask = PxU32;
     static unsigned population(Mask word)
     {
         unsigned count = 0;
@@ -126,9 +155,9 @@ struct AvbdRigidLoop : PxUserAllocated
             for (unsigned j = 1; j + 1 < count; ++j)
             {
                 const auto width = population(ring[j]), right = size - left - width;
-                if (4 * std::min(left, right) >= size)
+                if (4 * PxMin(left, right) >= size)
                 {
-                    const auto cost = width * (Bodies + 1) + std::max(left, right);
+                    const auto cost = width * (Bodies + 1) + PxMax(left, right);
                     if (cost < best)
                     {
                         best = cost;
@@ -145,17 +174,30 @@ struct AvbdRigidLoop : PxUserAllocated
     template <class Samples> void bake(unsigned bodies, const Samples &samples)
     {
         n = bodies;
-        uint32_t adjacent[Bodies] = {}, alive = n == 32 ? ~uint32_t(0) : (uint32_t(1) << n) - 1;
+        PxU32 adjacent[Bodies] = {}, alive = n == 32 ? ~PxU32(0) : (PxU32(1) << n) - 1;
         for (const auto &s : samples)
             if (s.n == 2)
             {
-                adjacent[s.ids[0]] |= uint32_t(1) << s.ids[1];
-                adjacent[s.ids[1]] |= uint32_t(1) << s.ids[0];
+                adjacent[s.ids[0]] |= PxU32(1) << s.ids[1];
+                adjacent[s.ids[1]] |= PxU32(1) << s.ids[0];
             }
-        if (savedCount == n && std::equal(adjacent, adjacent + n, savedEdges))
-            return;
+        if (savedCount == n)
+        {
+            bool same = true;
+            for (unsigned i = 0; i < n; ++i)
+            {
+                if (adjacent[i] != savedEdges[i])
+                {
+                    same = false;
+                    break;
+                }
+            }
+            if (same)
+                return;
+        }
         savedCount = n;
-        std::copy(adjacent, adjacent + n, savedEdges);
+        if (n)
+            PxMemCopy(savedEdges, adjacent, sizeof(PxU32) * n);
         unsigned priority[Bodies] = {};
         separatorDepth(adjacent, alive, 0, priority);
         for (unsigned p = 0; p < n; ++p)
@@ -173,21 +215,21 @@ struct AvbdRigidLoop : PxUserAllocated
                 }
             perm[best] = p;
             order[p] = best;
-            alive &= ~(uint32_t(1) << best);
+            alive &= ~(PxU32(1) << best);
             auto next = adjacent[best] & alive;
             nb[p] = 0;
             for (unsigned i = 0; i < n; ++i)
                 if ((next >> i) & 1)
                 {
                     after[p][nb[p]++] = i;
-                    adjacent[i] |= next & ~(uint32_t(1) << i);
+                    adjacent[i] |= next & ~(PxU32(1) << i);
                 }
         }
         for (unsigned i = 0; i < n; ++i)
         {
             for (unsigned s = 0; s < nb[i]; ++s)
                 after[i][s] = perm[after[i][s]];
-            std::sort(after[i], after[i] + nb[i]);
+            PxSort(after[i], nb[i]);
         }
         bakeTree();
         unsigned size = 0;
@@ -206,7 +248,7 @@ struct AvbdRigidLoop : PxUserAllocated
         for (const auto &row : samples)
             if (row.n == 2)
             {
-                const auto a = perm[row.ids[0]], b = perm[row.ids[1]], i = std::min(a, b), j = std::max(a, b);
+                const auto a = perm[row.ids[0]], b = perm[row.ids[1]], i = PxMin(a, b), j = PxMax(a, b);
                 rawSlot[edgeOffset[i] + cell[i][j] - base[i] - 1] = 0;
             }
         unsigned raw = 0;
@@ -235,15 +277,17 @@ struct AvbdRigidLoop : PxUserAllocated
     physx::PxArray<Contribution> peerData;
     struct Counter
     {
-        std::atomic<unsigned> value;
+        volatile PxI32 value;
         unsigned char padding[60];
     };
     Counter pending[Bodies];
     unsigned post[Bodies], backWork[Bodies];
-    uint32_t forkMask = 0;
+    PxU32 forkMask = 0;
     unsigned char forkTicket[Bodies];
-    std::atomic<bool> failed{false};
+    volatile PxI32 failed = 0;
     unsigned locks[Bodies];
+    PX_FORCE_INLINE void setFailed(bool flag) { PxAtomicExchange(&failed, flag ? 1 : 0); }
+    PX_FORCE_INLINE bool isFailed() const { return failed != 0; }
     // Each raw row is produced by its first pivot. All other supports are
     // ancestors of that pivot in the filled elimination tree.
     void bakeTree()
@@ -276,15 +320,15 @@ struct AvbdRigidLoop : PxUserAllocated
             backWork[i] = 2 + nb[i];
             for (unsigned j = 0; j < childCount[i]; ++j)
                 backWork[i] += backWork[children[i][j]];
-            std::sort(children[i], children[i] + childCount[i],
-                      [&](unsigned a, unsigned b) { return backWork[a] > backWork[b]; });
+            PxSort(children[i], childCount[i],
+                   [&](unsigned a, unsigned b) { return backWork[a] > backWork[b]; });
         }
         forkMask = 0;
         for (unsigned slot = 0; slot < 2; ++slot)
         {
             unsigned best = Bodies, most = 0;
             for (unsigned i = 0; i < n; ++i)
-                if (childCount[i] > 1 && !(forkMask & (uint32_t(1) << i)))
+                if (childCount[i] > 1 && !(forkMask & (PxU32(1) << i)))
                 {
                     const unsigned siblingWork = backWork[i] - backWork[children[i][0]] - (2 + nb[i]);
                     if (siblingWork > most)
@@ -295,7 +339,7 @@ struct AvbdRigidLoop : PxUserAllocated
                 }
             if (best == Bodies || most < 4)
                 break;
-            forkMask |= uint32_t(1) << best;
+            forkMask |= PxU32(1) << best;
             forkTicket[best] = static_cast<unsigned char>(forkCount++);
         }
         unsigned cursor = 0;
@@ -311,17 +355,17 @@ struct AvbdRigidLoop : PxUserAllocated
     }
     bool splitBack(unsigned i) const
     {
-        return (forkMask & (uint32_t(1) << i)) != 0;
+        return (forkMask & (PxU32(1) << i)) != 0;
     }
     void resetTasks()
     {
-        failed.store(false, std::memory_order_relaxed);
+        setFailed(false);
         for (unsigned i = 0; i < n; ++i)
-            pending[i].value.store(childCount[i] + 1, std::memory_order_relaxed);
+            PxAtomicExchange(&pending[i].value, PxI32(childCount[i] + 1));
     }
     bool arrive(unsigned i)
     {
-        return pending[i].value.fetch_sub(1, std::memory_order_acq_rel) == 1;
+        return PxAtomicDecrement(&pending[i].value) == 0;
     }
     void clearColumn(unsigned i)
     {
@@ -475,3 +519,5 @@ struct AvbdRigidLoop : PxUserAllocated
 };
 } // namespace Dy
 } // namespace physx
+
+#endif // DY_AVBD_RIGID_LOOP_H

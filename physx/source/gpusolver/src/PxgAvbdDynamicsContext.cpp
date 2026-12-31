@@ -31,7 +31,6 @@
 #include "PxgArticulationCore.h"
 #include "PxgAvbdCudaSolverCore.h"
 #include <cstdlib>
-#include <cstring>
 
 namespace physx
 {

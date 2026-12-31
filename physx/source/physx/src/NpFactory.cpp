@@ -556,42 +556,8 @@ void NpFactory::addConstraint(PxConstraint* npConstraint, bool lock)
 	addToTracking(mConstraintTracking, npConstraint, mTrackingMutex, lock);
 }
 
-PxConstraint* NpFactory::createConstraint(PxRigidActor* const* actors, PxU32 count,
-    PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize)
-{
-    if(count != 4 || !shaders.tetrahedronPrep || shaders.elasticFramePrep || shaders.solverPrep || shaders.visualize ||
-       !NpConstraint::validateMaterialFlags(shaders.flag) || dataSize > 65535 ||
-       !NpConstraint::validateActors(actors, count))
-    {
-        PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL,
-            "createConstraint: four-body material requires four valid supports, a tetrahedron shader, collision enabled, and CPU storage.");
-        return NULL;
-    }
-    NpConstraint* c;
-    {
-        PxMutex::ScopedLock lock(mConstraintPoolLock);
-        c = mConstraintPool.construct(actors[0], actors[1], connector, shaders, dataSize, actors[2], actors[3]);
-    }
-    addConstraint(c);
-    connector.connectToConstraint(c);
-    return c;
-}
-
 PxConstraint* NpFactory::createConstraint(PxRigidActor* actor0, PxRigidActor* actor1, PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize)
 {
-    if(shaders.elasticFramePrep && (!shaders.solverPrep || shaders.tetrahedronPrep ||
-        !actor0 || !actor1 || !actor0->is<PxRigidDynamic>() || !actor1->is<PxRigidDynamic>() ||
-        (shaders.flag&PxConstraintFlag::eGPU_COMPATIBLE)))
-    {
-        PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER,PX_FL,
-            "Elastic-frame material requires two dynamic actors and a CPU solverPrep fallback.");
-        return NULL;
-    }
-    if(shaders.tetrahedronPrep)
-    {
-        PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL, "createConstraint: use the full actor-set overload for a tetrahedron shader.");
-        return NULL;
-    }
 	PX_CHECK_AND_RETURN_NULL((actor0 && actor0->getConcreteType()!=PxConcreteType::eRIGID_STATIC) || (actor1 && actor1->getConcreteType()!=PxConcreteType::eRIGID_STATIC), "createConstraint: At least one actor must be dynamic or an articulation link");
 
 	NpConstraint* npConstraint;

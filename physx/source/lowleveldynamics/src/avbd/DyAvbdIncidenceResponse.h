@@ -1,5 +1,29 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 #ifndef DY_AVBD_INCIDENCE_RESPONSE_H
 #define DY_AVBD_INCIDENCE_RESPONSE_H
 #include "DyAvbdContactPotential.h"
@@ -14,7 +38,7 @@ template<class Law> PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdIncidenceTraction(
     PxReal (&pressure)[3],PxReal (&slope)[3])
 {
     const PxReal series=1/(1+law.rho*soft),rho=law.rho*series;
-    const auto normal=avbdOGCNormalEnvelope(gap+motion.x,law.lambda*series,rho,law.contactRadius,law.contactStiffness);
+    const auto normal=avbdBoundedNormalEnvelope(gap+motion.x,law.lambda*series,rho,law.contactRadius,law.contactStiffness,-law.minLambda);
     pressure[0]=normal.force;slope[0]=normal.hessian;
     pressure[1]=pressure[2]=slope[1]=slope[2]=0;
     if(law.mu<=0 || pressure[0]<=0 || law.rhoT0<=0)return;

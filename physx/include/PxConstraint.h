@@ -82,9 +82,6 @@ struct PxConstraintShaderTable
 	PxConstraintSolverPrep	solverPrep;	//!< solver constraint generation function
 	PxConstraintVisualize	visualize;	//!< constraint visualization function
 	PxConstraintFlag::Enum	flag;		//!< constraint flags
-    // Mutually exclusive with solverPrep. Four declared supports, CPU only.
-    PxConstraintTetrahedronPrep tetrahedronPrep = NULL;
-    PxConstraintElasticFramePrep elasticFramePrep = NULL;
 };
 
 /**
@@ -268,18 +265,6 @@ public:
 
 	// for internal use only
 	virtual PxConstraintGPUIndex getGPUIndex() const = 0;
-
-    /** Ordered support access. Pair getActors returns the first two supports;
-        pair setActors cannot rebind a four-body constraint. Full-set rebind is
-        atomic and is rejected while any old or new support scene is running.
-        Multi-body getForce, finite break forces, nonzero response thresholds,
-        collision suppression, shader replacement and serialization are unsupported.
-        Supported flags are COLLISION_ENABLED (required), ALWAYS_UPDATE and
-        DISABLE_CONSTRAINT; the two-body visualization callback is unsupported.
-        Deleting any support invalidates the constraint until a full-set rebind. */
-    virtual PxU32 getNbActors() const = 0;
-    virtual PxU32 getActors(PxRigidActor** actors, PxU32 capacity) const = 0;
-    virtual bool setActors(PxRigidActor* const* actors, PxU32 count) = 0;
 
 	/**
 	\endcond

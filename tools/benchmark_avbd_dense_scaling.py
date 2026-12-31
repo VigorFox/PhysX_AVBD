@@ -15,7 +15,8 @@ import re
 import statistics as st
 import subprocess
 
-from avbd_pipeline_harness import DEVELOPMENT_STAGES, development_decision
+from avbd_pipeline_harness import (DEFAULT_ITERATIONS, DEVELOPMENT_STAGES, budget_decision,
+                                   development_decision, iterations as plan_iterations)
 from avbd_benchmark_host import cpu_ticks, process_affinity, runtime_binaries, wait_child
 
 
@@ -77,12 +78,18 @@ def check_comparison_binaries(baseline, candidate):
                 if not re.fullmatch(solver, name)), "Unmatched runtime dependencies or snippets")
 
 
-def profile_metrics(lines, case, frames, workers, log):
+def profile_metrics(lines, case, frames, workers, log, iterations=DEFAULT_ITERATIONS):
     """Read original counters with their real scopes; an unused path is not zero cost."""
     selected = SLOW if case == "five" else list(range(51, 151))
     phases = tags(lines, "AVBD_COMMON_FRAME")
-    require(len(phases) == frames and all(r["iterations"] == "4" and r["bdf"] == r["poseForcePublications"] == "1"
+    require(len(phases) == frames and all(r["iterations"] == str(iterations)
+                                          and r.get("status", "ACCEPTED") == "ACCEPTED"
+                                          and r["bdf"] == r["poseForcePublications"] == "1"
                                           for r in phases), str(log))
+    budgets = tags(lines, "AVBD_LOCAL_BUDGET")
+    if budgets:
+        require(len(budgets) == frames and all(r["budget"] == r["iterations"] == str(iterations)
+                                                and r["status"] == "ACCEPTED" for r in budgets), str(log))
     dispatch = tags(lines, "AVBD_LOCAL_DISPATCH")
     require(len(dispatch) == frames and all(int(r["queuePeak"]) <= 4 * workers
                                            and int(r["primalMaxRows"]) <= 256 and int(r["primalMaxBlocks"]) <= 32
@@ -91,7 +98,7 @@ def profile_metrics(lines, case, frames, workers, log):
         replicas_grid, = tags(lines, "DRAPE_GRID")
         nodes = 4 * int(replicas_grid["vertices"])
         counts = tags(lines, "AVBD_BLOCK_DOF")
-        require(len(counts) == frames and all(int(r["particle3"]) == nodes and int(r["nodalSolves"]) == 4*nodes
+        require(len(counts) == frames and all(int(r["particle3"]) == nodes and int(r["nodalSolves"]) == iterations*nodes
                                               for r in counts), str(log))
         require(all(int(counts[i-1]["mixedContactRows"]) > 0 for i in selected), str(log))
     def values(name, field, **match):
@@ -110,7 +117,7 @@ def profile_metrics(lines, case, frames, workers, log):
         prefix_parts.append(avg("AVBD_LOCAL_PREPARE", "ms", part=part)
                             if any(r.get("part") == part for r in tags(lines, "AVBD_LOCAL_PREPARE")) else None)
     contact_native = sum(prefix_parts) + preparation if all(v is not None for v in prefix_parts) else None
-    record = dict(fourSweeps=all(r["iterations"] == "4" for r in phases),
+    record = dict(actualIterations=int(phases[0]["iterations"]),
                   singlePublication=all(r["poseForcePublications"] == "1" for r in phases),
                   primalSpanMs=span if waves else None,
                   primalConcurrency=avg("AVBD_LOCAL_STAGE", "taskMs", stage="0") / span if span else None,
@@ -186,19 +193,27 @@ def observe(case, lines, rc, source, workers=None):
             coverage[pair] = 0 < contact <= frames
             quality[pair + ".departure"] = (contact < int(event["departureFrame"]) <= 330
                                              if "departureFrame" in event else None)
+        # Geometric separation and sustained outward rebound velocity are distinct observations.
+        residence = [r for r in tags(lines, "FIVE_CONTACT_RESIDENCE") if r.get("pair") == "prism-sphere"]
+        entry = next((int(r["contactFrame"]) for r in events if r.get("pair") == "prism-sphere"), 0)
+        separation = residence[0] if len(residence) == 1 else {}
+        coverage["prism-sphere.separation"] = (
+            int(separation["firstEntry"]) == entry and 0 < entry < int(separation["sustainedExit"]) <= frames
+            if "firstEntry" in separation and "sustainedExit" in separation else None)
     return dict(source=source, safety=safety, coverage=coverage, quality=quality,
                 exitCode=rc, route=route, gate=gate)
 
 
-def run(sdk, out, case, workers, rep, profile, timeout, registered=False):
+def run(sdk, out, case, workers, rep, profile, timeout, registered=False, iterations=DEFAULT_ITERATIONS):
     kind, name, frames = CASES[case]
     exe = next((p for p in runtime_binaries(sdk, (f"SnippetDeformable{kind}AVBD",))
                 if p.name.startswith(f"SnippetDeformable{kind}AVBD")), None)
     require(exe is not None and exe.is_file(), f"Missing SnippetDeformable{kind}AVBD under {sdk}")
     stem = f"{case}-{workers}-" + ("profile" if profile else str(rep))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PHYSX_AVBD_", "PHYSX_NP_", "PHYSX_SNIPPET_"))}
-    if registered:
-        env.update(PHYSX_AVBD_COMMON_STEP="budget", PHYSX_AVBD_LOCAL_ITERATIONS="4")
+    env.update(PHYSX_AVBD_COMMON_STEP="budget", PHYSX_AVBD_LOCAL_ITERATIONS=str(iterations))
+    # Four remains compatible with the original binaries that predate the CLI override.
+    options = [] if iterations == DEFAULT_ITERATIONS else [f"--iterations={iterations}"]
     csvfile = out / (stem + ".csv")
     if profile:
         env.update(PHYSX_AVBD_COMMON_STATS="1", PHYSX_AVBD_LOCAL_PROFILE="1")
@@ -208,7 +223,7 @@ def run(sdk, out, case, workers, rep, profile, timeout, registered=False):
     with log.open("wb") as stream:
         before = cpu_ticks()
         with subprocess.Popen([str(exe), "--headless", "--case=" + name, f"--frames={frames}",
-                               f"--dispatcher-threads={workers}"], env=env, stdout=stream, stderr=subprocess.STDOUT) as child:
+                               f"--dispatcher-threads={workers}", *options], env=env, stdout=stream, stderr=subprocess.STDOUT) as child:
             try:
                 rc, cpu = wait_child(child, timeout)
             except subprocess.TimeoutExpired:
@@ -218,14 +233,14 @@ def run(sdk, out, case, workers, rep, profile, timeout, registered=False):
         after = cpu_ticks()
     lines = log.read_text(errors="replace").splitlines()
     observation = observe(case, lines, rc, str(log), workers)
+    observation["safety"]["requestedBudget"] = observation["route"].get("iterations") == str(iterations)
     if rc is None:
         observation["safety"]["withinTimeout"] = False
     gate = observation["gate"]
     if registered:
-        require(development_decision("quality", [observation])["status"] == "PASS"
-                and observation["route"].get("iterations") == "4", f"Release gate failed: {log}")
+        require(development_decision("quality", [observation])["status"] == "PASS", f"Release gate failed: {log}")
     system_sample = before and after and cpu is not None and after[0] > before[0]
-    record = dict(case=case, workers=workers, rep=rep, gate=gate, observation=observation,
+    record = dict(case=case, workers=workers, rep=rep, iterations=iterations, gate=gate, observation=observation,
                   cpuProcessMsPerFrame=cpu / (10000 * frames) if cpu is not None else None,
                   otherBusyPct=(100 * max(0, after[1]-before[1]-cpu) / (after[0]-before[0])) if system_sample else None)
     if not all(observation["safety"].values()) or not observation["coverage"]["completed"]:
@@ -240,7 +255,7 @@ def run(sdk, out, case, workers, rep, profile, timeout, registered=False):
             return record
     selected = SLOW if case == "five" else list(range(51, 151))
     if profile:
-        record.update(profile_metrics(lines, case, frames, workers, log))
+        record.update(profile_metrics(lines, case, frames, workers, log, iterations))
     else:
         with csvfile.open() as f:
             rows = list(csv.DictReader(f))
@@ -260,6 +275,8 @@ def main():
     cli.add_argument("--stage", choices=DEVELOPMENT_STAGES + ("release",),
                      help="Default coverage. A locked plan always uses release checks.")
     cli.add_argument("--pairs", type=int, default=4)
+    cli.add_argument("--iterations", type=int, nargs="+",
+                     help="Development budgets, e.g. 4 8 12 16. Each has a separate untimed frame audit.")
     cli.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
     cli.add_argument("--target", type=float, default=1.8, help="Proposed dense whole-run speedup target.")
     cli.add_argument("--affinity-mask", type=lambda s: int(s, 0), help="Optional common process mask inherited by both worker counts.")
@@ -275,7 +292,30 @@ def main():
         cli.error("Use at least one pair and a positive target.")
     if not math.isfinite(args.timeout) or args.timeout <= 0 or len(set(args.cases)) != len(args.cases):
         cli.error("Use a finite positive timeout and distinct cases.")
-    sdk, out = args.sdk.resolve(), args.out.resolve()
+    if args.iterations and (args.harness_plan or len(set(args.iterations)) != len(args.iterations)
+                            or any(n < 1 or n > 128 for n in args.iterations)):
+        cli.error("Use distinct budgets in [1,128] for development. Release uses iterationBudgets from the plan.")
+    out = args.out.resolve()
+    if args.iterations and len(args.iterations) > 1:
+        out.mkdir(parents=True, exist_ok=False)
+        samples = {}
+        for n in sorted(args.iterations):
+            result = collect(args, stage, out / f"iterations-{n}", n)
+            for case in args.cases:
+                samples[case, n] = [r["observation"] for r in result["runs"] + result["profiles"] if r["case"] == case]
+        decision = budget_decision(stage, samples)
+        (out / "summary.json").write_text(json.dumps(decision, indent=2))
+        print(json.dumps(decision))
+    else:
+        result = collect(args, stage, out, args.iterations[0] if args.iterations else DEFAULT_ITERATIONS)
+        if args.harness_plan:
+            return 0
+        decision = result["decision"]
+    return {"PASS": 0, "FAIL": 1, "HOLD": 2}[decision["status"]]
+
+
+def collect(args, stage, out, requested):
+    sdk = args.sdk.resolve()
     out.mkdir(parents=True, exist_ok=False)
     sdks = {"production": sdk}
     if args.compare_sdk:
@@ -297,7 +337,8 @@ def main():
             pinned = plan["identities"][label]
             require(all(pinned.get(name) == sha for name, sha in files.items()),
                     f"Register both snippets and every runtime library for {label}")
-    result = dict(stage=stage, releaseEligible=False, binary=identities["production"], runs=[], profiles=[], summary={}, target=args.target,
+    budgets = {case: plan_iterations(case, plan) if args.harness_plan else requested for case in args.cases}
+    result = dict(stage=stage, iterationBudgets=budgets, releaseEligible=False, binary=identities["production"], runs=[], profiles=[], summary={}, target=args.target,
                   processMask=process_affinity(args.affinity_mask))
     if args.compare_sdk:
         result.update(candidateBinary=identities["candidate"], candidateSummary={})
@@ -308,12 +349,13 @@ def main():
             folder = folder / f"profile-{i}"
             folder.mkdir(exist_ok=True)
         try:
-            row = run(sdks[arm], folder, case, workers, i, profile, args.timeout, registered=bool(args.harness_plan))
+            row = run(sdks[arm], folder, case, workers, i, profile, args.timeout,
+                      registered=bool(args.harness_plan), iterations=budgets[case])
         except (ValueError, KeyError, OSError, csv.Error) as exc:
             if args.harness_plan:
                 raise
             # Keep collecting independent cases, but never turn malformed evidence into a pass.
-            log = folder / f"{case}-{workers}-{i}.log"
+            log = folder / f"{case}-{workers}-{'profile' if profile else i}.log"
             observation = dict(source=str(log), safety={"readableEvidence": False}, error=str(exc))
             row = dict(case=case, workers=workers, rep=i, observation=observation)
         return dict(row, arm=arm)
@@ -325,12 +367,9 @@ def main():
                 for arm in (list(sdks) if (i + (workers == 8)) % 2 == 0 else reversed(sdks)):
                     result["runs"].append(acquire(arm, case, workers, i, False))
                     save()
-    if not args.harness_plan:
-        result["decision"] = development_decision(stage, [r["observation"] for r in result["runs"]])
-        save()
     for case in args.cases:
-        for workers in (acquisition_workers(case, plan) if args.harness_plan else ()):
-            for i in range(plan["profileRounds"]):
+        for workers in (acquisition_workers(case, plan) if args.harness_plan else (4, 8) if args.iterations else ()):
+            for i in range(plan["profileRounds"] if args.harness_plan else 1):
                 for arm in (list(sdks) if i % 2 == 0 else reversed(sdks)):
                     result["profiles"].append(acquire(arm, case, workers, i, True))
         for arm in sdks:
@@ -356,11 +395,13 @@ def main():
     if args.harness_plan:
         require(plan_sha == harness.digest(plan_path), "Registered plan changed during acquisition")
         result["planSha256"] = plan_sha
+    else:
+        result["decision"] = development_decision(stage, [r["observation"] for r in result["runs"] + result["profiles"]])
     save()
     if args.harness_plan:
         harness.export_soft(out, result, plan, args.harness_reference)
     print(json.dumps({k: result[k] for k in ("summary", "candidateSummary", "denseTargetMet", "decision") if k in result}))
-    return {"PASS": 0, "FAIL": 1, "HOLD": 2}[result["decision"]["status"]] if not args.harness_plan else 0
+    return result
 
 
 if __name__ == "__main__":

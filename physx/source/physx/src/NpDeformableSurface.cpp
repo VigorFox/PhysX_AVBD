@@ -449,6 +449,12 @@ bool NpDeformableSurface::attachShape(PxShape& shape)
 		mPositionInvMassBufferH.resize(numVerts);
 		mVelocityBufferH.resize(numVerts);
 		mRestPositionBufferH.resize(numVerts);
+		if(numVerts > 0)
+		{
+			PxMemZero(mPositionInvMassBufferH.begin(), numVerts * sizeof(PxVec4));
+			PxMemZero(mVelocityBufferH.begin(), numVerts * sizeof(PxVec4));
+			PxMemZero(mRestPositionBufferH.begin(), numVerts * sizeof(PxVec4));
+		}
 		core.positionInvMass = mPositionInvMassBufferH.begin();
 		core.velocity = mVelocityBufferH.begin();
 		core.restPosition = mRestPositionBufferH.begin();

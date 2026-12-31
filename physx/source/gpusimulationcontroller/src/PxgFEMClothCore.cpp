@@ -68,7 +68,6 @@
 #include "geometry/PxBoxGeometry.h"
 #include "foundation/PxHashSet.h"
 #include <algorithm>
-#include "avbd/surface/SurfaceBasisCook.h"
 
 #define CLOTH_GPU_DEBUG 0
 
@@ -100,61 +99,6 @@ namespace physx
 		mSolveParticleEvent(NULL),
 		mPostSolveCallback(NULL),
 		mIsAVBD(gpuContext ? (gpuContext->getSolverType() == PxSolverType::eAVBD) : false),
-		mAvbdCacheValid(false),
-		mAvbdHasPrevStep(false),
-		mAvbdHasDynamicRigids(false),
-		mAvbdTotalVerts(0),
-		mAvbdTotalTris(0),
-		mAvbdTotalHinges(0),
-		mAvbdMaxColors(0),
-		mAvbdGlobalDescBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdClothMetasBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdClothIdToSlotBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdXStartBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdXHatBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdXDcdBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdXColorSnapBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdMinBoundBitsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdVertColorsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdColorVertOrderBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdTriVertsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdTriDmInvBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdTriMatBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdVertTriOffsetsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdVertTriRefsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdHingeVertsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdHingeRestBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdVertHingeOffsetsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdVertHingeRefsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdVertTetherOffsetsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdTetherDataBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdBasisDataBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdBasisScratchBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdSweepBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdVertContactCountsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdVertContactRefsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdOgcCountsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdOgcVertsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdOgcWeightsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdOgcNormalC0Buf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdOgcTan0MuBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdOgcTan1RadiusBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdOgcRigidSlipStiffBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdOgcDualStateBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdOgcRigidMetaBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdObstaclesBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdObstacleDualStateBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdHandledObsNodesBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdDynRigidRowsBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdSoftRigidAccumBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdBpContactDistBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdNpContactDistBuf(allocDesc.deviceAlloc, PxsHeapStats::eSHARED_FEMCLOTH),
-		mAvbdOgcCapacity(0),
-		mAvbdMaxDynRigidRows(0),
-		mAvbdMaxContactsPerVert(64),
-		mAvbdMaxObsPerVert(8),
-		mAvbdObstacleCapacity(0),
-		mAvbdNbObstacles(0),
 		mOgcCacheValid(false),
 		mOgcHasValidEpoch(false),
 		mOgcTotalVerts(0),
@@ -190,8 +134,6 @@ namespace physx
 	{
 		mCudaContextManager->acquireContext();
 		mGpuContext->mGpuFEMClothCore = this;
-		if (mIsAVBD && !mCudaContext->isCudaBackend())
-			mContactCountsPrevTimestep.resize(ContactCounts::eCOUNT + 4u, 0u);
 
 		int leastPriority, mostPriority;
 		mCudaContext->ctxGetStreamPriorityRange(&leastPriority, &mostPriority);
@@ -223,7 +165,6 @@ namespace physx
 		mCudaContext->eventDestroy(mSolveParticleEvent);
 		mSolveParticleEvent = NULL;
 
-		releaseAvbdClothCache();
 		releaseOgcClothCache();
 
 		mCudaContextManager->releaseContext();
@@ -275,29 +216,6 @@ namespace physx
 			PxgDevicePointer<PxU32> VTContactCountsd = mVolumeContactOrVTContactCountBuffer.getTypedDevicePtr();
 			PxgDevicePointer<PxU32> EEContactCountsd = mEEContactCountBuffer.getTypedDevicePtr();
 
-			if (mIsAVBD && !mCudaContext->isCudaBackend())
-			{
-				if (ensureAvbdClothCache(gravity, dt, false))
-				{
-					CUfunction avbdPreIntFn =
-						mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::AVBD_CLOTH_PREINTEGRATE);
-					CUdeviceptr avbdDescd = mAvbdGlobalDescBuf.getDevicePtr();
-					const PxU32 numThreads = 256u;
-					const PxU32 numBlocks = PxMax(1u, (mAvbdTotalVerts + numThreads - 1u) / numThreads);
-					PxCudaKernelParam kernelParams[] = {
-						PX_CUDA_KERNEL_PARAM(avbdDescd),
-						PX_CUDA_KERNEL_PARAM(speculativeCCDContactOffsetd),
-						PX_CUDA_KERNEL_PARAM(updateClothContactPairsd),
-						PX_CUDA_KERNEL_PARAM(VTContactCountsd),
-						PX_CUDA_KERNEL_PARAM(EEContactCountsd)
-					};
-					CUresult result = mCudaContext->launchKernel(avbdPreIntFn, numBlocks, 1, 1, numThreads, 1, 1, 0, bpStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
-					PX_ASSERT(result == CUDA_SUCCESS);
-					PX_UNUSED(result);
-				}
-				return;
-			}
-
 			CUfunction preIntegrateKernelFunction =
 				mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CLOTH_SIM_PREINTEGRATION);
 
@@ -329,7 +247,7 @@ namespace physx
 			PX_UNUSED(result);
 
 			// Swept start-pose surface steps use one DCD refresh per step.
-			if ((sweptStartPoseSurface || (mIsAVBD && mCudaContext->isCudaBackend())) &&
+			if ((sweptStartPoseSurface || mIsAVBD) &&
 				mCudaContext->memsetD8Async(updateClothContactPairsd.mPtr, 1, 1, bpStream) != CUDA_SUCCESS)
 				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "CUDA surface bound refresh failed.");
 	#if CLOTH_GPU_DEBUG
@@ -799,30 +717,6 @@ namespace physx
 
 	void PxgFEMClothCore::checkBufferOverflows()
 	{
-		if (mContactCountsPrevTimestep.size() > ContactCounts::eCOUNT)
-		{
-			const PxU32* counts = &mContactCountsPrevTimestep[ContactCounts::eCOUNT];
-			if (counts[1])
-				PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL,
-					"Slang AVBD surface step failed (mask %u, rows %u, capacity %u, refs per vertex %u)",
-					counts[1], counts[0], mAvbdOgcCapacity, mAvbdMaxContactsPerVert);
-#if !defined(__EMSCRIPTEN__)
-			if (mAvbdBasisCount[0] && std::getenv("PHYSX_AVBD_SURFACE_STATS"))
-			{
-				std::printf("[SLANG_SURFACE_ROWS] nodes=%u analytic=%u rows=%u np=%u error=%u sweptPairs=%u faces=%u\n",
-					mAvbdHandledObsNodesHost.size(), mAvbdNbObstacles, counts[0], counts[3], counts[1], counts[2], mAvbdTotalTris);
-			}
-			else if (std::getenv("PHYSX_AVBD_SURFACE_STATS"))
-			{
-				PxReal sigma = 0;
-				PxMemCopy(&sigma, &counts[2], sizeof(sigma));
-				std::printf("[SLANG_SURFACE_ROWS] nodes=%u analytic=%u rows=%u np=%u error=%u sigma=%g vt=%u ee=%u\n",
-					mAvbdHandledObsNodesHost.size(), mAvbdNbObstacles, counts[0], counts[3], counts[1], double(sigma),
-					mContactCountsPrevTimestep[ContactCounts::eVOLUME_CONTACTOR_VT],
-					mContactCountsPrevTimestep[ContactCounts::eEDGE_EDGE]);
-			}
-#endif
-		}
 		PxU32 contactCountNeeded =
 			PxMax(mContactCountsPrevTimestep[ContactCounts::ePARTICLE],
 				  PxMax(mContactCountsPrevTimestep[ContactCounts::eRIGID],
@@ -1062,9 +956,9 @@ namespace physx
 
 	void PxgFEMClothCore::sortContacts(PxU32 nbActiveFemCloths)
 	{
-		clampContactCounts();
-		if (mIsAVBD && !mCudaContext->isCudaBackend())
+		if (mGpuContext->getGpuSolverCore() && mGpuContext->getGpuSolverCore()->usesNodalVolumeStep())
 			return;
+		clampContactCounts();
 
 		// we need 2x rsDesc on the host fem cloth. The reason for this is that, while the sorting occurs synchronously
 		// on the same stream on the device, the host-side buffers could get changed prior to the DMAs having occurred
@@ -1433,7 +1327,6 @@ namespace physx
 		prepClothAttachmentConstraints(solverStream);
 
 		synchronizeStreams(mCudaContext, solverStream, mStream);
-		mAvbdHasPrevStep = true;
 	}
 
 	void PxgFEMClothCore::finalizeVelocities(PxReal dt)
@@ -1559,8 +1452,6 @@ namespace physx
 		PxgDevicePointer<PxU32> eeCountd = mEEContactCountBuffer.getTypedDevicePtr();
 		mCudaContext->memsetD32Async(vtCountd.mPtr, 0, 1, mStream);
 		mCudaContext->memsetD32Async(eeCountd.mPtr, 0, 1, mStream);
-		mAvbdCacheValid = false;
-		mAvbdHasPrevStep = false;
 		mOgcCacheValid = false;
 	}
 

@@ -509,7 +509,8 @@ int main()
 	bool kLdlt3 = false;
 	const bool hasTable=avbdHostKernelTableInfo(scene,&kDevice,&kLdlt6,&kLdlt3);
     const char* cpu=kDevice==Dy::DEVICE_SCALAR ? "SCALAR" : (kDevice==Dy::DEVICE_SSE2 ? "SSE2" :
-        (kDevice==Dy::DEVICE_AVX256 ? "AVX256" : (kDevice==Dy::DEVICE_NEON ? "NEON" : NULL)));
+        (kDevice==Dy::DEVICE_AVX2_FMA ? "AVX2_FMA" :
+        (kDevice==Dy::DEVICE_AVX256 ? "AVX256" : (kDevice==Dy::DEVICE_NEON ? "NEON" : NULL))));
     if(!hasTable || !cpu ||
 		!kLdlt6 || !kLdlt3 || !avbdHostKernelLdltSelfCheck())
 	{

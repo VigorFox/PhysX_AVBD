@@ -593,7 +593,7 @@ bool testArtiRigidContact(PxPhysics& physics, PxMaterial& mat, PxCpuDispatcher* 
 
 // 7. Full 18-link, 8-loop Loaded Scissor Lift (Ordinary & Direct GPU API)
 bool testScissorLift(PxPhysics& physics, PxMaterial& /*sharedMat*/, PxCpuDispatcher* disp, PxCudaContextManager* cuda,
-	Errors& errors, bool direct, int frames)
+	Errors& errors, bool direct, int frames, PxU32 requestedIterations)
 {
 	const unsigned err0 = errors.count;
 	PxScene* scene = physics.createScene(makeDesc(physics, disp, cuda, direct, PxVec3(0.0f, -9.81f, 0.0f), false, scissorFilter));
@@ -616,7 +616,7 @@ bool testScissorLift(PxPhysics& physics, PxMaterial& /*sharedMat*/, PxCpuDispatc
 	PxArticulationLink* base = arti->createLink(nullptr, PxTransform(PxVec3(0.0f, 0.25f, 0.0f)));
 	PxRigidActorExt::createExclusiveShape(*base, PxBoxGeometry(0.5f, 0.25f, 1.5f), mat);
 	PxRigidBodyExt::updateMassAndInertia(*base, 3.0f);
-	arti->setSolverIterationCounts(32);
+	arti->setSolverIterationCounts(requestedIterations);
 
 	PxArticulationLink* leftRoot = arti->createLink(base, PxTransform(PxVec3(0.0f, 0.55f, -0.9f)));
 	PxRigidActorExt::createExclusiveShape(*leftRoot, PxBoxGeometry(0.5f, 0.05f, 0.05f), mat);
@@ -851,6 +851,10 @@ bool testScissorLift(PxPhysics& physics, PxMaterial& /*sharedMat*/, PxCpuDispatc
 	}
 
 	double maxTopTilt = 0.0, maxLoopErr = 0.0, minCargoY = 1e9;
+	// A rising platform can mask loss of support in the world-space height.
+	// These are center coordinates in the platform frame, not a box-box distance.
+	PxReal minCargoLocalY = PX_MAX_F32, maxCargoLocalX = 0.f;
+	int lowFrame = 0;
 	int completed = 0;
 	const bool route = scene->getSolverType() == PxSolverType::eAVBD &&
 		scene->getFlags().isSet(PxSceneFlag::eENABLE_GPU_DYNAMICS) &&
@@ -907,6 +911,13 @@ bool testScissorLift(PxPhysics& physics, PxMaterial& /*sharedMat*/, PxCpuDispatc
 		{
 			ok &= pose.isFinite();
 			minCargoY = std::min(minCargoY, double(pose.p.y));
+			const PxVec3 local = pTop.transformInv(pose.p);
+			if (local.y < minCargoLocalY)
+			{
+				minCargoLocalY = local.y;
+				lowFrame = f + 1;
+			}
+			maxCargoLocalX = PxMax(maxCargoLocalX, PxAbs(local.x));
 		}
 		for (auto* lj : loopJoints)
 		{
@@ -945,15 +956,17 @@ bool testScissorLift(PxPhysics& physics, PxMaterial& /*sharedMat*/, PxCpuDispatc
 
 	const bool lifted = (frames < 16) ? (maxTopY >= initTopY - 1.0e-3)
 		: (maxTopY > initTopY + ((frames >= 60) ? 0.35 : 0.01));
-	const bool baseStable = (maxBaseY < 0.45 && maxBaseTilt < 5.0 && maxTopTilt < 10.0 && maxLoopErr < 5.0e-3 && minCargoY > 3.8);
+	// A box falling off the rising platform can still be above the world-height cutoff.
+	const bool cargoSupported = minCargoY > 3.8 && minCargoLocalY > 0.f;
+	const bool baseStable = (maxBaseY < 0.45 && maxBaseTilt < 5.0 && maxTopTilt < 10.0 && maxLoopErr < 5.0e-3 && cargoSupported);
 	// A detached mechanism or a failed GPU read is never a coverage success.
 	const bool safe = route && ok && errors.count == err0 && maxLoopErr < runnerLength &&
 		maxBaseY < initTopY && maxTopY < initTopY + 2.0 * linkHeight * runnerLength;
 	const bool covered = completed == frames && loopJoints.size() == 8 && cargo.size() == 8 && lifted;
 	const bool pass = safe && covered && baseStable;
-	std::printf("[GPU_ARTI] case=arti_scissor_lift direct=%u frames=%d initTopY=%.3f maxTopY=%.3f maxBaseY=%.3f baseTiltDeg=%.2f topTiltDeg=%.2f loopErr=%.7f minCargoY=%.4f safe=%u covered=%u completed=%d pass=%u\n",
-		unsigned(direct), frames, initTopY, maxTopY, maxBaseY, maxBaseTilt, maxTopTilt, maxLoopErr, minCargoY,
-		unsigned(safe), unsigned(covered), completed, unsigned(pass));
+	std::printf("[GPU_ARTI] case=arti_scissor_lift direct=%u frames=%d requestedIterations=%u initTopY=%.3f maxTopY=%.3f maxBaseY=%.3f baseTiltDeg=%.2f topTiltDeg=%.2f loopErr=%.7f minCargoY=%.7f minCargoLocalY=%.7f lowFrame=%d maxCargoLocalX=%.7f safe=%u covered=%u completed=%d pass=%u\n",
+		unsigned(direct), frames, unsigned(requestedIterations), initTopY, maxTopY, maxBaseY, maxBaseTilt, maxTopTilt, maxLoopErr, minCargoY,
+		double(minCargoLocalY), lowFrame, double(maxCargoLocalX), unsigned(safe), unsigned(covered), completed, unsigned(pass));
 
 	for (auto* b : boxes) b->release();
 	for (auto* j : loopJoints) j->release();
@@ -1074,19 +1087,26 @@ bool testMixedScene(PxPhysics& physics, PxMaterial& mat, PxCpuDispatcher* disp, 
 
 	bool ok = true;
 	const PxReal dt = 1.0f / 60.0f;
+	PxReal minPendY = PX_MAX_F32, minHingeY = PX_MAX_F32;
 	for (int f = 0; f < frames; ++f)
+	{
 		ok &= stepScene(*scene, dt);
+		const PxTransform a = pend->getGlobalPose(), b = hinged->getGlobalPose();
+		ok &= a.isFinite() && b.isFinite();
+		minPendY = PxMin(minPendY, a.p.y);
+		minHingeY = PxMin(minHingeY, b.p.y);
+	}
 
 	const PxReal topStackY = stack.back()->getGlobalPose().p.y;
 	const PxReal d6Anchor = (hinged->getGlobalPose().transform(PxVec3(-0.5f, 0.0f, 0.0f)) - PxVec3(-5.0f, 4.0f, 0.0f)).magnitude();
 	const PxReal artiAnchor = (pend->getGlobalPose().transform(PxVec3(-0.5f, 0.0f, 0.0f)) - PxVec3(0.0f, 4.0f, 0.0f)).magnitude();
 
-	const bool moved = (frames < 20) ? true : (pend->getGlobalPose().p.y < 3.9f && hinged->getGlobalPose().p.y < 3.9f);
+	const bool moved = frames < 20 || (minPendY < 3.9f && minHingeY < 3.9f);
 	const bool pass = ok && (errors.count == err0) &&
 		topStackY > 2.3f && topStackY < 2.7f &&
 		d6Anchor < 5.0e-3f && artiAnchor < 5.0e-3f && moved;
-	std::printf("[GPU_ARTI] case=arti_mixed_scene stackY=%.3f d6Err=%.5f artiErr=%.5f pass=%u\n",
-		topStackY, d6Anchor, artiAnchor, unsigned(pass));
+	std::printf("[GPU_ARTI] case=arti_mixed_scene stackY=%.3f d6Err=%.5f artiErr=%.5f minPendY=%.5f minHingeY=%.5f pass=%u\n",
+		topStackY, d6Anchor, artiAnchor, minPendY, minHingeY, unsigned(pass));
 
 	d6->release();
 	hinged->release();
@@ -1219,6 +1239,16 @@ bool testSpatialTendon(PxPhysics& physics, PxMaterial& mat, PxCpuDispatcher* dis
 
 int main(int argc, char** argv)
 {
+	PxU32 liftIterations = 32; // Retain the official articulation example's request.
+	if (argc == 5 && std::strcmp(argv[1], "--case") == 0 && std::strcmp(argv[3], "--iterations") == 0 &&
+		(!std::strcmp(argv[2], "arti_scissor_lift") || !std::strcmp(argv[2], "arti_scissor_long")))
+	{
+		char* end = NULL;
+		const unsigned long n = std::strtoul(argv[4], &end, 10);
+		if (*argv[4] < '0' || *argv[4] > '9' || *end || !n || n > 128) return 2;
+		liftIterations = PxU32(n);
+		argc = 3;
+	}
 	if (argc != 1 && !(argc == 2 && std::strcmp(argv[1], "--sanitizer") == 0) &&
 		!(argc == 3 && std::strcmp(argv[1], "--case") == 0))
 	{
@@ -1275,8 +1305,8 @@ int main(int argc, char** argv)
 		runOne("arti_rigid_contact", testArtiRigidContact(*physics, *mat, disp, cuda, errors, fShort));
 	if (longLift || want("arti_scissor_lift"))
 	{
-		runOne("arti_scissor_lift_ord", testScissorLift(*physics, *mat, disp, cuda, errors, false, fLift));
-		runOne("arti_scissor_lift_direct", testScissorLift(*physics, *mat, disp, cuda, errors, true, fLift));
+		runOne("arti_scissor_lift_ord", testScissorLift(*physics, *mat, disp, cuda, errors, false, fLift, liftIterations));
+		runOne("arti_scissor_lift_direct", testScissorLift(*physics, *mat, disp, cuda, errors, true, fLift, liftIterations));
 	}
 	if (want("arti_self_collision"))
 		runOne("arti_self_collision", testSelfCollision(*physics, *mat, disp, cuda, errors, fShort));

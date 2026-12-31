@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import statistics as stats
 import sys
 from pathlib import Path
@@ -36,7 +37,8 @@ OBSERVABLES = {
     "pressure1548": ("transfer", "penetration", "slip"),
     "sparse": ("unloadRebound",),
 }
-COMMON = ("physics", "fourSweeps", "boundedWork", "singlePublication", "actualBackend", "workCoverage")
+COMMON = ("physics", "boundedWork", "singlePublication", "actualBackend", "workCoverage")
+DEFAULT_ITERATIONS = 4
 OUTCOMES = ("fullP95Ms", "windowP95Ms", "cpuMs")
 SPEEDUPS = ("fullScaling", "windowScaling")
 AXES = {
@@ -81,13 +83,58 @@ def development_decision(stage, observations):
     return dict(stage=stage, status=status, issues=issues, releaseEligible=False)
 
 
+def budget_decision(stage, samples):
+    """Group complete development trials by workload. Never mix workers or arms across budgets."""
+    require(stage in DEVELOPMENT_STAGES and samples, "missing budget trials")
+    rows = {}
+    for (case, budget), observations in samples.items():
+        require(type(budget) is int and 1 <= budget <= 128, "invalid iteration request")
+        rows.setdefault(case, {})[budget] = {
+            level: development_decision(level, observations)["status"] for level in DEVELOPMENT_STAGES}
+    results = {}
+    for case, trials in rows.items():
+        ordered = sorted(trials)
+        first = {level: next((n for n in ordered if trials[n][level] == "PASS"), None)
+                 for level in ("coverage", "quality")}
+        regressions = [n for n in ordered if first["quality"] and n > first["quality"]
+                       and trials[n]["quality"] == "FAIL"]
+        # A crash at a lower (or higher) budget cannot be hidden by another trial.
+        unsafe = [trials[n]["safety"] for n in ordered if trials[n]["safety"] != "PASS"]
+        states = [trials[n][stage] for n in ordered]
+        status = (("FAIL" if "FAIL" in unsafe else "HOLD") if unsafe else
+                  "PASS" if "PASS" in states else "HOLD" if "HOLD" in states else "FAIL")
+        results[case] = dict(status=status, trials=trials, firstPassingRequest=first,
+                             observationCounts={n: len(samples[case, n]) for n in ordered},
+                             qualityLossAtHigherRequests=regressions, sweetSpot=trials.get(DEFAULT_ITERATIONS))
+    statuses = {r["status"] for r in results.values()}
+    return dict(stage=stage, status="FAIL" if "FAIL" in statuses else "HOLD" if "HOLD" in statuses else "PASS",
+                workloads=results, releaseEligible=False)
+
+
+def probe_rows(lines, tag):
+    rows = []
+    for line in lines:
+        if line.startswith(f"[{tag}] "):
+            pairs = [token.split("=", 1) for token in line.split()[1:] if "=" in token]
+            row = dict(pairs)
+            require(len(row) == len(pairs), "duplicate field in " + tag)
+            rows.append(row)
+    return rows
+
+
+def device_healthy(lines):
+    return not any(re.search(r"internal CUDA error|CUDA_ERROR_|Error code [1-9]\d*!", line, re.I)
+                   for line in lines)
+
+
+def measurements(values):
+    # Preserve the failed finite check and the source log in standards-compliant JSON.
+    return {k: v if math.isfinite(v) else None for k, v in values.items()}
+
+
 def scissor_observations(lines, source):
     """Read one strict, two-interface RC run. Old probes omitted Direct loop/cargo evidence."""
-    def rows(tag):
-        return [dict(token.split("=", 1) for token in line.split()[1:] if "=" in token)
-                for line in lines if line.startswith(f"[{tag}] ")]
-
-    cases, totals = rows("GPU_ARTI"), rows("GPU_ARTI_SUMMARY")
+    cases, totals = probe_rows(lines, "GPU_ARTI"), probe_rows(lines, "GPU_ARTI_SUMMARY")
     require(len(cases) == 2 and len(totals) == 1 and totals[0].get("total") == "2" and
             {r.get("direct") for r in cases} == {"0", "1"} and
             {r.get("case") for r in cases} == {"arti_scissor_lift"} and
@@ -95,16 +142,50 @@ def scissor_observations(lines, source):
             "expected a complete --case arti_scissor_lift or arti_scissor_long log")
     require(all(r["pass"] in ("0", "1") for r in cases) and
             int(totals[0]["passed"]) == sum(int(r["pass"]) for r in cases), "inconsistent RC summary")
+    require(len({r.get("requestedIterations") for r in cases}) == 1, "RC budgets differ across interfaces")
+    requested = cases[0].get("requestedIterations")
+    require(requested is None or 1 <= int(requested) <= 128, "invalid RC request")
     observations = []
     for r in cases:
         metrics = {k: float(r[k]) for k in ("maxTopY", "maxBaseY", "baseTiltDeg", "topTiltDeg",
                                              "loopErr", "minCargoY")}
+        metrics.update((k, float(r[k])) for k in ("minCargoLocalY", "lowFrame", "maxCargoLocalX") if k in r)
+        # A dropped box can remain above the world-height cutoff while the lift rises past it.
+        cargo = metrics["minCargoY"] > 3.8
+        if "minCargoLocalY" in metrics:
+            cargo = cargo and metrics["minCargoLocalY"] > 0.0
         observations.append(dict(source=f"{source}/direct={r['direct']}", frames=int(r["frames"]),
-                                 safety=dict(valid=r.get("safe") == "1",
+                                 workload="lift" + r["frames"], requestedIterations=int(requested) if requested else None,
+                                 safety=dict(valid=r.get("safe") == "1", deviceHealthy=device_healthy(lines),
                                              finite=all(map(math.isfinite, metrics.values()))),
-                                 coverage=dict(lift=r.get("covered") == "1", complete=r.get("completed") == r["frames"]),
-                                 quality=dict(physicalContract=r["pass"] == "1"), measurements=metrics))
+                                 coverage=dict(lift=r.get("covered") == "1", complete=r.get("completed") == r["frames"],
+                                               cargo=cargo),
+                                 quality=dict(physicalContract=r["pass"] == "1"), measurements=measurements(metrics)))
     return observations
+
+
+def support_observations(lines, source):
+    """Keep impact depth, settled support and captured graph work separate."""
+    request, = probe_rows(lines, "VOLUME_REQUEST")
+    window, = probe_rows(lines, "SUPPORT_WINDOW")
+    support, = probe_rows(lines, "STATIC_SUPPORT")
+    run, = probe_rows(lines, "GPU_VOLUME")
+    requested = int(request["position"])
+    require(request["scope"] == "support" and request["velocity"] == "1" and 1 <= requested <= 128
+            and run["status"] in ("PASS", "FAIL"), "invalid volume support log")
+    graphs = probe_rows(lines, "AVBD_UNIFIED_GRAPH")
+    captured = sorted({int(g["outerIters"]) for g in graphs})
+    graph_ok = (captured == [max(4, min(16, requested))] and all(g["volVerts"] == run["nodes"] for g in graphs)
+                if graphs else None)
+    metrics = {k: float(support[k]) for k in ("gapMin", "supportRatio", "tailSpeed", "unload", "energyRatio", "minJ")}
+    metrics["tailMinGap"] = float(window["tailMinGap"])
+    case = f"{run['mode']}/{run['nodes']}/{run['collisionNodes']}/{window['targetFrames']}"
+    return [dict(source=source, workload=case, workers=int(run["workers"]), frames=int(run["frames"]),
+                 requestedIterations=requested, capturedOuterIterations=captured, measurements=measurements(metrics),
+                 safety=dict(valid=window["safe"] == "1" and run["invalid"] == "0", deviceHealthy=device_healthy(lines),
+                             graphBudget=graph_ok, finite=all(map(math.isfinite, metrics.values()))),
+                 coverage=dict(complete=run["frames"] == window["targetFrames"], settled=window["settled"] == "1"),
+                 quality=dict(physicalContract=run["status"] == "PASS"))]
 
 
 def require(condition, message):
@@ -152,10 +233,15 @@ def workers(case, plan=None):
     return tuple(plan["workerCounts"][case]) if plan is not None and "workerCounts" in plan else defaults
 
 
+def iterations(case, plan):
+    return DEFAULT_ITERATIONS if plan["version"] == 1 else plan["iterationBudgets"][case]
+
+
 def template(scope, backend):
     suite = cases(scope, backend)
     return dict(
-        version=1,
+        version=2,
+        iterationBudgets=dict.fromkeys(suite, DEFAULT_ITERATIONS),
         scope=scope,
         backend=backend,
         hypothesis="",
@@ -177,7 +263,15 @@ def template(scope, backend):
 
 def validate_plan(p):
     suite = cases(p["scope"], p["backend"])
-    require(p["version"] == 1 and p["backend"] in ("cpu", "cuda"), "unsupported plan version/backend")
+    require(type(p["version"]) is int and p["version"] in (1, 2) and p["backend"] in ("cpu", "cuda"),
+            "unsupported plan version/backend")
+    if p["version"] == 1:
+        require("iterationBudgets" not in p, "version 1 fixes all comparisons at four sweeps")
+    else:
+        budgets = p.get("iterationBudgets")
+        require(isinstance(budgets, dict) and set(budgets) == set(suite)
+                and all(type(n) is int and 1 <= n <= 128 for n in budgets.values()),
+                "register a bounded integer iteration budget for every workload")
     require(type(p["rounds"]) is int and p["rounds"] >= 6, "at least six interleaved rounds")
     require(type(p["profileRounds"]) is int and p["profileRounds"] >= 3, "at least three paired profiles")
     if "workerCounts" in p:
@@ -429,6 +523,8 @@ def export_soft(out, result, plan, reference):
             log = (folder / (stem + ".log")).as_posix()
             artifacts[log] = digest(out / log)
             base = dict(case=case, workers=workers, round=rep, arm=reference if arm == "production" else arm)
+            if plan["version"] == 2:
+                base["iterations"] = row.get("iterations")
             if phase == "timing":
                 csv = (folder / (stem + ".csv")).as_posix()
                 artifacts[csv] = digest(out / csv)
@@ -452,9 +548,13 @@ def export_soft(out, result, plan, reference):
                     records.append(dict(base, phase=phase, source=log, metrics=metrics))
                 if rep == 0:
                     checks = dict(physics=row["gate"]["status"] == "PASS")
-                    for key in ("fourSweeps", "singlePublication"):
+                    for key in ("singlePublication", "boundedWork"):
                         if key in row:
                             checks[key] = row[key]
+                    if plan["version"] == 1 and "actualIterations" in row:
+                        checks["fourSweeps"] = row["actualIterations"] == DEFAULT_ITERATIONS
+                    if plan["version"] == 2:
+                        base["actualIterations"] = row.get("actualIterations")
                     if case == "dense":
                         replicas = row.get("observation", {}).get("coverage", {}).get("replicas")
                         if replicas is not None:
@@ -514,6 +614,12 @@ def run_gate(plan_path, inputs):
             )
             require(r["source"] in artifacts, "missing raw evidence: " + str(r["source"]))
             k = (ref, case, phase, arm, w, rep)
+            if p["version"] == 2 and r.get("iterations") is None:
+                note("HOLD", str(k), "missing iterations")
+            for field in ("iterations", "actualIterations"):
+                value = r.get(field)
+                if value is not None and (type(value) is not int or value != iterations(case, p)):
+                    note("FAIL", str(k), "iteration budget mismatch: " + field)
             require(
                 rep < {"timing": p["rounds"], "profile": p["profileRounds"], "quality": 1}[phase],
                 "unexpected or unpaired round",
@@ -523,6 +629,8 @@ def run_gate(plan_path, inputs):
                 field = "metrics" if phase == "profile" else "checks"
                 require(not (data[k][field].keys() & r[field].keys()), "duplicate evidence for " + str(k))
                 data[k][field].update(r[field])
+                if phase == "quality" and r.get("actualIterations") is not None:
+                    data[k]["actualIterations"] = r["actualIterations"]
             else:
                 data[k] = r
 
@@ -550,12 +658,17 @@ def run_gate(plan_path, inputs):
             for w in workers(case, p):
                 at = prefix + "/" + str(w)
                 quality = COMMON + tuple(k for k in PHYSICS[case] if k not in OBSERVABLES[case])
+                if p["version"] == 1:
+                    quality += ("fourSweeps",)
                 if p["backend"] == "cuda":
                     quality += ("deviceExecuted",)
                     if case in JOINT:
                         quality += ("sdkStep", "deviceJointHistory", "deviceWriteback")
                 for arm in arms:
-                    record = data.get((ref, case, "quality", arm, w, 0), {}).get("checks", {})
+                    evidence = data.get((ref, case, "quality", arm, w, 0), {})
+                    if p["version"] == 2 and evidence.get("actualIterations") is None:
+                        note("HOLD", at + "/" + arm, "missing actualIterations")
+                    record = evidence.get("checks", {})
                     for name in quality:
                         if record.get(name) is not True:
                             note("FAIL" if record.get(name) is False else "HOLD", at + "/" + arm, name)
@@ -699,16 +812,19 @@ def run_gate(plan_path, inputs):
                 )
     status = "FAIL" if any(c["status"] == "FAIL" for c in checks) else "HOLD" if checks else "PASS"
     return dict(status=status, planSha256=lock, issues=checks, measurements=measurements,
-                workerScaling=worker_scaling)
+                workerScaling=worker_scaling, iterationBudgets={case: iterations(case, p) for case in suite})
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="action", required=True)
-    rc = sub.add_parser("rc", help="Assess completed GPU scissor probe logs without changing their strict result")
-    rc.add_argument("logs", nargs="+", type=Path)
-    rc.add_argument("--stage", choices=DEVELOPMENT_STAGES, default="coverage")
-    rc.add_argument("--out", type=Path)
+    probes = {"rc": scissor_observations, "support": support_observations}
+    for name, reader in probes.items():
+        probe = sub.add_parser(name, help=reader.__doc__)
+        probe.add_argument("logs", nargs="+", type=Path)
+        probe.add_argument("--stage", choices=DEVELOPMENT_STAGES, default="coverage")
+        probe.add_argument("--sweep", action="store_true", help="Group each workload by iteration request")
+        probe.add_argument("--out", type=Path)
     anchor = sub.add_parser("anchor", help="Record the accepted baseline once for a series of experiments")
     anchor.add_argument("output", type=Path)
     anchor.add_argument("files", nargs="+", type=Path)
@@ -725,12 +841,32 @@ def main():
     check.add_argument("--out", type=Path)
     args = cli.parse_args()
     try:
-        if args.action == "rc":
-            observations = [row for log in args.logs
-                            for row in scissor_observations(log.read_text(errors="replace").splitlines(), str(log))]
-            result = development_decision(args.stage, observations)
+        if args.action in probes:
+            observations = []
+            device_faults = []
+            for log in args.logs:
+                raw = log.read_bytes()
+                encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+                lines = raw.decode(encoding, errors="replace").splitlines()
+                # A fatal CUDA error may abort before the summary or budget is printed.
+                if not device_healthy(lines):
+                    device_faults.append(dict(source=str(log), safety=dict(deviceHealthy=False)))
+                    continue
+                observations.extend(probes[args.action](lines, str(log)))
+            if device_faults:
+                observations.extend(device_faults)
+                result = development_decision(args.stage, observations)
+            elif args.sweep:
+                samples = {}
+                for row in observations:
+                    key = (row["workload"], row["requestedIterations"])
+                    samples.setdefault(key, []).append(row)
+                result = budget_decision(args.stage, samples)
+            else:
+                result = development_decision(args.stage, observations)
             if args.out:
-                save(args.out, dict(result, logs={str(log): digest(log) for log in args.logs}))
+                save(args.out, dict(result, observations=observations,
+                                    logs={str(log): digest(log) for log in args.logs}))
             print(json.dumps(result, ensure_ascii=False))
             return {"PASS": 0, "FAIL": 1, "HOLD": 2}[result["status"]]
         if args.action == "anchor":

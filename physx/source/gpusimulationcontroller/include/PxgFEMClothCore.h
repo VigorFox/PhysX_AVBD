@@ -89,15 +89,6 @@ namespace physx
 
 		void sortContacts(PxU32 nbActiveFemCloths);
 
-		bool needsSweptSurfaceWitnesses() const { return mAvbdCacheValid && mAvbdBasisCount[0] != 0; }
-		CUdeviceptr surfaceQueryDistances(CUdeviceptr distances, size_t bytes, CUstream stream);
-
-		void solveAVBD(PxgDevicePointer<PxgPrePrepDesc> prePrepDescd, PxgDevicePointer<PxgSolverCoreDesc> solverCoreDescd,
-					   PxgDevicePointer<PxgSolverSharedDescBase> sharedDescd, PxgDevicePointer<PxgArticulationCoreDesc> artiCoreDescd,
-					   PxReal dt, CUstream solverStream, const PxVec3& gravity, PxU32 numSolverBodies = 0u, bool hasJoints = false);
-
-		void finalizeVelocitiesAVBD(PxReal dt);
-
 		void solve(PxgDevicePointer<PxgPrePrepDesc> prePrepDescd, PxgDevicePointer<PxgSolverCoreDesc> solverCoreDescd,
 				   PxgDevicePointer<PxgSolverSharedDescBase> sharedDescd, PxgDevicePointer<PxgArticulationCoreDesc> artiCoreDescd,
 				   PxReal dt, CUstream solverStream, PxU32 iter, PxU32 maxIter, bool isVelocityIteration, const PxVec3& gravity,
@@ -205,13 +196,6 @@ namespace physx
 		// Solve cloth vs cloth contact and output to cloth delta buffer
 		void solveClothContactsOutputClothDelta(PxReal dt, bool isVT);
 
-		bool ensureAvbdClothCache(const PxVec3& gravity, PxReal dt, bool uploadStaticData);
-		void releaseAvbdClothCache();
-		void uploadAvbdAnalyticObstacles(CUstream stream, PxReal dt);
-		void prepareAvbdCollisionDistances(CUstream stream);
-		void selfCollisionAVBD(bool isVT);
-		void differentClothCollisionAVBD(bool isVT);
-
 		bool hasOgcSelfCollisionEnabled() const;
 		bool ensureOgcClothCache(CUstream stream);
 		void releaseOgcClothCache();
@@ -237,97 +221,6 @@ namespace physx
 											  // before we call applyExternalTetraDelta
 
 		bool mIsAVBD;
-
-		struct AvbdClothHostMeta
-		{
-			Dy::DeformableSurface* surface;
-			Gu::TriangleMesh* mesh;
-			PxU32 nbVerts;
-			PxU32 nbTris;
-			PxU32 elementIndex;
-			PxU32 gpuRemapIndex;
-			PxU32 vertBase;
-			PxU32 triBase;
-			PxU32 hingeBase;
-			PxU32 nbHinges;
-			PxReal charEdgeLen;
-			PxReal arealStiff;
-		};
-
-		bool mAvbdCacheValid;
-		bool mAvbdHasPrevStep;
-		bool mAvbdHasDynamicRigids;
-		PxU32 mAvbdTotalVerts;
-		PxU32 mAvbdTotalTris;
-		PxU32 mAvbdTotalHinges;
-		PxU32 mAvbdMaxColors;
-		PxArray<AvbdClothHostMeta> mAvbdClothsMetaHost;
-		PxArray<PxU32> mAvbdColorOffsets;
-		PxArray<PxNodeIndex> mAvbdHandledObsNodesHost;
-
-		PxgCudaBuffer mAvbdGlobalDescBuf;
-		PxgCudaBuffer mAvbdClothMetasBuf;
-		PxgCudaBuffer mAvbdClothIdToSlotBuf;
-		PxgCudaBuffer mAvbdXStartBuf;
-		PxgCudaBuffer mAvbdXHatBuf;
-		PxgCudaBuffer mAvbdXDcdBuf;
-		PxgCudaBuffer mAvbdXColorSnapBuf;
-		PxgCudaBuffer mAvbdMinBoundBitsBuf;
-		PxgCudaBuffer mAvbdVertColorsBuf;
-		PxgCudaBuffer mAvbdColorVertOrderBuf;
-		PxgCudaBuffer mAvbdTriVertsBuf;
-		PxgCudaBuffer mAvbdTriDmInvBuf;
-		PxgCudaBuffer mAvbdTriMatBuf;
-		PxgCudaBuffer mAvbdVertTriOffsetsBuf;
-		PxgCudaBuffer mAvbdVertTriRefsBuf;
-		PxgCudaBuffer mAvbdHingeVertsBuf;
-		PxgCudaBuffer mAvbdHingeRestBuf;
-		PxgCudaBuffer mAvbdVertHingeOffsetsBuf;
-		PxgCudaBuffer mAvbdVertHingeRefsBuf;
-		PxgCudaBuffer mAvbdVertTetherOffsetsBuf;
-		PxgCudaBuffer mAvbdTetherDataBuf;
-		PxgCudaBuffer mAvbdBasisDataBuf;
-		PxgCudaBuffer mAvbdBasisScratchBuf;
-		PxgCudaBuffer mAvbdSweepBuf;
-		PxU32 mAvbdLeaves = 0;
-		PxU32 mAvbdBasisCount[3] = {};
-		// Constitutive coefficients and eligibility of the single-sheet chart.
-		struct SheetMaterialKey
-		{
-			PxReal youngs, poissons, thickness, bending, friction;
-			bool flatten, undamped;
-			bool operator==(const SheetMaterialKey& rhs) const
-			{
-				return youngs == rhs.youngs && poissons == rhs.poissons && thickness == rhs.thickness &&
-					bending == rhs.bending && friction == rhs.friction && flatten == rhs.flatten && undamped == rhs.undamped;
-			}
-		};
-		SheetMaterialKey mAvbdCookMaterial = {};
-
-		PxgCudaBuffer mAvbdVertContactCountsBuf;
-		PxgCudaBuffer mAvbdVertContactRefsBuf;
-		PxgCudaBuffer mAvbdOgcCountsBuf;
-		PxgCudaBuffer mAvbdOgcVertsBuf;
-		PxgCudaBuffer mAvbdOgcWeightsBuf;
-		PxgCudaBuffer mAvbdOgcNormalC0Buf;
-		PxgCudaBuffer mAvbdOgcTan0MuBuf;
-		PxgCudaBuffer mAvbdOgcTan1RadiusBuf;
-		PxgCudaBuffer mAvbdOgcRigidSlipStiffBuf;
-		PxgCudaBuffer mAvbdOgcDualStateBuf;
-		PxgCudaBuffer mAvbdOgcRigidMetaBuf;
-		PxgCudaBuffer mAvbdObstaclesBuf;
-		PxgCudaBuffer mAvbdObstacleDualStateBuf;
-		PxgCudaBuffer mAvbdHandledObsNodesBuf;
-		PxgCudaBuffer mAvbdDynRigidRowsBuf;
-		PxgCudaBuffer mAvbdSoftRigidAccumBuf;
-		PxgCudaBuffer mAvbdBpContactDistBuf;
-		PxgCudaBuffer mAvbdNpContactDistBuf;
-		PxU32 mAvbdOgcCapacity;
-		PxU32 mAvbdMaxDynRigidRows;
-		PxU32 mAvbdMaxContactsPerVert;
-		PxU32 mAvbdMaxObsPerVert;
-		PxU32 mAvbdObstacleCapacity;
-		PxU32 mAvbdNbObstacles;
 
 		bool mOgcCacheValid;
 		bool mOgcHasValidEpoch;

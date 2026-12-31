@@ -1,9 +1,34 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 #ifndef DY_AVBD_NONLINEAR_GROUP_H
 #define DY_AVBD_NONLINEAR_GROUP_H
 #include "DyAvbdNonlinearBlock.h"
 #include "DyAvbdRigidLoop.h"
+#include "foundation/PxMath.h"
 namespace physx { namespace Dy {
 // A bounded numerical grouping of physical Rigid6 blocks. No inner iteration,
 // poses, duals or material history are owned by this Table leaf.
@@ -84,7 +109,7 @@ template<PxU32 Capacity> struct AvbdNonlinearGroupT
             metric=true;++factorizations;if(!factor(M,L))return;
         }
         bool closed=true;double scale=0;
-        for(PxU32 i=0;i<count;++i){closed &= translationMass[i]>0 && !(locked[i]&7);scale=std::max(scale,translationMass[i]);}
+        for(PxU32 i=0;i<count;++i){closed &= translationMass[i]>0 && !(locked[i]&7);scale=PxMax(scale,translationMass[i]);}
         double values[6*Capacity][4]={},weights[Capacity]={};
         for(PxU32 i=0;i<count;++i)
         {
@@ -114,22 +139,5 @@ typedef AvbdNonlinearGroupT<4> AvbdNonlinearGroup;
 typedef AvbdNonlinearGroupT<16> AvbdLocalNonlinearGroup;
 struct AvbdLocalNonlinearGroupArgs { AvbdLocalNonlinearGroup* group;AvbdRigidLoop* loop=NULL;bool solved=false;unsigned pivot=0;bool reverse=false; };
 struct AvbdNonlinearGroupArgs { AvbdNonlinearGroup* group; };
-
-inline void avbdAccumulateFrameGroup(const AvbdElasticFrameContribution& e,
-    const PxU32 ends[2],const PxU32* ids,AvbdNonlinearGroup& group)
-{
-    for(PxU32 a=0;a<2;++a)for(PxU32 i=0;i<group.count;++i)if(ends[a]==ids[i])
-        for(PxU32 r=0;r<6;++r)
-        {
-            group.gradient[i][r]+=e.gradient[6*a+r];
-            for(PxU32 b=0;b<2;++b)for(PxU32 j=0;j<group.count;++j)if(ends[b]==ids[j])
-                for(PxU32 c=0;c<6;++c)
-                {
-                    const double sign=(a && r<3?-1:1)*(b && c<3?-1:1);
-                    const PxU32 k=9*(r<3?r:r+3*a)+(c<3?c:c+3*b);
-                    group.K[i][j][6*r+c]+=sign*e.hessian[k];group.M[i][j][6*r+c]+=sign*e.gaussNewton[k];
-                }
-        }
-}
 } }
 #endif

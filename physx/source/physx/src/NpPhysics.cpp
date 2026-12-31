@@ -545,12 +545,6 @@ PxRigidDynamic* NpPhysics::createRigidDynamic(const PxTransform& globalPose)
 	return NpFactory::getInstance().createRigidDynamic(globalPose.getNormalized());
 }
 
-PxConstraint* NpPhysics::createConstraint(PxRigidActor* const* actors, PxU32 count,
-    PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize)
-{
-    return NpFactory::getInstance().createConstraint(actors, count, connector, shaders, dataSize);
-}
-
 PxConstraint* NpPhysics::createConstraint(PxRigidActor* actor0, PxRigidActor* actor1, PxConstraintConnector& connector, const PxConstraintShaderTable& shaders, PxU32 dataSize)
 {
 	return NpFactory::getInstance().createConstraint(actor0, actor1, connector, shaders, dataSize);

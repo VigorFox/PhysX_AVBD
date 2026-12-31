@@ -1,5 +1,29 @@
-// Copyright (c) 2026 NVIDIA Corporation. All rights reserved.
-// SPDX-License-Identifier: BSD-3-Clause
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions
+// are met:
+//  * Redistributions of source code must retain the above copyright
+//    notice, this list of conditions and the following disclaimer.
+//  * Redistributions in binary form must reproduce the above copyright
+//    notice, this list of conditions and the following disclaimer in the
+//    documentation and/or other materials provided with the distribution.
+//  * Neither the name of NVIDIA CORPORATION nor the names of its
+//    contributors may be used to endorse or promote products derived
+//    from this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ''AS IS'' AND ANY
+// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// Copyright (c) 2008-2026 NVIDIA Corporation. All rights reserved.
+
 #ifndef DY_AVBD_NODAL_CONTACT_H
 #define DY_AVBD_NODAL_CONTACT_H
 #include "PxsDeformableContact.h"
@@ -7,7 +31,7 @@
 #include "avbd/DyAvbdFiniteFeaturePath.h"
 #include "avbd/DyAvbdTetSeparation.h"
 #include "foundation/PxUnionCast.h"
-#include <algorithm>
+#include "foundation/PxSort.h"
 #include <limits>
 namespace physx { namespace Dy {
 struct AvbdLocalTetScratch
@@ -27,7 +51,8 @@ struct AvbdNodalContact
     PxU32 loadNodes[2]; // Dominant opposite signed entries of an inter-actor nodal Jacobian.
     PxReal loadWeights[2];
     PxU32 frictionSlot;
-    bool hasOppositeMinimum=false;
+    bool hasOppositeMinimum=false, recoverOverlap=false;
+    PxU8 volumeBoxSide=2; // dynamic box opposite a tetrahedral solid, or neither
     // Immutable for this feature in this DCD epoch. Trial vertices are always read live.
     enum Projection { General, TrianglePair, SeparatedTets, StaticSide0, StaticSide1 };
     Projection projection=General;
@@ -229,7 +254,7 @@ struct AvbdFrictionOverflow
         if(slots.size()<2)return;
         if(slots.size()<=32)
         {
-            std::sort(slots.begin(),slots.end(),[&](PxU32 a,PxU32 b)
+            PxSort(slots.begin(),slots.size(),[&](PxU32 a,PxU32 b)
                 {return AvbdFrictionKey(previous[a])<AvbdFrictionKey(previous[b]);});
             return;
         }
@@ -249,10 +274,14 @@ struct AvbdFrictionOverflow
     {
         if(slots.empty())return PX_MAX_U32;
         const AvbdFrictionKey key(feature);
-        const PxU32* end=slots.end();
-        const PxU32* pos=std::lower_bound(slots.begin(),end,key,[&](PxU32 slot,const AvbdFrictionKey& k)
-            {return AvbdFrictionKey(previous[slot])<k;});
-        return pos!=end && !(key<AvbdFrictionKey(previous[*pos])) ? *pos : PX_MAX_U32;
+        PxU32 lo=0,hi=slots.size();
+        while(lo<hi)
+        {
+            const PxU32 mid=lo+((hi-lo)>>1);
+            if(AvbdFrictionKey(previous[slots[mid]])<key) lo=mid+1u;
+            else hi=mid;
+        }
+        return lo<slots.size() && !(key<AvbdFrictionKey(previous[slots[lo]])) ? slots[lo] : PX_MAX_U32;
     }
 };
 
@@ -341,19 +370,58 @@ template<class Position> PX_INLINE bool avbdTetsSeparated(const AvbdNodalContact
     PxU32 frozenSide=2,AvbdNodalReal* frozenMinimum=NULL,bool trial=false,PxReal* surplus=NULL)
 {
     const auto& f=*c.feature;
-    const AvbdNodalVec3 origin(f.point[0].x,f.point[0].y,f.point[0].z),n(f.normal.x,f.normal.y,f.normal.z);
+    const AvbdNodalVec3 origin(f.point[0].x,f.point[0].y,f.point[0].z);
     AvbdNodalReal minima[2];
     for(PxU32 s=0;s<2;++s)
     {
         if(s==frozenSide && trial){minima[s]=*frozenMinimum;continue;}
         const auto& mesh=c.geometry->deformable[s]->state->mesh;
         const PxU32* ids=&mesh.vertices[4*f.feature[s]];
-        if(!avbdTetSideMinimum(n,origin,s,[&](PxU32 i){return position(s,ids[i]);},minima[s]))return false;
+        if(!avbdTetSideMinimum(c.axis,origin,s,[&](PxU32 i){return position(s,ids[i]);},minima[s]))return false;
         if(s==frozenSide)*frozenMinimum=minima[s];
     }
     const auto clearance=c.restDistance+c.geometry->shapes[0].radius+c.geometry->shapes[1].radius;
     if(surplus)*surplus=PxReal((minima[0]+minima[1])-clearance);
     return minima[0]+minima[1]>=clearance;
+}
+
+// A close GJK witness can separate the witness points but miss an opposite
+// corner. Find a fixed proof axis once per DCD epoch, never inside a trial.
+// The force normal remains the one selected by narrow phase.
+PX_INLINE bool avbdPrepareTetSeparation(AvbdNodalContact& c)
+{
+    const auto& f=*c.feature;
+    const auto point=[&](PxU32 s,PxU32 v){return c.geometry->deformable[s]->state->mesh.points[v];};
+    c.axis=AvbdNodalVec3(f.normal.x,f.normal.y,f.normal.z);
+    if(avbdTetsSeparated(c,point))return true;
+    if(f.separation<c.restDistance)return false;
+    const auto test=[&](AvbdNodalVec3 axis)
+    {
+        if(!(axis.normalize()>0) || !axis.isFinite() || axis.isZero())return false;
+        c.axis=axis;
+        if(avbdTetsSeparated(c,point))return true;
+        c.axis=-axis;
+        return avbdTetsSeparated(c,point);
+    };
+    AvbdNodalVec3 edges[2][6];
+    for(PxU32 s=0;s<2;++s)
+    {
+        AvbdNodalVec3 x[4];
+        const auto& mesh=c.geometry->deformable[s]->state->mesh;
+        for(PxU32 i=0;i<4;++i)
+        {
+            const auto p=point(s,mesh.vertices[4*f.feature[s]+i]);
+            x[i]=AvbdNodalVec3(p.x,p.y,p.z);
+        }
+        PxU32 count=0;
+        for(PxU32 i=0;i<4;++i)
+        {
+            if(test((x[(i+1)%4]-x[i]).cross(x[(i+2)%4]-x[i])))return true;
+            for(PxU32 j=0;j<i;++j)edges[s][count++]=x[i]-x[j];
+        }
+    }
+    for(const auto& a:edges[0])for(const auto& b:edges[1])if(test(a.cross(b)))return true;
+    return false;
 }
 
 // Maximum change of both embedded features per unit particle displacement.
@@ -393,8 +461,8 @@ template<class Node> PX_INLINE bool avbdMeasureTetPair(const AvbdNodalContact& c
     const bool valid=avbdTetsSeparated(c,[&](PxU32 s,PxU32 v){return vertices.read<true>(c,s,v,node);},
         frozen,&tetScratch.oppositeMinimum,false,&gap);
     const auto& f=*c.feature;
-    const auto n=f.normal.abs();
-    const PxReal l1=n.x+n.y+n.z;
+    const auto n=c.axis.abs();
+    const PxReal l1=PxReal(n.x+n.y+n.z);
     const PxReal clearance=c.restDistance+c.geometry->shapes[0].radius+c.geometry->shapes[1].radius;
     const PxReal error=avbdTetProjectionError(l1*(vertices.magnitude+f.point[0].abs().maxElement())+PxAbs(clearance));
     const PxReal activeRate=vertices.moving[0]+vertices.moving[1];
@@ -878,7 +946,17 @@ template<class Node,class Bodies> PX_INLINE bool avbdNodalContactPath(const Avbd
         }
         return avbdTriangleFixedBoxPath(c,soft,trial,feature.radius(),visits);
     };
-    return avbdFiniteFeaturePath(feature,alternative,visits);
+    if(avbdFiniteFeaturePath(feature,alternative,visits,c.recoverOverlap,c.volumeBoxSide<2))return true;
+    const PxU32 soft=feature.soft(0)?0u:1u;
+    if(feature.shape(1-soft).kind!=PxsContactShapeGeometry::eCAPSULE ||
+        feature.vertexMask() || feature.meshArity(soft)!=3)return false;
+    // A bending triangle may leave the original DCD plane while still
+    // separating both capsule tips throughout the entire rotation.
+    const PxVec3 a=feature.endPoint(soft,0);
+    PxVec3 axis=(feature.endPoint(soft,1)-a).cross(feature.endPoint(soft,2)-a);
+    if(!(axis.normalize()>0))return false;
+    if(axis.dot(feature.normal())<0)axis=-axis;
+    return avbdFiniteFeaturePath(feature,alternative,visits,false,false,&axis);
 }
 } }
 #endif
