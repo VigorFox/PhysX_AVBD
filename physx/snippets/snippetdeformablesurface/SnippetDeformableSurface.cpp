@@ -312,7 +312,18 @@ static void createScene(PxCookingParams& cookingParams)
 	PxDeformableSurfaceMaterial* deformableSurfaceMaterial = gPhysics->createDeformableSurfaceMaterial(1.e10f, 0.3f, 0.5f, thickness, bendingStiffness);
 
 	PxReal size = 15.0f;
-	const PxU32 gridRes = 200;
+	PxU32 gridRes = 200;
+#if PX_EMSCRIPTEN
+	if (gScene && gScene->getSolverType() == PxSolverType::eAVBD && gCudaContextManager)
+	{
+		const size_t totalMem = gCudaContextManager->getDeviceTotalMemBytes();
+		if (totalMem <= 384ull * 1024ull * 1024ull)
+			gridRes = 96;
+		else if (totalMem <= 640ull * 1024ull * 1024ull)
+			gridRes = 128;
+		printf("[CLOTH_GRID] %ux%u arena=%uMB\n", gridRes, gridRes, unsigned(totalMem / (1024u * 1024u)));
+	}
+#endif
 	PxDeformableSurface* deformableSurface = addQuadDeformableSurface(*gPhysics, cookingParams, 
 		PxTransform(PxVec3(-0.5f * size, 10.0f, -0.5f * size)), gridRes, gridRes, size, size, &deformableSurfaceMaterial, 1, gCudaContextManager, thickness, 500.0f);
 	if (deformableSurface)
@@ -390,19 +401,23 @@ void initDeformableSurfacePhysics(bool connectPvd)
 #endif
 	sceneDesc.solverType = gUseSolverOverride ? gSolverOverride : PxSolverType::eTGS;
 #if PX_EMSCRIPTEN
+	const size_t totalArenaBytes = gCudaContextManager ? gCudaContextManager->getDeviceTotalMemBytes() : 0u;
+	const bool compactArena = (totalArenaBytes > 0u && totalArenaBytes <= 384ull * 1024ull * 1024ull);
 	printf("[CLOTH_SOLVER] %s\n", sceneDesc.solverType == PxSolverType::eAVBD ? "AVBD" : "XPBD/TGS");
 
-	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 16 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = (compactArena ? 8 : 16) * 1024 * 1024;
 	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 65536;
 	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 16384;
-	sceneDesc.gpuDynamicsConfig.heapCapacity = 16 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.heapCapacity = (compactArena ? 8 : 16) * 1024 * 1024;
 	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 32768;
 	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
 	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
-	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 655360;
+	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = (sceneDesc.solverType == PxSolverType::eAVBD)
+		? (compactArena ? 65536 : 131072)
+		: (compactArena ? 262144 : 655360);
 	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 65536;
 	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 65536;
-	sceneDesc.gpuDynamicsConfig.collisionStackSize = 32 * 1024 * 1024;
+	sceneDesc.gpuDynamicsConfig.collisionStackSize = (compactArena ? 16 : 32) * 1024 * 1024;
 #endif
 
 	gScene = gPhysics->createScene(sceneDesc);
