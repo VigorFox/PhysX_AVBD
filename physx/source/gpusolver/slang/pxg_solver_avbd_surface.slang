@@ -3369,6 +3369,309 @@ void avbdGpuSurfaceIterCoopLaunch(
 }
 
 [shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfacePrepBvhLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdSurfTableSpv* tablePtr,
+    uint8_t* cloths,
+    uint phase,
+    uint param,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdSurfTableSpv table = *tablePtr;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const float dt = sharedDesc->dt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+
+    if (phase == 0u)
+    {
+        if (tid == 0u)
+        {
+            if (uint64_t(table.solvedStandalone) != 0ull)
+                *table.solvedStandalone = 0u;
+            *table.featureCount = 0u;
+            table.pairCount[0] = 0u;
+            table.pairCount[1] = 0u;
+            *table.planeCount = 0u;
+        }
+        if (*table.nrRows != 0u)
+        {
+            for (uint i = tid; i < table.levels[2].count; i += stride)
+                avbdSurfRestrictElasticSpv(table, dt, i);
+        }
+    }
+    else if (phase == 1u)
+    {
+        if (*table.nrRows != 0u)
+        {
+            const uint nr = min(*table.nrRows, table.capacity);
+            for (uint i = tid; i < nr; i += stride)
+                avbdSurfSeedRowSlipSpv(table, i);
+        }
+    }
+    else if (phase == 2u)
+    {
+        if (*table.nrRows != 0u)
+        {
+            for (uint v = tid; v < table.count; v += stride)
+                table.residual[v] = avbdSurfSlipSeedSpv(table, v);
+        }
+    }
+    else if (phase == 3u)
+    {
+        if (*table.nrRows != 0u)
+        {
+            for (uint i = tid; i < table.levels[0].count; i += stride)
+                avbdSurfRestrictSlipSpv(table, i);
+        }
+    }
+    else if (phase == 4u)
+    {
+        for (uint v = tid; v < table.count; v += stride)
+        {
+            table.selfHeads[v] = PXG_MAX_U32;
+            table.seeds[v] = (table.state[v].invMass > 0.0f)
+                ? avbdSurfPredictOnSupportSpv(table, cloth.positionInvMass, v)
+                : table.state[v].start;
+        }
+    }
+    else if (phase == 5u)
+    {
+        for (uint l = tid; l < table.leaves; l += stride)
+            avbdSurfBoundLeafSpv(table, l);
+    }
+    else if (phase == 6u)
+    {
+        for (uint j = tid; j < param; j += stride)
+        {
+            const uint node = param + j;
+            table.boxes[node] = avbdSurfBoxMerge(table.boxes[2u * node], table.boxes[2u * node + 1u]);
+        }
+    }
+    else if (phase == 7u)
+    {
+        for (uint a = tid; a < table.faces; a += stride)
+            avbdSurfCollectPairsSpv(table, a);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfacePrepOgcLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdSurfTableSpv* tablePtr,
+    uint8_t* cloths,
+    uint phase,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdSurfTableSpv table = *tablePtr;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const float dt = sharedDesc->dt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+
+    if (phase == 0u)
+    {
+        for (uint f = tid; f < table.faces; f += stride)
+            avbdSurfBoundFaceSpv(table, f, cloth.triVertIndices, dt);
+    }
+    else
+    {
+        const uint pCount = table.pairCount[0];
+        if (pCount <= table.pairCapacity)
+        {
+            for (uint j = tid; j < pCount; j += stride)
+            {
+                const uint2 pair = table.pairs[j];
+                avbdSurfQueryPairSpv(table, cloth.triVertIndices, pair.x, pair.y, dt);
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfacePrepSeedLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdSurfTableSpv* tablePtr,
+    uint8_t* cloths,
+    uint phase,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdSurfTableSpv table = *tablePtr;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+
+    if (phase == 0u)
+    {
+        if (table.diagnostics[3] != 0u)
+            return;
+        for (uint v = tid; v < table.count; v += stride)
+            avbdSurfPackPlaneRangeSpv(table, v);
+        if (tid == 0u)
+        {
+            const uint fcNow = *table.featureCount;
+            avbdSurfAtomicMaxSpv(table.diagnostics + 4u, fcNow);
+            if (fcNow != 0u)
+                pxgAtomicAdd(table.diagnostics + 5u, 1u);
+        }
+    }
+    else
+    {
+        if (table.diagnostics[3] != 0u)
+        {
+            if (tid == 0u)
+            {
+                *table.failure = 1u;
+                pxgAtomicOr(&sharedDesc->iterativeData.counters->words[15], 2u);
+            }
+            return;
+        }
+        avbdSurfSeedSpv(table, cloth.positionInvMass, tid, stride);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfaceIterRecenterLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdSurfTableSpv* tablePtr,
+    uint8_t* cloths,
+    uint phase,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdSurfTableSpv table = *tablePtr;
+    if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+        return;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+
+    if (phase == 0u)
+    {
+        avbdSurfRecenterEndPlanesSpv(table, cloth.positionInvMass, tid, stride);
+    }
+    else if (phase == 1u)
+    {
+        for (uint v = tid; v < table.count; v += stride)
+        {
+            const float4 accepted = cloth.positionInvMass[v];
+            if (accepted.w > 0.0f)
+            {
+                const PxgVec3 np = avbdSurfProjectOgcSpv(true, table, cloth.positionInvMass, v, table.seeds[v],
+                    pxgVec3(accepted.x, accepted.y, accepted.z));
+                cloth.positionInvMass[v] = float4(np.x, np.y, np.z, accepted.w);
+            }
+        }
+    }
+    else if (phase == 2u)
+    {
+        avbdSurfRecenterEndPlanesSpv(table, cloth.positionInvMass, tid, stride);
+        for (uint i = tid; i < table.count; i += stride)
+        {
+            const float4 pf = cloth.positionInvMass[i];
+            table.snapshot[i] = pxgVec3(pf.x, pf.y, pf.z);
+        }
+    }
+    else
+    {
+        for (uint v = tid; v < table.count; v += stride)
+        {
+            const float4 xf = cloth.positionInvMass[v];
+            if (xf.w != 0.0f)
+            {
+                const PxgVec3 r = table.residual[v];
+                cloth.positionInvMass[v] = float4(r.x, r.y, r.z, xf.w);
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfaceIterNodeLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdSurfTableSpv* tablePtr,
+    uint8_t* cloths,
+    uint phase,
+    uint colorIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdSurfTableSpv table = *tablePtr;
+    if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+        return;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const float dt = sharedDesc->dt;
+    AvbdGpuLivePose* livePoses = sharedDesc->iterativeData.livePoses;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    const bool resOnly = (phase == 0u);
+    const uint beg = resOnly ? 0u : table.colorEnds[colorIdx];
+    const uint end = resOnly ? table.count : table.colorEnds[colorIdx + 1u];
+    for (uint j = beg + tid; j < end; j += stride)
+    {
+        const uint v = resOnly ? j : table.order[j];
+        avbdSurfSolveNodeSpv(resOnly, table, cloth.positionInvMass, v, dt, false, livePoses);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfaceIterBasisLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdSurfTableSpv* tablePtr,
+    uint8_t* cloths,
+    uint phase,
+    uint lvlIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdSurfTableSpv table = *tablePtr;
+    if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+        return;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const float dt = sharedDesc->dt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    const AvbdSurfLevelSpv level = (lvlIdx == 0u) ? table.levels[0] : ((lvlIdx == 1u) ? table.levels[1] : table.levels[2]);
+    if (phase == 0u)
+    {
+        for (uint i = tid; i < level.count; i += stride)
+            avbdSurfRestrictBasisSpv(table, cloth.positionInvMass, dt, level, i);
+    }
+    else
+    {
+        for (uint v = tid; v < table.count; v += stride)
+            table.residual[v] = avbdSurfProlongBasisPosSpv(table, cloth.positionInvMass, level, v);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfaceIterDualLaunch(
+    PxgSolverSharedDescAvbd* sharedDesc,
+    AvbdSurfTableSpv* tablePtr,
+    uint8_t* cloths,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdSurfTableSpv table = *tablePtr;
+    if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+        return;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    avbdSurfDualSpv(table, cloth.positionInvMass, tid, stride, 1.5f);
+}
+
+[shader("compute")]
 [numthreads(256, 1, 1)]
 void avbdGpuSurfacePublishAllLaunch(
     PxgSolverSharedDescAvbd* sharedDesc,
@@ -6552,6 +6855,324 @@ void avbdGpuSurfaceIterCoopLaunch(
     const AvbdSurfTableWgsl table = avbdSurfLdTableWgsl(tablePtr);
     const AvbdSurfClothWgsl cloth = avbdSurfLdClothWgsl(cloths, table.slot);
     avbdSurfRunIterImplWgsl(table, cloth, iter, iter.dt, iterIdx, totalIters, gtid.x, 128u);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfacePrepBvhLaunch(
+    uint sharedDesc,
+    uint tablePtr,
+    uint cloths,
+    uint phase,
+    uint param,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const AvbdSurfTableWgsl table = avbdSurfLdTableWgsl(tablePtr);
+    const AvbdSurfClothWgsl cloth = avbdSurfLdClothWgsl(cloths, table.slot);
+    const float dt = iter.dt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+
+    if (phase == 0u)
+    {
+        if (tid == 0u)
+        {
+            if (table.solvedStandalone != 0u)
+                pxgArenaSetU(table.solvedStandalone, 0u);
+            pxgArenaSetU(table.featureCount, 0u);
+            pxgArenaSetU(table.pairCount, 0u);
+            pxgArenaSetU(table.pairCount + 4u, 0u);
+            pxgArenaSetU(table.planeCount, 0u);
+        }
+        if (table.nrRows != 0u && pxgArenaU(table.nrRows) != 0u)
+        {
+            const uint lvl2Count = pxgArenaU(table.levelsBase + 144u + 64u);
+            for (uint i = tid; i < lvl2Count; i += stride)
+                avbdSurfRestrictElasticWgsl(table, dt, i);
+        }
+    }
+    else if (phase == 1u)
+    {
+        if (table.nrRows != 0u && pxgArenaU(table.nrRows) != 0u)
+        {
+            const uint nr = min(pxgArenaU(table.nrRows), table.capacity);
+            for (uint i = tid; i < nr; i += stride)
+                avbdSurfSeedRowSlipWgsl(table, i);
+        }
+    }
+    else if (phase == 2u)
+    {
+        if (table.nrRows != 0u && pxgArenaU(table.nrRows) != 0u)
+        {
+            for (uint v = tid; v < table.count; v += stride)
+                pxgArenaStVec3(table.residual + v * 12u, avbdSurfSlipSeedWgsl(table, v));
+        }
+    }
+    else if (phase == 3u)
+    {
+        if (table.nrRows != 0u && pxgArenaU(table.nrRows) != 0u)
+        {
+            const uint lvl0Count = pxgArenaU(table.levelsBase + 64u);
+            for (uint i = tid; i < lvl0Count; i += stride)
+                avbdSurfRestrictSlipWgsl(table, i);
+        }
+    }
+    else if (phase == 4u)
+    {
+        for (uint v = tid; v < table.count; v += stride)
+        {
+            pxgArenaSetU(table.selfHeads + v * 4u, PXG_MAX_U32);
+            const float invM = pxgArenaF(table.state + v * 40u + 36u);
+            const PxgVec3 sd = (invM > 0.0f)
+                ? avbdSurfPredictOnSupportWgsl(table, cloth.positionInvMass, v)
+                : pxgArenaLdVec3(table.state + v * 40u);
+            pxgArenaStVec3(table.seeds + v * 12u, sd);
+        }
+    }
+    else if (phase == 5u)
+    {
+        for (uint l = tid; l < table.leaves; l += stride)
+            avbdSurfBoundLeafWgsl(table, l);
+    }
+    else if (phase == 6u)
+    {
+        for (uint j = tid; j < param; j += stride)
+        {
+            const uint node = param + j;
+            const AvbdSurfBox merged = avbdSurfBoxMerge(
+                avbdSurfLdBoxWgsl(table.boxes + (2u * node) * 24u),
+                avbdSurfLdBoxWgsl(table.boxes + (2u * node + 1u) * 24u));
+            avbdSurfStBoxWgsl(table.boxes + node * 24u, merged);
+        }
+    }
+    else if (phase == 7u)
+    {
+        for (uint a = tid; a < table.faces; a += stride)
+            avbdSurfCollectPairsWgsl(table, a);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfacePrepOgcLaunch(
+    uint sharedDesc,
+    uint tablePtr,
+    uint cloths,
+    uint phase,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const AvbdSurfTableWgsl table = avbdSurfLdTableWgsl(tablePtr);
+    const AvbdSurfClothWgsl cloth = avbdSurfLdClothWgsl(cloths, table.slot);
+    const float dt = iter.dt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+
+    if (phase == 0u)
+    {
+        for (uint f = tid; f < table.faces; f += stride)
+            avbdSurfBoundFaceWgsl(table, f, cloth.triVertIndices, dt);
+    }
+    else
+    {
+        const uint pCount = pxgArenaU(table.pairCount);
+        if (pCount <= table.pairCapacity)
+        {
+            for (uint j = tid; j < pCount; j += stride)
+            {
+                const uint2 pair = pxgArenaLdUint2(table.pairs + j * 8u);
+                avbdSurfQueryPairWgsl(table, cloth.triVertIndices, pair.x, pair.y, dt);
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfacePrepSeedLaunch(
+    uint sharedDesc,
+    uint tablePtr,
+    uint cloths,
+    uint phase,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const AvbdSurfTableWgsl table = avbdSurfLdTableWgsl(tablePtr);
+    const AvbdSurfClothWgsl cloth = avbdSurfLdClothWgsl(cloths, table.slot);
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+
+    if (phase == 0u)
+    {
+        if (pxgArenaU(table.diagnostics + 12u) != 0u)
+            return;
+        for (uint v = tid; v < table.count; v += stride)
+            avbdSurfPackPlaneRangeWgsl(table, v);
+        if (tid == 0u)
+        {
+            const uint fcNow = pxgArenaU(table.featureCount);
+            pxgArenaAtomicMaxU(table.diagnostics + 16u, fcNow);
+            if (fcNow != 0u)
+                pxgArenaAtomicAddU(table.diagnostics + 20u, 1u);
+        }
+    }
+    else
+    {
+        if (pxgArenaU(table.diagnostics + 12u) != 0u)
+        {
+            if (tid == 0u)
+            {
+                pxgArenaSetU(table.failure, 1u);
+                pxgArenaAtomicOr(iter.counters + 60u, 2u);
+            }
+            return;
+        }
+        avbdSurfSeedWgsl(table, cloth.positionInvMass, tid, stride);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfaceIterRecenterLaunch(
+    uint sharedDesc,
+    uint tablePtr,
+    uint cloths,
+    uint phase,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdSurfTableWgsl table = avbdSurfLdTableWgsl(tablePtr);
+    if ((table.solvedStandalone != 0u && pxgArenaU(table.solvedStandalone) != 0u) ||
+        pxgArenaU(table.diagnostics + 12u) != 0u)
+        return;
+    const AvbdSurfClothWgsl cloth = avbdSurfLdClothWgsl(cloths, table.slot);
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+
+    if (phase == 0u)
+    {
+        avbdSurfRecenterEndPlanesWgsl(table, cloth.positionInvMass, tid, stride);
+    }
+    else if (phase == 1u)
+    {
+        for (uint v = tid; v < table.count; v += stride)
+        {
+            const float4 accepted = pxgArenaLdFloat4(cloth.positionInvMass + v * 16u);
+            if (accepted.w > 0.0f)
+            {
+                const PxgVec3 np = avbdSurfProjectOgcWgsl(true, table, cloth.positionInvMass, v,
+                    pxgArenaLdVec3(table.seeds + v * 12u), pxgVec3(accepted.x, accepted.y, accepted.z));
+                pxgArenaStFloat4(cloth.positionInvMass + v * 16u, float4(np.x, np.y, np.z, accepted.w));
+            }
+        }
+    }
+    else if (phase == 2u)
+    {
+        avbdSurfRecenterEndPlanesWgsl(table, cloth.positionInvMass, tid, stride);
+        for (uint i = tid; i < table.count; i += stride)
+        {
+            const float4 pf = pxgArenaLdFloat4(cloth.positionInvMass + i * 16u);
+            pxgArenaStVec3(table.snapshot + i * 12u, pxgVec3(pf.x, pf.y, pf.z));
+        }
+    }
+    else
+    {
+        for (uint v = tid; v < table.count; v += stride)
+        {
+            const float4 xf = pxgArenaLdFloat4(cloth.positionInvMass + v * 16u);
+            if (xf.w != 0.0f)
+            {
+                const PxgVec3 r = pxgArenaLdVec3(table.residual + v * 12u);
+                pxgArenaStFloat4(cloth.positionInvMass + v * 16u, float4(r.x, r.y, r.z, xf.w));
+            }
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfaceIterNodeLaunch(
+    uint sharedDesc,
+    uint tablePtr,
+    uint cloths,
+    uint phase,
+    uint colorIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdSurfTableWgsl table = avbdSurfLdTableWgsl(tablePtr);
+    if ((table.solvedStandalone != 0u && pxgArenaU(table.solvedStandalone) != 0u) ||
+        pxgArenaU(table.diagnostics + 12u) != 0u)
+        return;
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const AvbdSurfClothWgsl cloth = avbdSurfLdClothWgsl(cloths, table.slot);
+    const float dt = iter.dt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    const bool resOnly = (phase == 0u);
+    const uint beg = resOnly ? 0u : pxgArenaU(table.colorEnds + colorIdx * 4u);
+    const uint end = resOnly ? table.count : pxgArenaU(table.colorEnds + (colorIdx + 1u) * 4u);
+    for (uint j = beg + tid; j < end; j += stride)
+    {
+        const uint v = resOnly ? j : pxgArenaU(table.order + j * 4u);
+        avbdSurfSolveNodeWgsl(resOnly, table, cloth.positionInvMass, v, dt, false, iter.livePoses);
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfaceIterBasisLaunch(
+    uint sharedDesc,
+    uint tablePtr,
+    uint cloths,
+    uint phase,
+    uint lvlIdx,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdSurfTableWgsl table = avbdSurfLdTableWgsl(tablePtr);
+    if ((table.solvedStandalone != 0u && pxgArenaU(table.solvedStandalone) != 0u) ||
+        pxgArenaU(table.diagnostics + 12u) != 0u)
+        return;
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
+    const AvbdSurfClothWgsl cloth = avbdSurfLdClothWgsl(cloths, table.slot);
+    const float dt = iter.dt;
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    const AvbdSurfLevelWgsl level = avbdSurfLdLevelWgsl(table.levelsBase + lvlIdx * 72u);
+    if (phase == 0u)
+    {
+        for (uint i = tid; i < level.count; i += stride)
+            avbdSurfRestrictBasisWgsl(table, cloth.positionInvMass, dt, level, i);
+    }
+    else
+    {
+        for (uint v = tid; v < table.count; v += stride)
+            pxgArenaStVec3(table.residual + v * 12u, avbdSurfProlongBasisPosWgsl(table, cloth.positionInvMass, level, v));
+    }
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void avbdGpuSurfaceIterDualLaunch(
+    uint sharedDesc,
+    uint tablePtr,
+    uint cloths,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
+{
+    const AvbdSurfTableWgsl table = avbdSurfLdTableWgsl(tablePtr);
+    if ((table.solvedStandalone != 0u && pxgArenaU(table.solvedStandalone) != 0u) ||
+        pxgArenaU(table.diagnostics + 12u) != 0u)
+        return;
+    const AvbdSurfClothWgsl cloth = avbdSurfLdClothWgsl(cloths, table.slot);
+    const uint tid = gid.x * 128u + gtid.x;
+    const uint stride = max(128u, pxgGridDimX() * 128u);
+    avbdSurfDualWgsl(table, cloth.positionInvMass, tid, stride, 1.5f);
 }
 
 [shader("compute")]

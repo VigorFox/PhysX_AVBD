@@ -66,6 +66,7 @@ public:
 	public:
 		SurfaceTable table = {};
 		PxArray<void*> allocations;
+		PxArray<PxU32> hostColorCounts;
 		PxgTypedCudaBuffer<PxU32> totals;
 		PxgTypedCudaBuffer<PxU32> flagsBuf; // [0]=dynamicCount, [1]=femAttachCount, [2]=solvedStandalone
 		const PxTriangleMesh* bakedMesh = NULL;
@@ -86,6 +87,7 @@ public:
 			for (PxU32 i = 0u; i < allocations.size(); ++i)
 				alloc.deallocate(allocations[i]);
 			allocations.clear();
+			hostColorCounts.clear();
 			bakedMesh = NULL;
 			grid = 0u;
 		}
@@ -119,6 +121,13 @@ public:
 	CUfunction surfaceIterBatch = NULL;
 	CUfunction surfacePrepareCoop = NULL;
 	CUfunction surfaceIterCoop = NULL;
+	CUfunction surfacePrepBvh = NULL;
+	CUfunction surfacePrepOgc = NULL;
+	CUfunction surfacePrepSeed = NULL;
+	CUfunction surfaceIterRecenter = NULL;
+	CUfunction surfaceIterNode = NULL;
+	CUfunction surfaceIterBasis = NULL;
+	CUfunction surfaceIterDual = NULL;
 	CUfunction surfacePublishAll = NULL;
 	CUfunction volBeginVerts = NULL;
 	CUfunction volBeginTets = NULL;
@@ -278,8 +287,12 @@ public:
 
 	bool resolveSurfaceKernels()
 	{
+		const bool needPhaseKernels = !solver.mCudaContext->isCudaBackend();
+		const bool havePhaseKernels = surfacePrepBvh && surfacePrepOgc && surfacePrepSeed &&
+			surfaceIterRecenter && surfaceIterNode && surfaceIterBasis && surfaceIterDual;
 		if (writeRange && surfaceBeginAll && surfaceCompileAll && surfacePrepareBatch &&
-			surfaceIterBatch && surfacePrepareCoop && surfaceIterCoop && surfacePublishAll)
+			surfaceIterBatch && surfacePrepareCoop && surfaceIterCoop && surfacePublishAll &&
+			(!needPhaseKernels || havePhaseKernels))
 			return !fatalError;
 		auto* wrangler = solver.mGpuKernelWranglerManager->getKernelWrangler();
 		writeRange = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_QUERY);
@@ -289,9 +302,22 @@ public:
 		surfaceIterBatch = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_BATCH);
 		surfacePrepareCoop = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_PREPARE_COOP);
 		surfaceIterCoop = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_COOP);
+		if (needPhaseKernels)
+		{
+			surfacePrepBvh = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_PREP_BVH);
+			surfacePrepOgc = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_PREP_OGC);
+			surfacePrepSeed = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_PREP_SEED);
+			surfaceIterRecenter = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_RECENTER);
+			surfaceIterNode = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_NODE);
+			surfaceIterBasis = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_BASIS);
+			surfaceIterDual = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_ITER_DUAL);
+		}
 		surfacePublishAll = wrangler->getCuFunction(PxgKernelIds::AVBD_SURFACE_PUBLISH_ALL);
+		const bool resolvedPhaseKernels = surfacePrepBvh && surfacePrepOgc && surfacePrepSeed &&
+			surfaceIterRecenter && surfaceIterNode && surfaceIterBasis && surfaceIterDual;
 		if (writeRange && surfaceBeginAll && surfaceCompileAll && surfacePrepareBatch &&
-			surfaceIterBatch && surfacePrepareCoop && surfaceIterCoop && surfacePublishAll)
+			surfaceIterBatch && surfacePrepareCoop && surfaceIterCoop && surfacePublishAll &&
+			(!needPhaseKernels || resolvedPhaseKernels))
 			return resolveCouplingKernels();
 		fatalError = true;
 		failed = true;
@@ -417,6 +443,9 @@ public:
 			table.order = allocateInto(asset->allocations, cook.order.size(), cook.order.begin());
 			table.colorEnds = allocateInto(asset->allocations, cook.colorEnds.size(), cook.colorEnds.begin());
 			table.colors = PxU32(cook.colorEnds.size() - 1);
+			asset->hostColorCounts.resize(table.colors);
+			for (PxU32 c = 0u; c < table.colors; ++c)
+				asset->hostColorCounts[c] = cook.colorEnds[c + 1u] - cook.colorEnds[c];
 			table.radius = material.thickness;
 			table.ogcSep = (table.count <= 4096u) ? PxMin(material.thickness, 0.45f * cook.minEdge) : (0.5f * material.thickness);
 			table.faces = mesh->getNbTriangles();
@@ -427,8 +456,6 @@ public:
 			table.faceBoxes = allocateInto<SurfaceBox>(asset->allocations, table.faces);
 			table.selfHeads = allocateInto<PxU32>(asset->allocations, table.count);
 			table.featureCount = allocateInto<PxU32>(asset->allocations, 1u);
-			table.featureCapacity = 32u * table.count;
-			table.features = allocateInto<SurfaceFeature>(asset->allocations, table.featureCapacity);
 			table.seeds = allocateInto<PxVec3>(asset->allocations, table.count);
 			table.snapshot = allocateInto<PxVec3>(asset->allocations, table.count);
 			table.nodeColor = allocateInto(asset->allocations, cook.colors.size(), cook.colors.begin());
@@ -439,18 +466,9 @@ public:
 			table.vertStiff = allocateInto(asset->allocations, cook.vertStiff.size(), cook.vertStiff.begin());
 			table.residual = allocateInto<PxVec3>(asset->allocations, table.count);
 			table.supportNormals = allocateInto<PxVec3>(asset->allocations, table.count);
-			if (table.featureCapacity > PX_MAX_U32 / 6u)
-				return false;
-			table.pairCapacity = 6u * table.featureCapacity;
-			table.pairs = allocateInto<uint2>(asset->allocations, table.pairCapacity);
 			table.pairCount = allocateInto<unsigned long long>(asset->allocations, 1u);
-			const size_t maxIncidence = size_t(6u) * table.featureCapacity;
 			table.planeRanges = allocateInto<uint4>(asset->allocations, table.count);
-			table.planes = allocateInto<float4>(asset->allocations, maxIncidence);
-			table.planeRows = allocateInto<PxU32>(asset->allocations, maxIncidence);
-			table.forceRefs = allocateInto<PxU32>(asset->allocations, maxIncidence);
 			table.planeCount = allocateInto<PxU32>(asset->allocations, 1u);
-			table.planeShift = allocateInto<float>(asset->allocations, table.featureCapacity);
 			for (PxU32 k = 0u; k < sizeof(table.levels) / sizeof(table.levels[0]); ++k)
 			{
 				SurfaceBasisCook basis;
@@ -466,9 +484,45 @@ public:
 				l.delta = allocateInto<PxVec3>(asset->allocations, l.count);
 				l.centers = allocateInto<PxVec3>(asset->allocations, l.count);
 				l.rotations = allocateInto<PxVec3>(asset->allocations, l.count);
+				if (failed) { failReason = "level_alloc"; return false; }
 			}
 			asset->totals.allocate(8u * sizeof(PxU32), PX_FL);
 			asset->flagsBuf.allocate(3u * sizeof(PxU32), PX_FL);
+			if (failed) { failReason = "static_alloc"; return false; }
+
+			// Size OGC self-collision working buffers with awareness of remaining device/arena memory
+			// so bounded-arena backends (WebGPU desktop/mobile) never OOM while keeping full fail-closed checks.
+			PxU32 featureCap = 32u * table.count;
+			if (featureCap > PX_MAX_U32 / 6u)
+				{ failReason = "feature_cap_overflow"; return false; }
+			PxU32 pairCap = 6u * featureCap;
+			const size_t bytesPerFeature = sizeof(SurfaceFeature) + sizeof(float) +
+				size_t(6u) * (sizeof(float4) + sizeof(PxU32) + sizeof(PxU32));
+			const size_t bytesPerPair = sizeof(uint2);
+			const size_t desiredOgcBytes = size_t(featureCap) * bytesPerFeature + size_t(pairCap) * bytesPerPair;
+			size_t freeMem = 0u, totalMem = 0u;
+			solver.mCudaContextManager->getDeviceMemoryInfo(freeMem, totalMem);
+			if (freeMem > 0u && desiredOgcBytes > (freeMem * 60u) / 100u)
+			{
+				const size_t ogcBudget = (freeMem * 60u) / 100u;
+				const size_t pairBudget = (ogcBudget * 15u) / 100u;
+				const size_t featBudget = ogcBudget - pairBudget;
+				const PxU32 fitFeat = PxU32(PxMin<size_t>(featureCap, featBudget / bytesPerFeature));
+				const PxU32 fitPair = PxU32(PxMin<size_t>(pairCap, pairBudget / bytesPerPair));
+				featureCap = PxMax(1024u, fitFeat);
+				pairCap = PxMax(4096u, fitPair);
+			}
+			table.featureCapacity = featureCap;
+			table.pairCapacity = pairCap;
+			const size_t maxIncidence = size_t(6u) * table.featureCapacity;
+			table.features = allocateInto<SurfaceFeature>(asset->allocations, table.featureCapacity);
+			table.pairs = allocateInto<uint2>(asset->allocations, table.pairCapacity);
+			table.planes = allocateInto<float4>(asset->allocations, maxIncidence);
+			table.planeRows = allocateInto<PxU32>(asset->allocations, maxIncidence);
+			table.forceRefs = allocateInto<PxU32>(asset->allocations, maxIncidence);
+			table.planeShift = allocateInto<float>(asset->allocations, table.featureCapacity);
+			if (failed) { failReason = "ogc_alloc"; return false; }
+
 			table.diagnostics = reinterpret_cast<PxU32*>(asset->totals.getDevicePtr());
 			PxU32* fPtr = reinterpret_cast<PxU32*>(asset->flagsBuf.getDevicePtr());
 			table.dynamicCount = fPtr + 0;
@@ -480,8 +534,8 @@ public:
 				return false;
 			asset->bakedMesh = mesh;
 			if (std::getenv("PHYSX_AVBD_SURFACE_STATS"))
-				std::printf("[NATIVE_SURFACE_ASSET] slot=%u vertices=%u faces=%u materialRows=%u colors=%u blocks=%u\n",
-					slot, table.count, mesh->getNbTriangles(), cook.elements.size(), table.colors, asset->grid);
+				std::printf("[NATIVE_SURFACE_ASSET] slot=%u vertices=%u faces=%u materialRows=%u colors=%u blocks=%u featCap=%u pairCap=%u\n",
+					slot, table.count, mesh->getNbTriangles(), cook.elements.size(), table.colors, asset->grid, table.featureCapacity, table.pairCapacity);
 		}
 		return !failed && asset->grid > 0u;
 	}
@@ -1292,12 +1346,55 @@ public:
 			const PxU32 localIdx = mLargeClothLocalIndices[li];
 			ClothAsset& asset = *mCloths[mActiveClothIndices[localIdx]];
 			CUdeviceptr tablePtr = activeClothTablesDev.getDevicePtr() + size_t(localIdx) * sizeof(SurfaceTable);
-			void* prepArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer };
-			const CUresult res = (asset.grid == 1u || !solver.mCudaContext->isCudaBackend())
-				? CUresult(solver.mCudaContext->launchKernel(surfacePrepareCoop, 1u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, prepArgs, NULL, PX_FL))
-				: cuLaunchCooperativeKernel(surfacePrepareCoop, asset.grid, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, prepArgs);
-			if (!check(res, "surface prepare coop"))
-				return false;
+			if (!solver.mCudaContext->isCudaBackend() && surfacePrepBvh && surfacePrepOgc && surfacePrepSeed)
+			{
+				const SurfaceTable& t = asset.table;
+				auto runBvh = [&](PxU32 phase, PxU32 param, PxU32 workItems, PxU32 maxBlocks) -> bool
+				{
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, maxBlocks);
+					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase, &param };
+					return check(solver.mCudaContext->launchKernel(surfacePrepBvh, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep bvh");
+				};
+				auto runOgc = [&](PxU32 phase, PxU32 workItems, PxU32 maxBlocks) -> bool
+				{
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, maxBlocks);
+					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase };
+					return check(solver.mCudaContext->launchKernel(surfacePrepOgc, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep ogc");
+				};
+				auto runSeed = [&](PxU32 phase, PxU32 workItems, PxU32 maxBlocks) -> bool
+				{
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, maxBlocks);
+					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase };
+					return check(solver.mCudaContext->launchKernel(surfacePrepSeed, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep seed");
+				};
+				if (!runBvh(0u, 0u, t.levels[2].count, 512u) ||
+					!runBvh(1u, 0u, t.count, 512u) ||
+					!runBvh(2u, 0u, t.count, 512u) ||
+					!runBvh(3u, 0u, t.levels[0].count, 512u) ||
+					!runBvh(4u, 0u, t.count, 512u) ||
+					!runOgc(0u, t.faces, 1024u) ||
+					!runBvh(5u, 0u, t.leaves, 512u))
+					return false;
+				for (PxU32 base = t.leaves >> 1u; base > 0u; base >>= 1u)
+				{
+					if (!runBvh(6u, base, base, 512u))
+						return false;
+				}
+				if (!runBvh(7u, 0u, t.faces, 1024u) ||
+					!runOgc(1u, t.faces, 1024u) ||
+					!runSeed(0u, t.count, 512u) ||
+					!runSeed(1u, t.count, 512u))
+					return false;
+			}
+			else
+			{
+				void* prepArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer };
+				const CUresult res = (asset.grid == 1u || !solver.mCudaContext->isCudaBackend())
+					? CUresult(solver.mCudaContext->launchKernel(surfacePrepareCoop, 1u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, prepArgs, NULL, PX_FL))
+					: cuLaunchCooperativeKernel(surfacePrepareCoop, asset.grid, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, prepArgs);
+				if (!check(res, "surface prepare coop"))
+					return false;
+			}
 		}
 
 		return !failed;
@@ -1325,14 +1422,81 @@ public:
 			const PxU32 localIdx = mLargeClothLocalIndices[li];
 			ClothAsset& asset = *mCloths[mActiveClothIndices[localIdx]];
 			CUdeviceptr tablePtr = activeClothTablesDev.getDevicePtr() + size_t(localIdx) * sizeof(SurfaceTable);
-			PxU32 itArg = iterIdx;
-			PxU32 totArg = totalIters;
-			void* iterArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &itArg, &totArg };
-			const CUresult res = (asset.grid == 1u || !solver.mCudaContext->isCudaBackend())
-				? CUresult(solver.mCudaContext->launchKernel(surfaceIterCoop, 1u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, iterArgs, NULL, PX_FL))
-				: cuLaunchCooperativeKernel(surfaceIterCoop, asset.grid, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, iterArgs);
-			if (!check(res, "surface iter coop"))
-				return false;
+			if (!solver.mCudaContext->isCudaBackend() && surfaceIterRecenter && surfaceIterNode && surfaceIterBasis && surfaceIterDual)
+			{
+				const SurfaceTable& t = asset.table;
+				auto runRec = [&](PxU32 phase, PxU32 workItems) -> bool
+				{
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, 512u);
+					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase };
+					return check(solver.mCudaContext->launchKernel(surfaceIterRecenter, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface iter recenter");
+				};
+				auto runNode = [&](PxU32 phase, PxU32 colorIdx, PxU32 workItems) -> bool
+				{
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, 512u);
+					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase, &colorIdx };
+					return check(solver.mCudaContext->launchKernel(surfaceIterNode, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface iter node");
+				};
+				auto runBasisPhase = [&](PxU32 phase, PxU32 lvlIdx, PxU32 workItems) -> bool
+				{
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, 512u);
+					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase, &lvlIdx };
+					return check(solver.mCudaContext->launchKernel(surfaceIterBasis, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface iter basis");
+				};
+				auto runBasis = [&](PxU32 lvlIdx) -> bool
+				{
+					return runNode(0u, 0u, t.count) &&
+						runBasisPhase(0u, lvlIdx, t.levels[lvlIdx].count) &&
+						runBasisPhase(1u, lvlIdx, t.count) &&
+						runRec(3u, t.count);
+				};
+				if (iterIdx == 0u)
+				{
+					for (PxU32 sweep = 0u; sweep < 2u; ++sweep)
+					{
+						if (!runRec(0u, t.count) || !runRec(1u, t.count))
+							return false;
+					}
+				}
+				const bool finalIter = (iterIdx + 1u >= totalIters);
+				if (finalIter)
+				{
+					if (!runRec(0u, t.count) || !runBasis(0u))
+						return false;
+				}
+				if (!runRec(2u, t.count))
+					return false;
+				for (PxU32 c = 0u; c < t.colors; ++c)
+				{
+					const PxU32 cWork = (c < asset.hostColorCounts.size()) ? asset.hostColorCounts[c] : t.count;
+					if (cWork > 0u && !runNode(1u, c, cWork))
+						return false;
+				}
+				if (!runRec(0u, t.count))
+					return false;
+				if (!finalIter)
+				{
+					if (!runBasis(iterIdx % 3u))
+						return false;
+				}
+				{
+					const PxU32 dualBlocks = PxClamp((PxMax(1u, t.count) + 127u) / 128u, 1u, 512u);
+					void* dArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer };
+					if (!check(solver.mCudaContext->launchKernel(surfaceIterDual, dualBlocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, dArgs, NULL, PX_FL), "surface iter dual"))
+						return false;
+				}
+			}
+			else
+			{
+				PxU32 itArg = iterIdx;
+				PxU32 totArg = totalIters;
+				void* iterArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &itArg, &totArg };
+				const CUresult res = (asset.grid == 1u || !solver.mCudaContext->isCudaBackend())
+					? CUresult(solver.mCudaContext->launchKernel(surfaceIterCoop, 1u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, iterArgs, NULL, PX_FL))
+					: cuLaunchCooperativeKernel(surfaceIterCoop, asset.grid, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, iterArgs);
+				if (!check(res, "surface iter coop"))
+					return false;
+			}
 		}
 
 		// 2) Volume 6-DOF/12-DOF macro-balance + global vertex-colored 3x3 AVBD primal sweeps.
@@ -1423,6 +1587,7 @@ public:
 			for (PxU32 i = 0u; i < nbAct; ++i)
 				++mCloths[mActiveClothIndices[i]]->epochs;
 			synchronizeStreams(solver.mCudaContext, solver.mStream, controller->getFEMClothCore()->getStream());
+			controller->getFEMClothCore()->signalPostSolve();
 		}
 
 		if (volPool.nbActiveActors > 0u)
@@ -1440,6 +1605,7 @@ public:
 			for (PxU32 i = 0u; i < mActiveVolumeIndices.size(); ++i)
 				++mVolumes[mActiveVolumeIndices[i]]->epochs;
 			synchronizeStreams(solver.mCudaContext, solver.mStream, controller->getSoftBodyCore()->getStream());
+			controller->getSoftBodyCore()->signalPostSolve();
 		}
 		return !failed;
 	}

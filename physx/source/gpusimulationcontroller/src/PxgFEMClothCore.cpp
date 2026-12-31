@@ -1424,6 +1424,13 @@ namespace physx
 			mPostSolveCallback->onPostSolve(mFinalizeEvent);
 	}
 
+	void PxgFEMClothCore::signalPostSolve()
+	{
+		mCudaContext->eventRecord(mFinalizeEvent, mStream);
+		if (mPostSolveCallback)
+			mPostSolveCallback->onPostSolve(mFinalizeEvent);
+	}
+
 	void PxgFEMClothCore::syncCloths()
 	{
 		PX_PROFILE_ZONE("PxgFEMClothCore::syncCloths", 0);

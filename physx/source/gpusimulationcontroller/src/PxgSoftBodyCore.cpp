@@ -1032,6 +1032,14 @@ namespace physx
 			mPostSolveCallback->onPostSolve(mFinalizeEvent);
 	}
 
+	void PxgSoftBodyCore::signalPostSolve()
+	{
+		mCudaContext->eventRecord(mFinalizeEvent, mStream);
+		mCudaContext->streamFlush(mStream);
+		if (mPostSolveCallback)
+			mPostSolveCallback->onPostSolve(mFinalizeEvent);
+	}
+
 	void PxgSoftBodyCore::syncSoftBodies()
 	{
 		PX_PROFILE_ZONE("PxgSoftBodyCore::syncSoftBodies", 0);

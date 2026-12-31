@@ -2666,19 +2666,22 @@ async function gunzipBase64(b64) {
 
     let prewarmList = null;
     if (qs.get('noprewarm') !== '1') {
+      const prewarmKey = avbdSheet ? 'deformable_surface_avbd' : snippetCfg.id;
       try {
         if (!globalThis.__pxPrewarmManifest) {
           await loadScript(bustUrl(assetBase + 'prewarm_manifest.js'));
         }
         const mj = globalThis.__pxPrewarmManifest;
-        if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
+        if (mj && Array.isArray(mj[prewarmKey])) prewarmList = mj[prewarmKey];
+        else if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
       } catch (_e) {
         if (!isFileProto) {
           try {
             const mr = await fetch(bustUrl(assetBase + 'prewarm_manifest.json'), { cache: 'no-store' });
             if (mr.ok) {
               const mj = await mr.json();
-              if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
+              if (mj && Array.isArray(mj[prewarmKey])) prewarmList = mj[prewarmKey];
+              else if (mj && Array.isArray(mj[snippetCfg.id])) prewarmList = mj[snippetCfg.id];
             }
           } catch (_e2) {}
         }
@@ -3110,8 +3113,9 @@ def verify_all(
             all_ok = False
         kernels = res.get("compiledKernels") or []
         if kernels:
-            prev = manifest.get(sid) if isinstance(manifest.get(sid), list) else []
-            manifest[sid] = sorted(set(prev) | set(kernels))
+            mkey = f"{sid}_avbd" if (sid == "deformable_surface" and "solver=avbd" in query) else sid
+            prev = manifest.get(mkey) if isinstance(manifest.get(mkey), list) else []
+            manifest[mkey] = sorted(set(prev) | set(kernels))
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     write_prewarm_manifest_js(out_dir)
     print(f"[VERIFY] saved prewarm_manifest.json + prewarm_manifest.js ({len(manifest)} snippets)", flush=True)

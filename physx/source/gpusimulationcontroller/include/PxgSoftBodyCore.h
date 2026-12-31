@@ -124,6 +124,7 @@ namespace physx
 
 		//apply position delta change original grid model tetra mesh
 		void finalizeVelocities(const PxReal dt, const PxReal scale, const bool isTGS);
+		void signalPostSolve();
 
 		//apply position delta change original grid model tetra mesh
 		void applyExternalTetraDeltaGM(const PxU32 nbActiveSoftbodies, const PxReal dt, CUstream stream);
