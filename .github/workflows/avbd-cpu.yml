@@ -41,6 +41,30 @@ jobs:
       - name: Run the physical checks
         working-directory: build/avbd-headless
         run: ctest -C checked -j 2 --no-tests=error --output-on-failure --output-junit checked.xml
+      - name: Annotate failed CTest cases
+        if: failure()
+        shell: bash
+        run: |
+          python -B - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          path = Path("build/avbd-headless/checked.xml")
+          if path.is_file():
+              root = ET.parse(path).getroot()
+              for tc in root.findall(".//testcase"):
+                  status = tc.attrib.get("status", "")
+                  fail = tc.find("failure")
+                  err = tc.find("error")
+                  if status not in ("", "run") or fail is not None or err is not None:
+                      name = tc.attrib.get("name", "unknown")
+                      node = fail if fail is not None else err
+                      detail = (node.attrib.get("message") or (node.text or "")).strip() if node is not None else status
+                      out = (tc.findtext("system-out") or "").strip().splitlines()
+                      tail = " | ".join(line.strip() for line in out[-4:] if line.strip())
+                      msg = f"{detail} :: {tail}" if tail else detail
+                      msg = msg.replace("%", "%25").replace("\r", "").replace("\n", " ")[:500]
+                      print(f"::error title=CTest failed: {name}::{msg}")
+          PY
       - name: Capture the measured impact
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python -B tools/plot_avbd_chainmail.py --bin-dir build/avbd-headless/bin/checked --output build/avbd-headless/impact.svg
