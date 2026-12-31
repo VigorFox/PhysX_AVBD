@@ -1071,6 +1071,16 @@ PX_FORCE_INLINE PxReal avbdArticPrimalC(const AvbdRowConstRef& row, PxReal C)
 // NP point with positive solve-start gap keeps C = gap so the row rests at the
 // authored rest distance; softening a positive C0 would pin the body at
 // alpha*gap and make it creep down at 1% per step.
+// Mixed point/angle joints (e.g. spherical limit cones, D6 angular drives)
+// use AVBD Eq. 14 stabilization C - alpha * C0 on their point-lock anchors
+// so transient high-mass-ratio stretch decays gently instead of snapping back
+// in one step and injecting spurious kinetic energy.
+PX_FORCE_INLINE PxReal avbdPointLockBias(const AvbdRowConstRef& row)
+{
+	return ((row.header().flags & eAVBD_ROW_POINT_LOCK) && row.scalar().mixedPoint)
+		? (AVBD_ALPHA * row.scalar().C0) : 0.0f;
+}
+
 template<class BodyView>
 PX_FORCE_INLINE PxReal avbdPrimalC(const AvbdRowConstRef& row,
 	const BodyView& bodies, PxReal lengthScale)
@@ -1081,7 +1091,7 @@ PX_FORCE_INLINE PxReal avbdPrimalC(const AvbdRowConstRef& row,
 	if(row.scalar().articJoint)
 		return avbdArticPrimalC(row, C);
 	if((row.header().flags & eAVBD_ROW_CONTACT) == 0)
-		return C;
+		return C - avbdPointLockBias(row);
 	if(!row.header().supportCount && row.scalar().contactRadius>0) return C;
 	const PxReal c0Neg = PxMin(row.scalar().C0, 0.0f);
 	if(c0Neg < 0.0f)

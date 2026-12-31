@@ -220,10 +220,18 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 	{
 		PxVec3 anchorAWorld = state.pointLocalA;
 		PxVec3 anchorBWorld = state.pointLocalB;
+		PxVec3 startAnchorA = state.pointLocalA;
+		PxVec3 startAnchorB = state.pointLocalB;
 		if(bodyA < bodyCount)
+		{
 			anchorAWorld = avbdWorldPoint(bodies[bodyA], state.pointLocalA);
+			startAnchorA = bodies[bodyA].pStart + bodies[bodyA].qStart.rotate(state.pointLocalA);
+		}
 		if(bodyB < bodyCount)
+		{
 			anchorBWorld = avbdWorldPoint(bodies[bodyB], state.pointLocalB);
+			startAnchorB = bodies[bodyB].pStart + bodies[bodyB].qStart.rotate(state.pointLocalB);
+		}
 		for(PxU32 r = 0; r < 3u; ++r)
 		{
 			const PxVec3 axis = r == 0u ? PxVec3(1.0f, 0.0f, 0.0f) :
@@ -244,8 +252,8 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 				bodies[bodyA].q.rotate(state.pointLocalA).cross(axis) : PxVec3(0.0f);
 			scl->jAngB = bodyB < bodyCount ?
 				bodies[bodyB].q.rotate(state.pointLocalB).cross(-axis) : PxVec3(0.0f);
-			scl->C0 = axis.dot(anchorAWorld - anchorBWorld);
-			scl->CLin = scl->C0;
+			scl->C0 = axis.dot(startAnchorA - startAnchorB);
+			scl->CLin = axis.dot(anchorAWorld - anchorBWorld);
 			scl->lambda = state.lambda[r];
 			scl->minLambda = state.pointMinLambda[r];
 			scl->maxLambda = state.pointMaxLambda[r];
@@ -343,6 +351,7 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 			rows[r].solveHint == PxConstraintSolveHint::eEQUALITY && rows[r].velocityTarget == 0 &&
 			rows[r].minImpulse == -PX_MAX_REAL && rows[r].maxImpulse == PX_MAX_REAL;
 	const bool hasPoint = pointLock || mixedPoint;
+	const bool hadPoint = state.pointInitialized != 0u && in.oldNbRows >= 3u;
 	if(hasPoint && !state.pointInitialized)
 	{
 		// The first compile occurs at the authored joint pose. Persist these
@@ -355,6 +364,41 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 		state.pointLocalB = bodyB < bodyCount ?
 			bodies[bodyB].q.rotateInv(anchorBWorld - bodies[bodyB].p) : anchorBWorld;
 	}
+	if(newNbRows != in.oldNbRows)
+	{
+		// Spherical limits prepend angular stop rows before the three point-lock
+		// equalities. When row count changes, keep the three tail point multipliers
+		// aligned to their world axes and clear shifted prefix rows so linear anchor
+		// forces never leak into angular limit torques (or vice versa).
+		if(hasPoint && hadPoint)
+		{
+			const PxU32 oldPointFirst = in.oldNbRows - 3u;
+			PxReal ptLam[3], ptRho[3];
+			for(PxU32 k = 0; k < 3u; ++k)
+			{
+				ptLam[k] = state.lambda[oldPointFirst + k];
+				ptRho[k] = state.rho[oldPointFirst + k];
+			}
+			for(PxU32 r = 0; r < pointFirst; ++r)
+			{
+				state.lambda[r] = 0.0f;
+				state.rho[r] = AVBD_RHO;
+			}
+			for(PxU32 k = 0; k < 3u; ++k)
+			{
+				state.lambda[pointFirst + k] = ptLam[k];
+				state.rho[pointFirst + k] = ptRho[k];
+			}
+		}
+		else
+		{
+			for(PxU32 r = in.oldNbRows; r < newNbRows; ++r)
+			{
+				state.lambda[r] = 0.0f;
+				state.rho[r] = AVBD_RHO;
+			}
+		}
+	}
 	state.pointLock = PxU8(pointLock);
 	state.pointInitialized = PxU8(hasPoint);
 
@@ -364,6 +408,13 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 		anchorAWorld = avbdWorldPoint(bodies[bodyA], state.pointLocalA);
 	if(hasPoint && bodyB < bodyCount)
 		anchorBWorld = avbdWorldPoint(bodies[bodyB], state.pointLocalB);
+
+	PxVec3 startAnchorA = state.pointLocalA;
+	PxVec3 startAnchorB = state.pointLocalB;
+	if(hasPoint && bodyA < bodyCount)
+		startAnchorA = bodies[bodyA].pStart + bodies[bodyA].qStart.rotate(state.pointLocalA);
+	if(hasPoint && bodyB < bodyCount)
+		startAnchorB = bodies[bodyB].pStart + bodies[bodyB].qStart.rotate(state.pointLocalB);
 
 	const PxReal dt = policy.dt;
 	PxReal pointPenalty = AVBD_POINT_LOCK_PENALTY;
@@ -407,8 +458,8 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 				bodies[bodyA].q.rotate(state.pointLocalA).cross(axis) : PxVec3(0.0f);
 			scl->jAngB = bodyB < bodyCount ?
 				bodies[bodyB].q.rotate(state.pointLocalB).cross(-axis) : PxVec3(0.0f);
-			scl->C0 = axis.dot(anchorAWorld - anchorBWorld);
-			scl->CLin = scl->C0;
+			scl->C0 = axis.dot(startAnchorA - startAnchorB);
+			scl->CLin = axis.dot(anchorAWorld - anchorBWorld);
 			hdr->flags = eAVBD_ROW_POINT_LOCK;
 		}
 		else

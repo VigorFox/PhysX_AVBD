@@ -1038,7 +1038,7 @@ bool AvbdDynamicsContext::linearizeRigidRow(const AvbdRowConstRef& row,PxU32 i,
 	C=0;
 	if(row.header().flags & eAVBD_ROW_POINT_LOCK)
 	{
-		C = avbdEvalC(row, poses);
+		C = avbdEvalC(row, poses) - avbdPointLockBias(row);
 		const PxVec3 axis = row.scalar().n;
 		if(isA)
 		{
@@ -1302,7 +1302,7 @@ void AvbdDynamicsContext::accumulateRigidConstraintRow(PxU32 i, PxU32 ri,
             rWB = bB.q.rotate(s.rB);
             pB = bB.p + rWB;
         }
-        C = s.n.dot(pA - pB);
+        C = s.n.dot(pA - pB) - avbdPointLockBias(row);
         jLin = isA ? s.n : -s.n;
         pointLockRWorld = isA ? rWA : rWB;
         jAng = pointLockRWorld.cross(jLin);
@@ -3504,7 +3504,11 @@ void AvbdDynamicsContext::applyDualRange(PxU32 begin,PxU32 end,bool skipSmallIsl
 			// Point locks use AVBD_2's in-sweep relaxation with the bounded
 			// dual step above. Other hard 1D rows retain demo3d lambda += K*C.
 			const bool fixedPointLock = pointLock && !mStep.featherstoneCoupling;
-			const PxReal retention = fixedPointLock && !(mStep.localBudget && mNpDomainMode==2 && !independentPair(row.header())) ? AVBD_POINT_LOCK_DUAL_DECAY : 1.0f;
+			// Mixed point-lock rows use Eq. 14 C - alpha * C0 stabilization,
+			// so retain exact AL dual accumulation (retention = 1.0) to avoid sag.
+			const PxReal retention = (fixedPointLock && !row.scalar().mixedPoint &&
+				!(mStep.localBudget && mNpDomainMode==2 && !independentPair(row.header())))
+				? AVBD_POINT_LOCK_DUAL_DECAY : 1.0f;
 			PxReal next = row.scalar().lambda * retention + dualStep * C;
 			next = PxMin(row.scalar().maxLambda, PxMax(row.scalar().minLambda, next));
 			row.scalar().lambda = next;
