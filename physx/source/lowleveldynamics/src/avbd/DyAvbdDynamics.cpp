@@ -5804,8 +5804,8 @@ void AvbdDynamicsContext::finishNodalAssembly(PxU32 block,const AvbdNodalAssembl
                 PxVec3 nDir=wSum!=0.f ? (wSum>0.f?nW:-nW) : (side==0u?nW:-nW);
                 const bool softSoft=d.geometry->deformable[0] && d.geometry->deformable[1];
                 const bool stalled=mPrimalChangedIteration[block]<mStep.iteration;
-                const bool allowProj=(stalled || (softSoft ? (proof.excluded>=8u) :
-                    (d.rigidFrame!=PX_MAX_U32 || mBlocks[block].particleKernel==eAVBD_PARTICLE_KERNEL_TET)));
+                const bool allowProj=(stalled || proof.excluded>=8u ||
+                    (!softSoft && (d.rigidFrame!=PX_MAX_U32 || mBlocks[block].particleKernel==eAVBD_PARTICLE_KERNEL_TET)));
                 const PxReal nLen=allowProj ? nDir.magnitude() : 0.f;
                 if(nLen>1.e-6f)
                 {
