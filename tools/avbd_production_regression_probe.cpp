@@ -1449,6 +1449,150 @@ bool testGpuIslandSplitPerf(PxPhysics& physics, PxCudaContextManager* cm)
 		int(pass), msA, msB, ratioB, msC, ratioC, gErr.count.load());
 	return pass;
 }
+
+bool testGpuRigidApiParity(PxPhysics& physics, PxCudaContextManager* cm)
+{
+	gErr.reset();
+	PxDefaultCpuDispatcher* disp = NULL;
+	PxScene* scene = makeScene(physics, cm, PxSolverType::eAVBD, true, PxVec3(0.0f), &disp, 2u);
+	PxMaterial* matZero = physics.createMaterial(0.0f, 0.0f, 0.0f);
+	PxMaterial* matSlide = physics.createMaterial(1.0f, 0.0f, 0.0f);
+	PxMaterial* matStick = physics.createMaterial(1.0f, 1.0f, 0.0f);
+	const PxReal dt = 1.0f / 60.0f;
+
+	// 1) Gyroscopic free top conservation (non-spherical box, 600 frames)
+	PxRigidDynamic* top = physics.createRigidDynamic(PxTransform(PxVec3(0.0f, 10.0f, 0.0f)));
+	PxShape* topShape = physics.createShape(PxBoxGeometry(0.5f, 1.0f, 1.5f), *matZero);
+	top->attachShape(*topShape);
+	topShape->release();
+	PxRigidBodyExt::updateMassAndInertia(*top, 1.0f);
+	top->setLinearDamping(0.0f);
+	top->setAngularDamping(0.0f);
+	top->setMaxAngularVelocity(1000.0f);
+	top->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_GYROSCOPIC_FORCES, true);
+	top->setAngularVelocity(PxVec3(7.5f, 5.0f, -3.5f));
+	scene->addActor(*top);
+
+	// 2) Pre-solve linear/angular velocity clamp & free spin preservation
+	PxRigidDynamic* capped = PxCreateDynamic(physics, PxTransform(PxVec3(10.0f, 10.0f, 0.0f)), PxSphereGeometry(0.5f), *matZero, 1.0f);
+	capped->setLinearDamping(0.0f);
+	capped->setAngularDamping(0.0f);
+	capped->setMaxLinearVelocity(3.0f);
+	capped->setMaxAngularVelocity(3.0f);
+	capped->setLinearVelocity(PxVec3(60.0f, 0.0f, 0.0f));
+	capped->setAngularVelocity(PxVec3(0.0f, 0.0f, 60.0f));
+	scene->addActor(*capped);
+
+	PxRigidDynamic* spinner = PxCreateDynamic(physics, PxTransform(PxVec3(20.0f, 10.0f, 0.0f)), PxSphereGeometry(0.5f), *matZero, 1.0f);
+	spinner->setLinearDamping(0.0f);
+	spinner->setAngularDamping(0.0f);
+	spinner->setMaxAngularVelocity(1000.0f);
+	spinner->setAngularVelocity(PxVec3(0.0f, 0.0f, 60.0f));
+	scene->addActor(*spinner);
+
+	auto computeTopLE = [&](PxVec3& L, double& E) {
+		const PxMat33 R(top->getGlobalPose().q);
+		const PxVec3 I = top->getMassSpaceInertiaTensor();
+		const PxVec3 w = top->getAngularVelocity();
+		const PxVec3 wLoc = R.transformTranspose(w);
+		const PxVec3 lLoc(I.x * wLoc.x, I.y * wLoc.y, I.z * wLoc.z);
+		L = R.transform(lLoc);
+		E = 0.5 * (double(wLoc.x) * lLoc.x + double(wLoc.y) * lLoc.y + double(wLoc.z) * lLoc.z);
+	};
+	PxVec3 L0(0.0f);
+	double E0 = 0.0;
+	computeTopLE(L0, E0);
+	const double L0Mag = double(L0.magnitude());
+
+	double maxLDrift = 0.0, maxEDrift = 0.0;
+	PxReal capStep1Dx = 0.0f, capStep1Vx = 0.0f, capStep1Wz = 0.0f;
+	PxReal spin60Wz = 0.0f;
+	for (int f = 0; f < 600; ++f)
+	{
+		scene->simulate(dt);
+		scene->fetchResults(true);
+		PxVec3 L(0.0f);
+		double E = 0.0;
+		computeTopLE(L, E);
+		maxLDrift = PxMax(maxLDrift, double((L - L0).magnitude()) / L0Mag);
+		maxEDrift = PxMax(maxEDrift, std::fabs(E - E0) / E0);
+		if (f == 0)
+		{
+			capStep1Dx = capped->getGlobalPose().p.x - 10.0f;
+			capStep1Vx = capped->getLinearVelocity().x;
+			capStep1Wz = capped->getAngularVelocity().z;
+		}
+		if (f == 59)
+			spin60Wz = spinner->getAngularVelocity().z;
+	}
+	scene->release();
+	disp->release();
+
+	// 3) Static vs dynamic friction separation + maxDepenetrationVelocity under gravity
+	PxDefaultCpuDispatcher* gDisp = NULL;
+	PxScene* gScene = makeScene(physics, cm, PxSolverType::eAVBD, true, PxVec3(0.0f, -9.81f, 0.0f), &gDisp, 2u);
+	PxRigidStatic* plane = PxCreatePlane(physics, PxPlane(0.0f, 1.0f, 0.0f, 0.0f), *matStick);
+	gScene->addActor(*plane);
+
+	auto makeSlider = [&](PxReal zPos, PxMaterial& mat) {
+		PxRigidDynamic* b = PxCreateDynamic(physics, PxTransform(PxVec3(0.0f, 0.5f, zPos)), PxSphereGeometry(0.5f), mat, 1.0f);
+		b->setLinearDamping(0.0f);
+		b->setAngularDamping(0.0f);
+		b->setRigidDynamicLockFlags(PxRigidDynamicLockFlag::eLOCK_ANGULAR_X |
+			PxRigidDynamicLockFlag::eLOCK_ANGULAR_Y | PxRigidDynamicLockFlag::eLOCK_ANGULAR_Z);
+		b->setLinearVelocity(PxVec3(10.0f, 0.0f, 0.0f));
+		gScene->addActor(*b);
+		return b;
+	};
+	// Use static=1, dynamic=0 with eMIN combine on shape material so pair has us=1, ud=0.
+	matSlide->setFrictionCombineMode(PxCombineMode::eMIN);
+	PxRigidDynamic* slideUd0 = makeSlider(-4.0f, *matSlide);
+	PxRigidDynamic* slideUd1 = makeSlider(4.0f, *matStick);
+
+	PxRigidDynamic* depSlow = PxCreateDynamic(physics, PxTransform(PxVec3(0.0f, 0.35f, 12.0f)), PxSphereGeometry(0.5f), *matZero, 1.0f);
+	depSlow->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, true);
+	depSlow->setMaxDepenetrationVelocity(0.1f);
+	gScene->addActor(*depSlow);
+
+	PxRigidDynamic* depFast = PxCreateDynamic(physics, PxTransform(PxVec3(0.0f, 0.35f, 16.0f)), PxSphereGeometry(0.5f), *matZero, 1.0f);
+	depFast->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, true);
+	depFast->setMaxDepenetrationVelocity(1000.0f);
+	gScene->addActor(*depFast);
+
+	PxReal depSlowY1 = 0.0f, depFastY1 = 0.0f;
+	for (int f = 0; f < 30; ++f)
+	{
+		gScene->simulate(dt);
+		gScene->fetchResults(true);
+		if (f == 0)
+		{
+			depSlowY1 = depSlow->getGlobalPose().p.y;
+			depFastY1 = depFast->getGlobalPose().p.y;
+		}
+	}
+	const PxReal vxUd0 = slideUd0->getLinearVelocity().x;
+	const PxReal vxUd1 = slideUd1->getLinearVelocity().x;
+	gScene->release();
+	matZero->release();
+	matSlide->release();
+	matStick->release();
+	gDisp->release();
+
+	const bool pass = (gErr.count.load() == 0) &&
+		(maxLDrift < 1.0e-4) && (maxEDrift < 1.0e-4) &&
+		(std::fabs(capStep1Dx - 0.05f) < 1.0e-3f) &&
+		(std::fabs(capStep1Vx - 3.0f) < 1.0e-3f) &&
+		(std::fabs(capStep1Wz - 3.0f) < 1.0e-3f) &&
+		(std::fabs(spin60Wz - 60.0f) < 1.0e-2f) &&
+		(std::fabs(vxUd0 - 10.0f) < 0.05f) &&
+		(vxUd1 > 4.5f && vxUd1 < 5.6f) &&
+		(depSlowY1 > 0.3505f && depSlowY1 <= 0.35f + 0.1f * dt + 1.0e-4f) &&
+		(depFastY1 > 0.42f && depFastY1 <= 0.501f);
+	std::printf("[AVBD_PROD_REG] case=gpu_rigid_api_parity pass=%d lDrift=%.2e eDrift=%.2e capDx=%.4f spin60=%.2f vxUd0=%.3f vxUd1=%.3f depSlow=%.5f depFast=%.5f err=%u\n",
+		int(pass), maxLDrift, maxEDrift, double(capStep1Dx), double(spin60Wz),
+		double(vxUd0), double(vxUd1), double(depSlowY1), double(depFastY1), gErr.count.load());
+	return pass;
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -1494,6 +1638,7 @@ int main(int argc, char** argv)
 	run(testGpuGripperDeterministic(*physics, cm));
 	run(testGpuNonIsoSupport(*physics, cm));
 	run(testGpuSoftRigidCoulombRamp(*physics, cm));
+	run(testGpuRigidApiParity(*physics, cm));
 	if (runBench)
 		run(testGpuIslandSplitPerf(*physics, cm));
 

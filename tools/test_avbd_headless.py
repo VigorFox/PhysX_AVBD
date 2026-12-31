@@ -7,7 +7,27 @@ from unittest import mock
 
 import check_avbd_rejections as probes
 import plot_avbd_chainmail as chainmail
+from run_joint_impact_stress import energy_metrics
 import run_snippet_avbd_migrations as migrations
+
+
+class JointEnergyTests(unittest.TestCase):
+    def test_recovery_after_loss_excludes_launch_and_gravity(self):
+        rows = [
+            dict(frame=0, shots=0, supplied=100, kinetic=0, potential=100),
+            dict(frame=119, shots=0, supplied=100, kinetic=60, potential=20),
+            dict(frame=120, shots=1, supplied=300, kinetic=250, potential=30),
+            dict(frame=121, shots=1, supplied=300, kinetic=266, potential=20),
+        ]
+        self.assertEqual(energy_metrics(rows[:3])['max_recovery_j'], 0)
+        metrics = energy_metrics(rows)
+        self.assertEqual(metrics['max_recovery_j'], 6)
+        self.assertAlmostEqual(metrics['max_recovery_fraction'], .02)
+        self.assertEqual(metrics['peak_fraction_frame'], 121)
+
+    def test_missing_projectile(self):
+        with self.assertRaises(ValueError):
+            energy_metrics([dict(frame=120, shots=0, supplied=100, kinetic=0, potential=100)])
 
 
 class MigrationTests(unittest.TestCase):
@@ -77,10 +97,10 @@ class MigrationTests(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([], 1, stdout=failed, stderr="")
             self.assertFalse(migrations.run(".", "volume", "avbd", "soft-soft-recovery", 360, 0, 5))
 
-    def test_volume_rejections_have_distinct_witnesses(self):
+    def test_volume_rejection_requires_unsupported_material(self):
         case = "ground-corotational"
-        record = ("sdk.cpp (42) : invalid operation : AVBD could not verify the local "
-                  "contact/material domain; step not published.\n"
+        record = ("sdk.cpp (42) : invalid operation : AVBD encountered invalid solver data "
+                  "or an unsupported configuration. Step not published.\n"
                   "[AVBD_GATE] schema=1 snippet=SnippetDeformableVolumeAVBD solver=avbd "
                   "case=ground-corotational frames=180 completedFrames=0 status=FAIL "
                   "reason=initialization_or_fetch nonFinite=0 fatalErrors=1 "
@@ -90,13 +110,16 @@ class MigrationTests(unittest.TestCase):
         self.assertTrue(probes.rejected(case, 1, output))
         self.assertFalse(probes.rejected(case, 1, material + record))
         self.assertFalse(probes.rejected(case, 1, output.replace("completedFrames=0", "completedFrames=180")))
-        overlap = "rigid-on-soft"
-        output = (material.replace("corotational", "neo-hookean") +
-                  "[AVBD_C01B] preStep intersecting=6 minCoveringHangingSdf=-0.1\n" +
-                  record.replace(case, overlap))
-        self.assertTrue(probes.rejected(overlap, 1, output))
-        self.assertFalse(probes.rejected(overlap, 1, output.replace("intersecting=6", "intersecting=0")))
-        self.assertFalse(probes.rejected(overlap, 1, output.replace("-0.1", "nan")))
+
+    def test_initial_overlap_must_recover_without_launch(self):
+        text = "[AVBD_C01B] preStep intersecting=6 minCoveringHangingSdf=-0.1"
+        fields = {"boxPeakY": "3.08"}
+        self.assertNotIn("rigid-on-soft", probes.VOLUMES)
+        self.assertTrue(migrations.overlap_witness(text, fields))
+        self.assertFalse(migrations.overlap_witness(text.replace("=6", "=0"), fields))
+        self.assertFalse(migrations.overlap_witness(text.replace("-0.1", "nan"), fields))
+        self.assertFalse(migrations.overlap_witness(text, {"boxPeakY": "5.89"}))
+        self.assertFalse(migrations.overlap_witness(text, {}))
 
 
 class ImpactTests(unittest.TestCase):

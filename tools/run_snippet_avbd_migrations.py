@@ -39,6 +39,19 @@ def fields(line):
  out, errors = avbd_gate.parse_fields(line)
  return out if not errors else out
 
+def overlap_witness(text, fields):
+ # Require a real penetrating start and catch a transient launch even if the
+ # box eventually settles back onto the soft body.
+ before = [line for line in text.splitlines() if line.startswith("[AVBD_C01B] preStep ")]
+ if len(before) != 1:
+  return False
+ values = dict(item.split("=", 1) for item in before[0].split()[2:] if "=" in item)
+ depth = values.get("minCoveringHangingSdf")
+ peak = fields.get("boxPeakY")
+ return (values.get("intersecting", "").isdigit() and int(values["intersecting"]) > 0
+         and avbd_gate.is_finite_token(depth) and float(depth) < 0
+         and avbd_gate.is_finite_token(peak) and 0 < float(peak) < 4.0)
+
 def run(bin_dir,name,solver,case,frames,expected,timeout):
  snippet=MATRICES[name][0]
  exe=avbd_benchmark_host.find_snippet(bin_dir,snippet)
@@ -61,6 +74,9 @@ def run(bin_dir,name,solver,case,frames,expected,timeout):
   normalized_nonzero=(os.name=="nt"))
  if expected==0:
   observed = record["fields"]
+  if name=="volume" and case=="rigid-on-soft" and not overlap_witness(text, observed):
+   record["errors"].append("missing initial penetration or excessive box height during recovery")
+   ok=False
   if observed.get("validation") != "GATED" or observed.get("reason") != "none":
    record["errors"].append("expected a gated physical run without errors")
    ok=False

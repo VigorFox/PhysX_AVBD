@@ -11,7 +11,6 @@ from run_snippet_avbd_migrations import MATRICES
 SURFACES = {"stretch-damped": 180, "buffer-mutation-damped": 1}
 VOLUMES = {case + "-corotational": frames for case, frames, _ in MATRICES["volume"][1]
            if case not in ("visual-showcase", "rigid-on-soft", "rigid-on-soft-separated", "soft-soft-unloaded")}
-VOLUMES["rigid-on-soft"] = 180
 REJECTION = "[AVBD_PARTICLE3] status=UNSUPPORTED reason=host_np_or_damping_uncompiled"
 VOLUME_REJECTION = "[AVBD_PARTICLE3] status=UNSUPPORTED reason=volume_np_or_material_uncompiled"
 
@@ -46,20 +45,11 @@ def rejected(case, code, output):
         return False
     faults = [line for line in lines if avbd_gate.SDK_FATAL_RE.search(line)]
     if (len(faults) != 1 or "invalid operation" not in faults[0] or
-            "AVBD could not verify the local contact/material domain" not in faults[0]):
+            "AVBD encountered invalid solver data or an unsupported configuration." not in faults[0]):
         return False
     material = [line for line in lines if line.startswith("[AVBD_VOLUME_MATERIAL] ")]
     if len(material) != 1:
         return False
-    if case == "rigid-on-soft":
-        # Require a geometric witness in the initial state, before any integration.
-        before = [line for line in lines if line.startswith("[AVBD_C01B] preStep ")]
-        if len(before) != 1 or rejected_rows or " model=neo-hookean " not in material[0]:
-            return False
-        values = dict(item.split("=", 1) for item in before[0].split()[2:])
-        return (values.get("intersecting", "").isdigit() and int(values["intersecting"]) > 0
-                and avbd_gate.is_finite_token(values.get("minCoveringHangingSdf"))
-                and float(values["minCoveringHangingSdf"]) < 0)
     return " model=corotational " in material[0] and rejected_rows == [VOLUME_REJECTION]
 
 
