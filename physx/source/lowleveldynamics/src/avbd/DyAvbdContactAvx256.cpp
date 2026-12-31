@@ -156,11 +156,11 @@ PX_FORCE_INLINE void avxSum4x8(__m256 a, __m256 b, __m256 c, __m256 d, __m256 bi
     _mm_storeu_ps(out, total);
     oa = out[0]; ob = out[1]; oc = out[2]; od = out[3];
 }
-PX_FORCE_INLINE __m256 avxRsqrtNr(__m256 x)
+PX_FORCE_INLINE __m256 avxRsqrtExact(__m256 x)
 {
-    const __m256 r = _mm256_rsqrt_ps(x);
-    const __m256 xr = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), r);
-    return _mm256_mul_ps(r, _mm256_sub_ps(_mm256_set1_ps(1.5f), _mm256_mul_ps(xr, r)));
+    // Use IEEE-754 sqrt + div instead of _mm256_rsqrt_ps so Intel and AMD CPUs
+    // produce identical normals and hinge energies without vendor ROM drift.
+    return _mm256_div_ps(_mm256_set1_ps(1.0f), _mm256_sqrt_ps(x));
 }
 PX_FORCE_INLINE float avxMin8(__m256 m)
 {
@@ -208,7 +208,7 @@ void avbdHingeBatch8AvxImpl(AvbdHingeBatch8Args& a, float)
         return;
     }
     out.areaRatio = PxSqrt(minRsq);
-    const __m256 invR0 = avxRsqrtNr(r0sq), invR1 = avxRsqrtNr(r1sq);
+    const __m256 invR0 = avxRsqrtExact(r0sq), invR1 = avxRsqrtExact(r1sq);
     const Avx8Vec3 n0 = avxMul(raw0, invR0), n1 = avxMul(raw1, invR1);
     const __m256 k = _mm256_loadu_ps(stiffness), rc = _mm256_loadu_ps(cosines), rs = _mm256_loadu_ps(sines);
     const __m256 one = _mm256_set1_ps(1.0f);
@@ -234,7 +234,7 @@ void avbdHingeBatch8AvxImpl(AvbdHingeBatch8Args& a, float)
         out.valid = false;
         return;
     }
-    const __m256 invLen = avxRsqrtNr(hSq);
+    const __m256 invLen = avxRsqrtExact(hSq);
     const __m256 length = _mm256_mul_ps(hSq, invLen);
     const Avx8Vec3 axis = avxMul(h, invLen);
     const __m256 cosine = avxDot(n0, n1), sine = avxDot(axis, avxCross(n0, n1));
