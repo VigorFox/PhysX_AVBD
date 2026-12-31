@@ -70,7 +70,7 @@ public:
 		PxgTypedCudaBuffer<PxU32> totals;
 		PxgTypedCudaBuffer<PxU32> flagsBuf; // [0]=dynamicCount, [1]=femAttachCount, [2]=solvedStandalone
 		const PxTriangleMesh* bakedMesh = NULL;
-		PxReal youngs = 0.f, poissons = 0.f, bend = 0.f;
+		PxReal youngs = 0.f, poissons = 0.f, bend = 0.f, thickness = 0.f;
 		PxU32 slot = PX_MAX_U32;
 		PxU32 grid = 0u;
 		PxU32 epochs = 0u;
@@ -419,7 +419,7 @@ public:
 
 		const bool cacheValid = (asset->bakedMesh == mesh) && (table.slot == slot) &&
 			(asset->youngs == material.youngs) && (asset->poissons == material.poissons) &&
-			(asset->bend == material.bendingStiffness) && (table.radius == material.thickness);
+			(asset->bend == material.bendingStiffness) && (asset->thickness == material.thickness);
 
 		if (!cacheValid)
 		{
@@ -428,6 +428,7 @@ public:
 			asset->youngs = material.youngs;
 			asset->poissons = material.poissons;
 			asset->bend = material.bendingStiffness;
+			asset->thickness = material.thickness;
 			SurfaceCook cook;
 			if (!cook.build(*mesh, material))
 				{ failReason = "surface_cook"; return false; }
@@ -1371,8 +1372,46 @@ public:
 					!runBvh(1u, 0u, t.count, 512u) ||
 					!runBvh(2u, 0u, t.count, 512u) ||
 					!runBvh(3u, 0u, t.levels[0].count, 512u) ||
-					!runBvh(4u, 0u, t.count, 512u) ||
-					!runOgc(0u, t.faces, 1024u) ||
+					!runBvh(4u, 0u, t.count, 512u))
+					return false;
+				// Refine swept capsule endpoint t.seeds into membrane- and rigid-consistent
+				// equilibrium before OGC builds its separating planes, so vertices recovering
+				// from a contact/fold snag are never trapped inside a discontinuous hat capsule.
+				if (surfaceIterNode && surfaceIterBasis && surfaceIterRecenter)
+				{
+					auto runPredNode = [&](PxU32 phase, PxU32 colorIdx, PxU32 workItems) -> bool
+					{
+						const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, 512u);
+						void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase, &colorIdx };
+						return check(solver.mCudaContext->launchKernel(surfaceIterNode, blocks, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface seed pred node");
+					};
+					auto runPredBasis = [&](PxU32 lvlIdx) -> bool
+					{
+						PxU32 p0 = 0u, p2 = 2u, r3 = 3u;
+						const PxU32 bV = PxClamp((PxMax(1u, t.count) + 127u) / 128u, 1u, 512u);
+						const PxU32 bL = PxClamp((PxMax(1u, t.levels[lvlIdx].count) + 127u) / 128u, 1u, 512u);
+						void* rArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &p0, &lvlIdx };
+						void* pArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &p2, &lvlIdx };
+						void* cArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &r3 };
+						return runPredNode(3u, 0u, t.count) &&
+							check(solver.mCudaContext->launchKernel(surfaceIterBasis, bL, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, rArgs, NULL, PX_FL), "surface seed pred restrict") &&
+							check(solver.mCudaContext->launchKernel(surfaceIterBasis, bV, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, pArgs, NULL, PX_FL), "surface seed pred prolong") &&
+							check(solver.mCudaContext->launchKernel(surfaceIterRecenter, bV, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, cArgs, NULL, PX_FL), "surface seed pred commit");
+					};
+					if (!runBvh(8u, 0u, t.count, 512u))
+						return false;
+					if (!runPredBasis(2u) || !runPredBasis(0u))
+						return false;
+					for (PxU32 c = 0u; c < t.colors; ++c)
+					{
+						const PxU32 cWork = (c < asset.hostColorCounts.size()) ? asset.hostColorCounts[c] : t.count;
+						if (cWork > 0u && !runPredNode(2u, c, cWork))
+							return false;
+					}
+					if (!runBvh(9u, 0u, t.count, 512u))
+						return false;
+				}
+				if (!runOgc(0u, t.faces, 1024u) ||
 					!runBvh(5u, 0u, t.leaves, 512u))
 					return false;
 				for (PxU32 base = t.leaves >> 1u; base > 0u; base >>= 1u)

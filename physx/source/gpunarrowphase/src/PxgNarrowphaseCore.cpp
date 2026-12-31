@@ -6174,9 +6174,11 @@ void PxgGpuNarrowphaseCore::testSDKFemClothSphere(PxgGpuContactManagers& gpuMana
 
 	PxgFEMContactWriter writer = femClothCore->createContactWriter();
 
+	const PxU32 sweptFaces =
+		(mGpuContext->getGpuSolverCore() && mGpuContext->getGpuSolverCore()->usesSweptStartPoseSurfaceStep()) ? 1u : 0u;
+
 	if (1)	//contact gen
 	{
-		const PxU32 sweptFaces = 0u;
 		CUfunction fcTriangleCollisionKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CLOTH_SPHERE_CG);
 
 		PxCudaKernelParam kernelParams[] =
@@ -6214,7 +6216,7 @@ void PxgGpuNarrowphaseCore::testSDKFemClothSphere(PxgGpuContactManagers& gpuMana
 #endif
 	}
 
-	if (1) // cloth vertex vs. sphere contact gen.
+	if (!sweptFaces) // cloth vertex vs. sphere contact gen. (disabled for swept AVBD, matching official PhysX 5.9)
 	{
 		CUfunction fcVertCollisionKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CLOTH_VERT_SPHERE_CG);
 
