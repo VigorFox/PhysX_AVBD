@@ -28,7 +28,7 @@ Start with the CPU build for the widest coverage, or use `SnippetArticulationCou
 
 ## Headless CPU checks
 
-From the repository root, build seven console examples against the static SDK. Use an x64 compiler (Visual Studio 2022 or GCC 11), CMake 3.22 or later and Python 3.9 or later. The commands use only the Python standard library. Use `python3` if that is your interpreter name. This build runs without a display, Packman or CUDA.
+From the repository root, build eight console examples and the public regression probes against the static SDK. Use an x64 compiler (Visual Studio 2022 or GCC 11), CMake 3.22 or later and Python 3.9 or later. The commands use only the Python standard library. Use `python3` if that is your interpreter name. This build runs without a display, Packman or CUDA.
 
 ```sh
 cmake -S tools/avbd_headless -B build/avbd-headless -DCMAKE_BUILD_TYPE=checked
@@ -45,7 +45,11 @@ python tools/plot_avbd_chainmail.py --bin-dir build/avbd-headless/bin/checked --
 python tools/run_snippet_articulation_rc_headless.py --bin-dir build/avbd-headless/bin/checked --solver avbd --cases scissor-cycle
 ```
 
-The [CPU workflow](.github/workflows/avbd-cpu.yml) runs 49 AVBD cases and 13 controls each for PGS and TGS. It separately checks seven unsupported operations, 13 rejected material inputs and one initially overlapping setup. The supported membrane tests use zero elasticity damping and the volume tests use Neo-Hookean material.
+The [CPU workflow](.github/workflows/avbd-cpu.yml) runs the AVBD fixtures and PGS/TGS controls. It checks seven unsupported surface operations, two supported damped membrane cases and eleven unsupported corotational volume inputs separately. The volume overlap fixture now requires a measured penetrating start, recovery without a launch and all 180 frames.
+
+The [API behavior audit](docs/AVBD_API_BEHAVIOR_AUDIT.md) summarizes the verified contract boundaries and test coverage. CI requires all 60 static groups, including `ApiAudit`, joint impact/stress suites, high-speed cloth self-contact, sustained capsule contact, three-ISA hinge checks, and the five-body volume showcase across 2, 4 and 8 workers. The standalone [SDK compatibility suite](tools/avbd_sdk_compat/CMakeLists.txt) isolates the 42 optional dynamic-SDK snippet checks without modifying upstream `physx/snippets/`.
+
+Normal CPU simulations recover from finite contact failures locally. Invalid data and unsupported inputs still stop publication. Only the private headless SDK recognizes `PHYSX_AVBD_STRICT_STEP=1`. CTest sets it for the fixtures. The `avbd.volume.step_policy` test compares both modes using the same initial floor penetration.
 
 The 360-step soft-body pair test runs with and without a floor. Both `soft-soft-unloaded` and `avbd.volume.secondary_impact` (`soft-soft-recovery`) now pass across 2/4/8 workers and remain required CI checks. See the [measurements and remaining open cases](docs/ROADMAP.md#fix-first).
 
@@ -72,7 +76,7 @@ python tools/run_snippet_articulation_rc_headless.py --solver avbd --cases gated
 python tools/run_snippet_avbd_migrations.py --snippet chainmail
 ```
 
-Run a snippet without `--headless` to open its viewer. For the Particle3 demonstrations, the following commands exercise the same workloads without a window. Check the final `[AVBD_GATE]` status even if all frames complete.
+Run a snippet without `--headless` to open its viewer. The CPU cloth viewer starts with a 25 × 25 sheet falling onto a box (CUDA builds default to the 200 × 200 rotating sphere). Use `--pvd` for live streaming or `--rotating-sphere` for the 200 × 200 stress scene. The following commands exercise the volume showcase and the rotating sphere without a window. Check the final `[AVBD_GATE]` status even if all frames complete.
 
 ```powershell
 & "$bin\SnippetDeformableVolumeAVBD_64.exe" --headless --case=visual-showcase --frames=360 --dispatcher-threads=4

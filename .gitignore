@@ -28,6 +28,8 @@ tools/benchmark-results/
 .vscode/
 /.cursor/
 /AGENTS.md
+/.agents/
+/tools/codex_workspace_lock.py
 
 # The public architecture contract lives alongside private iteration records.
 /docs/*
@@ -36,7 +38,10 @@ tools/benchmark-results/
 !/docs/MIGRATION.md
 !/docs/ROADMAP.md
 !/docs/chainmail.svg
+!/docs/AVBD_API_BEHAVIOR_AUDIT.md
 /build/avbd-headless/
+/build/avbd-api-audit/
+/build/avbd-sdk-compat/
 
 # Keep named regression inputs separate from local captures and archives.
 /tools/fixtures/*
