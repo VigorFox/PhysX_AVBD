@@ -72,6 +72,24 @@ AVBD_SHEET_FN bool surfaceMembrane(const SurfaceElement& e,const PxVec3* x,PxU32
     return true;
 }
 
+AVBD_SHEET_FN PxU32 surfaceFloatToBits(float v){ union { float f; PxU32 u; } b = { v }; return b.u; }
+AVBD_SHEET_FN float surfaceBitsToFloat(PxU32 u){ union { PxU32 u; float f; } b = { u }; return b.f; }
+AVBD_SHEET_FN float surfaceVertRadius(const SurfaceTable& t, PxU32 v)
+{
+    const float rv = surfaceBitsToFloat(t.planeRanges[v].w);
+    return rv > t.radius ? rv : t.radius;
+}
+AVBD_SHEET_FN void surfaceStoreVertRadius(const SurfaceTable& t, PxU32 v, const PxVec3& start, const PxVec3& seed)
+{
+    (void)start; (void)seed;
+    const float dxEl = surfaceBitsToFloat(t.planeRanges[v].w);
+    const bool onSupport = (t.heads[v] != PX_MAX_U32);
+    const float rv = (t.state[v].invMass > 0.f && !onSupport)
+        ? PxClamp(PxMax(t.radius, 2.f * dxEl), t.radius, 3.f * t.radius)
+        : t.radius;
+    t.planeRanges[v].w = surfaceFloatToBits(rv);
+}
+
 AVBD_SHEET_FN void surfaceElasticSeed(const SurfaceTable& t, const SurfaceView& fc, PxU32 i)
 {
         PxVec3 elastic(0); PxMat33 unused;
@@ -84,6 +102,9 @@ AVBD_SHEET_FN void surfaceElasticSeed(const SurfaceTable& t, const SurfaceView& 
             if(!surfaceMembrane<false>(e,nodes,ref%4,elastic,unused))surfaceAdd(t.diagnostics+3,1u);
         }
         t.residual[i]=elastic;
+        const float kEl = t.vertStiff ? t.vertStiff[i] : 0.f;
+        const float dxEl = (kEl > 1.0e-12f) ? (elastic.magnitude() / kEl) : 0.f;
+        t.planeRanges[i].w = surfaceFloatToBits(dxEl);
 }
 
 #if defined(__CUDACC__)
@@ -169,7 +190,6 @@ AVBD_SHEET_FN void surfaceForce(const SurfaceRigidRow& row, PxVec3 delta,
     force=row.normal*fn+tang*scale;
 }
 #include "SurfaceSupport.cuh"
-#include "SurfaceOgc.cuh"
 #if defined(__CUDACC__)
 #define AVBD_SHEET_NOINLINE __device__ __noinline__
 #else
@@ -258,6 +278,8 @@ AVBD_SHEET_NOINLINE void solveStaticSurfaceContact(const SurfaceTable& t, PxU32 
         hasStaticResidual=true;
     }
 }
+
+#include "SurfaceOgc.cuh"
 
 template<bool residualOnly>
 AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,PxU32 id,float dt,bool substepped=false
@@ -617,7 +639,7 @@ AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt
     // Coarse-to-fine V-cycle (spans 8 -> 4 -> 2 -> 2) before colored Gauss-Seidel
     // on every iteration so every coarse prolongation is polished by local 3x3 GS
     // before dual updates and velocity publication.
-    const PxU32 maxLvl = (substepped && t.levels[2].count < 16u) ? 1u : 2u;
+    const PxU32 maxLvl = (t.levels[2].count < 16u) ? 1u : 2u;
     const PxU32 bLvl = (iteration < maxLvl) ? (maxLvl - iteration) : 0u;
     recenterSurfaceEndPlanes(t,fc,tid,stride);
     surfaceBarrier<BlockLocal>();

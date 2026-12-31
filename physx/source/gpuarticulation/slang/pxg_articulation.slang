@@ -7763,7 +7763,7 @@ void pxgJcalcWgsl(uint articulationAddr,
     }
 }
 
-void pxgComputeUnconstrainedVelocitiesInternal1TWgsl(PxgBodySimWgsl bodySim,
+bool pxgComputeUnconstrainedVelocitiesInternal1TWgsl(PxgBodySimWgsl bodySim,
     PxgArticulationCoreDescWgsl scDesc,
     uint articulationBlock,
     uint articulationLinkBlocks,
@@ -7806,7 +7806,6 @@ void pxgComputeUnconstrainedVelocitiesInternal1TWgsl(PxgBodySimWgsl bodySim,
         pxgArenaSetU(ab.mFlags + threadIndexInWarp * 4u, msArticulation.flags);
         pxgArenaSetU(ab.mArticulationIndex + threadIndexInWarp * 4u, articulationIndex);
         pxgArenaSetF(ab.mSleepThreshold + threadIndexInWarp * 4u, bodySim.sleepThreshold);
-        pxgArenaStU8(ab.mStateDirty + threadIndexInWarp, 0u);
         pxgArenaSetU(ab.mMotionVelocitiesPtr + threadIndexInWarp * 8u, msArticulation.motionVelocities);
         pxgArenaSetU(ab.mMotionVelocitiesPtr + threadIndexInWarp * 8u + 4u, 0u);
     }
@@ -7901,6 +7900,7 @@ void pxgComputeUnconstrainedVelocitiesInternal1TWgsl(PxgBodySimWgsl bodySim,
             pxgStoreSpatialVectorWgsl(linkBlock.mMotionVelocity, linkVelocity, threadIndexInWarp);
         }
     }
+    return (refillBlockData || isDirty);
 }
 
 [shader("compute")]
@@ -7933,6 +7933,7 @@ void computeUnconstrainedVelocities1TLaunch(uint scDesc,
 
     const uint threadIndexInWarp = gtid.x & (PXG_ARTI_WARP_SIZE - 1u);
 
+    bool clearStateDirty = false;
     if (globalThreadIndex < nbArticulations)
     {
         const uint nodeIndex = pxgArenaU(gIslandNodeIndex + (globalThreadIndex + articulationOffset) * 8u);
@@ -7941,7 +7942,7 @@ void computeUnconstrainedVelocities1TLaunch(uint scDesc,
         const PxgBodySimWgsl bodySim = pxgArenaLdBodySimWgsl(gBodySim + nodeIndex * 224u);
         pxgArenaSetU(c.solverBodyIndices + nodeIndex * 4u, globalThreadIndex);
         const float invLengthScale = c.invLengthScale;
-        pxgComputeUnconstrainedVelocitiesInternal1TWgsl(bodySim, c,
+        clearStateDirty = pxgComputeUnconstrainedVelocitiesInternal1TWgsl(bodySim, c,
             c.mArticulationBlocks + globalWarpIndex * 7168u,
             c.mArticulationLinkBlocks + globalWarpIndex * maxLinks * 29184u,
             c.mArticulationDofBlocks + globalWarpIndex * maxDofs * 12160u,
@@ -7954,6 +7955,9 @@ void computeUnconstrainedVelocities1TLaunch(uint scDesc,
             invLengthScale, threadIndexInWarp,
             directAPI != 0u, recomputeBlockFormat != 0u);
     }
+    const bool validBlock = (globalWarpIndex * PXG_ARTI_WARP_SIZE < nbArticulations);
+    pxgArtiCommitStateDirtyWgsl(c.mArticulationBlocks + globalWarpIndex * 7168u + 7040u,
+        gtid.y * 32u + gtid.x, threadIndexInWarp, validBlock, clearStateDirty, 0u);
 }
 #else
 [shader("compute")]

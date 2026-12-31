@@ -1043,12 +1043,6 @@ void avbdGpuFeatherstoneStepCoopLaunch(
     const uint tid = gtid.x;
     AvbdGpuLivePose* poses = iter.livePoses;
 
-    if (innerSweeps == 0u)
-    {
-        avbdFsSelfLoopsSpv(iter, jobs, invDt, tid, false);
-        return;
-    }
-
     if (numRows > 0u && uint64_t(iter.artiAnyScaleBoosted) != 0ull && (*iter.artiAnyScaleBoosted) != 0u)
     {
         for (uint r = tid; r < numRows; r += 128u)
@@ -2839,7 +2833,7 @@ void avbdFsSelfLoopsRangeWgsl<let kPrepare : bool>(
         pxgStorageGroupBarrier();
         if (!kPrepare && tid == 0u)
         {
-            const uint a0 = round * 4u;
+            const uint a0 = startArti + round * 4u;
             uint mask = 0u;
             uint setVal = 0u;
             for (uint wIdx = 0u; wIdx < 4u; ++wIdx)
@@ -3234,13 +3228,6 @@ void avbdGpuFeatherstoneStepCoopLaunch(
     avbdWgFaultReset(tid);
     pxgStorageGroupBarrier();
 
-    if (innerSweeps == 0u)
-    {
-        avbdFsSelfLoopsWgsl<false>(iter, jobs, invDt, tid);
-        avbdWgFaultFlush(iter.counters, tid);
-        return;
-    }
-
     if (pxgWgUniformB(numRows > 0u && iter.artiAnyScaleBoosted != 0u && pxgArenaU(iter.artiAnyScaleBoosted) != 0u))
     {
         for (uint r = tid; r < numRows; r += 128u)
@@ -3336,36 +3323,56 @@ void avbdGpuFeatherstoneStepCoopLaunch(
     }
 }
 
+groupshared uint gFsStateDirtySh[32];
+
+void avbdFsCommitStateDirtyWgsl(uint mStateDirtyBase, uint lane, bool validBlock, bool doWrite, uint newVal)
+{
+    const uint cur = validBlock ? pxgArenaLdU8(mStateDirtyBase + lane) : 0u;
+    gFsStateDirtySh[lane] = doWrite ? (newVal & 0xFFu) : cur;
+    GroupMemoryBarrierWithGroupSync();
+    if (validBlock && (lane & 3u) == 0u)
+    {
+        const uint packed = gFsStateDirtySh[lane]
+            | (gFsStateDirtySh[lane + 1u] << 8u)
+            | (gFsStateDirtySh[lane + 2u] << 16u)
+            | (gFsStateDirtySh[lane + 3u] << 24u);
+        pxgArenaSetU(mStateDirtyBase + lane, packed);
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
 [shader("compute")]
 [numthreads(32, 1, 1)]
 void avbdGpuFeatherstoneHarvestLaunch(
     uint sharedDesc,
-    uint3 dtid : SV_DispatchThreadID)
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
 {
     const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
-    if (pxgArenaU(iter.counters + 60u) != 0u)
+    if (pxgWgUniformB(pxgArenaU(iter.counters + 60u) != 0u))
         return;
 
-    const uint a = dtid.x;
+    const uint blockIdxArti = gid.x;
+    const uint lane = gtid.x;
+    const uint a = blockIdxArti * 32u + lane;
     if (a == 0u && iter.artiAnyScaleBoosted != 0u)
         pxgArenaSetU(iter.artiAnyScaleBoosted, 0u);
-    if (a >= iter.nbActiveArticulations)
-        return;
 
     const uint artiDesc = iter.artiCoreDesc;
-    const uint blockIdxArti = a >> 5u;
-    const uint lane = a & 31u;
-    const uint maxLinks = pxgArenaU(artiDesc + 248u);
     const uint artiBlockBase = pxgArenaU(artiDesc + 128u) + blockIdxArti * 7168u;
-    const uint artiLinksBase = pxgArenaU(artiDesc + 136u) + blockIdxArti * maxLinks * 29184u;
-    const uint numLinks = pxgArenaU(artiBlockBase + 3712u + lane * 4u);
-    const uint linkBase = pxgArenaU(iter.artiActiveLinkOffsets + a * 4u);
-    const uint bodyBase = iter.numRigidBodies + linkBase;
-    const float invDt = iter.invDtF32;
-    const float omega = (numLinks > 0u) ? pxgArenaF(iter.artiProxies + linkBase * 784u + 700u) : 0.75f;
-
+    const bool validBlock = (blockIdxArti * 32u < iter.nbActiveArticulations);
     bool anyApplied = false;
-    for (uint l = 0u; l < numLinks; ++l)
+    if (a < iter.nbActiveArticulations)
+    {
+        const uint maxLinks = pxgArenaU(artiDesc + 248u);
+        const uint artiLinksBase = pxgArenaU(artiDesc + 136u) + blockIdxArti * maxLinks * 29184u;
+        const uint numLinks = pxgArenaU(artiBlockBase + 3712u + lane * 4u);
+        const uint linkBase = pxgArenaU(iter.artiActiveLinkOffsets + a * 4u);
+        const uint bodyBase = iter.numRigidBodies + linkBase;
+        const float invDt = iter.invDtF32;
+        const float omega = (numLinks > 0u) ? pxgArenaF(iter.artiProxies + linkBase * 784u + 700u) : 0.75f;
+
+        for (uint l = 0u; l < numLinks; ++l)
     {
         const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
         if (pxgArenaU(pBase + 620u) == 0u)
@@ -3445,29 +3452,32 @@ void avbdGpuFeatherstoneHarvestLaunch(
             anyApplied = true;
         }
     }
-    if (anyApplied)
-        pxgArenaStU8(artiBlockBase + 7040u + lane, AVBD_ARTI_STATE_HAS_IMPULSES);
+    }
+    avbdFsCommitStateDirtyWgsl(artiBlockBase + 7040u, lane, validBlock, anyApplied, AVBD_ARTI_STATE_HAS_IMPULSES);
 }
 
 [shader("compute")]
 [numthreads(32, 1, 1)]
 void avbdGpuFeatherstoneAdaptLaunch(
     uint sharedDesc,
-    uint3 dtid : SV_DispatchThreadID)
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID)
 {
     const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
-    if (pxgArenaU(iter.counters + 60u) != 0u)
+    if (pxgWgUniformB(pxgArenaU(iter.counters + 60u) != 0u))
         return;
 
-    const uint a = dtid.x;
-    if (a >= iter.nbActiveArticulations)
-        return;
-
+    const uint blockIdxArti = gid.x;
+    const uint lane = gtid.x;
+    const uint a = blockIdxArti * 32u + lane;
     const uint artiDesc = iter.artiCoreDesc;
-    const uint blockIdxArti = a >> 5u;
-    const uint lane = a & 31u;
-    const uint maxLinks = pxgArenaU(artiDesc + 248u);
     const uint artiBlockBase = pxgArenaU(artiDesc + 128u) + blockIdxArti * 7168u;
+    const bool validBlock = (blockIdxArti * 32u < iter.nbActiveArticulations);
+    bool needPullback = false;
+    bool anyBoosted = false;
+    if (a < iter.nbActiveArticulations)
+    {
+        const uint maxLinks = pxgArenaU(artiDesc + 248u);
     const uint artiLinksBase = pxgArenaU(artiDesc + 136u) + blockIdxArti * maxLinks * 29184u;
     const uint numLinks = pxgArenaU(artiBlockBase + 3712u + lane * 4u);
     const uint linkBase = pxgArenaU(iter.artiActiveLinkOffsets + a * 4u);
@@ -3475,8 +3485,6 @@ void avbdGpuFeatherstoneAdaptLaunch(
     const float dt = iter.dt;
     const float lenScaleSq = max(iter.lengthScale * iter.lengthScale, 1.0e-4f);
 
-    bool needPullback = false;
-    bool anyBoosted = false;
     const uint rootProxyBase = iter.artiProxies + linkBase * 784u;
     const float treeOmega = pxgArenaF(rootProxyBase + 700u);
     uint activeCount = 0u;
@@ -3640,10 +3648,10 @@ void avbdGpuFeatherstoneAdaptLaunch(
         }
     }
 
-    if (needPullback)
-        pxgArenaStU8(artiBlockBase + 7040u + lane, AVBD_ARTI_STATE_HAS_IMPULSES);
     if (anyBoosted && iter.artiAnyScaleBoosted != 0u)
-        pxgArenaAtomicExchangeU(iter.artiAnyScaleBoosted, 1u);
+        pxgArenaSetU(iter.artiAnyScaleBoosted, 1u);
+    }
+    avbdFsCommitStateDirtyWgsl(artiBlockBase + 7040u, lane, validBlock, needPullback, AVBD_ARTI_STATE_HAS_IMPULSES);
 }
 
 [shader("compute")]
@@ -3859,7 +3867,7 @@ void avbdGpuFeatherstoneStepPrimalColorLaunch(
         if (pxgArenaU(iter.bodiesCold + bodyId * 112u + 104u) == 0u)
             continue;
         if (!avbdGenSolvePrimalBodyWgsl<false>(jobs, iter, bodyId, invH2))
-            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_NUMERICAL);
+            pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_NUMERICAL);
     }
 }
 
@@ -3938,7 +3946,7 @@ void avbdGpuFeatherstoneStepRefreshLaunch(
     {
         if ((pxgArenaU(jobs.work + jid * 328u + 20u) & AVBD_WORK_FS_LOOP) == 0u &&
             !avbdGenRefreshJointWgsl<false, false>(jobs, iter, jid, dt, invDt))
-            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_NUMERICAL);
+            pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_NUMERICAL);
     }
 }
 
@@ -3978,7 +3986,7 @@ void avbdGpuFeatherstoneStepDualLaunch(
     {
         if ((pxgArenaU(jobs.work + jid * 328u + 20u) & AVBD_WORK_FS_LOOP) == 0u &&
             !avbdGenUpdateJointDualWgsl<false>(jobs, iter, jid, invH2))
-            pxgArenaAtomicOr(iter.counters + 60u, AVBD_FAULT_NUMERICAL);
+            pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | AVBD_FAULT_NUMERICAL);
     }
 }
 

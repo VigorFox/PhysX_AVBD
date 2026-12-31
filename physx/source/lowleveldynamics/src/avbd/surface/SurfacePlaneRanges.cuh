@@ -48,7 +48,8 @@ AVBD_SHEET_FN void packSurfacePlaneRange(const SurfaceTable& t, PxU32 v)
             t.forceRefs[force++] = ref;
         ref = row.next[k];
     }
-    t.planeRanges[v] = SurfaceIndices{first, entry, force, 0};
+    const PxU32 rvBits = t.planeRanges[v].w;
+    t.planeRanges[v] = SurfaceIndices{first, entry, force, rvBits};
 }
 
 AVBD_SHEET_FN float surfacePlaneFloor(const SurfaceTable& t, PxU32 entry, float original)

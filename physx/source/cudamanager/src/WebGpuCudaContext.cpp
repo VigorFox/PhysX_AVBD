@@ -1863,11 +1863,7 @@ public:
 	std::unordered_map<uintptr_t, uint64_t> eventSeq;
 	static constexpr uint32_t kUniformSlotStride = 512u;
 	static constexpr uint32_t kUniformRingSlots = 8192u;
-#if PX_EMSCRIPTEN
 	static constexpr uint32_t kMaxDispatchesPerBatch = 2048u;
-#else
-	static constexpr uint32_t kMaxDispatchesPerBatch = 512u;
-#endif
 	static constexpr uint32_t kGlobalSlotStride = 256u;
 	static constexpr size_t kActiveGranularity = 16384u;
 	static constexpr size_t kUploadRingBytes = 16ull * 1024ull * 1024ull;

@@ -91,6 +91,7 @@ public:
         if(t.count>PX_MAX_U32/192 || t.faces>PX_MAX_U32/8)return false;
         t.radius=mat.thickness;
         t.ogcSep=0.5f*mat.thickness;
+        t.vertStiff=cook.vertStiff.begin();
         t.elements=cook.elements.begin();
         t.offsets=cook.offsets.begin();
         t.refs=cook.refs.begin();
@@ -162,7 +163,8 @@ public:
     {
         next=0; work.clear();
         const SurfaceTable& t=table;
-        level = (iteration < 2u) ? (2u - iteration) : 0u;
+        const PxU32 maxLvl = (t.levels[2].count < 16u) ? 1u : 2u;
+        level = (iteration < maxLvl) ? (maxLvl - iteration) : 0u;
         if(!iteration)
         {
             rowCount=contacts.size();
@@ -235,7 +237,10 @@ public:
             break;
         case Predict:
             for(PxU32 v=first;v<end;++v)
+            {
                 seeds[v]=states[v].invMass>0 ? predictOnSupport(t,view,v) : states[v].start;
+                surfaceStoreVertRadius(t,v,states[v].start,seeds[v]);
+            }
             break;
         case Faces:
             for(PxU32 f=first;f<end;++f)boundSurfaceFace(t,f,view,dt);

@@ -965,9 +965,10 @@ public:
 
 		if (mappedFailure && *static_cast<volatile PxU32*>(mappedFailure))
 		{
+			const PxU32 reason = *static_cast<volatile PxU32*>(mappedFailure);
 			mappedFailure[0] = 0u;
 			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
-				"CUDA surface rejected the previous step; the last valid positions were retained.");
+				"CUDA surface rejected the previous step (reason=0x%x); the last valid positions were retained.", reason);
 		}
 
 		const PxU32 nbCloths = controller->getNbActiveFEMCloths();
@@ -1440,12 +1441,28 @@ public:
 		// 6) Prepare surfaces (uncoupled compact sheets finish in 4 substeps; coupled/large sheets build OGC + seed).
 		if (!mCompactClothLocalIndices.empty())
 		{
-			CUdeviceptr tablesPtr = activeClothTablesDev.getDevicePtr();
-			CUdeviceptr compactPtr = compactClothIndicesDev.getDevicePtr();
-			PxU32 nbCompact = mCompactClothLocalIndices.size();
-			void* prepArgs[] = { &solver.mSharedDescd, &tablesPtr, &compactPtr, &nbCompact, &clothBuffer };
-			if (!check(solver.mCudaContext->launchKernel(surfacePrepareBatch, nbCompact, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, prepArgs, NULL, PX_FL), "surface prepare batch"))
-				return false;
+			const bool hostCoupledCompact = !solver.mCudaContext->isCudaBackend() &&
+				(mHasDynamicRigids || mHasRigidClothAttach || hasActiveFemAttachments());
+			if (hostCoupledCompact && surfacePrepareCoop)
+			{
+				for (PxU32 ci = 0u; ci < mCompactClothLocalIndices.size(); ++ci)
+				{
+					const PxU32 localIdx = mCompactClothLocalIndices[ci];
+					CUdeviceptr tablePtr = activeClothTablesDev.getDevicePtr() + size_t(localIdx) * sizeof(SurfaceTable);
+					void* prepArgs[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer };
+					if (!check(solver.mCudaContext->launchKernel(surfacePrepareCoop, 1u, 1u, 1u, 128u, 1u, 1u, 0u, solver.mStream, prepArgs, NULL, PX_FL), "surface prepare coupled compact"))
+						return false;
+				}
+			}
+			else
+			{
+				CUdeviceptr tablesPtr = activeClothTablesDev.getDevicePtr();
+				CUdeviceptr compactPtr = compactClothIndicesDev.getDevicePtr();
+				PxU32 nbCompact = mCompactClothLocalIndices.size();
+				void* prepArgs[] = { &solver.mSharedDescd, &tablesPtr, &compactPtr, &nbCompact, &clothBuffer };
+				if (!check(solver.mCudaContext->launchKernel(surfacePrepareBatch, nbCompact, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, prepArgs, NULL, PX_FL), "surface prepare batch"))
+					return false;
+			}
 		}
 		for (PxU32 li = 0u; li < mLargeClothLocalIndices.size(); ++li)
 		{
@@ -1479,6 +1496,12 @@ public:
 					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase };
 					return check(solver.mCudaContext->launchKernel(surfacePrepSeed, blocks, 1u, 1u, 64u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep seed");
 				};
+				auto runRecPrep = [&](PxU32 phase, PxU32 param, PxU32 workItems) -> bool
+				{
+					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 255u) / 256u, 1u, 1024u);
+					void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &phase, &param };
+					return check(solver.mCudaContext->launchKernel(surfaceIterRecenter, blocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface prep seed non-atomic");
+				};
 				if (!runBvh(0u, 0u, 1u, 1u) ||
 					!runRestrict(1u, 2u) ||
 					!runBvh(1u, 0u, t.count, 512u) ||
@@ -1499,10 +1522,10 @@ public:
 					if (!runBvh(6u, base, base, 512u))
 						return false;
 				}
-				if (!runBvh(7u, 0u, t.faces, 1024u) ||
-					!runOgc(1u, t.faces * 4u, 2048u) ||
+				if (!runOgc(1u, t.faces, 1024u) ||
+					!runOgc(2u, t.faces * 4u, 2048u) ||
 					!runSeed(0u, t.count, 2048u) ||
-					!runSeed(1u, t.count, 2048u))
+					!runRecPrep(5u, 0u, t.count))
 					return false;
 			}
 			else

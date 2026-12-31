@@ -39,13 +39,16 @@ AVBD_SHEET_FN void certifySurfacePair(const SurfaceTable& t,const PxU32* ids,flo
     constexpr bool material=(split==3);
     const float eps=8*PX_EPS_F32*(1+origin.abs().maxElement());
     const float sep=t.ogcSep;
-    const float budget=(material?PxMax(3.f*t.radius,2.f*sep+t.radius):2.f*t.radius)+2*eps;
     PxVec3 x[6],y[6],ea[3],eb[3],centers[2]={PxVec3(0),PxVec3(0)};
+    float rv[6], rA=t.radius, rB=t.radius;
     for(PxU32 k=0;k<size;++k)
     {
         x[k]=t.state[ids[k]].start-origin;y[k]=t.seeds[ids[k]]-origin;
         centers[k<split?0:1]+=x[k];
+        rv[k]=surfaceVertRadius(t,ids[k]);
+        if(k<split) rA=PxMax(rA,rv[k]); else rB=PxMax(rB,rv[k]);
     }
+    const float budget=(material?(rA+rB+sep):(rA+rB))+4*eps;
     const PxU32 na=split,nb=size-split;
     for(PxU32 k=0;k<na;++k)ea[k]=x[(k+1)%na]-x[k];
     for(PxU32 k=0;k<nb;++k)eb[k]=x[split+(k+1)%nb]-x[split+k];
@@ -75,7 +78,7 @@ AVBD_SHEET_FN void certifySurfacePair(const SurfaceTable& t,const PxU32* ids,flo
     // them. Keep the hard geometric plane margin well inside the smooth
     // OGC barrier radius (0.5 * t.radius) so resting layers settle smoothly
     // under the OGC potential instead of locking against floor == 0 walls.
-    const float margin=.5f*PxMin(best.gap,material?PxMax(eps,.05f*t.radius):eps);
+    const float margin=.5f*PxMin(best.gap,material?PxMax(eps,.1f*sep):eps);
     const float plane=PxClamp((best.endA+best.endB)*.5f,best.startB+margin,best.startA-margin);
     float coeff[6],floor[6],lower[6],weightA=0,weightB=0;
     PxU32 planes=0;
@@ -84,7 +87,7 @@ AVBD_SHEET_FN void certifySurfacePair(const SurfaceTable& t,const PxU32* ids,flo
         const float d=x[i].dot(best.n);
         floor[i]=PxMin(0.f,(i<split?plane-d:d-plane)+margin);
         const float travel=(i<split?1.f:-1.f)*best.n.dot(y[i]-x[i]);
-        lower[i]=PxMin(0.f,travel)-t.radius-eps;
+        lower[i]=PxMin(0.f,travel)-rv[i]-eps;
         if(lower[i]<floor[i])planes|=1u<<i;
         coeff[i]=i<split?float(d-best.startA<=eps):float(best.startB-d<=eps);
         if(i<split)weightA+=coeff[i];else weightB+=coeff[i];
@@ -102,7 +105,7 @@ AVBD_SHEET_FN void certifySurfacePair(const SurfaceTable& t,const PxU32* ids,flo
     for(PxU32 k=0;k<size;++k)
     {
         const float travel=(k<split?1.f:-1.f)*best.n.dot(y[k]-x[k]);
-        const float upper=PxMax(0.f,travel)+t.radius+eps-floor[k];
+        const float upper=PxMax(0.f,travel)+rv[k]+eps-floor[k];
         float& minimum=k<split?minA:minB;
         float& limit=k<split?limitA:limitB;
         minimum=PxMin(minimum,lower[k]-floor[k]);

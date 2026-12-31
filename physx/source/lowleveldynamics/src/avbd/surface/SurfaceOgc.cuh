@@ -41,13 +41,15 @@ AVBD_SHEET_FN PxU32 vnode(SurfaceIndices tri,PxU32 k){return k==0?tri.x:(k==1?tr
 AVBD_SHEET_FN void boundSurfaceFace(const SurfaceTable& t,PxU32 f,const SurfaceView& fc,float dt)
 {
     const auto tri=fc.mTriangleVertexIndices[f];auto b=emptySurfaceBox();
+    float rf=t.radius;
     for(PxU32 k=0;k<3;++k)
     {
         const PxU32 v=vnode(tri,k);
         b=mergeSurfaceBox(b,{t.state[v].start.minimum(t.seeds[v]),t.state[v].start.maximum(t.seeds[v])});
+        rf=PxMax(rf,surfaceVertRadius(t,v));
     }
     const float sep=t.ogcSep;
-    const PxVec3 margin(PxMax(1.5f*t.radius,sep+0.5f*t.radius)+8*PX_EPS_F32*(1+b.lo.abs().maximum(b.hi.abs()).maxElement()));
+    const PxVec3 margin(rf+0.5f*sep+8*PX_EPS_F32*(1+b.lo.abs().maximum(b.hi.abs()).maxElement()));
     t.faceBoxes[f]={b.lo-margin,b.hi+margin};
     for(PxU32 k=0;k<3;++k)
     {
@@ -112,7 +114,9 @@ AVBD_SHEET_FN void buildSurfaceOgc(const SurfaceTable& t,SurfaceView& fc,float d
     for(PxU32 v=tid;v<t.count;v+=stride)
     {
         t.selfHeads[v]=PX_MAX_U32;
-        t.seeds[v]=t.state[v].invMass>0?predictOnSupport(t,fc,v):t.state[v].start;
+        const PxVec3 sd=t.state[v].invMass>0?predictOnSupport(t,fc,v):t.state[v].start;
+        t.seeds[v]=sd;
+        surfaceStoreVertRadius(t,v,t.state[v].start,sd);
     }
     surfaceBarrier<BlockLocal>();
     for(PxU32 f=tid;f<t.faces;f+=stride)
@@ -163,8 +167,9 @@ AVBD_SHEET_FN PxVec3 projectSurfaceOgc(const SurfaceTable& t,const SurfaceView& 
     const float travelSq=travel.magnitudeSquared();
     const float guard=4*PX_EPS_F32*(1+start.abs().maxElement());
     const auto range=t.planeRanges[id];
+    const float rv=PxMax(t.radius,surfaceBitsToFloat(range.w));
 
-    p=clipSurfaceCapsule(start,travel,travelSq,t.radius,p);
+    p=clipSurfaceCapsule(start,travel,travelSq,rv,p);
 
     auto planeFloor=[&](PxU32 entry,float original) -> float
     {
@@ -177,7 +182,7 @@ AVBD_SHEET_FN PxVec3 projectSurfaceOgc(const SurfaceTable& t,const SurfaceView& 
             // Keep kinematic initial seeding from crushing resting layers inside
             // the smooth OGC barrier; primal solves smoothly below.
             const float sep=t.ogcSep;
-            const float pad=0.5f*(PxMin(feat.gap,sep)-PxMin(feat.gap,0.05f*t.radius));
+            const float pad=0.5f*(PxMin(feat.gap,sep)-PxMin(feat.gap,0.1f*sep));
             base=PxMin(0.f,original+PxMax(0.f,pad));
         }
         const float shift=t.planeShift[code>>1];
@@ -220,11 +225,13 @@ AVBD_SHEET_FN PxVec3 projectSurfaceOgc(const SurfaceTable& t,const SurfaceView& 
     if(remT.magnitudeSquared()<=guard*guard)return hitP;
 
     PxVec3 slideCand=admissibleRigid<seedOnly>(t,fc,id,hitP+remT);
-    slideCand=clipSurfaceCapsule(start,travel,travelSq,t.radius,slideCand);
+    slideCand=clipSurfaceCapsule(start,travel,travelSq,rv,slideCand);
     const PxVec3 slideDisp=slideCand-hitP;
     if(slideDisp.dot(disp)<=0.f)return hitP;
 
     float slideFrac=1.f;
+    PxVec3 slideHitNormal(0.f);
+    bool hitSlidePlane=false;
     for(PxU32 entry=range.x;entry<range.y;++entry)
     {
         const auto plane=t.planes[entry];
@@ -237,11 +244,49 @@ AVBD_SHEET_FN PxVec3 projectSurfaceOgc(const SurfaceTable& t,const SurfaceView& 
             if(slack+value<0.f)
             {
                 const float frac=PxMax(0.f,slack)/(-value);
-                slideFrac=PxMin(slideFrac,frac);
+                if(frac<slideFrac)
+                {
+                    slideFrac=frac;
+                    slideHitNormal=n;
+                    hitSlidePlane=true;
+                }
             }
         }
     }
-    return hitP+slideDisp*slideFrac;
+    const PxVec3 slideP=hitP+slideDisp*slideFrac;
+    if(!hitSlidePlane || slideFrac>=0.999f)return slideP;
+
+    // Stage 3: Exact 3D active-set ridge slide along the intersection line
+    // of blocking planes (hitNormal x slideHitNormal). Strictly tangent to
+    // both planes and non-expansive (zero wedge extrusion).
+    const PxVec3 ridgeRaw=hitNormal.cross(slideHitNormal);
+    const float ridgeLenSq=ridgeRaw.magnitudeSquared();
+    if(ridgeLenSq<=1.0e-8f)return slideP;
+    const PxVec3 ridge=ridgeRaw*PxRecipSqrt(ridgeLenSq);
+    const PxVec3 rem2=p-slideP;
+    const float along=rem2.dot(ridge);
+    if(PxAbs(along)<=guard)return slideP;
+
+    PxVec3 ridgeCand=admissibleRigid<seedOnly>(t,fc,id,slideP+ridge*along);
+    ridgeCand=clipSurfaceCapsule(start,travel,travelSq,rv,ridgeCand);
+    const PxVec3 ridgeDisp=ridgeCand-slideP;
+    if(ridgeDisp.dot(rem2)<=0.f)return slideP;
+    float ridgeFrac=1.f;
+    for(PxU32 entry=range.x;entry<range.y;++entry)
+    {
+        const auto plane=t.planes[entry];
+        const auto n=xyz(plane);
+        const float floor=planeFloor(entry,plane.w);
+        const float value=n.dot(ridgeDisp);
+        if(value<0.f)
+        {
+            const float slack=n.dot(slideP-start)-floor;
+            if(slack+value<0.f)
+                ridgeFrac=PxMin(ridgeFrac,PxMax(0.f,slack)/(-value));
+        }
+    }
+    const PxVec3 ridgeP=slideP+ridgeDisp*ridgeFrac;
+    return (ridgeP-p).magnitudeSquared()<(slideP-p).magnitudeSquared()?ridgeP:slideP;
 }
 
 AVBD_SHEET_FN float selfMotion(const SurfaceTable& t,const SurfaceFeature& r,

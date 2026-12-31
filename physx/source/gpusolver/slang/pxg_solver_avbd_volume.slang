@@ -3976,7 +3976,7 @@ void avbdVolSolveVertex3x3Wgsl(AvbdVolPoolWgsl pool, AvbdFullIterWgsl iter, uint
             act.mu, act.lambda, corner, hasVisc, startM, visc,
             sGrad, sMet, wGeom, wCubic, wQuart))
         {
-            pxgArenaAtomicOr(pool.actorInvalid + actIdx * 4u, 2u);
+            pxgArenaSetU(pool.actorInvalid + actIdx * 4u, pxgArenaU(pool.actorInvalid + actIdx * 4u) | 2u);
             return;
         }
         g = g + sGrad;
@@ -4134,7 +4134,7 @@ void avbdVolSolveVertex3x3Wgsl(AvbdVolPoolWgsl pool, AvbdFullIterWgsl iter, uint
     PxgVec3 dp;
     if (!avbdVolSupportSolve(support, H, g, dp))
     {
-        pxgArenaAtomicOr(pool.actorInvalid + actIdx * 4u, 4u);
+        pxgArenaSetU(pool.actorInvalid + actIdx * 4u, pxgArenaU(pool.actorInvalid + actIdx * 4u) | 4u);
         return;
     }
 
@@ -4287,7 +4287,7 @@ void avbdGpuVolumeBeginVertsLaunch(
         const PxgVec3 v0 = pxgVec3(vel.x, vel.y, vel.z);
         if (!(p.w >= 0.0f && avbdIsFiniteF(p.w) && avbdIsFiniteV3(start) && avbdIsFiniteV3(v0)))
         {
-            pxgArenaAtomicOr(pool.actorInvalid + actIdx * 4u, 4u);
+            pxgArenaSetU(pool.actorInvalid + actIdx * 4u, pxgArenaU(pool.actorInvalid + actIdx * 4u) | 4u);
             pxgArenaStVec3(pool.posStart + v * 12u, pxgVec3Zero());
             pxgArenaStVec3(pool.posCurr + v * 12u, pxgVec3Zero());
             pxgArenaStVec3(pool.posHat + v * 12u, pxgVec3Zero());
@@ -6076,7 +6076,7 @@ void avbdGpuVolumeCertifyTetsLaunch(
             pxgArenaLdVec3(pool.posStart + e.n2 * 12u), pxgArenaLdVec3(pool.posStart + e.n3 * 12u),
             pxgArenaLdVec3(pool.posCurr + e.n0 * 12u), pxgArenaLdVec3(pool.posCurr + e.n1 * 12u),
             pxgArenaLdVec3(pool.posCurr + e.n2 * 12u), pxgArenaLdVec3(pool.posCurr + e.n3 * 12u)))
-            pxgArenaAtomicOr(pool.actorInvalid + actIdx * 4u, 8u);
+            pxgArenaSetU(pool.actorInvalid + actIdx * 4u, pxgArenaU(pool.actorInvalid + actIdx * 4u) | 8u);
     }
 }
 
@@ -6101,8 +6101,8 @@ void avbdGpuVolumePublishVertsLaunch(
         if (inv != 0u)
         {
             if (pool.failure != 0u)
-                pxgArenaAtomicOr(pool.failure, inv);
-            pxgArenaAtomicOr(iter.counters + 60u, 2u);
+                pxgArenaSetU(pool.failure, pxgArenaU(pool.failure) | inv);
+            pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | 2u);
         }
     }
 

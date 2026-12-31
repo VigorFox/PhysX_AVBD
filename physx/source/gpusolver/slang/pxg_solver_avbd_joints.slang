@@ -1995,9 +1995,6 @@ bool avbdGenSolvePrimalBodySpv(
         pxgVec3(bp.i01, bp.i11, bp.i12),
         pxgVec3(bp.i02, bp.i12, bp.i22));
     const PxgQuat qTargetF = bp.rotationTarget;
-    const float lsTol2 = 1.0e-14f * iter.lengthScale * iter.lengthScale;
-
-    for (uint sub = 0u; sub < 3u; ++sub)
     {
     const AvbdEmbedRotPotential rotation = avbdEmbedRotationInertialPotential(qTargetF, pose.q, inertiaF);
 
@@ -2260,7 +2257,11 @@ bool avbdGenSolvePrimalBodySpv(
 
     bool hasSoftFriction = false;
     if (sCnt != 0u)
+    {
         hasSoftFriction = avbdSoftGatherOnRigidSpv(iter, b, pose, h, rhs, true, scalarObjective, initialEnergy);
+        if (hasSoftFriction)
+            scalarObjective = false;
+    }
 
     const float grad[6] = { -rhs[0], -rhs[1], -rhs[2], -rhs[3], -rhs[4], -rhs[5] };
     float xv[6];
@@ -2281,10 +2282,8 @@ bool avbdGenSolvePrimalBodySpv(
         pxgDot(dp, dp) <= (4.0e-4f * iter.lengthScale * iter.lengthScale);
     if (scalarObjective && !fastQuad)
     {
-        const uint maxSearches = hasSoftFriction ? 6u : 4u;
+        const uint maxSearches = 4u;
         float fraction = 1.0f;
-        bool accepted = false;
-        const PxgTransform prevPose = pose;
         for (uint search = 0u; search < maxSearches; ++search)
         {
             PxgTransform cand = pose;
@@ -2300,22 +2299,14 @@ bool avbdGenSolvePrimalBodySpv(
                     bp, inertiaF, qTargetF, pose, cand, poses, invH2);
                 if (avbdIsFiniteF(trialEnergy) && (trialEnergy <= initialEnergy + 1.0e-4f * slope || trialEnergy <= initialEnergy))
                 {
-                    pose = cand;
                     poses[b].p = cand.p;
                     poses[b].q = cand.q;
-                    accepted = true;
                     break;
                 }
             }
             fraction *= 0.5f;
         }
-        if (!hasSoftFriction || !accepted)
-            return true;
-        const PxgVec3 dStepP = pose.p - prevPose.p;
-        const PxgVec3 dStepA = avbdEmbedAcceptedRotDisp(prevPose.q, pose.q);
-        if (pxgDot(dStepP, dStepP) <= lsTol2 && sqrt(pxgDot(dStepA, dStepA)) <= 1.0e-7f)
-            return true;
-        continue;
+        return true;
     }
 
     avbdEmbedApplyDelta(pose, dp, dth);
@@ -6646,9 +6637,6 @@ bool avbdGenSolvePrimalBodyWgsl<let kAllowArticInternal : bool>(AvbdProgramWgsl 
         pxgVec3(bp.i01, bp.i11, bp.i12),
         pxgVec3(bp.i02, bp.i12, bp.i22));
     const PxgQuat qTargetF = bp.rotationTarget;
-    const float lsTol2 = 1.0e-14f * iter.lengthScale * iter.lengthScale;
-
-    for (uint sub = 0u; sub < 3u; ++sub)
     {
     const AvbdEmbedRotPotential rotation = avbdEmbedRotationInertialPotential(qTargetF, pose.q, inertiaF);
 
@@ -6851,8 +6839,12 @@ bool avbdGenSolvePrimalBodyWgsl<let kAllowArticInternal : bool>(AvbdProgramWgsl 
 
     bool hasSoftFriction = false;
     if (sCnt != 0u)
+    {
         hasSoftFriction = avbdSoftGatherOnRigidSymWgsl(iter.softCouplingRows, iter.softCouplingCounts,
             iter.softCouplingOffsets, iter.softCouplingRowIds, b, pose, h, rhs, true, scalarObjective, initialEnergy);
+        if (hasSoftFriction)
+            scalarObjective = false;
+    }
 
     const float g0 = -rhs.v0, g1 = -rhs.v1, g2 = -rhs.v2;
     const float g3 = -rhs.v3, g4 = -rhs.v4, g5 = -rhs.v5;
@@ -6873,10 +6865,8 @@ bool avbdGenSolvePrimalBodyWgsl<let kAllowArticInternal : bool>(AvbdProgramWgsl 
         pxgDot(dp, dp) <= (4.0e-4f * iter.lengthScale * iter.lengthScale);
     if (scalarObjective && !fastQuad)
     {
-        const uint maxSearches = hasSoftFriction ? 6u : 4u;
+        const uint maxSearches = 4u;
         float fraction = 1.0f;
-        bool accepted = false;
-        const PxgTransform prevPose = pose;
         for (uint search = 0u; search < maxSearches; ++search)
         {
             PxgTransform cand = pose;
@@ -6892,22 +6882,14 @@ bool avbdGenSolvePrimalBodyWgsl<let kAllowArticInternal : bool>(AvbdProgramWgsl 
                     bp, inertiaF, qTargetF, pose, cand, invH2);
                 if (avbdIsFiniteF(trialEnergy) && (trialEnergy <= initialEnergy + 1.0e-4f * slope || trialEnergy <= initialEnergy))
                 {
-                    pose = cand;
                     pxgArenaStVec3(lpBase + 0u, cand.p);
                     pxgArenaStQuat(lpBase + 16u, cand.q);
-                    accepted = true;
                     break;
                 }
             }
             fraction *= 0.5f;
         }
-        if (!hasSoftFriction || !accepted)
-            return true;
-        const PxgVec3 dStepP = pose.p - prevPose.p;
-        const PxgVec3 dStepA = avbdEmbedAcceptedRotDisp(prevPose.q, pose.q);
-        if (pxgDot(dStepP, dStepP) <= lsTol2 && sqrt(pxgDot(dStepA, dStepA)) <= 1.0e-7f)
-            return true;
-        continue;
+        return true;
     }
 
     avbdEmbedApplyDelta(pose, dp, dth);
