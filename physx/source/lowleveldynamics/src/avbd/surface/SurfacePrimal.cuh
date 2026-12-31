@@ -228,16 +228,15 @@ AVBD_SHEET_NOINLINE void solveStaticSurfaceContact(const SurfaceTable& t, PxU32 
     dp=dpStick+dsFree*alpha;
     if(residualOnly)
     {
-        // Smooth physical Coulomb residual and secant tangent stiffness
-        // for coarse basis: anchors sticking ground/floor patches at
-        // tangent-Hessian scale while keeping sliding drapes compliant.
-        const float hTrace=H(0,0)+H(1,1)+H(2,2);
-        const float hn=staticNormal.dot(H*staticNormal);
-        const float ht=PxMax(inertia,0.5f*(hTrace-hn));
+        // Smooth physical Coulomb residual and secant tangent stiffness for
+        // coarse basis at contact-penalty scale (matching arity==3 rows so
+        // fine-grid membrane Hessians do not freeze coarse clusters on moving
+        // kinematic supports).
+        (void)inertia;
         const PxVec3 gT=g-staticNormal*staticNormal.dot(g);
         const PxVec3 slipVec=-toTarget+staticNormal*staticNormal.dot(toTarget);
         const float slipLen=slipVec.magnitude();
-        const float stCap=PxMax(row.rho/AVBD_CONTACT_CONDITIONING,2.f*ht);
+        const float stCap=row.rho/AVBD_CONTACT_CONDITIONING;
         const float activeSlip=(alpha>0.f && dsLen>0.f)?PxMax(slipLen,dsLen):slipLen;
         const float st=(cap>0.f)?((activeSlip*stCap>cap)?(cap/activeSlip):stCap):0.f;
         PxVec3 fric(0.f);
@@ -255,7 +254,7 @@ AVBD_SHEET_NOINLINE void solveStaticSurfaceContact(const SurfaceTable& t, PxU32 
             }
         }
         staticResidual=gT+fric;
-        extraStiff+=PxMax(PxMax(row.rho,hn),st);
+        extraStiff+=PxMax(row.rho,st);
         hasStaticResidual=true;
     }
 }
@@ -280,10 +279,11 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
     }
     const PxVec3 p=xyz(fc.mPosition_InvMass[id]);
     const float inertia=1/(dt*dt*state.invMass);
+    // Galilean-invariant MM trust-region travel relative to the inertial seed:
+    // preserves the non-zero out-of-plane curvature bound at flat rest without
+    // velocity-dependent locking (|p - state.start|) under fast rotational drape.
     const float maxTravel=residualOnly ? 0.f
-        : (substepped
-            ? (0.25f*t.radius+(p-t.seeds[id]).magnitude())
-            : (t.radius+PxSqrt(PxMax((p-state.start).magnitudeSquared(),(p-t.seeds[id]).magnitudeSquared()))));
+        : ((substepped ? 0.25f : 1.0f)*t.radius+(p-t.seeds[id]).magnitude());
     PxVec3 g=(p-state.hat)*inertia;
     PxMat33 H=PxMat33(PxIdentity)*inertia;
     float extraStiff=0.f;
@@ -617,16 +617,15 @@ AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt
             surfaceBarrier<BlockLocal>();
         }
     }
-    const bool finalIter = (iteration + 1u >= totalIterations);
-    if (finalIter)
-    {
-        // Final iteration runs coarse level 0 BEFORE colored Gauss-Seidel so
-        // velocity publication always follows a converged local contact/friction
-        // polish sweep rather than raw coarse-basis prolongation.
-        recenterSurfaceEndPlanes(t,fc,tid,stride);
-        surfaceBarrier<BlockLocal>();
-        surfaceBasisPrimal<BlockLocal>(t,fc,dt,tid,stride,t.levels[0],livePoses);
-    }
+    (void)totalIterations;
+    // Coarse-to-fine V-cycle (spans 8 -> 4 -> 2 -> 2) before colored Gauss-Seidel
+    // on every iteration so every coarse prolongation is polished by local 3x3 GS
+    // before dual updates and velocity publication.
+    const PxU32 maxLvl = (substepped && t.levels[2].count < 16u) ? 1u : 2u;
+    const PxU32 bLvl = (iteration < maxLvl) ? (maxLvl - iteration) : 0u;
+    recenterSurfaceEndPlanes(t,fc,tid,stride);
+    surfaceBarrier<BlockLocal>();
+    surfaceBasisPrimal<BlockLocal>(t,fc,dt,tid,stride,t.levels[bLvl],livePoses);
     recenterSurfaceEndPlanes(t,fc,tid,stride);
     for(PxU32 i=tid;i<t.count;i+=stride)t.snapshot[i]=xyz(fc.mPosition_InvMass[i]);
     surfaceBarrier<BlockLocal>();
@@ -637,13 +636,6 @@ AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt
         surfaceBarrier<BlockLocal>();
     }
     recenterSurfaceEndPlanes(t,fc,tid,stride);
-    if (!finalIter)
-    {
-        // Cycle coarse basis corrections across spans 2, 4 and 8; omit level 2 on
-        // compact sheets where span 8 collapses into fewer than 16 whole-sheet patches.
-        const PxU32 numLevels = (substepped && t.levels[2].count < 16u) ? 2u : 3u;
-        surfaceBasisPrimal<BlockLocal>(t,fc,dt,tid,stride,t.levels[iteration % numLevels],livePoses);
-    }
 }
 #endif
 AVBD_SHEET_FN void surfaceDual(const SurfaceTable& t,SurfaceView& fc,PxU32 tid,PxU32 stride, PxU32 end = PX_MAX_U32, float dynGrow = 4.f)
