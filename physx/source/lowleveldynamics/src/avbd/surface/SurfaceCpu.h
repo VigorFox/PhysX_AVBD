@@ -162,7 +162,7 @@ public:
     {
         next=0; work.clear();
         const SurfaceTable& t=table;
-        level=iteration<3 ? iteration : 0;
+        level = (iteration < 2u) ? (2u - iteration) : 0u;
         if(!iteration)
         {
             rowCount=contacts.size();
@@ -191,34 +191,21 @@ public:
                 work.pushBack({Reseed,t.count,0});
             }
         }
+        // Coarse-to-fine V-cycle (spans 8 -> 4 -> 2 -> 2) before colored Gauss-Seidel
+        // on every iteration so dual updates and velocity publication always follow GS polish.
+        work.pushBack({Recenter,0,0});
+        work.pushBack({Residual,t.count,0});
+        work.pushBack({Restrict,t.levels[level].count,0});
+        work.pushBack({Recenter,0,0});
+        work.pushBack({Prolong,t.count,0});
+        work.pushBack({ProlongWrite,t.count,0});
+        work.pushBack({Recenter,0,0});
+        work.pushBack({Snapshot,t.count,0});
+        for(PxU32 c=0;c<t.colors;++c)
+            work.pushBack({Color,t.colorEnds[c+1]-t.colorEnds[c],t.colorEnds[c]});
+        work.pushBack({Dual,0,0});
         if(iteration+1==iterations)
-        {
-            work.pushBack({Recenter,0,0});
-            work.pushBack({Residual,t.count,0});
-            work.pushBack({Restrict,t.levels[level].count,0});
-            work.pushBack({Recenter,0,0});
-            work.pushBack({Prolong,t.count,0});
-            work.pushBack({ProlongWrite,t.count,0});
-            work.pushBack({Recenter,0,0});
-            work.pushBack({Snapshot,t.count,0});
-            for(PxU32 c=0;c<t.colors;++c)
-                work.pushBack({Color,t.colorEnds[c+1]-t.colorEnds[c],t.colorEnds[c]});
-            work.pushBack({Dual,0,0});
             work.pushBack({Accept,t.count,0});
-        }
-        else
-        {
-            work.pushBack({Recenter,0,0});
-            work.pushBack({Snapshot,t.count,0});
-            for(PxU32 c=0;c<t.colors;++c)
-                work.pushBack({Color,t.colorEnds[c+1]-t.colorEnds[c],t.colorEnds[c]});
-            work.pushBack({Residual,t.count,0});
-            work.pushBack({Restrict,t.levels[level].count,0});
-            work.pushBack({Recenter,0,0});
-            work.pushBack({Prolong,t.count,0});
-            work.pushBack({ProlongWrite,t.count,0});
-            work.pushBack({Dual,0,0});
-        }
     }
 
     void execute(PxU32 first,PxU32 end,float dt)

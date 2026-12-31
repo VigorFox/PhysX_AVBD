@@ -1595,17 +1595,13 @@ public:
 						return false;
 				}
 				const bool finalIter = (iterIdx + 1u >= totalIters);
-				if (finalIter)
-				{
-					// Prior iteration's fused Dual+Recenter already recentered planes for iterIdx > 0.
-					if (!runBasis(0u))
-						return false;
-					// Basis commit already updated snapshot4; recenter planes for post-basis positions.
-					if (!runRec(0u, 0u, featWork))
-						return false;
-				}
-				// Note: snapshot4 is always maintained as (pos - start, guard) by PrepSeed,
-				// IterRecenter(1/3/4), and IterProjectColor; planes are already recentered.
+				// Coarse-to-fine V-cycle (spans 8 -> 4 -> 2 -> 2) before colored 3x3 GS
+				// on every iteration so dual updates and velocity publication always follow
+				// a local GS polish pass. Planes are already recentered at iteration entry
+				// (from iter 0 seed recenter or prior iteration's fused Dual+Recenter).
+				const PxU32 bLvl = (iterIdx < 2u) ? (2u - iterIdx) : 0u;
+				if (!runBasis(bLvl) || !runRec(0u, 0u, featWork))
+					return false;
 				for (PxU32 c = 0u; c < t.colors; ++c)
 				{
 					const PxU32 cWork = (c < asset.hostColorCounts.size()) ? asset.hostColorCounts[c] : t.count;
@@ -1615,13 +1611,8 @@ public:
 							return false;
 					}
 				}
-				if (!finalIter)
 				{
-					if (!runRec(0u, 0u, featWork) || !runBasis(iterIdx % 3u))
-						return false;
-				}
-				{
-					// Non-final iters fuse OGC dual + post-basis recenter (flags=3);
+					// Non-final iters fuse OGC dual + post-GS recenter (flags=3);
 					// final iter updates only rigid/attach duals (flags=0, OGC features are ephemeral).
 					PxU32 dualFlags = finalIter ? 0u : 3u;
 					const PxU32 dualWork = finalIter ? PxMax(t.count, t.attachCount) : featWork;
