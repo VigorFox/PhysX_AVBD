@@ -105,7 +105,7 @@ template<typename T> PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdOGCNormalResolvent(T
 }
 
 // Gap carrying the given compressive load on the same quadratic/log law.
-template<typename T> PX_FORCE_INLINE T avbdOGCLoadedGap(T force,T radius,T stiffness)
+template<typename T> PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdOGCLoadedGap(T force,T radius,T stiffness)
 {
     if(!(radius>T(0)))return T(0);
     const T half=T(.5)*radius,transition=half*stiffness;
@@ -147,6 +147,22 @@ avbdOGCNormalEnvelope(T d,T lambda,T rho,T r,T kc)
 		const T A=transition*tau;
 		result.energy=T(0.5)*A+A*(std::log(f)-std::log(transition))+T(0.5)*f*(f/rho);
 		result.hessian=rho/(T(1)+(rho/f)*(A/f));
+	}
+	return result;
+}
+
+// Continue the envelope linearly from the gap carrying the cap. Clamping
+// only the gradient would make the energy line search inconsistent.
+template<typename T> PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdOGCActivationT<T>
+avbdBoundedNormalEnvelope(T d,T lambda,T rho,T r,T kc,T limit)
+{
+	auto result=avbdOGCNormalEnvelope(d,lambda,rho,r,kc);
+	if(result.force>limit)
+	{
+		const T onset=avbdOGCLoadedGap(limit,r,kc)-(lambda+limit)/rho;
+		result.energy=avbdOGCNormalEnvelope(onset,lambda,rho,r,kc).energy+limit*(onset-d);
+		result.force=limit;
+		result.hessian=T(0);
 	}
 	return result;
 }

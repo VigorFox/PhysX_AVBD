@@ -267,7 +267,7 @@ __device__ __forceinline__ PxVec3 avbdRowForce(
 	f.x = avbdUnilateralContactPotential(c.x, dual.penalty.x, dual.force.x, row.minForce).gradient;
 	if (row.friction > 0.0f)
 		avbdPositionTangents(f.x, row.friction, c.y, c.z, dual.penalty.y, dual.penalty.z,
-			dual.force.y, dual.force.z, f.y, f.z, &stick);
+			dual.force.y, dual.force.z, f.y, f.z, &stick, row.slidingFriction);
 	else
 	{
 		f.y = 0.0f;
@@ -819,7 +819,28 @@ __device__ __forceinline__ bool avbdVisitVelFull(
 				const PxReal vt1 = relative.dot(t1);
 				PxReal j0 = st.tangentImpulse0 - roT.tangentStep * vt0;
 				PxReal j1 = st.tangentImpulse1 - roT.tangentStep * vt1;
-				avbdProjectCoulomb(st.normalImpulse, roT.friction, j0, j1);
+				bool stick = false;
+				if (roT.slidingFriction < roT.friction && roT.tangentInverse.x > 0.0f)
+				{
+					const PxVec3& inv = roT.tangentInverse;
+					const PxReal a = st.tangentImpulse0 - inv.x * vt0 - inv.y * vt1;
+					const PxReal b = st.tangentImpulse1 - inv.y * vt0 - inv.z * vt1;
+					const PxReal radius = st.normalImpulse * roT.friction;
+					const PxReal maxAB = PxMax(PxAbs(a), PxAbs(b));
+					if (PxIsFinite(a) && PxIsFinite(b) && radius > 0.0f && maxAB <= radius)
+					{
+						const PxReal na = a / radius;
+						const PxReal nb = b / radius;
+						stick = (na * na + nb * nb) <= 1.0f;
+						if (stick)
+						{
+							j0 = a;
+							j1 = b;
+						}
+					}
+				}
+				if (!stick)
+					avbdProjectCoulomb(st.normalImpulse, roT.slidingFriction, j0, j1);
 				const PxReal d0 = j0 - st.tangentImpulse0;
 				const PxReal d1 = j1 - st.tangentImpulse1;
 				res.include(PxSqrt(d0 * d0 + d1 * d1) / roT.tangentStep, PxSqrt(vt0 * vt0 + vt1 * vt1));
@@ -875,7 +896,7 @@ __device__ __forceinline__ bool avbdVisitVelFull(
 				}
 			}
 			if (!stick)
-				avbdProjectCoulomb(st.normalImpulse, roT.friction, j0, j1);
+				avbdProjectCoulomb(st.normalImpulse, roT.slidingFriction, j0, j1);
 			const PxReal d0 = j0 - st.tangentImpulse0;
 			const PxReal d1 = j1 - st.tangentImpulse1;
 			if (TrackDirty)
@@ -1216,7 +1237,11 @@ extern "C" __global__ void avbdGpuPreIntegrationAllLaunch(
 	predIn.inverseMass = invMass;
 	predIn.accelerationScale = sleepAngScale.w;
 
-	const AvbdPredictionResult pred = avbdRigidPrediction(predIn, grav, dt);
+	const PxU32 angularLockMask = PxU32(PxRigidDynamicLockFlag::eLOCK_ANGULAR_X) |
+		PxU32(PxRigidDynamicLockFlag::eLOCK_ANGULAR_Y) | PxU32(PxRigidDynamicLockFlag::eLOCK_ANGULAR_Z);
+	const bool gyroscopic = ((bodySim.internalFlags & PxsRigidBody::eENABLE_GYROSCOPIC_GPU) != 0u) &&
+		((lockFlags & angularLockMask) == 0u);
+	const AvbdPredictionResult pred = avbdRigidPrediction(predIn, grav, dt, maxSqDamp.x, maxSqDamp.y, gyroscopic);
 	const PxU32 isDyn = (invMass > 0.0f) ? 1u : 0u;
 
 	AvbdGpuLivePose lp;
@@ -1406,9 +1431,9 @@ extern "C" __global__ void avbdGpuBuildContactsLaunch(
 	PxVec3 t0, t1;
 	avbdOrthonormalBasis(normal, t0, t1);
 
-	const PxReal mu = (matData.mSolverFlags & PxgSolverContactFlags::eDISABLE_FRICTION)
-		? 0.0f
-		: PxMax(matData.staticFriction, matData.dynamicFriction);
+	const bool noFriction = (matData.mSolverFlags & PxgSolverContactFlags::eDISABLE_FRICTION) != 0u;
+	const PxReal mu = noFriction ? 0.0f : PxMax(matData.staticFriction, matData.dynamicFriction);
+	const PxReal slidingMu = noFriction ? 0.0f : PxMin(mu, matData.dynamicFriction);
 	const PxReal rest = PxClamp(nRest.w, 0.0f, 1.0f);
 	const PxReal restDist = matData.restDistance;
 	const PxReal dt = sharedDesc->dt;
@@ -1623,6 +1648,14 @@ extern "C" __global__ void avbdGpuBuildContactsLaunch(
 				conditionedC0 *= t;
 			}
 		}
+		if (rest >= 0.0f && rawInitialC0 < 0.0f)
+		{
+			const PxReal biasA = (bodyA != PX_MAX_U32 && dynA) ? iter.bodiesCold[bodyA].maxPenBias : -PX_MAX_REAL;
+			const PxReal biasB = (bodyB != PX_MAX_U32 && dynB) ? iter.bodiesCold[bodyB].maxPenBias : -PX_MAX_REAL;
+			const PxReal limit = PxMax(biasA, biasB);
+			if (limit > -1.0e15f)
+				conditionedC0 = PxMin(conditionedC0, (rawInitialC0 - limit * dt) / AVBD_ALPHA);
+		}
 
 		const PxVec3 initialA = (bodyA != PX_MAX_U32) ? poseA.transform(rA) : rA;
 		const PxVec3 initialB = (bodyB != PX_MAX_U32) ? poseB.transform(rB) : rB;
@@ -1673,6 +1706,7 @@ extern "C" __global__ void avbdGpuBuildContactsLaunch(
 			(zeroNormalArms ? eAVBD_GPU_ROW_ZERO_NORMAL_ARMS : 0u);
 		rowP.minForce = (maxImp < 1.0e15f && dt > 0.0f) ? (-maxImp * invDt) : -PX_MAX_REAL;
 		rowP.tangentArmA = rA;
+		rowP.slidingFriction = slidingMu;
 		rowP.tangentArmB = rB;
 
 		AvbdGpuRowCold rowC = {};
@@ -4144,8 +4178,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void avbdGpuVelocityPrepareLaunc
 			continue;
 		}
 		const bool hasContact = (iter.bodyRowCounts[b] != 0u);
-		PxVec3 v = body.pairLane ? iter.velocities[b].linear : hasContact ? body.velocity : ((lp.p - body.startPose.p) * invDt);
-		PxVec3 w = body.pairLane ? iter.velocities[b].angular : hasContact ? body.angularVelocity : (avbdQuatDeltaApply(body.startPose.q, lp.q) * invDt);
+		const AvbdGpuBodyPrimal& bp = iter.bodiesPrimal[b];
+		const bool freeMotion = !hasContact && !body.pairLane &&
+			(lp.p == bp.target) && (lp.q == bp.rotationTarget);
+		PxVec3 v = body.pairLane ? iter.velocities[b].linear : (hasContact || freeMotion) ? body.velocity : ((lp.p - body.startPose.p) * invDt);
+		PxVec3 w = body.pairLane ? iter.velocities[b].angular : (hasContact || freeMotion) ? body.angularVelocity : (avbdQuatDeltaApply(body.startPose.q, lp.q) * invDt);
 
 		v *= body.limits.linearDecay;
 		const PxReal linSq = v.magnitudeSquared();
@@ -4261,11 +4298,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void avbdGpuVelocityPrepareLaunc
 			fresh[1] += velN * rowC.sphereRadius[1];
 		const PxVec3 common = (rowC.sphereMask == 1u) ? fresh[0] : (rowC.sphereMask == 2u) ? fresh[1] : ((fresh[0] + fresh[1]) * 0.5f);
 
-		const bool posImpacted = (dual.force.x < 0.0f);
+		const bool activeRow = (dual.force.x < 0.0f) || (gap <= 0.0f);
 		const PxReal approach = -incoming;
-		const PxReal detectionRate = (dt > 0.0f) ? (rowC.normalC0 * invDt) : PX_MAX_F32;
-		const bool impact = (incoming < iter.bounceThreshold) && (approach > detectionRate || posImpacted);
-		const bool active = impact || posImpacted || (gap <= 0.0f);
+		const bool impact = (incoming < iter.bounceThreshold) &&
+			(activeRow || (dt > 0.0f && approach * dt > rowC.normalC0));
+		const bool active = impact || activeRow;
 		const bool finiteBudget = (rowP.minForce > -1.0e15f);
 		const PxReal maxNormalImp = finiteBudget ? PxMax(0.0f, -rowP.minForce * dt) : PX_MAX_F32;
 		PxReal normalTarget = 0.0f;
@@ -4316,6 +4353,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void avbdGpuVelocityPrepareLaunc
 		AvbdGpuVelTangentRO roT = {};
 		roT.t0 = velT0;
 		roT.friction = rowP.friction;
+		roT.slidingFriction = rowP.slidingFriction;
 
 		PxVec3 diag(0.0f);
 		PxReal cross = 0.0f;
@@ -4443,7 +4481,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void avbdGpuVelocityPrepareLaunc
 				if ((vFlags & eAVBD_VEL_SOLVE_TANGENT) != 0u)
 				{
 					const PxReal maxD = PxMax(diag.y, diag.z);
-					if (PxAbs(cross) > 1.0e-6f * maxD || PxAbs(diag.y - diag.z) > 1.0e-6f * maxD)
+					if (rowP.slidingFriction < rowP.friction ||
+						PxAbs(cross) > 1.0e-6f * maxD || PxAbs(diag.y - diag.z) > 1.0e-6f * maxD)
 						isoOk = false;
 				}
 				if (isoOk)

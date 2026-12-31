@@ -134,6 +134,21 @@ static PX_FORCE_INLINE void avbdReadFsVelocity(const FeatherstoneArticulation& a
 }
 } // namespace
 
+// A full-step solve keeps the joint coordinates fixed during the sweeps.
+// Evaluate tendon stops at the predicted end length, then close mimic
+// velocities after the drive has changed them. No temporal substeps.
+static PX_FORCE_INLINE void avbdSolveArticulationSweep(FeatherstoneArticulation& articulation,
+	PxReal dt, PxReal invDt, bool velocityIteration, PxReal bias)
+{
+	const auto config = ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(false);
+	articulation.solveInternalSpatialTendonConstraints(false, dt);
+	articulation.solveInternalFixedTendonConstraints(false, dt);
+	articulation.solveInternalJointConstraints(dt, dt, invDt, velocityIteration, false,
+		config.mDoFrictionDrivePosLimit, config.mDoVelLimit, config.mDoStaticContactsAnd1dConstraints,
+		0.0f, bias, false);
+	articulation.solveInternalMimicJointConstraints(dt, invDt, velocityIteration, false, bias);
+}
+
 void AvbdDynamicsContext::prepareFeatherstoneCoupling(PxReal dt, const PxVec3& gravity)
 {
 	const PxU32 nbArtics = mArticulationArray.size();
@@ -148,8 +163,6 @@ void AvbdDynamicsContext::prepareFeatherstoneCoupling(PxReal dt, const PxVec3& g
 	bias.set(false, false, 0);
 	mStep.featherstoneBiasCoeff = bias.articulation;
 
-	const ArticulationConstraintProcessingConfigCPU config =
-		ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(false);
 
 	mFeatherstoneTreeOmega.clear(); mFeatherstoneTreeOmega.resize(nbArtics, 0.75f);
 	mFeatherstoneScratch.articMap.clear();
@@ -165,10 +178,10 @@ void AvbdDynamicsContext::prepareFeatherstoneCoupling(PxReal dt, const PxVec3& g
 			artic, dt, gravity, invLengthScale, false, false);
 		// Pre-solve internal constraints (drives, limits, tendons, mimic joints)
 		// so AVBD iteration 0 sees the exact post-drive animated velocity target.
-		for(PxU32 it = 0; it < 4; ++it)
+		const PxU32 positionIters = PxMax(4u, PxU32(artic->getIterationCounts() & 0xff));
+		for(PxU32 it = 0; it < positionIters; ++it)
 		{
-			artic->solveInternalConstraints(
-				dt, dt, invDt, false, false, config, 0.0f, mStep.featherstoneBiasCoeff);
+			avbdSolveArticulationSweep(*artic, dt, invDt, false, mStep.featherstoneBiasCoeff);
 		}
 	}
 
@@ -458,15 +471,12 @@ void AvbdDynamicsContext::prepareFeatherstoneSelfLoops(PxReal dt)
 	if(mFeatherstoneSelfLoopRows.empty())
 		return;
 
-	const ArticulationConstraintProcessingConfigCPU config =
-		ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(false);
 	for(PxU32 sw = 0; sw < 8; ++sw)
 	{
 		for(PxU32 a = 0; a < mArticulationArray.size(); ++a)
 		{
 			if(mArticulationArray[a])
-				mArticulationArray[a]->solveInternalConstraints(
-					dt, dt, invDt, false, false, config, 0.0f, mStep.featherstoneBiasCoeff);
+				avbdSolveArticulationSweep(*mArticulationArray[a], dt, invDt, false, mStep.featherstoneBiasCoeff);
 		}
 		solveFeatherstoneSelfLoops(dt, invDt, false);
 	}
@@ -796,8 +806,6 @@ bool AvbdDynamicsContext::gatherAndApplyFeatherstoneLinkImpulses(PxReal invDt, P
 void AvbdDynamicsContext::solveFeatherstoneInternalAndSelfSweeps(
 	PxReal dt, PxReal invDt, PxU32 nbArtics, const PxU8* activeMask, bool useAppliedMask)
 {
-	const ArticulationConstraintProcessingConfigCPU config =
-		ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(false);
 	const PxU8* hasSelf = mFeatherstoneScratch.articHasSelf.begin();
 	for(PxU32 a = 0; a < nbArtics; ++a)
 	{
@@ -807,8 +815,7 @@ void AvbdDynamicsContext::solveFeatherstoneInternalAndSelfSweeps(
 		if(!artic) continue;
 		for(PxU32 it = 0; it < 2; ++it)
 		{
-			artic->solveInternalConstraints(
-				dt, dt, invDt, false, false, config, 0.0f, mStep.featherstoneBiasCoeff);
+			avbdSolveArticulationSweep(*artic, dt, invDt, false, mStep.featherstoneBiasCoeff);
 		}
 	}
 	if(!mFeatherstoneSelfLoopRows.empty() || !mFeatherstoneSelfContactRows.empty())
@@ -1066,8 +1073,6 @@ void AvbdDynamicsContext::stepSingleFeatherstoneArticulation(PxU32 a, bool allow
 	const PxReal invDt = 1.0f / dt;
 	const PxReal invDt2 = invDt * invDt;
 	const PxReal lenScaleSq = PxMax(mLengthScale * mLengthScale, 1.0e-4f);
-	const ArticulationConstraintProcessingConfigCPU config =
-		ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(false);
 	const PxU32* indices = sc.articBodyIndices.begin();
 
 	AvbdFeatherstoneLinkRecord stackRecs[64];
@@ -1137,8 +1142,7 @@ void AvbdDynamicsContext::stepSingleFeatherstoneArticulation(PxU32 a, bool allow
 
 	for(PxU32 it = 0; it < 2; ++it)
 	{
-		artic->solveInternalConstraints(
-			dt, dt, invDt, false, false, config, 0.0f, mStep.featherstoneBiasCoeff);
+		avbdSolveArticulationSweep(*artic, dt, invDt, false, mStep.featherstoneBiasCoeff);
 	}
 
 	AvbdFeatherstoneTreeStats ts = {};
@@ -1271,8 +1275,7 @@ void AvbdDynamicsContext::stepSingleFeatherstoneArticulation(PxU32 a, bool allow
 	{
 		for(PxU32 it = 0; it < 2; ++it)
 		{
-			artic->solveInternalConstraints(
-				dt, dt, invDt, false, false, config, 0.0f, mStep.featherstoneBiasCoeff);
+			avbdSolveArticulationSweep(*artic, dt, invDt, false, mStep.featherstoneBiasCoeff);
 		}
 	}
 
@@ -1437,14 +1440,15 @@ void AvbdDynamicsContext::finalizeFeatherstoneCoupling()
 
 	const PxReal dt = mDt;
 	const PxReal invDt = 1.0f / dt;
-	const ArticulationConstraintProcessingConfigCPU config =
-		ArticulationConstraintProcessingConfigCPU::getSinglePassConfig(false);
 
 	for(PxU32 a = 0; a < nbArtics; ++a)
 	{
 		FeatherstoneArticulation* artic = mArticulationArray[a];
 		if(!artic) continue;
 		FeatherstoneArticulation::saveVelocity(artic, mFeatherstoneDeltaVScratch.begin());
+		const PxU32 velocityIters = PxU32(artic->getIterationCounts() >> 8);
+		for(PxU32 it = 2; it < velocityIters; ++it)
+			avbdSolveArticulationSweep(*artic, dt, invDt, true, mStep.featherstoneBiasCoeff);
 	}
 
 	for(PxU32 it = 0; it < 2; ++it)
@@ -1452,8 +1456,7 @@ void AvbdDynamicsContext::finalizeFeatherstoneCoupling()
 		for(PxU32 a = 0; a < nbArtics; ++a)
 		{
 			if(mArticulationArray[a])
-				mArticulationArray[a]->solveInternalConstraints(
-					dt, dt, invDt, true, false, config, 0.0f, mStep.featherstoneBiasCoeff);
+				avbdSolveArticulationSweep(*mArticulationArray[a], dt, invDt, true, mStep.featherstoneBiasCoeff);
 		}
 		solveFeatherstoneSelfLoops(dt, invDt, true);
 	}

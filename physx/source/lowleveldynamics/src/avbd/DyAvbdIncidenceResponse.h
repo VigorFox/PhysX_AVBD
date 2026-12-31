@@ -38,7 +38,7 @@ template<class Law> PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdIncidenceTraction(
     PxReal (&pressure)[3],PxReal (&slope)[3])
 {
     const PxReal series=1/(1+law.rho*soft),rho=law.rho*series;
-    const auto normal=avbdOGCNormalEnvelope(gap+motion.x,law.lambda*series,rho,law.contactRadius,law.contactStiffness);
+    const auto normal=avbdBoundedNormalEnvelope(gap+motion.x,law.lambda*series,rho,law.contactRadius,law.contactStiffness,-law.minLambda);
     pressure[0]=normal.force;slope[0]=normal.hessian;
     pressure[1]=pressure[2]=slope[1]=slope[2]=0;
     if(law.mu<=0 || pressure[0]<=0 || law.rhoT0<=0)return;

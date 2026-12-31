@@ -119,9 +119,25 @@ PX_FORCE_INLINE bool avbdSoftBuildTri(AvbdSoftTri& tri, PxU32 i0, PxU32 i1,
 	return true;
 }
 
-PX_FORCE_INLINE void avbdSoftPredict(AvbdSoftParticle* particles, PxU32 nbParticles,
-	const PxVec3& gravity, PxReal dt)
+PX_FORCE_INLINE PxReal avbdSpeedLimitSq(PxReal limit)
 {
+	// The public default exceeds sqrt(FLT_MAX).
+	return limit >= PxSqrt(PX_MAX_F32) ? PX_MAX_F32 : PxSqr(PxMax(0.0f, limit));
+}
+
+PX_FORCE_INLINE void avbdLimitSoftVelocity(PxVec3& velocity, PxReal limitSq)
+{
+	if(limitSq == PX_MAX_F32)
+		return;
+	const PxReal speedSq = velocity.magnitudeSquared();
+	if(speedSq > limitSq)
+		velocity *= PxSqrt(limitSq / speedSq);
+}
+
+PX_FORCE_INLINE void avbdSoftPredict(AvbdSoftParticle* particles, PxU32 nbParticles,
+	const PxVec3& gravity, PxReal dt, PxReal maxSpeed)
+{
+	const PxReal limitSq = avbdSpeedLimitSq(maxSpeed);
 	for(PxU32 i = 0; i < nbParticles; ++i)
 	{
 		AvbdSoftParticle& sp = particles[i];
@@ -133,19 +149,34 @@ PX_FORCE_INLINE void avbdSoftPredict(AvbdSoftParticle* particles, PxU32 nbPartic
 			continue;
 		}
 		sp.vel += gravity * dt;
+		avbdLimitSoftVelocity(sp.vel, limitSq);
 		sp.pHat = sp.p + sp.vel * dt;
 	}
 }
 
-PX_FORCE_INLINE void avbdSoftWriteback(AvbdSoftParticle* particles, PxU32 nbParticles, PxReal dt)
+PX_FORCE_INLINE void avbdSoftWriteback(AvbdSoftParticle* particles, PxU32 nbParticles, PxReal dt,
+	PxReal linearDamping, PxReal settlingThreshold, PxReal settlingDamping)
 {
 	const PxReal invH = (dt > 0.0f) ? (1.0f / dt) : 0.0f;
+	PxReal peakSq = 0.0f;
 	for(PxU32 i = 0; i < nbParticles; ++i)
 	{
 		AvbdSoftParticle& sp = particles[i];
 		if(sp.invMass <= 0.0f)
 			continue;
 		sp.vel = (sp.p - sp.pStart) * invH;
+		peakSq = PxMax(peakSq, sp.vel.magnitudeSquared());
+	}
+	// Settling is an actor-wide condition. Do not damp individual slow
+	// vertices while the rest of a sheet or volume is still moving.
+	PxReal damping = PxMax(0.0f, linearDamping);
+	if(peakSq < avbdSpeedLimitSq(settlingThreshold))
+		damping += PxMax(0.0f, settlingDamping);
+	if(damping > 0.0f)
+	{
+		const PxReal scale = 1.0f / (1.0f + damping * dt);
+		for(PxU32 i = 0; i < nbParticles; ++i)
+			particles[i].vel *= scale;
 	}
 }
 

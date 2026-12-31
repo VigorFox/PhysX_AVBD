@@ -115,6 +115,7 @@ struct SurfaceTable
     PxU32 hasJoints;
     PxVec3 gravity;
     float linearDamping;
+    float maxLinearVelocity;
     float elasticDamp;
     float bendDamp;
     SurfaceAttachRow* attachRows;

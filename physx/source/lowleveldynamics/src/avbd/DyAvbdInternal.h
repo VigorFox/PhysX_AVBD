@@ -106,11 +106,17 @@ PX_INLINE bool avbdNpCandidateAdmissible(const AvbdRowConstRef& row,
 PX_INLINE AvbdContactPotential avbdNpContactPotential(const AvbdRowConstRef& row,PxReal gap)
 {
     if(row.scalar().contactRadius<=0)
+    {
+        // A compliant contact stores its finite spring force for reporting
+        // and friction. Accumulating it as a dual would stiffen each sweep.
+        if(row.scalar().restitution < 0.0f)
+            return avbdUnilateralContactPotential(gap,row.scalar().contactStiffness,0.f,row.scalar().minLambda);
         return avbdUnilateralContactPotential(gap,row.scalar().rho,row.scalar().lambda,row.scalar().minLambda);
+    }
     if(row.header().kernelId==eAVBD_ROW_KERNEL_NODAL_CONTACT)
     {
-        const auto value=avbdOGCNormalEnvelope(AvbdNodalReal(gap),AvbdNodalReal(row.scalar().lambda),AvbdNodalReal(row.scalar().rho),
-            AvbdNodalReal(row.scalar().contactRadius),AvbdNodalReal(row.scalar().contactStiffness));
+        const auto value=avbdBoundedNormalEnvelope(AvbdNodalReal(gap),AvbdNodalReal(row.scalar().lambda),AvbdNodalReal(row.scalar().rho),
+            AvbdNodalReal(row.scalar().contactRadius),AvbdNodalReal(row.scalar().contactStiffness),AvbdNodalReal(-row.scalar().minLambda));
         return {PxReal(value.energy),-PxReal(value.force),PxReal(value.hessian)};
     }
     const auto value=avbdOGCNormalEnvelope(double(gap),double(row.scalar().lambda),double(row.scalar().rho),
@@ -559,6 +565,12 @@ PX_FORCE_INLINE PxReal avbdEndpointAxisResponse(const AvbdSolverBody& b,
 {
 	if(!avbdBodyResponds(b))
 		return 0.0f;
+	if(b.motion.kind)
+	{
+		const PxVec3 torque = b.q.rotate(rLocal).cross(axis);
+		return b.invMass * b.motion.linear(axis).magnitudeSquared() +
+			b.motion.inverseInertia * b.motion.angular(torque).magnitudeSquared();
+	}
 	return avbdLiveAxisResponse(b.invMass,b.invInertia,b.qStart,b.q,axis,rLocal);
 }
 
@@ -650,6 +662,13 @@ PX_FORCE_INLINE void avbdFloorContactRowFused(AvbdRowRef row,
 	if(!respA && !respB)
 		return;
 
+	if((respA && bodies[bodyA].motion.kind) || (respB && bodies[bodyB].motion.kind))
+	{
+		const PxReal dt = 1 / PxSqrt(invH2);
+		avbdFloorContactRho(row, bodies, dt);
+		if(s.lambda < 0) avbdFloorLoadedContactTangentRho(row, bodies, dt);
+		return;
+	}
 	PxVec3 rWorldA(0.0f), rWorldB(0.0f);
 	PxReal wN = 0.0f;
 	if(respA)
@@ -1007,15 +1026,21 @@ PX_FORCE_INLINE PxReal avbdEvalC(const AvbdRowConstRef& row, const BodyView& bod
 			(row.scalar().driveStiffness * positionC +
 			 row.scalar().driveDampingOverDt * velocityC) / total : 0.0f;
 	}
-	if(row.scalar().integratedAngular)
+	if(row.scalar().integratedMotion)
 	{
 		PxReal C = row.scalar().C0;
-		if(row.header().bodyA != PX_MAX_U32 && row.header().bodyA < bodies.size())
-			C += row.scalar().jAngA.dot(avbdQuatDeltaApply(
-				bodies[row.header().bodyA].qStart, bodies[row.header().bodyA].q));
-		if(row.header().bodyB != PX_MAX_U32 && row.header().bodyB < bodies.size())
-			C += row.scalar().jAngB.dot(avbdQuatDeltaApply(
-				bodies[row.header().bodyB].qStart, bodies[row.header().bodyB].q));
+		if(row.header().bodyA < bodies.size())
+		{
+			const auto& a = bodies[row.header().bodyA];
+			C += row.scalar().jLinA.dot(a.p - a.pStart);
+			C += row.scalar().jAngA.dot(avbdQuatDeltaApply(a.qStart, a.q));
+		}
+		if(row.header().bodyB < bodies.size())
+		{
+			const auto& b = bodies[row.header().bodyB];
+			C += row.scalar().jLinB.dot(b.p - b.pStart);
+			C += row.scalar().jAngB.dot(avbdQuatDeltaApply(b.qStart, b.q));
+		}
 		return C;
 	}
 	PxReal C = row.scalar().CLin;

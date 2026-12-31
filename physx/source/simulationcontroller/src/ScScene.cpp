@@ -1557,13 +1557,16 @@ void Sc::Scene::advance(PxReal timeStep, PxBaseTask* continuation)
 
 void Sc::Scene::collide(PxReal timeStep, PxBaseTask* continuation)
 {
-	mDt = timeStep;
+	if(mDynamicsContext->usesInertialDcdContactQuery())
+		setElapsedTime(timeStep);
+	else
+		mDt = timeStep;
 
+	mCollideStep.setContinuation(continuation);
 	stepSetupCollide(continuation);
 
 	mLLContext->beginUpdate();
 
-	mCollideStep.setContinuation(continuation);
 	mCollideStep.removeReference();
 }
 

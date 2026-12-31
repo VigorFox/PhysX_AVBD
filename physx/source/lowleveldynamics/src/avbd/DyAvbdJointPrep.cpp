@@ -149,10 +149,14 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
                     state.pointLocalA=history.pointLocalA;state.pointLocalB=history.pointLocalB;
                     state.pointLock=history.pointLock;state.pointInitialized=history.pointInitialized;state.pointOutputForce=history.pointOutputForce;for(PxU32 k=0;k<3;++k){state.pointMinLambda[k]=history.pointMinLambda[k];state.pointMaxLambda[k]=history.pointMaxLambda[k];}
                     for(PxU32 r=old.nbRows;r<AVBD_MAX_JOINT_ROWS;++r) state.rho[r]=AVBD_RHO;
+                    // A rotating solverPrep basis carries unrelaxed error. As for
+                    // Featherstone, damp the previous reaction to avoid feeding an
+                    // under-resolved bending mode back into the next prediction.
+                    // Keep world-basis point locks and full passive locks unchanged.
+                    const bool dampHistory = mStep.featherstoneCoupling || (!history.pointLock && !history.passiveLock);
+                    const PxReal lamWarm = dampHistory ? 0.5f : (AVBD_ALPHA * AVBD_GAMMA);
                     for(PxU32 r=0;r<old.nbRows;++r)
                     {
-                        // Featherstone-coupled solverPrep rows rotate with cA2w without -alpha*C0 softening; dampen warmstart to prevent Nyquist oscillation.
-                        const PxReal lamWarm = mStep.featherstoneCoupling ? 0.5f : (AVBD_ALPHA * AVBD_GAMMA);
                         state.lambda[r]=history.lambda[r]*lamWarm;
                         state.rho[r]=PxClamp(history.rho[r]*AVBD_GAMMA,AVBD_RHO,AVBD_RHO_MAX);
                     }
@@ -427,7 +431,7 @@ bool AvbdDynamicsContext::refreshJointRows(bool beginStep)
 		const AvbdJointCompileResult compiled = avbdCompileStandardJointRows(compileIn, state, writer);
 		src.nbRows = compiled.nbRows;
 		topologyChanged |= compiled.topologyChanged;
-		if(compiled.groundedPassiveLock)
+		if(compiled.groundedCandidate)
 			mStep.hasGroundedJoint = true;
 	}
 	refreshArticJointRows();
@@ -533,7 +537,7 @@ void AvbdDynamicsContext::refreshJointRange(PxU32 begin, PxU32 end, bool beginSt
 			PxAtomicExchange(&mJointTopologyChanged, 1);
 			continue;
 		}
-		if(compiled.groundedPassiveLock)
+		if(compiled.groundedCandidate)
 			PxAtomicExchange(&mJointHasGrounded, 1);
 		if(fuseDual && !compiled.usedRetiredPointFastPath)
 			applyDualRange(rowOffset, rowOffset + compiled.nbRows);
@@ -628,10 +632,78 @@ void AvbdDynamicsContext::finishJointRange(PxU32 begin, PxU32 end, bool syncDual
 			avbdSyncJointDualState(mRows, rowStart, src.nbRows, mJointStates[src.payloadIndex]);
 		const AvbdJointState* statePtr = &mJointStates[src.payloadIndex];
 		const AvbdJointWritebackResult wb = avbdComputeAndApplyJointWriteback(
-			mRows, mBodies, src, statePtr, rowStart, mDt, pool);
+			mRows, mBodies, mRowProgram, src, statePtr, rowStart, mDt, pool);
 		if(wb.broken)
 			PxAtomicExchange(&mJointBroken, 1);
 	}
+}
+
+// A rooted tree with five independent lock rows per edge has one free
+// coordinate per body. Only condense when each edge annihilates that
+// coordinate on BOTH ends. Off-axis hinges, coupled drives and breakable
+// constraints must retain the full spatial solve.
+static bool axialJoint(const AvbdJointSrc& joint, const AvbdRows& rows, PxU32 begin,
+	const AvbdSolverBody& body, AvbdAxialMotion& motion)
+{
+	if((joint.nbRows != 5 && joint.nbRows != 7) || !avbdBodyResponds(body) ||
+		body.artic || body.core->lockFlags || body.invInertia.minElement() <= 0 ||
+		joint.constraint->linBreakForce < PX_MAX_REAL ||
+		joint.constraint->angBreakForce < PX_MAX_REAL)
+		return false;
+	PxMat33 linear(PxZero), angular(PxZero);
+	PxU32 nl = 0, na = 0;
+	const PxReal eps = 32 * PX_EPS_F32;
+	for(PxU32 r = 0; r < 5; ++r)
+	{
+		const auto row = rows[begin + r];
+		const auto& s = row.scalar();
+		if(row.header().flags != eAVBD_ROW_OUTPUT_FORCE || s.minLambda != -PX_MAX_REAL ||
+			s.maxLambda != PX_MAX_REAL || s.integratedMotion ||
+			PxAbs(s.C0) > eps * (s.jLinA.isZero() ? 1 : 1 + body.pStart.abs().maxElement()))
+			return false;
+		if(!s.jLinA.isZero())
+		{
+			if(na || nl == 3 || !(s.jLinA + s.jLinB).isZero()) return false;
+			linear[nl++] = s.jLinA;
+		}
+		else
+		{
+			if(na == 3 || !(s.jAngA + s.jAngB).isZero()) return false;
+			angular[na++] = s.jAngA;
+		}
+	}
+	const bool twist = nl == 3;
+	const PxMat33& basis = twist ? angular : linear;
+	PxVec3 axis = basis[0].cross(basis[1]);
+	if(PxAbs((twist ? linear : angular).getDeterminant()) < eps || axis.normalize() < eps)
+		return false;
+	if(motion.kind && (motion.kind != (twist ? AvbdAxialMotion::Twist : AvbdAxialMotion::Slide) ||
+		motion.axis.cross(axis).magnitudeSquared() > eps*eps)) return false;
+	if(twist)
+	{
+		for(PxU32 r = 0; r < nl; ++r)
+		{
+			const auto& s = rows[begin + r].scalar();
+			if((joint.bodyA != PX_MAX_U32 && PxAbs(s.jAngA.dot(axis)) > eps) ||
+				(joint.bodyB != PX_MAX_U32 && PxAbs(s.jAngB.dot(axis)) > eps))
+				return false;
+		}
+	}
+	for(PxU32 r = 5; r < joint.nbRows; ++r)
+	{
+		const auto row = rows[begin + r];
+		const auto& s = row.scalar();
+		const PxVec3 direction = twist ? s.jAngA : s.jLinA;
+		const PxVec3 opposite = twist ? s.jAngB : s.jLinB;
+		if(!(row.header().flags & eAVBD_ROW_UNILATERAL) || (row.header().flags & eAVBD_ROW_DRIVE) ||
+			s.minLambda != -PX_MAX_REAL || s.maxLambda != 0 || !(direction + opposite).isZero() ||
+			PxAbs(PxAbs(direction.dot(axis)) - 1) > eps || direction.cross(axis).magnitudeSquared() > eps*eps ||
+			(twist && (!s.jLinA.isZero() || !s.jLinB.isZero())))
+			return false;
+	}
+	motion.kind = twist ? AvbdAxialMotion::Twist : AvbdAxialMotion::Slide;
+	motion.axis = axis;
+	return true;
 }
 
 void AvbdDynamicsContext::seedAnchoredJointReactions()
@@ -679,6 +751,53 @@ void AvbdDynamicsContext::seedAnchoredJointReactions()
                 next[2*j+s] = heads[ends[s]];
                 heads[ends[s]] = 2*j+s;
             }
+    }
+    if(!mStep.usesCommonStepContract() && !mStep.featherstoneCoupling)
+    {
+        for(PxU32 root = 0; root < mJoints.size(); ++root)
+        {
+            const auto& anchor = mJoints[root];
+            if(!mJointStates[anchor.payloadIndex].axialCandidate ||
+                (anchor.bodyA == PX_MAX_U32) == (anchor.bodyB == PX_MAX_U32)) continue;
+            if(anchor.bodyA == PX_MAX_U32 ? anchor.constraint->bodyCore0 != NULL : anchor.constraint->bodyCore1 != NULL) continue;
+            const PxU32 firstLink = mAxialLinks.size();
+            PxU32 markedEnd = firstLink;
+            mAxialLinks.pushBack({PxMin(anchor.bodyA, anchor.bodyB), root, PxVec3(0), PxVec3(0)});
+            AvbdAxialMotion motion = {};
+            bool complete = true;
+            for(PxU32 i = firstLink; i < mAxialLinks.size() && complete; ++i)
+            {
+                const AxialLink link = mAxialLinks[i];
+                if(link.body >= heads.size() || external[link.body] ||
+                    !mJointStates[mJoints[link.joint].payloadIndex].axialCandidate ||
+                    !axialJoint(mJoints[link.joint], mRows, offsets[link.joint], mBodies[link.body], motion))
+                { complete = false; break; }
+                external[link.body] = 1;
+                markedEnd = i + 1;
+                for(PxU32 e = heads[link.body]; e != PX_MAX_U32; e = next[e])
+                {
+                    if(e/2 == link.joint) continue;
+                    const auto& j = mJoints[e/2];
+                    mAxialLinks.pushBack({e%2 ? j.bodyA : j.bodyB, e/2, PxVec3(0), PxVec3(0)});
+                }
+            }
+            if(!complete)
+            {
+                for(PxU32 k = firstLink; k < markedEnd; ++k)
+                    external[mAxialLinks[k].body] = 0;
+                mAxialLinks.forceSize_Unsafe(firstLink);
+            }
+            for(PxU32 i = firstLink; i < mAxialLinks.size(); ++i)
+            {
+                auto& body = mBodies[mAxialLinks[i].body];
+                body.motion = motion;
+                body.motion.link = i;
+                if(motion.kind == AvbdAxialMotion::Twist)
+                    body.motion.inverseInertia = 1 / (mDt*mDt*motion.axis.dot(body.inertiaWorldInvH2*motion.axis));
+                body.p = body.pStart;
+                body.q = body.qStart;
+            }
+        }
     }
     // Only complete small patches are condensed. An incomplete patch cannot
     // infer its boundary load. Other programs keep their usual initial guess.
@@ -913,7 +1032,7 @@ void AvbdDynamicsContext::writeJointConstraintWriteback()
 			return;
 		const AvbdJointState* statePtr = &mJointStates[src.payloadIndex];
 		const AvbdJointWritebackResult wb = avbdComputeAndApplyJointWriteback(
-			mRows, mBodies, src, statePtr, cursor, mDt, pool);
+			mRows, mBodies, mRowProgram, src, statePtr, cursor, mDt, pool);
 		cursor += src.nbRows;
 		if(wb.broken)
 		{

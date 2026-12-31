@@ -53,7 +53,7 @@ PX_INLINE PxVec3 avbdNodalRigidVertex(const PxsContactShapeGeometry& shape,PxU32
 // The view reads the complete NP support in shape order. The two affine
 // triangle alternatives use their own separating axes after the DCD axis fails.
 template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFiniteFeaturePath(
-    const Feature& f,const Alternative& alternative,PxU32* visits=NULL)
+    const Feature& f,const Alternative& alternative,PxU32* visits=NULL,bool recoverOverlap=false,bool solidBox=false,const PxVec3* axis=NULL)
 {
     typedef AvbdNodalReal R;typedef AvbdNodalVec3 V;typedef PxQuatT<R> Q;
     const auto convert=[](const PxVec3& p){return V(p.x,p.y,p.z);};
@@ -61,7 +61,7 @@ template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFi
     {const V u(q.x,q.y,q.z);return p*(q.w*q.w-u.dot(u))+u*(2*u.dot(p))+u.cross(p)*(2*q.w);};
     // Anchor a plane certificate on the physical plane. Subtracting two
     // distances from last frame's elevated witness can erase a small crossing.
-    const V n=convert(f.normal()),origin=convert(f.shape(0).kind==PxsContactShapeGeometry::ePLANE ?
+    const V n=convert(axis?*axis:f.normal()),origin=convert(f.shape(0).kind==PxsContactShapeGeometry::ePLANE ?
         f.shape(0).shapeToWorld.p : (f.shape(1).kind==PxsContactShapeGeometry::ePLANE ?
         f.shape(1).shapeToWorld.p : f.origin()));
     R D[3]={1,0,0};Q a(PxIdentity),b(PxIdentity),dq(0,0,0,0);
@@ -166,13 +166,19 @@ template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFi
     // so 32-bit cancellation cannot certify a sub-micron crossing.
     const R startGap=lower[0]/denominator[0]-radius;
     const R endGuard=16*std::numeric_limits<R>::epsilon()*(scale[3]+PxAbs(radius*denominator[3]));
-    const R endFloor=startGap>R(0) ? PxMin(R(0.5)*startGap*denominator[3],endGuard) : startGap*denominator[3];
+    // Repeatedly halving a near-touching gap can spend the last representable
+    // clearance at a moving box edge. Keep the existing gap up to the guard.
+    const R reserve=solidBox ? R(1) : R(.5);
+    const R endFloor=startGap>R(0) ? PxMin(reserve*startGap*denominator[3],endGuard) : startGap*denominator[3];
     for(PxU32 k=0;k<4;k+=rigid==2?3u:1u)
     {
         const R gap=lower[k]-radius*denominator[k];
         const R tolerance=64*std::numeric_limits<R>::epsilon()*(scale[k]+PxAbs(radius*denominator[k]));
-        if(!PxIsFinite(gap))return false;
-        if(gap < -tolerance || (k==3 && gap<endFloor))
+        if(!PxIsFinite(gap) || (axis && gap<0))return false;
+        // A penetrating input cannot prove nonnegative separation at t=0.
+        // Bound the entire rational path by its measured initial gap instead.
+        const R floor=recoverOverlap && startGap<0 ? startGap*denominator[k] : R(0);
+        if(gap < floor-tolerance || (k==3 && gap<endFloor))
         {
             const PxU32 obstacle=f.soft(0)?1u:0u;
             if(f.soft(obstacle))return alternative();
@@ -218,7 +224,7 @@ template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFi
                     const R bounds[]={p0,p0+p1/3,p0+(2*p1+p2)/3,p3};
                     const R sepScale=x.abs().dot(n0.abs())+y.abs().dot(nb.abs())+PxAbs(extent)*(D[0]+b.dot(b));
                     const R sepGuard=16*std::numeric_limits<R>::epsilon()*sepScale;
-                    const R floor3=p0>R(0) ? PxMin(R(0.5)*p0,sepGuard) : R(0);
+                    const R floor3=p0>R(0) ? PxMin(reserve*p0,sepGuard) : R(0);
                     // A failed alternative simply leaves the original candidate
                     // unproven; never spend float roundoff as clearance.
                     for(PxU32 bi=0;bi<4;++bi)

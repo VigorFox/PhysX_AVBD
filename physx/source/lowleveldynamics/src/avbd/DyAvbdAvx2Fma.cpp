@@ -283,27 +283,12 @@ PX_FORCE_INLINE void applyNormalUpdateAvx2Fma(
 }
 
 PX_FORCE_INLINE void applyTangentUpdateAvx2Fma(
-    AvbdMaterialRow& state, PxReal friction, double vt0D, double vt1D,
+    AvbdMaterialRow& state, const AvbdMaterialPoint& point, double vt0D, double vt1D,
     PxReal& outD0, PxReal& outD1, bool& anyChanged, bool& largeStep)
 {
     const PxReal vt0 = PxReal(vt0D), vt1 = PxReal(vt1D);
-    PxReal j0 = 0.0f, j1 = 0.0f;
-    bool stick = false;
-    if(state.tangentInverse.x > 0.f)
-    {
-        const PxVec3& inv = state.tangentInverse;
-        const PxReal a = state.tangentImpulse0 - inv.x * vt0 - inv.y * vt1;
-        const PxReal b = state.tangentImpulse1 - inv.y * vt0 - inv.z * vt1;
-        const double radius = double(state.normalCapacity) * double(friction);
-        stick = PxIsFinite(a) && PxIsFinite(b) && double(a) * a + double(b) * b <= radius * radius;
-        if(stick) { j0 = a; j1 = b; }
-    }
-    if(!stick)
-    {
-        j0 = state.tangentImpulse0 - state.tangentStep * vt0;
-        j1 = state.tangentImpulse1 - state.tangentStep * vt1;
-        avbdProjectCoulomb(state.normalCapacity, friction, j0, j1);
-    }
+    PxReal j0, j1;
+    contactMaterial::tangentImpulse<false>(state,point,vt0,vt1,j0,j1);
     const PxReal d0 = j0 - state.tangentImpulse0;
     const PxReal d1 = j1 - state.tangentImpulse1;
     if(PxAbs(d0) >= 1e-12f || PxAbs(d1) >= 1e-12f)
@@ -372,7 +357,7 @@ PX_FORCE_INLINE void visitPointFusedAvx2Fma(Vel& v, AvbdMaterialRow& state,
             double vt0D, vt1D;
             v.speedPairDouble(point.axes[1], point.axes[2], vt0D, vt1D);
             PxReal d0, d1;
-            applyTangentUpdateAvx2Fma(state, point.friction, vt0D, vt1D, d0, d1, anyChanged, largeStep);
+            applyTangentUpdateAvx2Fma(state, point, vt0D, vt1D, d0, d1, anyChanged, largeStep);
             if(d0 != 0.0f || d1 != 0.0f)
                 v.scatterPair(point.axes[1], d0, point.axes[2], d1);
         }
@@ -380,9 +365,8 @@ PX_FORCE_INLINE void visitPointFusedAvx2Fma(Vel& v, AvbdMaterialRow& state,
         {
             PxReal vt0, vt1;
             v.speedPair(point.axes[1], point.axes[2], vt0, vt1);
-            PxReal j0 = state.tangentImpulse0 - state.tangentStep * vt0;
-            PxReal j1 = state.tangentImpulse1 - state.tangentStep * vt1;
-            avbdProjectCoulomb(state.normalCapacity, point.friction, j0, j1);
+            PxReal j0, j1;
+            contactMaterial::tangentImpulse<true>(state,point,vt0,vt1,j0,j1);
             const PxReal d0 = j0 - state.tangentImpulse0, d1 = j1 - state.tangentImpulse1;
             const PxReal dSq = d0 * d0 + d1 * d1;
             const PxReal vSq = vt0 * vt0 + vt1 * vt1;
@@ -443,7 +427,7 @@ PX_FORCE_INLINE void visitPatchPair2BodyAvx2Fma(AvbdContactMaterial& p,
             if(tanA)
             {
                 PxReal d0A, d1A;
-                applyTangentUpdateAvx2Fma(stA, ptA.friction, vt0A, vt1A, d0A, d1A, chA, largeStepA);
+                applyTangentUpdateAvx2Fma(stA, ptA, vt0A, vt1A, d0A, d1A, chA, largeStepA);
                 if(d0A != 0.0f || d1A != 0.0f) va.scatterPair(ptA.axes[1], d0A, ptA.axes[2], d1A);
             }
             else if(stA.solveTangent && (PxAbs(stA.tangentImpulse0) >= 1e-12f || PxAbs(stA.tangentImpulse1) >= 1e-12f))
@@ -457,7 +441,7 @@ PX_FORCE_INLINE void visitPatchPair2BodyAvx2Fma(AvbdContactMaterial& p,
             if(tanB)
             {
                 PxReal d0B, d1B;
-                applyTangentUpdateAvx2Fma(stB, ptB.friction, vt0B, vt1B, d0B, d1B, chB, largeStepB);
+                applyTangentUpdateAvx2Fma(stB, ptB, vt0B, vt1B, d0B, d1B, chB, largeStepB);
                 if(d0B != 0.0f || d1B != 0.0f) vb.scatterPair(ptB.axes[1], d0B, ptB.axes[2], d1B);
             }
             else if(stB.solveTangent && (PxAbs(stB.tangentImpulse0) >= 1e-12f || PxAbs(stB.tangentImpulse1) >= 1e-12f))
@@ -544,7 +528,7 @@ PX_FORCE_INLINE void visitPatchTriple2BodyAvx2Fma(AvbdContactMaterial& p,
             if(t0)
             {
                 PxReal d0, d1;
-                applyTangentUpdateAvx2Fma(st0, pt0.friction, u0, w0, d0, d1, ch0, largeStep0);
+                applyTangentUpdateAvx2Fma(st0, pt0, u0, w0, d0, d1, ch0, largeStep0);
                 if(d0 != 0.0f || d1 != 0.0f) v0.scatterPair(pt0.axes[1], d0, pt0.axes[2], d1);
             }
             else if(st0.solveTangent && (PxAbs(st0.tangentImpulse0) >= 1e-12f || PxAbs(st0.tangentImpulse1) >= 1e-12f))
@@ -558,7 +542,7 @@ PX_FORCE_INLINE void visitPatchTriple2BodyAvx2Fma(AvbdContactMaterial& p,
             if(t1)
             {
                 PxReal d0, d1;
-                applyTangentUpdateAvx2Fma(st1, pt1.friction, u1, w1, d0, d1, ch1, largeStep1);
+                applyTangentUpdateAvx2Fma(st1, pt1, u1, w1, d0, d1, ch1, largeStep1);
                 if(d0 != 0.0f || d1 != 0.0f) v1.scatterPair(pt1.axes[1], d0, pt1.axes[2], d1);
             }
             else if(st1.solveTangent && (PxAbs(st1.tangentImpulse0) >= 1e-12f || PxAbs(st1.tangentImpulse1) >= 1e-12f))
@@ -572,7 +556,7 @@ PX_FORCE_INLINE void visitPatchTriple2BodyAvx2Fma(AvbdContactMaterial& p,
             if(t2)
             {
                 PxReal d0, d1;
-                applyTangentUpdateAvx2Fma(st2, pt2.friction, u2, w2, d0, d1, ch2, largeStep2);
+                applyTangentUpdateAvx2Fma(st2, pt2, u2, w2, d0, d1, ch2, largeStep2);
                 if(d0 != 0.0f || d1 != 0.0f) v2.scatterPair(pt2.axes[1], d0, pt2.axes[2], d1);
             }
             else if(st2.solveTangent && (PxAbs(st2.tangentImpulse0) >= 1e-12f || PxAbs(st2.tangentImpulse1) >= 1e-12f))
@@ -644,7 +628,7 @@ PX_FORCE_INLINE void visitPatchPair1BodyAvx2Fma(AvbdContactMaterial& p,
             if(tanA)
             {
                 PxReal d0A, d1A;
-                applyTangentUpdateAvx2Fma(stA, ptA.friction, vt0A, vt1A, d0A, d1A, chA, largeStepA);
+                applyTangentUpdateAvx2Fma(stA, ptA, vt0A, vt1A, d0A, d1A, chA, largeStepA);
                 if(d0A != 0.0f || d1A != 0.0f) va.scatterPair(ptA.axes[1], d0A, ptA.axes[2], d1A);
             }
             else if(stA.solveTangent && (PxAbs(stA.tangentImpulse0) >= 1e-12f || PxAbs(stA.tangentImpulse1) >= 1e-12f))
@@ -657,7 +641,7 @@ PX_FORCE_INLINE void visitPatchPair1BodyAvx2Fma(AvbdContactMaterial& p,
             if(tanB)
             {
                 PxReal d0B, d1B;
-                applyTangentUpdateAvx2Fma(stB, ptB.friction, vt0B, vt1B, d0B, d1B, chB, largeStepB);
+                applyTangentUpdateAvx2Fma(stB, ptB, vt0B, vt1B, d0B, d1B, chB, largeStepB);
                 if(d0B != 0.0f || d1B != 0.0f) vb.scatterPair(ptB.axes[1], d0B, ptB.axes[2], d1B);
             }
             else if(stB.solveTangent && (PxAbs(stB.tangentImpulse0) >= 1e-12f || PxAbs(stB.tangentImpulse1) >= 1e-12f))
@@ -742,7 +726,7 @@ PX_FORCE_INLINE void visitPatchTriple1BodyAvx2Fma(AvbdContactMaterial& p,
             if(t0)
             {
                 PxReal d0, d1;
-                applyTangentUpdateAvx2Fma(st0, pt0.friction, u0, w0, d0, d1, ch0, largeStep0);
+                applyTangentUpdateAvx2Fma(st0, pt0, u0, w0, d0, d1, ch0, largeStep0);
                 if(d0 != 0.0f || d1 != 0.0f) v0.scatterPair(pt0.axes[1], d0, pt0.axes[2], d1);
             }
             else if(st0.solveTangent && (PxAbs(st0.tangentImpulse0) >= 1e-12f || PxAbs(st0.tangentImpulse1) >= 1e-12f))
@@ -755,7 +739,7 @@ PX_FORCE_INLINE void visitPatchTriple1BodyAvx2Fma(AvbdContactMaterial& p,
             if(t1)
             {
                 PxReal d0, d1;
-                applyTangentUpdateAvx2Fma(st1, pt1.friction, u1, w1, d0, d1, ch1, largeStep1);
+                applyTangentUpdateAvx2Fma(st1, pt1, u1, w1, d0, d1, ch1, largeStep1);
                 if(d0 != 0.0f || d1 != 0.0f) v1.scatterPair(pt1.axes[1], d0, pt1.axes[2], d1);
             }
             else if(st1.solveTangent && (PxAbs(st1.tangentImpulse0) >= 1e-12f || PxAbs(st1.tangentImpulse1) >= 1e-12f))
@@ -768,7 +752,7 @@ PX_FORCE_INLINE void visitPatchTriple1BodyAvx2Fma(AvbdContactMaterial& p,
             if(t2)
             {
                 PxReal d0, d1;
-                applyTangentUpdateAvx2Fma(st2, pt2.friction, u2, w2, d0, d1, ch2, largeStep2);
+                applyTangentUpdateAvx2Fma(st2, pt2, u2, w2, d0, d1, ch2, largeStep2);
                 if(d0 != 0.0f || d1 != 0.0f) v2.scatterPair(pt2.axes[1], d0, pt2.axes[2], d1);
             }
             else if(st2.solveTangent && (PxAbs(st2.tangentImpulse0) >= 1e-12f || PxAbs(st2.tangentImpulse1) >= 1e-12f))
@@ -1432,7 +1416,7 @@ void avbdHingeBatch8FmaImpl(AvbdHingeBatch8Args& a, float)
     const __m256 maxVal = _mm256_set1_ps(PX_MAX_F32);
     Fma8Vec3 x[4];
     if(_mm256_movemask_ps(fmaLoadVertices(a.px, a.py, a.pz, signMask, maxVal, x)) != 0xff) out.valid = false;
-    float stiffness[8], cosines[8], sines[8], w[4][8] = {};
+    float stiffness[8], cosines[8], sines[8];
     for(PxU32 lane = 0; lane < 8; ++lane)
     {
         const PxU32 i = lane < a.count ? lane : 0u;
@@ -1440,7 +1424,6 @@ void avbdHingeBatch8FmaImpl(AvbdHingeBatch8Args& a, float)
         stiffness[lane] = float(a.bending[i] * r.length);
         cosines[lane] = float(r.restCos);
         sines[lane] = float(r.restSin);
-        if(!a.energyOnly && a.corner[i] < 4u) w[a.corner[i]][lane] = 1.0f;
     }
     const Fma8Vec3 e = fmaSub(x[0], x[2]), f = fmaSub(x[1], x[2]), h = fmaSub(x[3], x[2]);
     const Fma8Vec3 raw0 = fmaCross(h, e), raw1 = fmaCross(f, h);
@@ -1459,18 +1442,18 @@ void avbdHingeBatch8FmaImpl(AvbdHingeBatch8Args& a, float)
     const __m256 k = _mm256_loadu_ps(stiffness), rc = _mm256_loadu_ps(cosines), rs = _mm256_loadu_ps(sines);
     const __m256 one = _mm256_set1_ps(1.0f), zero = _mm256_setzero_ps();
     const __m256 bitMask = fmaLaneBitMask(a.count);
-    if(a.energyOnly)
+    // Armijo compares the assembled energy directly with the trial. Use
+    // identical arithmetic for flat rest hinges even at zero displacement.
+    const __m256 flatMask = _mm256_and_ps(_mm256_cmp_ps(rc, one, _CMP_EQ_OQ), _mm256_cmp_ps(rs, zero, _CMP_EQ_OQ));
+    const bool flat = _mm256_movemask_ps(flatMask) == 0xff;
+    if(flat)
     {
-        const __m256 flatMask = _mm256_and_ps(_mm256_cmp_ps(rc, one, _CMP_EQ_OQ), _mm256_cmp_ps(rs, zero, _CMP_EQ_OQ));
-        if(_mm256_movemask_ps(flatMask) == 0xff)
-        {
-            const Fma8Vec3 diff = fmaSub(n0, n1);
-            const __m256 energy = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), k), fmaDot(diff, diff));
-            const float energyOut = fmaSum8Mask(energy, bitMask);
-            if(!PxIsFinite(energyOut)) out.valid = false;
-            out.energy = energyOut;
-            return;
-        }
+        const Fma8Vec3 diff = fmaSub(n0, n1);
+        const __m256 energy = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), k), fmaDot(diff, diff));
+        const float energyOut = fmaSum8Mask(energy, bitMask);
+        if(!PxIsFinite(energyOut)) out.valid = false;
+        out.energy = energyOut;
+        if(a.energyOnly) return;
     }
     const __m256 hSq = fmaDot(h, h);
     const float minHsq = fmaMin8(hSq);
@@ -1483,13 +1466,21 @@ void avbdHingeBatch8FmaImpl(AvbdHingeBatch8Args& a, float)
     const __m256 length = _mm256_mul_ps(hSq, invLen);
     const Fma8Vec3 axis = fmaMul(h, invLen);
     const __m256 cosine = fmaDot(n0, n1), sine = fmaDot(axis, fmaCross(n0, n1));
-    const __m256 dc = _mm256_sub_ps(cosine, rc), ds = _mm256_sub_ps(sine, rs);
-    const __m256 energy = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), k), _mm256_fmadd_ps(dc, dc, _mm256_mul_ps(ds, ds)));
-    const float energyOut = fmaSum8Mask(energy, bitMask);
-    if(!PxIsFinite(energyOut)) out.valid = false;
-    out.energy = energyOut;
-    if(a.energyOnly) return;
-    const __m256 w0 = _mm256_loadu_ps(w[0]), w1 = _mm256_loadu_ps(w[1]), w2 = _mm256_loadu_ps(w[2]), w3 = _mm256_loadu_ps(w[3]);
+    if(!flat)
+    {
+        const __m256 dc = _mm256_sub_ps(cosine, rc), ds = _mm256_sub_ps(sine, rs);
+        const __m256 energy = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), k), _mm256_fmadd_ps(dc, dc, _mm256_mul_ps(ds, ds)));
+        const float energyOut = fmaSum8Mask(energy, bitMask);
+        if(!PxIsFinite(energyOut)) out.valid = false;
+        out.energy = energyOut;
+        if(a.energyOnly) return;
+    }
+    // The gather pads the last batch with copies of lane zero.
+    const __m256 corner = _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.corner)));
+    const __m256 w0 = _mm256_and_ps(one, _mm256_cmp_ps(corner, zero, _CMP_EQ_OQ));
+    const __m256 w1 = _mm256_and_ps(one, _mm256_cmp_ps(corner, one, _CMP_EQ_OQ));
+    const __m256 w2 = _mm256_and_ps(one, _mm256_cmp_ps(corner, _mm256_set1_ps(2.0f), _CMP_EQ_OQ));
+    const __m256 w3 = _mm256_and_ps(one, _mm256_cmp_ps(corner, _mm256_set1_ps(3.0f), _CMP_EQ_OQ));
     const __m256 edge = _mm256_sub_ps(w3, w2);
     const __m256 d0 = _mm256_mul_ps(_mm256_fmsub_ps(edge, fmaDot(axis, e), _mm256_mul_ps(_mm256_sub_ps(w0, w2), length)), invR0);
     const __m256 d1 = _mm256_mul_ps(_mm256_fmsub_ps(edge, fmaDot(axis, f), _mm256_mul_ps(_mm256_sub_ps(w1, w2), length)), invR1);

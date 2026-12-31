@@ -898,8 +898,16 @@ extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuVolumeBeginVertsLaun
 		}
 		else
 		{
+			PxVec3 vPred = v0 + act.gravity * dt;
+			if (p.w > 0.0f && act.maxLinearVelocity > 0.0f && act.maxLinearVelocity < PX_MAX_REAL)
+			{
+				const PxReal vSq = vPred.magnitudeSquared();
+				const PxReal limSq = act.maxLinearVelocity * act.maxLinearVelocity;
+				if (vSq > limSq && vSq > 1.0e-12f)
+					vPred *= act.maxLinearVelocity * PxRecipSqrt(vSq);
+			}
 			const PxReal damp = 1.0f - PxMin(1.0f, PxMax(0.0f, act.linearDamping) * dt);
-			const PxVec3 hat = (p.w > 0.0f) ? (start + (v0 + act.gravity * dt) * (damp * dt)) : start;
+			const PxVec3 hat = (p.w > 0.0f) ? (start + vPred * (damp * dt)) : start;
 			pool.posStart[v] = start;
 			pool.posCurr[v] = start;
 			pool.posHat[v] = hat;

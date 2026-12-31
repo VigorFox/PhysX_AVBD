@@ -61,15 +61,57 @@ struct AvbdPredictionResult
 	AvbdInertialMetric metric;
 };
 
-// Dynamic-body BDF1 objective at the DCD epoch. Authored damping and speed
-// limits belong to velocity publication. Prescribed endpoints remain Host inputs.
+// Implicit midpoint in principal momentum coordinates. The Cayley rotation
+// by h*D*m carries 2*m-L back to L, preserving world momentum and energy.
+// Use double only for enabled, freely rotating bodies. No state is committed
+// if the inertia is singular or the bounded Newton solve fails.
+PX_CUDA_CALLABLE PX_INLINE bool avbdFreeTop(const PxQuat& rotation, const PxVec3& inverseInertia,
+	PxReal dt, AvbdInertialMotion& motion)
+{
+	if(inverseInertia.minElement() <= 0 || motion.angularVelocity.isZero()) return false;
+	const PxVec3d d(inverseInertia.x, inverseInertia.y, inverseInertia.z);
+	const PxQuatd q = PxQuatd(rotation.x, rotation.y, rotation.z, rotation.w).getNormalized();
+	const PxVec3& w = motion.angularVelocity;
+	const PxVec3d local = q.rotateInv(PxVec3d(w.x, w.y, w.z));
+	const PxVec3d start(local.x / d.x, local.y / d.y, local.z / d.z);
+	const double half = 0.5 * dt;
+	const PxVec3d k = PxVec3d(d.z - d.y, d.x - d.z, d.y - d.x) * half;
+	PxVec3d m = start;
+	for(PxU32 step = 0; step < 8; ++step)
+	{
+		const PxVec3d residual = m - start - m.cross(d.multiply(m)) * half;
+		if(residual.magnitudeSquared() <= 1.e-26 * start.magnitudeSquared())
+		{
+			const PxVec3d spin = d.multiply(m) * half;
+			const PxQuatd end = (q * PxQuatd(spin.x, spin.y, spin.z, 1.0)).getNormalized();
+			const PxVec3d world = end.rotate(d.multiply(m * 2.0 - start));
+			const PxVec3 next(PxReal(world.x), PxReal(world.y), PxReal(world.z));
+			if(!next.isFinite() || !end.isFinite()) return false;
+			motion.rotationTarget = PxQuat(PxReal(end.x), PxReal(end.y), PxReal(end.z), PxReal(end.w));
+			motion.angularVelocity = next;
+			return true;
+		}
+		const PxVec3d x(1, -k.y*m.z, -k.z*m.y);
+		const PxVec3d y(-k.x*m.z, 1, -k.z*m.x);
+		const PxVec3d z(-k.x*m.y, -k.y*m.x, 1);
+		const double det = x.dot(y.cross(z));
+		if(PxAbs(det) < 1.e-14) return false;
+		m -= PxVec3d(y.cross(z).dot(residual), z.cross(x).dot(residual), x.cross(y).dot(residual)) / det;
+	}
+	return false;
+}
+
+// Clamp incoming motion before it can move the target. Prescribed endpoints
+// bypass prediction. Damping still applies once, at velocity publication.
 PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdPredictionResult avbdRigidPrediction(
-	const AvbdPredictionInput& b, const PxVec3& gravity, PxReal dt)
+	const AvbdPredictionInput& b, const PxVec3& gravity, PxReal dt,
+	PxReal linearLimitSq = PX_MAX_F32, PxReal angularLimitSq = PX_MAX_F32, bool gyroscopic = false)
 {
 	AvbdPredictionResult result;
 	result.metric.massInvH2 = 0;
 	result.metric.inertiaWorldInvH2 = PxMat33(PxZero);
 	result.metric.invInertiaWorld = PxMat33(PxZero);
+	result.motion.angularVelocity = b.angularVelocity;
 	if(b.inverseMass > 0 && dt > 0)
 	{
 		const PxReal invH2 = 1 / (dt * dt);
@@ -84,12 +126,17 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE AvbdPredictionResult avbdRigidPrediction(
 		result.metric.invInertiaWorld = rotation * PxMat33::createDiagonal(b.inverseInertia) * rotT;
 	}
 	result.motion.velocity = b.velocity + gravity * dt * b.accelerationScale;
-	result.motion.angularVelocity = b.angularVelocity;
 	const PxReal linearSq = result.motion.velocity.magnitudeSquared();
 	const PxReal angularSq = result.motion.angularVelocity.magnitudeSquared();
-	if(linearSq > PX_MAX_F32) result.motion.velocity *= PxSqrt(PX_MAX_F32 / linearSq);
-	if(angularSq > PX_MAX_F32) result.motion.angularVelocity *= PxSqrt(PX_MAX_F32 / angularSq);
+	if(linearSq > linearLimitSq) result.motion.velocity *= PxSqrt(linearLimitSq / linearSq);
+	if(angularSq > angularLimitSq) result.motion.angularVelocity *= PxSqrt(angularLimitSq / angularSq);
 	result.motion.target = b.position + result.motion.velocity * dt;
+	if(gyroscopic && b.inverseMass > 0 && dt > 0 && avbdFreeTop(b.rotation, b.inverseInertia, dt, result.motion))
+	{
+		const PxReal nextSq = result.motion.angularVelocity.magnitudeSquared();
+		if(nextSq > angularLimitSq) result.motion.angularVelocity *= PxSqrt(angularLimitSq / nextSq);
+		return result;
+	}
 	const PxVec3 halfW = result.motion.angularVelocity * (0.5f * dt);
 	result.motion.rotationTarget = b.rotation + PxQuat(halfW.x, halfW.y, halfW.z, 0) * b.rotation;
 	result.motion.rotationTarget.normalize();

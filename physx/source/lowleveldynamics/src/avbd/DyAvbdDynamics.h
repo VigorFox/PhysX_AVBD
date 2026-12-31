@@ -28,6 +28,7 @@
 #define DY_AVBD_DYNAMICS_H
 
 #include "DyDynamicsBase.h"
+#include "PxContact.h"
 #include "avbd/DyAvbdRows.h"
 #include "avbd/DyAvbdContactWarmIndex.h"
 #include "avbd/DyAvbdContactMaterial.h"
@@ -78,6 +79,8 @@ struct AvbdLocalPartial;
 struct AvbdColorTasks;
 struct AvbdNodalAssembly;
 struct AvbdNodalOpenChunks;
+struct AvbdShellTrial;
+struct AvbdShellContactTrial;
 struct AvbdLocalTetScratch;
 struct AvbdNodalTrial;
 struct AvbdNodalEnergy;
@@ -85,8 +88,28 @@ struct AvbdWideNomination;
 class FeatherstoneArticulation;
 struct ArticulationJointCore;
 
+// Exact one-dimensional motion of a body in a grounded, separable tree.
+// The projector is rebuilt from the joint Jacobians each step.
+struct AvbdAxialMotion
+{
+	enum Kind : PxU32 { Free, Slide, Twist };
+	PxU32 kind, link;
+	PxVec3 axis;
+	PxReal inverseInertia;
+
+	PxVec3 linear(const PxVec3& v) const
+	{
+		return kind == Free ? v : (kind == Slide ? axis * axis.dot(v) : PxVec3(0));
+	}
+	PxVec3 angular(const PxVec3& v) const
+	{
+		return kind == Free ? v : (kind == Twist ? axis * axis.dot(v) : PxVec3(0));
+	}
+};
+
 struct AvbdSolverBody
 {
+	AvbdAxialMotion motion;
 	PxVec3 p;
 	PxQuat q;
 	PxVec3 pHat;
@@ -119,6 +142,7 @@ struct AvbdSolverBody
 	PxU32 linkIndex;
 	// Embedded Featherstone ADMM / Block-GS proxy coupling state.
 	PxU8 hasArticEffMass;
+	bool hasVelocityProjection;
 	PxReal articEffScale;
 	PxReal articBaseInvMass;
 	PxVec3 articBaseInvInertia;
@@ -250,6 +274,9 @@ struct AvbdJointState
 	PxU8 pointLock;
 	PxU8 pointInitialized;
 	PxU8 passiveLock;
+	PxU8 axialCandidate;
+	bool linearStep;
+	bool passiveWorldStops;
 	PxU8 pointOutputForce;
 	PxReal pointMinLambda[3];
 	PxReal pointMaxLambda[3];
@@ -309,7 +336,6 @@ struct AvbdFixedReaction
     PxVec3 arm;
 };
 
-static const PxU32 AVBD_DEFORMABLE_ITERS = 20;
 static const PxU32 AVBD_DEFORMABLE_ITERS_MAX = 128;
 
 class DeformableVolume;
@@ -563,11 +589,21 @@ private:
     void bakeLocalColorTasks();
     PxU32 localColorStart(PxU32 color) const;
     PxU32 localDualRows() const;
+    void compileComponentBudgets();
+    void retireCompletedComponents();
+    PxArray<PxU8> mBlockBudget;
+    AvbdRowProgram::Ranges mRemainingDual;
+    const AvbdRowProgram::Ranges& localDualRanges() const
+    {
+        return mStep.filteredDual ? mRemainingDual : mRowProgram.dualRows;
+    }
     void runColorLane(PxU32 slot);
     void runLocalWaveLane(PxU32 slot,PxU32 begin,PxU32 end,PxU32 stage);
     void executeColorLeaf(PxU32 tile);
-    void assembleNodalRows(PxU32 block,PxU32 begin,PxU32 end,AvbdNodalAssembly& out,AvbdNodalOpenChunks* chunks=NULL);
-    void finishNodalAssembly(PxU32 block,const AvbdNodalAssembly& rows,const AvbdNodalAssembly* splitLeaves=NULL,PxU32 splitCount=0,const AvbdNodalOpenChunks* chunks=NULL);
+    void assembleNodalRows(PxU32 block,PxU32 begin,PxU32 end,AvbdNodalAssembly& out,AvbdNodalOpenChunks* chunks=NULL,
+        AvbdShellTrial* shell=NULL);
+    void finishNodalAssembly(PxU32 block,const AvbdNodalAssembly& rows,const AvbdNodalAssembly* splitLeaves=NULL,PxU32 splitCount=0,const AvbdNodalOpenChunks* chunks=NULL,
+        AvbdShellTrial* shell=NULL);
     PxReal finishRigidAssembly(AvbdLocalBlockState& state,AvbdLocalPartial& partial);
     bool dispatchLocalWork();
     void beginNodalTrial(PxU32 block,const AvbdNodalAssembly& rows,AvbdNodalTrial& trial);
@@ -586,6 +622,8 @@ private:
     bool localRowDomainAdmissible(const AvbdRowConstRef& row,const AvbdRigidPoseView& poses);
     double localBlockInertialEnergy(PxU32 body,const PxTransform& pose) const;
     void validateLocalRow(PxU32 row);
+    bool requestStepRecovery();
+    void recoverLocalComponents();
     bool localNpCandidateAdmissible(const AvbdRowConstRef& row,const AvbdRigidPoseView& poses);
     void finishLocalProfileWave();
     bool localCapability();
@@ -600,13 +638,33 @@ private:
 		const PxVec3& gravity, PxReal dt);
 	void collectArticulationLinks(PxReal dt, const PxVec3& gravity);
 	// A step-owned copy of the NP facts consumed by the shared scalar-row writer.
+    // One entry per rigid NP row. Modifiers are local to this contact, so
+    // neither the body state nor a joint sharing that body is rescaled.
+    struct NpResponse
+    {
+        PxVec3 target;
+        PxReal slidingFriction;
+        PxConstraintInvMassScale scale;
+        PxFrictionPatch* frictionReport;
+        bool coupledDomain; // Complete support envelope owns this point's normal and report.
+    };
+    PxArray<NpResponse> mNpResponses;
+    PX_FORCE_INLINE bool usesNpMaterial(PxU32 index) const
+    {
+        // Hybrid articulation rows have a separate velocity pass when
+        // complete rigid domains are disabled. Never replay its impulses.
+        if(!mStep.usesCommonStepContract()) return true;
+        return mNpDomainMode == 2 ? !mNpResponses[index].coupledDomain : independentPair(mRows[index].header());
+    }
     struct NpPoint
     {
+        NpResponse response;
         const PxsContactManager* manager;
         PxReal* report;
         PxU32 slot, a, b, material, spheres, pointShape;
         PxVec3 n, point, centers[2];
-        PxReal friction, restitution, maxImpulse, separation, restDistance;
+        PxReal friction, restitution, damping, maxImpulse, separation, restDistance;
+        bool accelerationSpring;
     };
     struct NpImpulseOutput { PxReal* impulses; PxU32 count; };
     struct BodyTouch { PxU32 a,b; };
@@ -636,6 +694,20 @@ private:
     };
     enum { NpPointsPerRange = 256 };
     void buildContactRows();
+    // The NP stream stays owned by the host until all incident soft rows are known.
+    struct NpManifold { PxU32 manager, begin, end; bool domainPolicy; };
+    PxArray<NpManifold> mNpManifolds;
+    PxArray<PxU8> mIndependentRigid;
+    void partitionRigidContacts();
+    void compileNpDomains();
+    PX_FORCE_INLINE bool independentRigid(PxU32 b) const
+    {
+        return b < mIndependentRigid.size() && mIndependentRigid[b];
+    }
+    PX_FORCE_INLINE bool independentPair(const AvbdRow& h) const
+    {
+        return independentRigid(h.bodyA) || independentRigid(h.bodyB);
+    }
     void writeContactPoint(const NpPoint& input, const PxArray<AvbdContactWarm>& previous,
         const AvbdContactWarmIndex& index, PxArray<PxU8>& used, PxU64& candidates);
     void packContactRange(PxU32 range);
@@ -673,7 +745,7 @@ private:
     bool tryReuseCompiledTopology();
     void saveCompiledTopology();
     PxVec3 warmParticleTarget(const AvbdBlock& block,PxU32 index) const;
-    template<class Point> bool warmMaterialAdmissible(const AvbdRowConstRef& row,const Point& point) const;
+    template<class Point> bool warmMaterialAdmissible(const AvbdRowConstRef& row,const Point& point,bool fromStart=false) const;
     void prepareWarmChecks();
     void checkWarmRows(PxU32 maskIndex);
     bool dispatchRowRanges(PxU32 stage,PxU32& cursor,PxU32 end,PxU32 perTask);
@@ -723,14 +795,15 @@ private:
     AvbdNodalShellSampleT<AvbdNodalReal> sampleNodalRow(PxU32 row,PxU32 block,const PxVec3* candidate=NULL,
         PxU32 peer=PX_MAX_U32,const PxVec3* peerCandidate=NULL,AvbdNodalWorkT<AvbdNodalReal>* work=NULL,
         AvbdNodalPlaneRange* plane=NULL,AvbdNodalTrialVertices* vertices=NULL,PxReal* rowOpenRadius=NULL,
-        AvbdLocalTetScratch* tetScratch=NULL);
+        AvbdLocalTetScratch* tetScratch=NULL,AvbdShellContactTrial* sheet=NULL);
     PxU32 gatherNodalHinges(PxU32 block,PxU32 begin,PxU32 end,const PxVec3* candidate,AvbdHingeBatchArgs& args);
     PxU32 gatherNodalHinges8(PxU32 block,PxU32 begin,PxU32 end,const PxVec3* candidate,AvbdHingeBatch8Args& args);
     bool isNodalHinge(PxU32 row) const;
     PxU32 gatherNodalMembranes(PxU32 block,PxU32 begin,PxU32 end,AvbdMembraneBatchArgs& args);
     PxU32 gatherNodalMembranes8(PxU32 block,PxU32 begin,PxU32 end,AvbdMembraneBatch8Args& args);
     PxU32 gatherNodalVolumes8(PxU32 block,PxU32 begin,PxU32 end,AvbdVolumeBatch8Args& args);
-    PxU32 firstInvalidNodalRow(PxU32 block,PxU32 begin,PxU32 end,const PxVec3& candidate,AvbdNodalReal& energy,const AvbdNodalAssembly* splitLeaves=NULL,PxU32 splitCount=0,const AvbdNodalOpenChunks* chunks=NULL);
+    PxU32 firstInvalidNodalRow(PxU32 block,PxU32 begin,PxU32 end,const PxVec3& candidate,AvbdNodalReal& energy,const AvbdNodalAssembly* splitLeaves=NULL,PxU32 splitCount=0,const AvbdNodalOpenChunks* chunks=NULL,
+        AvbdShellTrial* shell=NULL);
 	void compileVelocityComponents(PxArray<PxU32>& parents) const;
 	void buildJointSources(PxU32 nbIslands, const IG::IslandId* islandIds);
 	void buildArticJointSources();
@@ -768,6 +841,7 @@ private:
 	void seedAnchoredJointReactions();
 	void writeJointDualState();
 	void writeJointConstraintWriteback();
+	void balancePivotReactions(const PxArray<PxU32>& parent, PxReal invH);
 	void prepareRigidVelocities(PxReal dt);
 	void finalizeRigidBodies(PxReal dt);
 	void prepareFeatherstoneCoupling(PxReal dt, const PxVec3& gravity);
@@ -1004,6 +1078,13 @@ private:
     void publishContactMaterial();
     void publishNpContactImpulses();
     PxArray<AvbdFixedReaction> mFixedReactions;
+    struct AxialLink
+    {
+        PxU32 body, joint;
+        PxVec3 impulse, moment;
+    };
+    PxArray<AxialLink> mAxialLinks;
+    void finishAxialJoints();
     PxArray<PxU32> mReleasedRigidBodies;
 	AvbdRowProgram mRowProgram;
 	// Per heterogeneous block/contact velocity program: x is the accumulated
@@ -1094,6 +1175,7 @@ private:
         {
             bool hasLocalIterationOverride = false;
             bool commonStats = false;
+            bool strictStep = false;
             bool surfaceStats = false;
             bool scheduleStats = false;
             bool groupTrace = false;
@@ -1109,6 +1191,8 @@ private:
         PxU32 smallIslandCursor = 0, largeBodyCount = 0, largeJointCount = 0;
         bool smallIslandsPending = false, smallIslandsActive = false, largeHasArtics = false, topologyCacheHit = false, rigidSpinPending = false;
         PxU32 localBudget=0,localCursor=0,dualCursor=0,queryCursor=0;
+        PxU32 nextBudgetBoundary = PX_MAX_U32;
+        bool filteredDual = false;
         PxU64 localBlocks=0,localRows=0,localColorWork=0;
         AvbdRigidGroup retiredGroupStats={};
         PxU32 localColorBuilds=0;
@@ -1130,6 +1214,7 @@ private:
         PxU32 tiledMaxRows=0;
         PxI32 localQueries=0;
         PxI64 localPointVisits=0;
+        PxI32 needsRecovery=0;
         PxI32 localPrimalQueries=0,localSearchTrials=0,localSearchExhausted=0;
         PxI64 localPrimalPointVisits=0;
         PxI32 localTransportedProofs=0;

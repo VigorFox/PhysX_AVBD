@@ -909,9 +909,9 @@ namespace Dy
 			const InternalConstraintSolverData& PX_RESTRICT data, PxU32 linkID,
 			const Cm::SpatialVectorF& PX_RESTRICT parentDeltaV, PxU32& dofId, PxU32& limitId);
 	public:
-		void solveInternalSpatialTendonConstraints(bool isTGS);
+		void solveInternalSpatialTendonConstraints(bool isTGS, PxReal predictionDt = 0.f);
 
-		void solveInternalFixedTendonConstraints(bool isTGS);
+		void solveInternalFixedTendonConstraints(bool isTGS, PxReal predictionDt = 0.f);
 
 		static void setupInternalMimicJointConstraints(ArticulationData& data);
 		void solveInternalMimicJointConstraints(const PxReal dt, const PxReal invDt, const bool velocityIteration, const bool isTGS, const PxReal biasCoefficient);

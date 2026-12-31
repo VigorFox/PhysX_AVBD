@@ -45,7 +45,7 @@ PX_FORCE_INLINE bool avbdIsPointLock1DRows(const Px1DConstraint* rows, PxU32 nbR
 	if(!rows || nbRows != 3u)
 		return false;
 	const PxU16 excluded = PxU16(Px1DConstraintFlag::eANGULAR_CONSTRAINT) |
-		PxU16(Px1DConstraintFlag::eSPRING);
+		PxU16(Px1DConstraintFlag::eSPRING) | PxU16(Px1DConstraintFlag::eRESTITUTION);
 	for(PxU32 r = 0u; r < 3u; ++r)
 	{
 		const Px1DConstraint& pr = rows[r];

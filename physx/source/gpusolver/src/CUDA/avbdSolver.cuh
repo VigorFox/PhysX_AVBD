@@ -154,7 +154,7 @@ namespace physx
 		PxU32 flags;            // AvbdGpuRowFlags bitmask
 		PxReal minForce;
 		PxVec3 tangentArmA;
-		PxReal pad0;
+		PxReal slidingFriction;
 		PxVec3 tangentArmB;
 		PxReal pad1;
 		PxVec3 fsSelfMass;       // self-contact diagonal preconditioner on looped trees
@@ -233,6 +233,8 @@ namespace physx
 		PxVec3 spin2A;
 		PxVec3 spin1B;
 		PxVec3 spin2B;
+		PxReal slidingFriction;
+		PxReal padT[3];
 	}
 	PX_ALIGN_SUFFIX(16);
 

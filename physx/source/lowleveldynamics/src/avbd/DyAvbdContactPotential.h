@@ -101,14 +101,17 @@ PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdRestoreContactDual(PxVec3& force, PxVe
 // Position AL uses the unprojected trial for stick and the projected force
 // for the reaction. Both backends grow penalties from the same coordinates.
 PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal avbdPositionTangents(PxReal fn, PxReal mu, PxReal c0, PxReal c1,
-	PxReal rho0, PxReal rho1, PxReal lambda0, PxReal lambda1, PxReal& f0, PxReal& f1, bool* stick = NULL)
+	PxReal rho0, PxReal rho1, PxReal lambda0, PxReal lambda1, PxReal& f0, PxReal& f1, bool* stick = NULL,
+	PxReal slidingFriction = PX_MAX_F32)
 {
 	f0 = rho0 * c0 + lambda0;
 	f1 = rho1 * c1 + lambda1;
-	if(stick)
+	if(stick || slidingFriction < mu)
 	{
 		const PxReal bound = PxAbs(fn) * mu;
-		*stick = (f0 * f0 + f1 * f1) <= bound * bound;
+		const bool sticking = (f0 * f0 + f1 * f1) <= bound * bound;
+		if(stick) *stick = sticking;
+		if(!sticking) mu = PxMin(mu, slidingFriction);
 	}
 	return avbdProjectCoulomb(fn, mu, f0, f1);
 }

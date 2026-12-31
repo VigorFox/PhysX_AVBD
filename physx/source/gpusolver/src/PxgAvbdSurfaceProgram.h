@@ -1007,6 +1007,7 @@ public:
 				const auto* surf = simMgr.mDeformableSurfaces[t.slot];
 				t.gravity = (surf && (surf->getCore().actorFlags & PxActorFlag::eDISABLE_GRAVITY)) ? PxVec3(0.f) : gravity;
 				t.linearDamping = surf ? PxMax(0.f, surf->getCore().linearDamping) : 0.f;
+				t.maxLinearVelocity = surf ? surf->getCore().maxLinearVelocity : PX_MAX_REAL;
 				mHostActiveClothTables.pushBack(t);
 				mMaxActiveClothVerts = PxMax(mMaxActiveClothVerts, t.count);
 				if (t.slot < mHostClothSlotToActive.size())

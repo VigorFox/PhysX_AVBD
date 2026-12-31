@@ -935,6 +935,7 @@ static PX_FORCE_INLINE PxU32 avbdComputeBodyTopologySig(const AvbdSolverBody& b)
         (b.artic ? 2u : 0u) |
         ((b.core && b.core->lockFlags) ? 4u : 0u) |
         ((!b.invInertia.x || !b.invInertia.y || !b.invInertia.z) ? 8u : 0u) |
+        (b.motion.kind ? 16u : 0u) |
         ((b.core ? PxU32(b.core->solverIterationCounts & 0xff) : 0u) << 8);
 }
 

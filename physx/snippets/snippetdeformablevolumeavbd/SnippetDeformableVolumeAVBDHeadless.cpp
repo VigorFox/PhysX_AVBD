@@ -2395,7 +2395,7 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 	PxReal minimumDetF = PX_MAX_F32;
 	PxReal maxComY = -PX_MAX_F32, minComY = PX_MAX_F32;
 	const PxReal boxInitial = fixture.dynamicBox ? fixture.dynamicBox->getGlobalPose().p.y : 0.0f;
-	PxReal boxFinal = boxInitial;
+	PxReal boxFinal = boxInitial, boxPeak = boxInitial;
 	PxReal maximumTripletRelativeDrift = 0.0f;
 	PxReal maximumTripletShapeError = 0.0f;
 	PxReal maximumSoftPairEdgeStrain = 0.0f;
@@ -2507,6 +2507,7 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 		if(fixture.dynamicBox)
 		{
 			boxFinal = fixture.dynamicBox->getGlobalPose().p.y;
+			boxPeak = PxMax(boxPeak, boxFinal);
 			if(!fixture.dynamicBox->getGlobalPose().isFinite()) ++nonFinite;
 		}
 		if(staticBox || dynamic || rigidOnSoft)
@@ -2916,7 +2917,7 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 					maximumSoftPairKineticEnergy <= 1.005f * initialSoftPairKineticEnergy;
 		}
 	}
-	if(rigidOnSoft) physical = physical && boxFinal > 1.60f && boxFinal < 4.00f &&
+	if(rigidOnSoft) physical = physical && boxFinal > 1.60f && boxPeak < 4.00f &&
 		maximumBoxCoreTriangleHits == 0 && finalSoftPairEdgeStrain < 0.20f &&
 		minimumDetF > 0.20f && minComY > 0.80f;
 	if(Snippets::equalsIgnoreCase(sceneCase, "rigid-on-soft-separated"))
@@ -2928,7 +2929,7 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 	else if(!physical) reason = "physical_contract";
 	const bool pass = ok && completed == options.frames && !nonFinite && !fixture.errors.getFatalCount() &&
 		mutationReadback && physical;
-	std::printf("[AVBD_GATE] schema=1 snippet=SnippetDeformableVolumeAVBD solver=avbd case=%s execution=%s frames=%u completedFrames=%u status=%s reason=%s capability=SUPPORTED validation=GATED minY=%.9g maxY=%.9g minCollisionY=%.9g minComY=%.9g maxComY=%.9g minDetF=%.9g simVertices=%u collisionVertices=%u simTravel=%.9g collisionTravel=%.9g embeddingError=%.9g initialEmbeddingIdentityError=%.9g initialInsideParticles=%u maxInsideParticles=%u finalInsideParticles=%u firstInsideFrame=%u maxBoxCoreTriangleHits=%u firstBoxCoreHitFrame=%u maxBoxEdgeTriangleCrossings=%u firstBoxEdgeTriangleCrossingFrame=%u maxRigidCentersInsideSoft=%u maxRigidVerticesInsideSoft=%u maxSoftBoundaryCrossings=%u softPairCenterDistanceY=%.9g maxSoftPairEdgeStrain=%.9g finalSoftPairEdgeStrain=%.9g initialSoftContactCount=%u initialSoftContactPotentialEnergy=%.9g initialSoftPairKineticEnergy=%.9g maxSoftPairKineticEnergy=%.9g finalSoftPairKineticEnergy=%.9g maxSoftPairRelativeComSpeed=%.9g boxInitialY=%.9g boxFinalY=%.9g maxTripletRelativeDrift=%.9g maxTripletShapeError=%.9g peakRollingAngularSpeed=%.9g mutationReadback=%u nonFinite=%u fatalErrors=%u embeddingMaxVertexError=%.9g embeddingMaxErrorRatio=%.9g embeddingSamples=%llu embeddingInvalid=%u embeddingOracleValidated=%u embeddingRestError=%.9g embeddingRestErrorRatio=%.9g embeddingPartitionError=%.9g embeddingPartitionErrorRatio=%.9g\n",
+	std::printf("[AVBD_GATE] schema=1 snippet=SnippetDeformableVolumeAVBD solver=avbd case=%s execution=%s frames=%u completedFrames=%u status=%s reason=%s capability=SUPPORTED validation=GATED minY=%.9g maxY=%.9g minCollisionY=%.9g minComY=%.9g maxComY=%.9g minDetF=%.9g simVertices=%u collisionVertices=%u simTravel=%.9g collisionTravel=%.9g embeddingError=%.9g initialEmbeddingIdentityError=%.9g initialInsideParticles=%u maxInsideParticles=%u finalInsideParticles=%u firstInsideFrame=%u maxBoxCoreTriangleHits=%u firstBoxCoreHitFrame=%u maxBoxEdgeTriangleCrossings=%u firstBoxEdgeTriangleCrossingFrame=%u maxRigidCentersInsideSoft=%u maxRigidVerticesInsideSoft=%u maxSoftBoundaryCrossings=%u softPairCenterDistanceY=%.9g maxSoftPairEdgeStrain=%.9g finalSoftPairEdgeStrain=%.9g initialSoftContactCount=%u initialSoftContactPotentialEnergy=%.9g initialSoftPairKineticEnergy=%.9g maxSoftPairKineticEnergy=%.9g finalSoftPairKineticEnergy=%.9g maxSoftPairRelativeComSpeed=%.9g boxInitialY=%.9g boxFinalY=%.9g boxPeakY=%.9g maxTripletRelativeDrift=%.9g maxTripletShapeError=%.9g peakRollingAngularSpeed=%.9g mutationReadback=%u nonFinite=%u fatalErrors=%u embeddingMaxVertexError=%.9g embeddingMaxErrorRatio=%.9g embeddingSamples=%llu embeddingInvalid=%u embeddingOracleValidated=%u embeddingRestError=%.9g embeddingRestErrorRatio=%.9g embeddingPartitionError=%.9g embeddingPartitionErrorRatio=%.9g\n",
 		options.caseName.c_str(), Snippets::getExecutionName(options.execution), options.frames,
 		completed, pass ? "PASS" : "FAIL", reason, double(minY), double(maxY), double(lowestCollisionY),
 		double(minComY), double(maxComY), double(minimumDetF), simCount, collisionCount, double(simTravel),
@@ -2943,7 +2944,7 @@ int snippetDeformableVolumeAvbdHeadlessMain(int argc, const char* const* argv)
 		initialSoftContactCount, double(initialSoftContactPotentialEnergy),
 		double(initialSoftPairKineticEnergy), double(maximumSoftPairKineticEnergy),
 		double(finalSoftPairKineticEnergy), double(maximumSoftPairRelativeComSpeed),
-		double(boxInitial), double(boxFinal),
+		double(boxInitial), double(boxFinal), double(boxPeak),
 		double(maximumTripletRelativeDrift), double(maximumTripletShapeError),
 		double(peakRollingAngularSpeed),
 		mutationReadback ? 1u : 0u, nonFinite, fixture.errors.getFatalCount(),

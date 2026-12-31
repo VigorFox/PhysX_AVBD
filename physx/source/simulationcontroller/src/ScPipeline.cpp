@@ -96,7 +96,12 @@ void Sc::Scene::stepSetupCollide(PxBaseTask* continuation)
 		PxcClearContactCacheStats();
 	}
 
-	kinematicsSetup(continuation);
+	// AVBD expands the narrow-phase query using the current kinematic velocities.
+	// Join their update before collision reads them, not just before the solve.
+	if(mDynamicsContext->usesInertialDcdContactQuery())
+		kinematicsSetup(&mCollideStep);
+	else
+		kinematicsSetup(continuation);
 
 	PxsContactManagerOutputIterator outputs = mLLContext->getNphaseImplementationContext()->getContactManagerOutputs();
 	// Update all dirty interactions
@@ -113,9 +118,8 @@ void Sc::Scene::simulate(PxReal timeStep, PxBaseTask* continuation)
 
 		mAdvanceStep.setContinuation(continuation);
 
-		stepSetupCollide(&mAdvanceStep); 
-		
 		mCollideStep.setContinuation(&mAdvanceStep);
+		stepSetupCollide(&mAdvanceStep);
 
 		mAdvanceStep.removeReference();
 		mCollideStep.removeReference();

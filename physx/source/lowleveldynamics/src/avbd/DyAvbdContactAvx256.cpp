@@ -172,112 +172,6 @@ PX_FORCE_INLINE float avxMin8(__m256 m)
     return _mm_cvtss_f32(s);
 }
 
-void avbdMembraneBatch8AvxImpl(AvbdMembraneBatch8Args& a, float)
-{
-    auto& o = a.output;
-    if(!a.count) { o.clear(); return; }
-    o.valid = true;
-    for(PxU32 i = 0; i < a.count; ++i)
-    {
-        if(a.corner[i] >= 3 || !(a.rest[i]->area > 0 && a.mu[i] > 0 && a.mu[i] + a.lambda[i] > 0))
-        {
-            o.valid = false;
-            return;
-        }
-    }
-    const __m256 signMask = _mm256_set1_ps(-0.0f);
-    const __m256 maxVal = _mm256_set1_ps(PX_MAX_F32);
-    Avx8Vec3 x[3];
-    const __m256 finiteMask = avxLoadVertices(a.px, a.py, a.pz, a.count, signMask, maxVal, x);
-    if(_mm256_movemask_ps(finiteMask) != 0xff)
-    {
-        o.valid = false;
-        return;
-    }
-    float coeff[8][8];
-    for(PxU32 lane = 0; lane < 8; ++lane)
-    {
-        const PxU32 i = lane < a.count ? lane : 0u;
-        const auto& r = *a.rest[i];
-        coeff[0][lane] = float(r.shape[1].x);
-        coeff[1][lane] = float(r.shape[2].x);
-        coeff[2][lane] = float(r.shape[1].y);
-        coeff[3][lane] = float(r.shape[2].y);
-        coeff[4][lane] = float(a.mu[i] * r.area);
-        coeff[5][lane] = float(a.lambda[i] * r.area);
-        const auto shape = r.shape[a.corner[i]];
-        coeff[6][lane] = float(shape.x);
-        coeff[7][lane] = float(shape.y);
-    }
-    __m256 c[8];
-    for(PxU32 i = 0; i < 8; ++i) c[i] = _mm256_loadu_ps(coeff[i]);
-    const Avx8Vec3 e = avxSub(x[1], x[0]), f = avxSub(x[2], x[0]);
-    const Avx8Vec3 F0 = avxAdd(avxMul(e, c[0]), avxMul(f, c[1]));
-    const Avx8Vec3 F1 = avxAdd(avxMul(e, c[2]), avxMul(f, c[3]));
-    const __m256 one = _mm256_set1_ps(1.0f), half = _mm256_set1_ps(0.5f), quarter = _mm256_set1_ps(0.25f), eighth = _mm256_set1_ps(0.125f);
-    const __m256 u = c[4], l = c[5], s = c[6], t = c[7];
-    const __m256 aa = _mm256_sub_ps(avxDot(F0, F0), one);
-    const __m256 bb = _mm256_sub_ps(avxDot(F1, F1), one);
-    const __m256 ab = avxDot(F0, F1);
-    const __m256 trace = _mm256_add_ps(aa, bb);
-    const Avx8Vec3 area = avxCross(F0, F1);
-    const __m256 area2 = avxDot(area, area);
-    o.valid = _mm256_movemask_ps(_mm256_cmp_ps(area2, _mm256_setzero_ps(), _CMP_GT_OQ)) == 0xff;
-    const __m256 ua = _mm256_add_ps(_mm256_mul_ps(u, aa), _mm256_mul_ps(_mm256_mul_ps(half, l), trace));
-    const __m256 ub = _mm256_add_ps(_mm256_mul_ps(u, bb), _mm256_mul_ps(_mm256_mul_ps(half, l), trace));
-    const __m256 uc = _mm256_mul_ps(u, ab);
-    const Avx8Vec3 gradient = avxAdd(
-        avxMul(F0, _mm256_add_ps(_mm256_mul_ps(s, ua), _mm256_mul_ps(t, uc))),
-        avxMul(F1, _mm256_add_ps(_mm256_mul_ps(s, uc), _mm256_mul_ps(t, ub))));
-    const Avx8Vec3 w = avxAdd(avxMul(F0, s), avxMul(F1, t));
-    const __m256 ss = _mm256_add_ps(_mm256_mul_ps(s, s), _mm256_mul_ps(t, t));
-    const __m256 d = _mm256_mul_ps(u, ss), q = _mm256_add_ps(u, l);
-    const auto metric = [&](__m256 ax, __m256 ay, __m256 bx, __m256 by, __m256 wx, __m256 wy)
-    {
-        return _mm256_add_ps(
-            _mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(ax, ay), _mm256_mul_ps(bx, by)), d),
-            _mm256_mul_ps(_mm256_mul_ps(wx, wy), q));
-    };
-    const __m256 ab2 = _mm256_mul_ps(ab, ab);
-    const __m256 energy = _mm256_add_ps(
-        _mm256_mul_ps(_mm256_mul_ps(quarter, u), _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(aa, aa), _mm256_mul_ps(bb, bb)), _mm256_add_ps(ab2, ab2))),
-        _mm256_mul_ps(_mm256_mul_ps(eighth, l), _mm256_mul_ps(trace, trace)));
-    const Avx8Vec3 cubic = avxMul(w, _mm256_mul_ps(_mm256_add_ps(u, _mm256_mul_ps(half, l)), ss));
-    const __m256 bitMask = avxLaneBitMask(a.count);
-    const __m256 geometric = _mm256_add_ps(
-        _mm256_add_ps(_mm256_mul_ps(ua, _mm256_mul_ps(s, s)), _mm256_mul_ps(ub, _mm256_mul_ps(t, t))),
-        _mm256_mul_ps(_mm256_add_ps(uc, uc), _mm256_mul_ps(s, t)));
-    const __m256 quarticV = _mm256_mul_ps(_mm256_add_ps(_mm256_mul_ps(quarter, u), _mm256_mul_ps(eighth, l)), _mm256_mul_ps(ss, ss));
-    float energyOut, gxOut, gyOut, gzOut;
-    float xxOut, yyOut, zzOut, xyOut;
-    float xzOut, yzOut, fullOut, positiveOut;
-    float cxOut, cyOut, czOut, quarticOut;
-    avxSum4x8(energy, gradient.x, gradient.y, gradient.z, bitMask, energyOut, gxOut, gyOut, gzOut);
-    avxSum4x8(
-        metric(F0.x, F0.x, F1.x, F1.x, w.x, w.x),
-        metric(F0.y, F0.y, F1.y, F1.y, w.y, w.y),
-        metric(F0.z, F0.z, F1.z, F1.z, w.z, w.z),
-        metric(F0.x, F0.y, F1.x, F1.y, w.x, w.y),
-        bitMask, xxOut, yyOut, zzOut, xyOut);
-    avxSum4x8(
-        metric(F0.x, F0.z, F1.x, F1.z, w.x, w.z),
-        metric(F0.y, F0.z, F1.y, F1.z, w.y, w.z),
-        geometric, _mm256_max_ps(geometric, _mm256_setzero_ps()),
-        bitMask, xzOut, yzOut, fullOut, positiveOut);
-    avxSum4x8(cubic.x, cubic.y, cubic.z, quarticV, bitMask, cxOut, cyOut, czOut, quarticOut);
-    if(!PxIsFinite(energyOut) || !PxIsFinite(gxOut) || !PxIsFinite(gyOut) || !PxIsFinite(gzOut) ||
-       !PxIsFinite(xxOut) || !PxIsFinite(yyOut) || !PxIsFinite(zzOut) || !PxIsFinite(xyOut) ||
-       !PxIsFinite(xzOut) || !PxIsFinite(yzOut) || !PxIsFinite(fullOut) || !PxIsFinite(positiveOut) ||
-       !PxIsFinite(cxOut) || !PxIsFinite(cyOut) || !PxIsFinite(czOut) || !PxIsFinite(quarticOut))
-        o.valid = false;
-    o.energy = energyOut;
-    o.gradient = AvbdNodalVec3(gxOut, gyOut, gzOut);
-    o.metric = AvbdNodalMat33(AvbdNodalVec3(xxOut + positiveOut, xyOut, xzOut), AvbdNodalVec3(xyOut, yyOut + positiveOut, yzOut), AvbdNodalVec3(xzOut, yzOut, zzOut + positiveOut));
-    o.polynomialMetric = AvbdNodalMat33(AvbdNodalVec3(xxOut + fullOut, xyOut, xzOut), AvbdNodalVec3(xyOut, yyOut + fullOut, yzOut), AvbdNodalVec3(xzOut, yzOut, zzOut + fullOut));
-    o.cubic = AvbdNodalVec3(cxOut, cyOut, czOut);
-    o.quartic = quarticOut;
-}
-
 void avbdHingeBatch8AvxImpl(AvbdHingeBatch8Args& a, float)
 {
     auto& out = a.output;
@@ -293,7 +187,7 @@ void avbdHingeBatch8AvxImpl(AvbdHingeBatch8Args& a, float)
     Avx8Vec3 x[4];
     const __m256 finiteMask = avxLoadVertices(a.px, a.py, a.pz, a.count, signMask, maxVal, x);
     if(_mm256_movemask_ps(finiteMask) != 0xff) out.valid = false;
-    float stiffness[8], cosines[8], sines[8], w[4][8] = {};
+    float stiffness[8], cosines[8], sines[8];
     for(PxU32 lane = 0; lane < 8; ++lane)
     {
         const PxU32 i = lane < a.count ? lane : 0u;
@@ -301,7 +195,6 @@ void avbdHingeBatch8AvxImpl(AvbdHingeBatch8Args& a, float)
         stiffness[lane] = float(a.bending[i] * r.length);
         cosines[lane] = float(r.restCos);
         sines[lane] = float(r.restSin);
-        if(!a.energyOnly && a.corner[i] < 4) w[a.corner[i]][lane] = 1.0f;
     }
     const Avx8Vec3 e = avxSub(x[0], x[2]), f = avxSub(x[1], x[2]), h = avxSub(x[3], x[2]);
     const Avx8Vec3 raw0 = avxCross(h, e), raw1 = avxCross(f, h);
@@ -321,18 +214,18 @@ void avbdHingeBatch8AvxImpl(AvbdHingeBatch8Args& a, float)
     const __m256 one = _mm256_set1_ps(1.0f);
     const __m256 zero = _mm256_setzero_ps();
     const __m256 bitMask = avxLaneBitMask(a.count);
-    if(a.energyOnly)
+    // Armijo compares the assembled energy directly with the trial. Use
+    // identical arithmetic for flat rest hinges even at zero displacement.
+    const __m256 flatMask = _mm256_and_ps(_mm256_cmp_ps(rc, one, _CMP_EQ_OQ), _mm256_cmp_ps(rs, zero, _CMP_EQ_OQ));
+    const bool flat = _mm256_movemask_ps(flatMask) == 0xff;
+    if(flat)
     {
-        const __m256 flatMask = _mm256_and_ps(_mm256_cmp_ps(rc, one, _CMP_EQ_OQ), _mm256_cmp_ps(rs, zero, _CMP_EQ_OQ));
-        if(_mm256_movemask_ps(flatMask) == 0xff)
-        {
-            const Avx8Vec3 diff = avxSub(n0, n1);
-            const __m256 energy = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), k), avxDot(diff, diff));
-            const float energyOut = avxSum8Mask(energy, bitMask);
-            if(!PxIsFinite(energyOut)) out.valid = false;
-            out.energy = energyOut;
-            return;
-        }
+        const Avx8Vec3 diff = avxSub(n0, n1);
+        const __m256 energy = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), k), avxDot(diff, diff));
+        const float energyOut = avxSum8Mask(energy, bitMask);
+        if(!PxIsFinite(energyOut)) out.valid = false;
+        out.energy = energyOut;
+        if(a.energyOnly) return;
     }
     const __m256 hSq = avxDot(h, h);
     const float minHsq = avxMin8(hSq);
@@ -345,14 +238,22 @@ void avbdHingeBatch8AvxImpl(AvbdHingeBatch8Args& a, float)
     const __m256 length = _mm256_mul_ps(hSq, invLen);
     const Avx8Vec3 axis = avxMul(h, invLen);
     const __m256 cosine = avxDot(n0, n1), sine = avxDot(axis, avxCross(n0, n1));
-    const __m256 dc = _mm256_sub_ps(cosine, rc), ds = _mm256_sub_ps(sine, rs);
-    const __m256 energy = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), k),
-        _mm256_add_ps(_mm256_mul_ps(dc, dc), _mm256_mul_ps(ds, ds)));
-    const float energyOut = avxSum8Mask(energy, bitMask);
-    if(!PxIsFinite(energyOut)) out.valid = false;
-    out.energy = energyOut;
-    if(a.energyOnly) return;
-    const __m256 w0 = _mm256_loadu_ps(w[0]), w1 = _mm256_loadu_ps(w[1]), w2 = _mm256_loadu_ps(w[2]), w3 = _mm256_loadu_ps(w[3]);
+    if(!flat)
+    {
+        const __m256 dc = _mm256_sub_ps(cosine, rc), ds = _mm256_sub_ps(sine, rs);
+        const __m256 energy = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), k),
+            _mm256_add_ps(_mm256_mul_ps(dc, dc), _mm256_mul_ps(ds, ds)));
+        const float energyOut = avxSum8Mask(energy, bitMask);
+        if(!PxIsFinite(energyOut)) out.valid = false;
+        out.energy = energyOut;
+        if(a.energyOnly) return;
+    }
+    // The gather pads the last batch with copies of lane zero.
+    const __m256 corner = _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.corner)));
+    const __m256 w0 = _mm256_and_ps(one, _mm256_cmp_ps(corner, zero, _CMP_EQ_OQ));
+    const __m256 w1 = _mm256_and_ps(one, _mm256_cmp_ps(corner, one, _CMP_EQ_OQ));
+    const __m256 w2 = _mm256_and_ps(one, _mm256_cmp_ps(corner, _mm256_set1_ps(2.0f), _CMP_EQ_OQ));
+    const __m256 w3 = _mm256_and_ps(one, _mm256_cmp_ps(corner, _mm256_set1_ps(3.0f), _CMP_EQ_OQ));
     const __m256 edge = _mm256_sub_ps(w3, w2);
     const __m256 d0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(edge, avxDot(axis, e)), _mm256_mul_ps(_mm256_sub_ps(w0, w2), length)), invR0);
     const __m256 d1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_mul_ps(edge, avxDot(axis, f)), _mm256_mul_ps(_mm256_sub_ps(w1, w2), length)), invR1);
@@ -375,10 +276,6 @@ void avbdHingeBatch8AvxImpl(AvbdHingeBatch8Args& a, float)
     out.metric = AvbdNodalMat33(AvbdNodalVec3(xxOut, xyOut, xzOut), AvbdNodalVec3(xyOut, yyOut, yzOut), AvbdNodalVec3(xzOut, yzOut, zzOut));
 }
 
-template<class T> void avbdMembraneBatch8AvxImpl(AvbdMembraneBatch8Args& a, T)
-{
-    AvbdMembraneBatch8Kernel<T>::sample(a);
-}
 template<class T> void avbdHingeBatch8AvxImpl(AvbdHingeBatch8Args& a, T)
 {
     AvbdHingeBatch8Kernel<T>::sample(a);
@@ -387,7 +284,10 @@ template<class T> void avbdHingeBatch8AvxImpl(AvbdHingeBatch8Args& a, T)
 
 void avbdMembraneBatch8Avx256(void* data)
 {
-    avbdMembraneBatch8AvxImpl(*static_cast<AvbdMembraneBatch8Args*>(data), AvbdNodalReal(0));
+    // Use the shared four-lane membrane reduction (two halves per packet)
+    // on non-FMA CPUs. The separate AVX reduction amplified peak strain on
+    // dense and translated sheets. Keep the eight-lane hinge implementation.
+    AvbdMembraneBatch8Kernel<AvbdNodalReal>::sample(*static_cast<AvbdMembraneBatch8Args*>(data));
 }
 
 void avbdHingeBatch8Avx256(void* data)

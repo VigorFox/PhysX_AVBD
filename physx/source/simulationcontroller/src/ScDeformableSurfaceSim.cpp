@@ -139,13 +139,26 @@ PxBounds3 Sc::DeformableSurfaceSim::getWorldBounds(PxReal* maximumSpeed) const
 		if(core.positionInvMass && mesh)
 		{
 			PxBounds3 bounds = PxBounds3::empty();
+			PxBounds3 velocities = PxBounds3::empty();
+			const bool self = maximumSpeed && mCpuNp->view.selfCollision();
+			PxReal maxSpeedSq = 0;
 			for(PxU32 i = 0; i < mesh->getNbVertices(); ++i)
 			{
 				const PxVec3 p = core.positionInvMass[i].getXYZ();
-                if(maximumSpeed && core.velocity)*maximumSpeed=PxMax(*maximumSpeed,core.velocity[i].getXYZ().magnitude());
+				if(maximumSpeed && core.velocity)
+				{
+					const PxVec3 v = core.positionInvMass[i].w > 0 ? core.velocity[i].getXYZ() : PxVec3(0);
+					maxSpeedSq = PxMax(maxSpeedSq, v.magnitudeSquared());
+					if(self) velocities.include(v);
+				}
 				if(p.isFinite())
 					bounds.include(p);
 			}
+			if(maximumSpeed) *maximumSpeed = PxSqrt(maxSpeedSq);
+			// Bound relative motion in the existing bounds pass. A rigid
+			// translation of the whole sheet does not enlarge the self query.
+			if(self) mCpuNp->view.selfRelativeSpeed = velocities.isEmpty() ? 0.f :
+				PxMin(2.f * *maximumSpeed, velocities.getDimensions().magnitude());
 			if(bounds.isValid())
 				return bounds;
 		}

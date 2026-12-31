@@ -46,8 +46,9 @@ struct PxsContactGeometry : public PxUserAllocated
     PxsDeformableContactOutput* deformableOutput;
     PxVec3d separatingAxis;
     bool axisValid;
+    bool originalManifold; // True only when callback processing preserved the generated witnesses.
     PxsContactGeometry() : manifoldPointShape(PX_MAX_U32),sphereMask(0),sphereCenter{PxVec3(0),PxVec3(0)},contactDistance(0),
-        deformable{NULL,NULL},deformableOutput(NULL),separatingAxis(0),axisValid(false) {}
+        deformable{NULL,NULL},deformableOutput(NULL),separatingAxis(0),axisValid(false),originalManifold(false) {}
     PX_INLINE void publishNormalSupports()
     {
         sphereMask=0;

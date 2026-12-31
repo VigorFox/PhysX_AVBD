@@ -57,6 +57,7 @@ public:
         Prolong, ProlongWrite, Dual, Accept
     };
     struct Range { Operation op; PxU32 size, offset; };
+    PxU32 positionIterations = 4;
     SurfaceCook cook;
     BasisStorage storage[3];
     Material material;

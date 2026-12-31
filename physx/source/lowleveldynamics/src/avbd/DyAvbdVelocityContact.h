@@ -79,7 +79,8 @@ struct AvbdMaterialAxis
             jacobian[k][2*side]=sign*direction[k];
             response[k][2*side]=jacobian[k][2*side]*inverseMass;
             jacobian[k][2*side+1]=sign*angular[k];
-            response[k][2*side+1]=inverseMass>0.f ? sign*angularResponse[k] : 0.f;
+            // Translation and rotation have independent per-contact scales.
+            response[k][2*side+1]=sign*angularResponse[k];
         }
     }
 };
@@ -88,7 +89,7 @@ struct AvbdMaterialPoint
 {
     AvbdMaterialAxis axes[3];
     PxU32 state;
-    PxReal friction;
+    PxReal friction, slidingFriction;
 };
 
 struct AvbdMaterialResidual
@@ -112,6 +113,30 @@ PX_CUDA_CALLABLE inline void avbdSetTangentMetric(AvbdMaterialRow& material, PxR
 }
 
 namespace contactMaterial {
+// The unconstrained impulse decides stick. A sliding point uses the
+// smaller dynamic disk for both the projected update and its residual.
+template<bool Measure>
+PX_CUDA_CALLABLE PX_FORCE_INLINE void tangentImpulse(const AvbdMaterialRow& state,
+    const AvbdMaterialPoint& point, PxReal vt0, PxReal vt1, PxReal& j0, PxReal& j1)
+{
+    if((!Measure || point.slidingFriction != point.friction) && state.tangentInverse.x>0)
+    {
+        const PxVec3& inv=state.tangentInverse;
+        const PxReal a=state.tangentImpulse0-inv.x*vt0-inv.y*vt1;
+        const PxReal b=state.tangentImpulse1-inv.y*vt0-inv.z*vt1;
+        const double radius=double(state.normalCapacity)*point.friction;
+        if(PxIsFinite(a) && PxIsFinite(b) && double(a)*a+double(b)*b<=radius*radius)
+        {
+            j0=a;
+            j1=b;
+            return;
+        }
+    }
+    j0=state.tangentImpulse0-state.tangentStep*vt0;
+    j1=state.tangentImpulse1-state.tangentStep*vt1;
+    avbdProjectCoulomb(state.normalCapacity,point.slidingFriction,j0,j1);
+}
+
 template<bool Measure, bool Friction, class Velocity, class Point>
 PX_CUDA_CALLABLE inline void visitPoint(Velocity& v, AvbdMaterialRow& state,
     const Point& point, AvbdMaterialResidual& residual)
@@ -139,19 +164,8 @@ PX_CUDA_CALLABLE inline void visitPoint(Velocity& v, AvbdMaterialRow& state,
     if(Friction && state.solveTangent)
     {
         const PxReal vt0=v.speed(point.axes[1]), vt1=v.speed(point.axes[2]);
-        PxReal j0=state.tangentImpulse0-state.tangentStep*vt0;
-        PxReal j1=state.tangentImpulse1-state.tangentStep*vt1;
-        bool stick=false;
-        if(!Measure && state.tangentInverse.x>0)
-        {
-            const PxVec3& inv=state.tangentInverse;
-            const PxReal a=state.tangentImpulse0-inv.x*vt0-inv.y*vt1;
-            const PxReal b=state.tangentImpulse1-inv.y*vt0-inv.z*vt1;
-            const double radius=double(state.normalCapacity)*point.friction;
-            stick=PxIsFinite(a) && PxIsFinite(b) && double(a)*a+double(b)*b<=radius*radius;
-            if(stick){j0=a; j1=b;}
-        }
-        if(!stick) avbdProjectCoulomb(state.normalCapacity,point.friction,j0,j1);
+        PxReal j0,j1;
+        tangentImpulse<Measure>(state,point,vt0,vt1,j0,j1);
         const PxReal d0=j0-state.tangentImpulse0, d1=j1-state.tangentImpulse1;
         if(Measure)
             residual.include(PxSqrt(d0*d0+d1*d1)/state.tangentStep,PxSqrt(vt0*vt0+vt1*vt1));

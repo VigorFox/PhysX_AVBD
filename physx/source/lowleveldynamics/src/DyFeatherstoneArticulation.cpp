@@ -4675,7 +4675,7 @@ static PX_FORCE_INLINE void fillArticConstraint(ArticulationInternalConstraint* 
 		}
 	}
 
-	void FeatherstoneArticulation::solveInternalSpatialTendonConstraints(bool isTGS)
+	void FeatherstoneArticulation::solveInternalSpatialTendonConstraints(bool isTGS, PxReal predictionDt)
 	{
 		if (mArticulationData.mInternalSpatialTendonConstraints.size() == 0)
 			return;
@@ -4737,13 +4737,15 @@ static PX_FORCE_INLINE void fillArticConstraint(ArticulationInternalConstraint* 
 
 			PxReal error = constraint.restDistance - constraint.accumulatedLength;// + deltaP;
 
+			const PxReal jointV = constraint.row1.innerProduct(childV) - constraint.row0.innerProduct(parentV);
+			// A positive spatial Jacobian speed shortens the tendon. Only
+			// single-step implicit callers request a predicted limit gap.
+			const PxReal length = constraint.accumulatedLength - predictionDt * jointV;
 			PxReal limitError = 0.f;
-			if (constraint.accumulatedLength > constraint.highLimit)
-				limitError = constraint.highLimit - constraint.accumulatedLength;
-			if (constraint.accumulatedLength < constraint.lowLimit)
-				limitError = constraint.lowLimit - constraint.accumulatedLength;
-
-			PxReal jointV = constraint.row1.innerProduct(childV) - constraint.row0.innerProduct(parentV);
+			if (length > constraint.highLimit)
+				limitError = constraint.highLimit - length;
+			if (length < constraint.lowLimit)
+				limitError = constraint.lowLimit - length;
 
 			PX_ASSERT(PxIsFinite(jointV));
 
@@ -4895,7 +4897,7 @@ static PX_FORCE_INLINE void fillArticConstraint(ArticulationInternalConstraint* 
 			&deferredQstZ[jointDatum.jointOffset]);
 	}
 
-	void FeatherstoneArticulation::solveInternalFixedTendonConstraints(bool isTGS)
+	void FeatherstoneArticulation::solveInternalFixedTendonConstraints(bool isTGS, PxReal predictionDt)
 	{
 		PX_UNUSED(isTGS);
 		if (mArticulationData.mInternalFixedTendonConstraints.size() == 0)
@@ -4948,7 +4950,9 @@ static PX_FORCE_INLINE void fillArticConstraint(ArticulationInternalConstraint* 
 					const PxReal length = sum.y + tendon->mOffset;
 					lengthError = (length - tendon->mRestLength)*recipScale;		
 					rootVel = sum.x*recipScale;
-					limitError = (length < tendon->mLowLimit) ? ((length - tendon->mLowLimit)*recipScale) : ((length > tendon->mHighLimit) ? (length - tendon->mHighLimit)*recipScale : 0.0f);
+					const PxReal endLength = length + predictionDt * sum.x;
+					limitError = (endLength < tendon->mLowLimit) ? ((endLength - tendon->mLowLimit)*recipScale) :
+						((endLength > tendon->mHighLimit) ? (endLength - tendon->mHighLimit)*recipScale : 0.0f);
 				}
 				
 

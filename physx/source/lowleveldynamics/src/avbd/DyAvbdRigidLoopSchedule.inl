@@ -57,7 +57,7 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
         for (unsigned j = 0; j < a.count; ++j)
         {
             const auto b = a.blocks[j];
-            if (b >= mBodies.size() || mBodies[b].hasArticEffMass || nodalTouched[b])
+            if (b >= mBodies.size() || mBodies[b].hasArticEffMass || mBodies[b].motion.kind || nodalTouched[b])
             {
                 excluded = true;
                 break;
@@ -170,7 +170,7 @@ bool AvbdDynamicsContext::compileRigidLoops(const PxArray<PxU8> &writable, const
                         !(row.header().flags & eAVBD_ROW_CONTACT) || (row.header().flags & eAVBD_ROW_INACTIVE))
                         continue;
                     auto b = row.header().bodyA == id ? row.header().bodyB : row.header().bodyA;
-                    if (b >= mRigidGroupRoots.size() || !writable[b] || mBodies[b].hasArticEffMass || nodalTouched[b] ||
+                    if (b >= mRigidGroupRoots.size() || !writable[b] || mBodies[b].hasArticEffMass || mBodies[b].motion.kind || nodalTouched[b] ||
                         mRigidGroupRoots[b] != b || mRigidGroups[b].count != 1 || refs[b] + refs[root] > 1024)
                         continue;
                     if (!scores[b])

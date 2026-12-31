@@ -28,6 +28,11 @@ SurfaceAvbdSnippet::SurfaceBuffers gBuffers;
 PxReal gSimTime = 0.0f;
 bool gExtensionsInitialized = false;
 bool gLivePvd = false;
+#if defined(SNIPPET_AVBD_NATIVE_CUDA)
+bool gRotatingSphere = true;
+#else
+bool gRotatingSphere = false;
+#endif
 bool gPause = false;
 bool gOneFrame = false;
 }
@@ -59,7 +64,8 @@ bool initPhysics(bool interactive)
 	sceneDesc.filterShader = PxDefaultSimulationFilterShader;
 	if(!gBuffers.configure(*gFoundation, sceneDesc)) return false;
 	gSurfaceAvbdScene = gPhysics->createScene(sceneDesc);
-	gRigidMaterial = gPhysics->createMaterial(0.5f, 0.5f, 0.0f);
+	gRigidMaterial = gRotatingSphere ? gPhysics->createMaterial(0.5f, 0.5f, 0.0f)
+		: gPhysics->createMaterial(0.7f, 0.6f, 0.0f);
 	if(!gExtensionsInitialized || !gDispatcher || !gSurfaceAvbdScene || !gRigidMaterial)
 		return false;
 	gPvd.configureScene(*gSurfaceAvbdScene);
@@ -68,13 +74,28 @@ bool initPhysics(bool interactive)
 		PxPlane(0.0f, 1.0f, 0.0f, 0.0f), *gRigidMaterial);
 	if(!ground || !gSurfaceAvbdScene->addActor(*ground))
 		return false;
-	gSphere = SurfaceAvbdSnippet::createRotatingSphereObstacle(
-		*gPhysics, *gSurfaceAvbdScene, *gRigidMaterial);
-	if(!gSphere)
-		return false;
-
-	gSurfaceAvbdRenderSurface = SurfaceAvbdSnippet::createRotatingSphereSurface(
-		*gPhysics, *gSurfaceAvbdScene, gSurfaceAvbdRenderMesh, gSurfaceMaterial, gBuffers);
+	if(gRotatingSphere)
+	{
+		gSphere = SurfaceAvbdSnippet::createRotatingSphereObstacle(
+			*gPhysics, *gSurfaceAvbdScene, *gRigidMaterial);
+		if(!gSphere)
+			return false;
+		gSurfaceAvbdRenderSurface = SurfaceAvbdSnippet::createRotatingSphereSurface(
+			*gPhysics, *gSurfaceAvbdScene, gSurfaceAvbdRenderMesh, gSurfaceMaterial, gBuffers);
+	}
+	else
+	{
+		PxRigidStatic* box = PxCreateStatic(*gPhysics, PxTransform(PxVec3(0, 1, 0)),
+			PxBoxGeometry(1.15f, 1, 1.15f), *gRigidMaterial);
+		if(!box || !gSurfaceAvbdScene->addActor(*box))
+			return false;
+		gSurfaceAvbdRenderSurface = SurfaceAvbdSnippet::createDrapedSurface(
+			*gPhysics, *gSurfaceAvbdScene, gSurfaceAvbdRenderMesh, gSurfaceMaterial,
+			0.2f, SurfaceAvbdSnippet::kReferenceDrapeGrid);
+		if(!gSurfaceAvbdRenderSurface ||
+			!gBuffers.bind(*gSurfaceAvbdRenderSurface, gSurfaceAvbdRenderMesh->getNbVertices()))
+			return false;
+	}
 	gSimTime = 0.0f;
 	gPause = false;
 	gOneFrame = false;
@@ -155,19 +176,24 @@ int snippetMain(int argc, const char*const* argv)
 	std::printf("[AVBD_SURFACE_ROUTE] model=particle3 stateDof=3 commonStep=budget iterations=%u backend=%s\n", launch.iterations, backend);
 	if(snippetDeformableSurfaceAvbdHeadlessShouldRun(argc, argv))
 		return snippetDeformableSurfaceAvbdHeadlessMain(argc, argv);
-#ifdef RENDER_SNIPPET
 	for(int i = 1; i < argc; ++i)
+	{
 		if(!std::strcmp(argv[i], "--pvd"))
 			gLivePvd = true;
+		else if(!std::strcmp(argv[i], "--rotating-sphere"))
+			gRotatingSphere = true;
+	}
+#ifdef RENDER_SNIPPET
 	if(!gLivePvd)
 		std::printf("[AVBD_SURFACE_VISUAL] Use --pvd for live debugger streaming.\n");
-	extern int renderLoop();
-	return renderLoop();
+	extern int renderLoop(bool rotatingSphere);
+	return renderLoop(gRotatingSphere);
 #else
-	if(initPhysics(false))
-		for(PxU32 i = 0; i < 300; ++i)
-			stepPhysics(false);
+	const bool initialized = initPhysics(false);
+	for(PxU32 i = 0; initialized && !gPause && i < 300; ++i)
+		stepPhysics(false);
+	const bool passed = initialized && !gPause && !gErrorCallback.getFatalCount();
 	cleanupPhysics(false);
+	return passed ? 0 : 1;
 #endif
-	return 0;
 }

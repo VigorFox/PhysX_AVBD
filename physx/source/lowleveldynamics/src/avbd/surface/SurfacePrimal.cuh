@@ -124,7 +124,15 @@ extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuSurfaceBeginAllLaunc
     {
         auto x = fc.mPosition_InvMass[i];
         const PxVec3 start = xyz(x);
-        t.state[i] = {start, x.w > 0.f ? start + xyz(fc.mVelocity_InvMass[i]) * dt : start, start, x.w};
+        PxVec3 vPred = xyz(fc.mVelocity_InvMass[i]);
+        if(x.w > 0.f && t.maxLinearVelocity > 0.f && t.maxLinearVelocity < PX_MAX_REAL)
+        {
+            const float vSq = vPred.magnitudeSquared();
+            const float limSq = t.maxLinearVelocity * t.maxLinearVelocity;
+            if(vSq > limSq && vSq > 1.0e-12f)
+                vPred *= t.maxLinearVelocity * PxRecipSqrt(vSq);
+        }
+        t.state[i] = {start, x.w > 0.f ? start + vPred * dt : start, start, x.w};
         t.heads[i] = PX_MAX_U32;
         if(t.attachHeads) t.attachHeads[i] = PX_MAX_U32;
         if(t.coupleHeads) t.coupleHeads[i] = PX_MAX_U32;
@@ -713,6 +721,13 @@ AVBD_SHEET_FN void publishSurface(const SurfaceTable& t,SurfaceView& fc,float dt
             const float settleTol=fc.mSettlingThreshold*fullDt;
             if(settleTol>0.f && dFrame.magnitudeSquared()<settleTol*settleTol)
                 vel*=1.f-PxMin(1.f,fc.mSettlingDamping*fullDt);
+        }
+        if(x.w>0.f && t.maxLinearVelocity>0.f && t.maxLinearVelocity<PX_MAX_REAL)
+        {
+            const float vSq=vel.magnitudeSquared();
+            const float limSq=t.maxLinearVelocity*t.maxLinearVelocity;
+            if(vSq>limSq && vSq>1.0e-12f)
+                vel*=t.maxLinearVelocity*PxRecipSqrt(vSq);
         }
         fc.mVelocity_InvMass[i]=pack(vel,x.w);
         fc.mAccumulatedDeltaPos[i]=pack(dFrame,x.w);

@@ -57,7 +57,8 @@ static bool solveSinglePoint(AvbdContactMaterial& program, const AvbdMaterialPat
     const PxF64 bn=(velocity.speed(point.axes[0])-row.normalTarget)-nn*n-nu*u-nv*v;
     const PxF64 bu=velocity.speed(point.axes[1])-nu*n-uu*u-uv*v;
     const PxF64 bv=velocity.speed(point.axes[2])-nv*n-uv*u-vv*v;
-    const PxF64 upper=row.maxNormalImpulse, load=row.positionNormalImpulse, mu=point.friction;
+    const PxF64 upper=row.maxNormalImpulse, load=row.positionNormalImpulse;
+    PxF64 mu=point.friction;
     const PxF64 freeNormal=PxClamp(-bn/nn,0.,upper);
     SinglePointImpulse solution={freeNormal,0.,0.};
     if(mu*(load+freeNormal)>0)
@@ -100,8 +101,12 @@ static bool solveSinglePoint(AvbdContactMaterial& program, const AvbdMaterialPat
 
         PxF64 gap,slope;
         if(!evaluate(1.,gap,slope)) return false;
-        if(gap>0)
+        if(gap>0 && point.slidingFriction==0.f)
+            solution={freeNormal,0.,0.};
+        else if(gap>0)
         {
+            gap+=(mu-point.slidingFriction)*(load+solution.n);
+            mu=point.slidingFriction;
             const PxF64 initialRadius=mu*(load+freeNormal);
             PxF64 x=initialRadius/(initialRadius+gap), lo=0, hi=1;
             for(PxU32 step=0; step<5; ++step)

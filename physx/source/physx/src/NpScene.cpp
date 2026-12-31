@@ -1608,6 +1608,8 @@ bool NpScene::addDeformableSurface(PxDeformableSurface& deformableSurface)
 	}
 #endif
 
+	if(cpuAvbd)
+		npSurface.updateMaterials();
 	scAddDeformableSurface(this, npSurface);
 
 	Sc::ShapeCore* shapeCore = &npShape->getCore();
@@ -1683,6 +1685,8 @@ bool NpScene::addDeformableVolume(PxDeformableVolume& deformableVolume)
 			"PxScene::addActor(): Cook device volume collision meshes with buildGPUData.");
 #endif
 
+	if(!gpuDynamics)
+		npVolume.updateMaterials();
 	scAddDeformableVolume(npVolume);
 
 	Sc::ShapeCore* shapeCore = &npShape->getCore();
@@ -2985,11 +2989,21 @@ void NpScene::syncMaterialEvents()
 	PxvNphaseImplementationContext* context = mScene.getLowLevelContext()->getNphaseImplementationContext();
 	updateLowLevelMaterials<NpMaterial, PxsMaterialManager, PxsMaterialCore>(mPhysics, mScene.getMaterialManager(), mSceneMaterialBuffer, context);
 
-#if PX_SUPPORT_GPU_PHYSX
+	// Host deformables cache the first shape material in the solver core. Refresh
+	// once per batch of edits, before contact generation reads that snapshot.
+#if PX_SUPPORT_DEFORMABLE_SURFACE
+	if(!mSceneDeformableSurfaceMaterialBuffer.empty() && !mScene.isUsingGpuDynamics())
+		for(PxU32 i = 0; i < mDeformableSurfaces.size(); ++i)
+			static_cast<NpDeformableSurface*>(mDeformableSurfaces.getEntries()[i])->updateMaterials();
 	updateLowLevelMaterials<NpDeformableSurfaceMaterial, PxsDeformableSurfaceMaterialManager, PxsDeformableSurfaceMaterialCore>(mPhysics, mScene.getDeformableSurfaceMaterialManager(), mSceneDeformableSurfaceMaterialBuffer, context);
+#endif
+#if PX_SUPPORT_GPU_PHYSX
 	updateLowLevelMaterials<NpPBDMaterial, PxsPBDMaterialManager, PxsPBDMaterialCore>(mPhysics, mScene.getPBDMaterialManager(), mScenePBDMaterialBuffer, context);
 #endif
 #if PX_SUPPORT_DEFORMABLE_VOLUME
+	if(!mSceneDeformableVolumeMaterialBuffer.empty() && !mScene.isUsingGpuDynamics())
+		for(PxU32 i = 0; i < mDeformableVolumes.size(); ++i)
+			static_cast<NpDeformableVolume*>(mDeformableVolumes.getEntries()[i])->updateMaterials();
 	updateLowLevelMaterials<NpDeformableVolumeMaterial, PxsDeformableVolumeMaterialManager, PxsDeformableVolumeMaterialCore>(mPhysics, mScene.getDeformableVolumeMaterialManager(), mSceneDeformableVolumeMaterialBuffer, context);
 #endif
 }

@@ -247,6 +247,10 @@ bool AvbdDynamicsContext::compileSheetProgram()
             continue;
         }
         auto& sheet = *item.sheet;
+        // Admitted sheets have no writable rigid neighbours. Each keeps
+        // its own budget even if other sheets share the same support.
+        sheet.positionIterations = mStep.config.hasLocalIterationOverride ? mStep.localBudget :
+            PxMax(4u, PxU32(core.solverIterationCounts & 0xff));
         sheet.begin(item.particles);
         (void)avbdCompileSheetRigidContacts(sheet, sources, mBodies, mLocalDomainFailed);
         item.hasContact = !sheet.contacts.empty();
@@ -296,7 +300,7 @@ bool AvbdDynamicsContext::dispatchSheetRanges()
     {
         AvbdSurfaceProgram& sheet = *mSheetPrograms[mStep.sheetIndex];
         mStep.sheet = &sheet;
-        const PxU32 sheetBudget = 4u;
+        const PxU32 sheetBudget = sheet.positionIterations;
         while (mStep.sheetIteration < sheetBudget)
         {
             if (!mStep.sheetSweepPrepared)
@@ -335,6 +339,10 @@ bool AvbdDynamicsContext::dispatchSheetRanges()
             ++mStep.sheetIteration;
             mStep.sheetSweepPrepared = false;
         }
+        if (mStep.config.commonStats)
+            std::fprintf(stderr, "[AVBD_SHEET_SWEEPS] index=%u iterations=%u\n", mStep.sheetIndex, mStep.sheetIteration);
+        if (mStep.sheetOnly)
+            mStep.iteration = mStep.iterationLimit = PxMax(mStep.iterationLimit, mStep.sheetIteration);
         ++mStep.sheetIndex;
         mStep.sheetIteration = 0;
         mStep.sheetSweepPrepared = false;

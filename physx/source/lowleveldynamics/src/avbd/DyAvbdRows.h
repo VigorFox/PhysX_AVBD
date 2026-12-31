@@ -132,10 +132,9 @@ struct AvbdScalarRowPayload
 	PxReal restitution;
 	PxU8 articAxis;
 	PxU8 articFlip;
-	// solverPrep angular rows whose objective is an integrated step angle.
-	// This covers velocity targets and angular couplings such as gear rows
-	// without inspecting an extension concrete type.
-	PxU8 integratedAngular;
+	// Evaluate C0 + J * (pose - step start) for frozen solverPrep coordinates
+	// such as transmissions, fixed-arm stops and restitution targets.
+	PxU8 integratedMotion;
 	// A Px1D spring/drive is a physical force objective, not a hard-row AL
 	// multiplier. Its position and this-step velocity residuals share J but
 	// retain their authored coefficients.
@@ -165,6 +164,7 @@ struct AvbdScalarRowPayload
 	PxReal cachedPointMaxMass;
 	PxU8 startRelAnchorValid; // bit 0: startRelAnchor valid; bit 1: rA==ogcRA && rB==ogcRB
 	PxU8 cachedMobilityValid; // 1: cachedInvMobility/pointMass valid
+	PxU8 mixedPoint; // Point equality with additional angular rows in the same joint.
 };
 
 // Short-lived views never escape a synchronous solve/preparation operation.

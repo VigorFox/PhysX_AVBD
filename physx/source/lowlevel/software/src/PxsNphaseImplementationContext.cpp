@@ -27,6 +27,7 @@
 // Copyright (c) 2001-2004 NovodeX AG. All rights reserved.  
        
 #include "PxsContext.h"
+#include "foundation/PxInlineArray.h"
 #include "CmFlushPool.h"
 #include "PxsPartitionEdge.h"
 #include "common/PxProfileZone.h"
@@ -219,6 +220,11 @@ public:
 			PxU32					getCount()		{ return mCount; }
 		};
 
+		// Point and separation setters have no patch dirty flags. Keep just
+		// these four scalars across the callback when a CPU deformable can
+		// require complete rigid supports. An observer must not change the law.
+		const bool trackWitnesses = mCallback && !mContext->mCpuDeformables.empty();
+		PxInlineArray<PxVec4, 16> originalPoints;
 		if(mCallback)
 		{
 			PX_ALLOCA(mModifiablePairArray, PxContactModifyPair, nbModifiableManagers);
@@ -253,7 +259,11 @@ public:
 					const PxReal mi1 = unit.mFlags & (PxcNpWorkUnitFlag::eDYNAMIC_BODY1 | PxcNpWorkUnitFlag::eARTICULATION_BODY1) ? static_cast<const PxsBodyCore*>(unit.mRigidCore1)->maxContactImpulse : PX_MAX_F32;
 					const PxReal maxImpulse = PxMin(mi0, mi1);
 					for (PxU32 j = 0; j < count; j++)
+					{
 						contacts[j].maxImpulse = maxImpulse;
+						if(trackWitnesses)
+							originalPoints.pushBack(PxVec4(contacts[j].contact, contacts[j].separation));
+					}
 	
 #if PX_ENABLE_SIM_STATS
 					const PxU8 gt0 = PxTo8(unit.getGeomType0()), gt1 = PxTo8(unit.getGeomType1());
@@ -270,6 +280,7 @@ public:
 			}
 		}
 	
+		PxU32 witness = 0;
 		for(PxU32 i = 0; i < nbModifiableManagers; ++i)
 		{
 			const PxU32 index = modifiableIndices[i];
@@ -289,6 +300,19 @@ public:
 				//PxModifyContactHeader* header = reinterpret_cast<PxModifyContactHeader*>(compressedContacts);
 				PxContactPatch* patches = reinterpret_cast<PxContactPatch*>(output.contactPatches);
 				PxModifiableContact* points = reinterpret_cast<PxModifiableContact*>(output.contactPoints);
+
+				if(trackWitnesses)
+				{
+					const PxU32 edits = PxContactPatch::eREGENERATE_PATCHES | PxContactPatch::eHAS_MAX_IMPULSE |
+						PxContactPatch::eHAS_MODIFIED_MASS_RATIOS | PxContactPatch::eHAS_TARGET_VELOCITY;
+					bool unchanged = (patches->internalFlags & edits) == 0;
+					for(PxU32 j = 0; j < output.nbContacts; ++j)
+					{
+						const PxVec4& before = originalPoints[witness++];
+						unchanged &= before.getXYZ() == points[j].contact && before.w == points[j].separation;
+					}
+					if(cm.mContactGeometry) cm.mContactGeometry->originalManifold = unchanged;
+				}
 
 				if (patches->internalFlags & PxContactPatch::eREGENERATE_PATCHES)
 				{
@@ -558,8 +582,9 @@ public:
 						const bool polytope1=type1==PxGeometryType::eBOX || type1==PxGeometryType::eCONVEXMESH;
 						// PersistentContactManifold emits localPointB. NP sorts by
 						// geometry type, then flips normals back to manager order.
-						cm->mContactGeometry->manifoldPointShape=threadContext->mPCM && polytope0 && polytope1 &&
-							!(unit.mFlags & PxcNpWorkUnitFlag::eMODIFIABLE_CONTACT) ? (type1<type0?0:1) : PX_MAX_U32;
+						cm->mContactGeometry->originalManifold=!(unit.mFlags & PxcNpWorkUnitFlag::eMODIFIABLE_CONTACT);
+						cm->mContactGeometry->manifoldPointShape=threadContext->mPCM && polytope0 && polytope1 ?
+							(type1<type0?0:1) : PX_MAX_U32;
 					publishContactShapeGeometry(cm->mContactGeometry->shapes[0],*unit.getShapeCore0(),*unit.mRigidCore0,
 						(unit.mFlags & (PxcNpWorkUnitFlag::eDYNAMIC_BODY0 | PxcNpWorkUnitFlag::eARTICULATION_BODY0))!=0,
 						threadContext->mTransformCache->getTransformCache(unit.mTransformCache0).transform);
