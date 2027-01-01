@@ -508,7 +508,8 @@ namespace physx
 		{
 			const PxU32 numThreadPerBlock = PxgParticleSystemKernelBlockDim::UPDATEGRID;
 			const PxU32 numBlocks = (numParticles + numThreadPerBlock - 1) / numThreadPerBlock;
-			CUresult result = mCudaContext->launchKernel(findCellKernelFunction, numBlocks, 1, 2, numThreadPerBlock, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+			const PxU32 gridDimZ = (particleSystem.mCommonData.mMaxDiffuseParticles > 0u) ? 2u : 1u;
+			CUresult result = mCudaContext->launchKernel(findCellKernelFunction, numBlocks, 1, gridDimZ, numThreadPerBlock, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
 
@@ -633,8 +634,9 @@ namespace physx
 	void PxgParticleSystemCore::preIntegrateSystem(CUdeviceptr particleSystemsd, CUdeviceptr activeParticleSystemsd, const PxU32 nbActiveParticles,
 		const PxVec3 gravity, const PxReal dt, CUstream bpStream)
 	{
-	    const bool isTGS = mGpuContext->isTGS();
-	    const bool externalForcesEveryTgsIterationEnabled = mGpuContext->isExternalForcesEveryTgsIterationEnabled();
+	    const bool isAvbd = (mGpuContext->getSolverType() == PxSolverType::eAVBD);
+	    const bool isTGS = mGpuContext->isTGS() || isAvbd;
+	    const bool externalForcesEveryTgsIterationEnabled = mGpuContext->isExternalForcesEveryTgsIterationEnabled() || isAvbd;
 
 		if (mMaxParticles)
 		{
@@ -673,7 +675,7 @@ namespace physx
 	void PxgParticleSystemCore::updateBound(const PxgParticleSystem& sys, PxgParticleSystem* particleSystems,
 		PxBounds3* boundArray, PxReal* contactDists, CUstream bpStream)
 	{
-		const bool isTGS = mGpuContext->isTGS();
+		const bool isTGS = mGpuContext->isTGS() || (mGpuContext->getSolverType() == PxSolverType::eAVBD);
 		const CUfunction updateBoundFirstKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::PS_UPDATE_BOUND_FRIST);
 		const CUfunction updateBoundSecondKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::PS_UPDATE_BOUND_SECOND);
 
@@ -904,6 +906,20 @@ namespace physx
 		mCudaContext->memsetD32Async(totalContactCountsd, 0, 1, mStream);
 
 		mHostContactCount.get() = 0;
+	}
+
+	void PxgParticleSystemCore::clampContactsForAvbd()
+	{
+		CUdeviceptr totalContactCountsd = mPrimitiveContactCountBuf.getDevicePtr();
+		CUfunction clampFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CLAMP_MAX_VALUE);
+		PxCudaKernelParam clampParams[] =
+		{
+			PX_CUDA_KERNEL_PARAM(totalContactCountsd),
+			PX_CUDA_KERNEL_PARAM(mMaxContacts)
+		};
+		CUresult resultR = mCudaContext->launchKernel(clampFunction, 1, 1, 1, 1, 1, 1, 0, mStream, clampParams, sizeof(clampParams), 0, PX_FL);
+		if (resultR != CUDA_SUCCESS)
+			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU clampContactsForAvbd fail to launch kernel!!\n");
 	}
 
 	//sort contacts based on (1)rigid body index (2)particle id 

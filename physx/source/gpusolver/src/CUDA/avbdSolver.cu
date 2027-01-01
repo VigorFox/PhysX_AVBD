@@ -450,7 +450,8 @@ __device__ __forceinline__ void avbdSolvePrimalBody(
 	const PxU32 begin = iter.bodyOffsets[b];
 	const PxU32 end = iter.bodyOffsets[b + 1u];
 	const PxU32 sCnt = (iter.softCouplingRows && iter.softCouplingCounts) ? iter.softCouplingCounts[b] : 0u;
-	if (begin == end && sCnt == 0u)
+	const PxU32 pCnt = softCoupling::particleWrenchCount(iter, b);
+	if (begin == end && sCnt == 0u && pCnt == 0u)
 		return;
 
 	const AvbdGpuLivePose lp = poses[b];
@@ -492,6 +493,11 @@ __device__ __forceinline__ void avbdSolvePrimalBody(
 		PxReal dummyEnergy = 0.0f;
 		softCoupling::gatherOnRigid<false>(iter, b, pose, h, rhs, dummyScalar, dummyEnergy);
 	}
+	if (pCnt != 0u)
+	{
+		PxReal dummyEnergy = 0.0f;
+		softCoupling::gatherParticleOnRigid<false>(iter, b, pose, h, rhs, false, dummyEnergy);
+	}
 
 	PxReal x[6];
 	if (!avbdKernelLdlt6InPlace(h, rhs, bp.lockFlags, x))
@@ -523,7 +529,8 @@ __device__ __forceinline__ void avbdSolvePrimalBodySubWarp8(
 	const PxU32 begin = iter.bodyOffsets[b];
 	const PxU32 end = iter.bodyOffsets[b + 1u];
 	const PxU32 sCnt = (iter.softCouplingRows && iter.softCouplingCounts) ? iter.softCouplingCounts[b] : 0u;
-	if (begin == end && sCnt == 0u)
+	const PxU32 pCnt = softCoupling::particleWrenchCount(iter, b);
+	if (begin == end && sCnt == 0u && pCnt == 0u)
 		return;
 
 	const AvbdGpuLivePose lp = poses[b];
@@ -568,6 +575,11 @@ __device__ __forceinline__ void avbdSolvePrimalBodySubWarp8(
 		bool dummyScalar = false;
 		PxReal dummyEnergy = 0.0f;
 		softCoupling::gatherOnRigid<false>(iter, b, pose, h, rhs, dummyScalar, dummyEnergy);
+	}
+	if (lane == 0u && pCnt != 0u)
+	{
+		PxReal dummyEnergy = 0.0f;
+		softCoupling::gatherParticleOnRigid<false>(iter, b, pose, h, rhs, false, dummyEnergy);
 	}
 
 	#pragma unroll
@@ -2476,8 +2488,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuJointSetupCoopLaunch
 	const PxU32 tid = blockIdx.x * blockDim.x + threadIdx.x;
 	const PxU32 stride = gridDim.x * blockDim.x;
 
+	const bool hasDynParticles = (iter.particleDynContactCounter != NULL &&
+		loadVolatile(iter.particleDynContactCounter) > 0u);
 	const bool hasDynSoft = (iter.softCouplingRows != NULL && iter.softCouplingCounters != NULL &&
-		loadVolatile(&iter.softCouplingCounters->numDynamicRows) > 0u);
+		loadVolatile(&iter.softCouplingCounters->numDynamicRows) > 0u) || hasDynParticles;
 	const bool needsGeneral = (p.count > 0u || iter.nbActiveArticulations > 0u || hasDynSoft);
 
 	if (tid == 0u)
@@ -4232,7 +4246,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void avbdGpuVelocityPrepareLaunc
 			}
 		}
 
-		if (rowP.flags & eAVBD_GPU_ROW_COUPLED_JOINT)
+		const bool dynA = (b0 < iter.totalBodies) && (iter.livePoses[b0].isDynamic != 0u);
+		const bool dynB = (b1 < iter.totalBodies) && (iter.livePoses[b1].isDynamic != 0u);
+		// Free rigid bodies coupled ONLY with fluid particles (pairLane == 2) have no joints,
+		// RC links, or FEM attachments, so they participate in the velocity/restitution pass
+		// on top of their post-primal committed fluid velocity.
+		const bool particleOnlyCoupled = ((rowP.flags & eAVBD_GPU_ROW_COUPLED_JOINT) != 0u) &&
+			(!dynA || iter.bodiesCold[b0].pairLane == 2u) &&
+			(!dynB || iter.bodiesCold[b1].pairLane == 2u);
+		if ((rowP.flags & eAVBD_GPU_ROW_COUPLED_JOINT) && !particleOnlyCoupled)
 		{
 			AvbdGpuVelNormalCoreRO roCore = {};
 			roCore.origRowIdx = i;
@@ -4326,7 +4348,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void avbdGpuVelocityPrepareLaunc
 		PxReal nImp = 0.0f;
 		PxReal tImp0 = 0.0f;
 		PxReal tImp1 = 0.0f;
-		if (!rowC.fresh && !finiteBudget)
+		if (!rowC.fresh && !finiteBudget && !particleOnlyCoupled)
 		{
 			nImp = PxMax(0.0f, -dual.force.x * dt);
 			tImp0 = -dual.force.y * dt;
@@ -5236,3 +5258,4 @@ extern "C" __global__ void avbdGpuIntegrateCoreParallelLaunch(
 
 #include "avbdEmbedded.cuh"
 #include "avbdFeatherstone.cuh"
+#include "avbdParticle.cuh"

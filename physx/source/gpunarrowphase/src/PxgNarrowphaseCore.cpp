@@ -3159,7 +3159,7 @@ void PxgGpuNarrowphaseCore::testSDKParticleSystemGpu(PxgGpuContactManagers& gpuM
 {
 	PX_PROFILE_ZONE("PxgGpuNarrowphaseCore.testSDKParticleSystemGpu", 0);
 	PxgParticleSystemCore* particleCore = mGpuContext->getGpuParticleSystemCore();
-	const bool isTGS = mGpuContext->isTGS();
+	const bool isTGS = mGpuContext->isTGS() || (mGpuContext->getSolverType() == PxSolverType::eAVBD);
 	const PxReal toleranceLength = mNphaseImplContext->getToleranceLength();
 	PxScopedCudaLock lock(*mCudaContextManager);
 
@@ -3718,7 +3718,7 @@ void PxgGpuNarrowphaseCore::testSDKConvexParticle(PxgGpuContactManagers& gpuMana
 {
 	PX_PROFILE_ZONE("PxgGpuNarrowphaseCore.testSDKConvexParticle", 0);
 	PxgParticleSystemCore* particleCore = mGpuContext->getGpuParticleSystemCore();
-	const bool isTGS = mGpuContext->isTGS();
+	const bool isTGS = mGpuContext->isTGS() || (mGpuContext->getSolverType() == PxSolverType::eAVBD);
 	const PxReal toleranceLength = mNphaseImplContext->getToleranceLength();
 	PxScopedCudaLock lock(*mCudaContextManager);
 
@@ -3954,7 +3954,7 @@ void PxgGpuNarrowphaseCore::testSDKParticleTriMesh(PxgGpuContactManagers& gpuMan
 {
 	PX_PROFILE_ZONE("PxgGpuNarrowphaseCore.testSDKParticleTriMesh", 0);
 	PxgParticleSystemCore* particleCore = mGpuContext->getGpuParticleSystemCore();
-	const bool isTGS = mGpuContext->isTGS();
+	const bool isTGS = mGpuContext->isTGS() || (mGpuContext->getSolverType() == PxSolverType::eAVBD);
 	const PxReal toleranceLength = mNphaseImplContext->getToleranceLength();
 
 	PxScopedCudaLock lock(*mCudaContextManager);
@@ -4051,7 +4051,7 @@ void PxgGpuNarrowphaseCore::testSDKParticleHeightfield(PxgGpuContactManagers& gp
 	PX_PROFILE_ZONE("PxgGpuNarrowphaseCore.testSDKParticleHeightfield", 0);
 	PxgParticleSystemCore* particleCore = mGpuContext->getGpuParticleSystemCore();
 
-	const bool isTGS = mGpuContext->isTGS();
+	const bool isTGS = mGpuContext->isTGS() || (mGpuContext->getSolverType() == PxSolverType::eAVBD);
 	const PxReal toleranceLength = mNphaseImplContext->getToleranceLength();
 
 	PxScopedCudaLock lock(*mCudaContextManager);

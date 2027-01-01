@@ -108,6 +108,7 @@ struct SurfaceTable
     PxU32* coupleHeads;
     AvbdGpuFemAttachRow* femAttachRows;
     PxU32* femAttachHeads;
+    const AvbdGpuParticleFemVertLoad* particleFemLoads;
     PxU32* dynamicCount;
     PxU32* femAttachCount;
     PxU32* solvedStandalone;

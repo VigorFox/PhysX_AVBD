@@ -188,7 +188,22 @@ namespace physx
 
 				{
 					PxU32 startBit = 0;
-					const PxU32 numPass = 8;
+					PxU32 numPass = 8;
+					if (!hasDiffuse)
+					{
+						// Non-diffuse particle hashes strictly lie in [0, numCells - 1]; trim unused high bits
+						// while keeping an even pass count so sorted output returns to the primary buffers.
+						const PxU64 totalCells = PxU64(ps.mCommonData.mGridSizeX) *
+							PxU64(ps.mCommonData.mGridSizeY) * PxU64(ps.mCommonData.mGridSizeZ);
+						if (totalCells <= (1ull << 24))
+						{
+							const PxU32 nbBits = (totalCells > 1ull)
+								? PxU32(PxgRadixSortCore::getNbBits(PxI32(totalCells)))
+								: 1u;
+							const PxU32 rawPasses = (nbBits + 3u) / 4u;
+							numPass = PxClamp((rawPasses + 1u) & ~1u, 2u, 8u);
+						}
+					}
 
 					const PxU32 count = hasDiffuse ? 2 : 1;
 

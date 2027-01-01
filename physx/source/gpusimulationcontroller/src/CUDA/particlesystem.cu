@@ -943,8 +943,9 @@ PxU32 collideCell(
 	const PxVec3& restP,
 	const bool selfCollideFilter,
 	const PxU32* const PX_RESTRICT particleIndices,
-	float2* PX_RESTRICT collisionForces
-	, SelfCollideCache& selfCache
+	float2* PX_RESTRICT collisionForces,
+	SelfCollideCache& selfCache,
+	bool& hasSolidNeighbor
 	)
 {
 
@@ -1002,6 +1003,9 @@ PxU32 collideCell(
 								continue;
 						}
 
+						if (!PxGetFluid(phase2))
+							hasSolidNeighbor = true;
+
 						//collisionIndex[index] = particleIndex1;
 						
 						if(numCollidedParticles < SelfCollideCache::MaxCachedContacts)
@@ -1031,6 +1035,7 @@ extern "C" __global__ void ps_selfCollisionLaunch(
 
 	const PxU32 numParticles = sParticleSystem.mCommonData.mNumParticles;
 	PxU32 totalCollidedParticles = 0;
+	bool hasSolidContact = false;
 
 	float2* PX_RESTRICT collisionForces = sParticleSystem.mDensityCollisionImpulses + globalThreadIndex;
 	PxU32* PX_RESTRICT collisionIndices = sParticleSystem.mCollisionIndex + globalThreadIndex;
@@ -1049,6 +1054,7 @@ extern "C" __global__ void ps_selfCollisionLaunch(
 		PxU32* PX_RESTRICT particleSelfCollisionCounts = sParticleSystem.mParticleSelfCollisionCount;
 
 		const PxU32 phase = sortedPhase[globalThreadIndex];
+		hasSolidContact = !PxGetFluid(phase);
 
 		const float4 pos = sortedPose[globalThreadIndex];
 		PxVec3 p0(pos.x, pos.y, pos.z);
@@ -1092,7 +1098,7 @@ extern "C" __global__ void ps_selfCollisionLaunch(
 						totalCollidedParticles = collideCell(globalThreadIndex, startIndex, endIndex, maxNeighborhood, cellWidthSq,
 							filterDistanceSq, p0, sortedPose, restPose, sParticleSystem, numParticles,
 							totalCollidedParticles, collisionIndices, phase, sortedPhase, restp, selfCollideFilter,
-							gridParticleIndex, collisionForces, shContacts);
+							gridParticleIndex, collisionForces, shContacts, hasSolidContact);
 					}
 				}
 			}
@@ -1107,7 +1113,8 @@ extern "C" __global__ void ps_selfCollisionLaunch(
 	{
 		if(i < SelfCollideCache::MaxCachedContacts)
 			collisionIndices[offset] = shContacts.selfCollisions[i][threadIdx.x];
-		collisionForces[offset] = make_float2(0.f, 0.f);
+		if (hasSolidContact)
+			collisionForces[offset] = make_float2(0.f, 0.f);
 	}
 }
 
@@ -4009,4 +4016,650 @@ extern "C" __global__ void ps_updateMaterials(
 	}
 }
 
+// ============================================================================
+// Unified GPU AVBD PBF Kernels (substepped tau = dt / N, exact PBF denominator)
+// ============================================================================
+
+extern "C" __global__ __launch_bounds__(PxgParticleSystemKernelBlockDim::PS_SOLVE, 4) void ps_avbdSubstepPredictLaunch(
+	PxgParticleSystem* particleSystems,
+	const PxU32* activeParticleSystems,
+	const PxgSolverSharedDescBase* sharedDesc,
+	const PxVec3 gravity,
+	const PxReal invOuterIters,
+	const PxU32 isFirstSubstep)
+{
+	__shared__ __align__(16) PxU8 particleSystemMemory[sizeof(PxgParticleSystem)];
+	PxgParticleSystem& shParticleSystem = *(reinterpret_cast<PxgParticleSystem*>(particleSystemMemory));
+
+	const PxU32 particleId = activeParticleSystems[blockIdx.y];
+	const float* sIterData = reinterpret_cast<float*>(&particleSystems[particleId]);
+	float* dIterData = reinterpret_cast<float*>(particleSystemMemory);
+	blockCopy<float>(dIterData, sIterData, sizeof(PxgParticleSystem));
+	__syncthreads();
+
+	const PxU32 numParticles = shParticleSystem.mCommonData.mNumParticles;
+	const PxU32 p = blockIdx.x * blockDim.x + threadIdx.x;
+	if (p >= numParticles)
+		return;
+
+	const float4 basePos4 = (isFirstSubstep != 0u)
+		? shParticleSystem.mSortedOriginPos_InvMass[p]
+		: shParticleSystem.mSortedPositions_InvMass[p];
+
+	if (basePos4.w == 0.0f)
+	{
+		if (isFirstSubstep != 0u)
+		{
+			shParticleSystem.mSortedPositions_InvMass[p] = basePos4;
+			shParticleSystem.mSortedDeltaP[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+		}
+		return;
+	}
+
+	const PxU32 phase = shParticleSystem.mSortedPhaseArray[p];
+	const PxU32 group = PxGetGroup(phase);
+	const PxU32 mi = shParticleSystem.mPhaseGroupToMaterialHandle[group];
+	const PxsParticleMaterialData& mat = getParticleMaterial<PxsParticleMaterialData>(
+		shParticleSystem.mParticleMaterials, mi, shParticleSystem.mParticleMaterialStride);
+
+	const PxReal subDt = sharedDesc->dt * invOuterIters;
+	const PxReal damping = 1.0f - PxMin(1.0f, mat.damping * subDt);
+	PxVec3 vel = (PxLoad3(shParticleSystem.mSortedVelocities[p]) + gravity * (mat.gravityScale * subDt)) * damping;
+
+	const PxReal maxVel = shParticleSystem.mData.mMaxVelocity;
+	if (maxVel < 1.0e15f)
+	{
+		const PxReal velSq = vel.magnitudeSquared();
+		if (velSq > maxVel * maxVel)
+			vel *= (maxVel * rsqrtf(velSq));
+	}
+
+	const PxVec3 baseDp = (isFirstSubstep != 0u) ? PxVec3(0.0f) : PxLoad3(shParticleSystem.mSortedDeltaP[p]);
+	const PxVec3 stepDisp = vel * subDt;
+
+	shParticleSystem.mSortedPositions_InvMass[p] = make_float4(
+		basePos4.x + stepDisp.x, basePos4.y + stepDisp.y, basePos4.z + stepDisp.z, basePos4.w);
+	shParticleSystem.mSortedDeltaP[p] = make_float4(
+		baseDp.x + stepDisp.x, baseDp.y + stepDisp.y, baseDp.z + stepDisp.z, basePos4.w);
+	shParticleSystem.mSortedVelocities[p] = make_float4(vel.x, vel.y, vel.z, basePos4.w);
+}
+
+extern "C" __global__ __launch_bounds__(PxgParticleSystemKernelBlockDim::PS_SOLVE, 4) void ps_avbdCalculateDensityLaunch(
+	PxgParticleSystem* particleSystems,
+	const PxU32* activeParticleSystems,
+	const PxgSolverSharedDescBase* sharedDesc,
+	const PxU32 shouldComputePotentials)
+{
+	__shared__ __align__(16) PxU8 particleSystemMemory[sizeof(PxgParticleSystem)];
+	PxgParticleSystem& shParticleSystem = *(reinterpret_cast<PxgParticleSystem*>(particleSystemMemory));
+
+	const PxU32 particleId = activeParticleSystems[blockIdx.y];
+	const float* sIterData = reinterpret_cast<float*>(&particleSystems[particleId]);
+	float* dIterData = reinterpret_cast<float*>(particleSystemMemory);
+	blockCopy<float>(dIterData, sIterData, sizeof(PxgParticleSystem));
+	__syncthreads();
+
+	const PxgParticleSystemData& data = shParticleSystem.mData;
+	if ((data.mFlags & PxParticleFlag::eDISABLE_SELF_COLLISION))
+		return;
+
+	const PxU32 numParticles = shParticleSystem.mCommonData.mNumParticles;
+	const PxU32 p = blockIdx.x * blockDim.x + threadIdx.x;
+	if (p >= numParticles)
+		return;
+
+	const PxU32* PX_RESTRICT phases = shParticleSystem.mSortedPhaseArray;
+	const PxU32 phase = phases[p];
+	if (!PxGetFluid(phase))
+		return;
+
+	const float4* PX_RESTRICT sortedNewPositions = shParticleSystem.mSortedPositions_InvMass;
+	const float4 xi4 = sortedNewPositions[p];
+	PxReal* PX_RESTRICT densities = shParticleSystem.mDensity;
+	if (xi4.w == 0.0f)
+	{
+		densities[p] = 0.0f;
+		return;
+	}
+
+	const bool hasDiffuseParticles = (shParticleSystem.mCommonData.mMaxDiffuseParticles > 0) && (shouldComputePotentials != 0u);
+	const PxU32 group = PxGetGroup(phase);
+	const PxgPBDParticleMaterialDerived& derivedMaterial = shParticleSystem.mDerivedPBDMaterialData[group];
+	const bool needNormals = (derivedMaterial.surfaceTensionDerived > 0.0f);
+	const bool needGradVec = needNormals || hasDiffuseParticles;
+
+	const PxVec3 xi(xi4.x, xi4.y, xi4.z);
+	const float4* PX_RESTRICT sortedVel = hasDiffuseParticles ? shParticleSystem.mSortedVelocities : NULL;
+	const PxVec3 vi = hasDiffuseParticles ? PxLoad3(sortedVel[p]) : PxVec3(0.0f);
+	PX_UNUSED(sharedDesc);
+
+	PxReal rho = (data.mRestDensityBoundary > 0.0f) ? shParticleSystem.mStaticDensity[p] : 0.0f;
+	PxVec3 gradSelf(0.0f);
+	PxReal weight = 0.0f;
+	PxReal div = 0.0f;
+
+	const PxU32 contactCount = shParticleSystem.mParticleSelfCollisionCount[p];
+	const PxU32* PX_RESTRICT collisionIndex = shParticleSystem.mCollisionIndex;
+	const PxReal cellSizeSq = shParticleSystem.mCommonData.mParticleContactDistanceSq;
+	const PxReal invH = shParticleSystem.mCommonData.mParticleContactDistanceInv;
+	const PxReal spiky1 = data.mSpiky1;
+	const PxReal spiky2 = data.mSpiky2;
+
+	PxU32 nextQ = 0u;
+	PxVec3 xjNext(0.0f);
+	PxVec3 vjNext(0.0f);
+	PxU32 offset = p;
+
+	if (contactCount > 0u)
+	{
+		const PxU32 q0 = collisionIndex[offset];
+		xjNext = PxLoad3(sortedNewPositions[q0]);
+		if (hasDiffuseParticles)
+			vjNext = PxLoad3(sortedVel[q0]);
+		offset += numParticles;
+	}
+	if (contactCount > 1u)
+	{
+		nextQ = collisionIndex[offset];
+		offset += numParticles;
+	}
+
+	for (PxU32 i = 0u; i < contactCount; ++i, offset += numParticles)
+	{
+		const PxVec3 xj = xjNext;
+		const PxVec3 vj = vjNext;
+		if ((i + 1u) < contactCount)
+		{
+			const PxU32 qCur = nextQ;
+			xjNext = PxLoad3(sortedNewPositions[qCur]);
+			if (hasDiffuseParticles)
+				vjNext = PxLoad3(sortedVel[qCur]);
+			if ((i + 2u) < contactCount)
+				nextQ = collisionIndex[offset];
+		}
+
+		const PxVec3 xij = xi - xj;
+		const PxReal dSq = xij.magnitudeSquared();
+		if (dSq < cellSizeSq)
+		{
+			if (dSq > 1.0e-12f)
+			{
+				const PxReal rd = rsqrtf(dSq);
+				const PxReal d = dSq * rd;
+				rho += W(d, spiky1, invH);
+				weight += 1.0f;
+
+				if (needGradVec)
+				{
+					const PxVec3 grad = xij * (dWdx(d, spiky2, invH) * rd);
+					gradSelf += grad;
+
+					if (hasDiffuseParticles)
+					{
+						const PxVec3 vij = vj - vi;
+						div += vij.dot(grad);
+					}
+				}
+			}
+			else
+			{
+				rho += spiky1;
+				weight += 1.0f;
+			}
+		}
+	}
+
+	// Unilateral density constraint C = max(rho - rho0, 0) * (1.5 * mLambdaScale): strictly repulsive
+	// pressure prevents artificial tensile suction under heavy sinking bodies while keeping Jacobi
+	// spectral radius alpha <= 0.15 << 1 and tightening bulk density near 1000 kg/m3.
+	const PxReal c = PxMax(rho - data.mRestDensity, 0.0f) * (1.5f * data.mLambdaScale);
+	densities[p] = c;
+
+	if (needNormals)
+	{
+		const PxVec3 n = gradSelf * derivedMaterial.surfaceTensionDerived;
+		reinterpret_cast<float4*>(shParticleSystem.mSurfaceNormal)[p] = make_float4(n.x, n.y, n.z, weight);
+	}
+
+	if (hasDiffuseParticles)
+	{
+		if (xi4.w > 0.0f && rho > 0.0f)
+			div /= (xi4.w * rho);
+		shParticleSystem.mDiffusePotentials[p] = make_float2(div, max(1.0f - 2.0f * rho, 0.0f));
+	}
+}
+
+// Race-free symmetric Jacobi PBF fluid + solid particle-particle solver pass:
+// reads sortedNewPositions / sortedDeltaP / sortedVel read-only across all neighbors and
+// writes per-particle displacement into mAccumDeltaP[p] for ps_avbdApplyDensityAndOneWayLaunch.
+extern "C" __global__ __launch_bounds__(PxgParticleSystemKernelBlockDim::PS_SOLVE, 4) void ps_avbdSolveDensityAndOneWayLaunch(
+	PxgParticleSystem* particleSystems,
+	const PxU32* activeParticleSystems,
+	const PxgSolverSharedDescBase* sharedDesc,
+	const PxReal coeff,
+	const PxReal invOuterIters)
+{
+	__shared__ __align__(16) PxU8 particleSystemMemory[sizeof(PxgParticleSystem)];
+	PxgParticleSystem& shParticleSystem = *(reinterpret_cast<PxgParticleSystem*>(particleSystemMemory));
+
+	const PxU32 particleId = activeParticleSystems[blockIdx.y];
+	const float* sIterData = reinterpret_cast<float*>(&particleSystems[particleId]);
+	float* dIterData = reinterpret_cast<float*>(particleSystemMemory);
+	blockCopy<float>(dIterData, sIterData, sizeof(PxgParticleSystem));
+	__syncthreads();
+
+	const PxU32 numParticles = shParticleSystem.mCommonData.mNumParticles;
+	const PxU32 p = blockIdx.x * blockDim.x + threadIdx.x;
+	if (p >= numParticles)
+		return;
+
+	const float4* PX_RESTRICT sortedNewPositions = shParticleSystem.mSortedPositions_InvMass;
+	const float4* PX_RESTRICT sortedDeltaP = shParticleSystem.mSortedDeltaP;
+	float4* PX_RESTRICT accumDeltaP = shParticleSystem.mAccumDeltaP;
+
+	const float4 xi4 = sortedNewPositions[p];
+	const PxgParticleSystemData& data = shParticleSystem.mData;
+	if (xi4.w == 0.0f || (data.mFlags & PxParticleFlag::eDISABLE_SELF_COLLISION))
+	{
+		accumDeltaP[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+		return;
+	}
+
+	const PxU32 contactCount = shParticleSystem.mParticleSelfCollisionCount[p];
+	if (contactCount == 0u)
+	{
+		accumDeltaP[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+		return;
+	}
+
+	const PxReal dt = sharedDesc->dt;
+	const PxReal subDt = dt * invOuterIters;
+	const PxU32* PX_RESTRICT phases = shParticleSystem.mSortedPhaseArray;
+	const PxU16* const PX_RESTRICT phaseToMat = shParticleSystem.mPhaseGroupToMaterialHandle;
+
+	const PxU32 phase = phases[p];
+	const bool isFluid = PxGetFluid(phase);
+	const PxU32 group = PxGetGroup(phase);
+	const PxU32 mi = phaseToMat[group];
+	const PxsPBDMaterialData& mat = getParticleMaterial<PxsPBDMaterialData>(shParticleSystem.mParticleMaterials, mi,
+		shParticleSystem.mParticleMaterialStride);
+
+	const PxVec3 xi(xi4.x, xi4.y, xi4.z);
+	const PxVec3 xiDelta = PxLoad3(sortedDeltaP[p]);
+
+	const PxReal* PX_RESTRICT densities = shParticleSystem.mDensity;
+	const PxU32* PX_RESTRICT collisionIndex = shParticleSystem.mCollisionIndex;
+	const float4* PX_RESTRICT normals = shParticleSystem.mSurfaceNormal;
+	float2* PX_RESTRICT collisionForces = shParticleSystem.mDensityCollisionImpulses;
+
+	const PxgPBDParticleMaterialDerived derivedMaterial = shParticleSystem.mDerivedPBDMaterialData[group];
+	const PxReal cellSize = shParticleSystem.mCommonData.mParticleContactDistance;
+	const PxReal cellSizeSq = shParticleSystem.mCommonData.mParticleContactDistanceSq;
+	const PxReal invH = shParticleSystem.mCommonData.mParticleContactDistanceInv;
+	const PxReal spiky1 = data.mSpiky1;
+	const PxReal spiky2 = data.mSpiky2;
+	const PxReal solidRestDistance = 2.0f * data.mSolidRestOffset;
+
+	const PxReal cohesion = derivedMaterial.cohesion * subDt;
+	const PxReal cohesion1 = derivedMaterial.cohesion1;
+	const PxReal cohesion2 = derivedMaterial.cohesion2;
+	const PxReal viscosity = mat.viscosity * subDt * data.mInvRestDensity;
+	const PxReal cflRadius = cellSize * mat.cflCoefficient;
+	const bool hasSurfaceTension = (mat.surfaceTension > 0.0f);
+	const bool hasCohesion = (cohesion != 0.0f);
+	const bool hasViscosity = (viscosity > 0.0f);
+	const bool hasCfl = (mat.cflCoefficient < 1.0e4f);
+	const bool needFluidDelta = isFluid && (hasViscosity || hasCfl);
+
+	const PxReal friction = mat.friction * mat.particleFrictionScale;
+	const PxReal adhesion = mat.adhesion * mat.particleAdhesionScale;
+	const PxReal cohesionRadius = solidRestDistance * mat.adhesionRadiusScale;
+	const PxReal invAura = (cohesionRadius > solidRestDistance) ? (1.0f / (cohesionRadius - solidRestDistance)) : 0.0f;
+
+	const PxReal lambdaI = isFluid ? densities[p] : 0.0f;
+	const PxVec3 ni = (isFluid && hasSurfaceTension) ? PxLoad3(normals[p]) : PxVec3(0.0f);
+
+	PxVec3 fluidDelta(0.0f);
+	PxReal fluidWeight = 0.0f;
+	PxVec3 solidDelta(0.0f);
+	PxReal solidWeight = 0.0f;
+
+	PxU32 nextQ = collisionIndex[p];
+	PxU32 nextNextQ = 0u;
+	float4 xj4Next = sortedNewPositions[nextQ];
+	PxU32 nextPhase = phases[nextQ];
+	PxReal nextLambda = isFluid ? densities[nextQ] : 0.0f;
+	PxVec3 nextDeltaQ = (isFluid && PxGetFluid(nextPhase))
+		? (needFluidDelta ? PxLoad3(sortedDeltaP[nextQ]) : PxVec3(0.0f))
+		: PxLoad3(sortedDeltaP[nextQ]);
+
+	PxU32 offset = p + numParticles;
+	if (contactCount > 1u)
+	{
+		nextNextQ = collisionIndex[offset];
+		offset += numParticles;
+	}
+
+	for (PxU32 i = 0u, writeOffset = p; i < contactCount; ++i, offset += numParticles, writeOffset += numParticles)
+	{
+		const float4 xj4 = xj4Next;
+		const PxU32 phase2 = nextPhase;
+		const PxU32 q = nextQ;
+		const PxReal lambdaJ = nextLambda;
+		const PxVec3 xjDelta = nextDeltaQ;
+
+		if ((i + 1u) < contactCount)
+		{
+			xj4Next = sortedNewPositions[nextNextQ];
+			nextPhase = phases[nextNextQ];
+			if (isFluid)
+				nextLambda = densities[nextNextQ];
+			nextQ = nextNextQ;
+			if (isFluid && PxGetFluid(nextPhase))
+			{
+				if (needFluidDelta)
+					nextDeltaQ = PxLoad3(sortedDeltaP[nextNextQ]);
+			}
+			else
+			{
+				nextDeltaQ = PxLoad3(sortedDeltaP[nextNextQ]);
+			}
+			if ((i + 2u) < contactCount)
+				nextNextQ = collisionIndex[offset];
+		}
+
+		const PxVec3 xij(xi.x - xj4.x, xi.y - xj4.y, xi.z - xj4.z);
+		const PxReal dSq = xij.magnitudeSquared();
+
+		if (dSq >= 1.0e-10f)
+		{
+			if (isFluid && PxGetFluid(phase2))
+			{
+				if (dSq < cellSizeSq)
+				{
+					const PxReal lam = (lambdaI + lambdaJ) * 0.5f;
+					const bool samePhase = (phase2 == phase);
+					const bool needAux = samePhase && (hasCohesion || hasViscosity || hasCfl || hasSurfaceTension);
+					if (lam > 0.0f || needAux)
+					{
+						const PxReal rd = rsqrtf(dSq);
+						const PxReal d = dSq * rd;
+
+						PxReal radial = (lam > 0.0f) ? (lam * dWdx(d, spiky2, invH) * rd) : 0.0f;
+						if (samePhase && hasCohesion)
+							radial += cohesion * WCohesion(d, cohesion1, cohesion2, invH) * rd;
+						if (radial != 0.0f)
+							fluidDelta -= xij * radial;
+
+						if (samePhase)
+						{
+							if (hasViscosity || hasCfl)
+							{
+								// Use cumulative frame-relative displacement (xiDelta - xjDelta) matching PhysX
+								// so CFL guards neighbor-list crossing across the entire frame for any outerIters (4..32).
+								const PxVec3 relDelta_ij = xiDelta - xjDelta;
+								if (hasViscosity)
+								{
+									const PxReal viscosityScale = 1.0f - (1.0f / (1.0f + viscosity * W(d, spiky1, invH)));
+									fluidDelta -= viscosityScale * relDelta_ij;
+								}
+								if (hasCfl)
+								{
+									const PxVec3 nij = xij * rd;
+									const PxReal relDeltaProj = nij.dot(relDelta_ij);
+									if (relDeltaProj < -cflRadius)
+										fluidDelta -= nij * ((relDeltaProj + cflRadius) * 0.5f);
+								}
+							}
+							if (hasSurfaceTension)
+								fluidDelta -= (ni - PxLoad3(normals[q])) * subDt;
+						}
+					}
+					fluidWeight += 1.0f;
+				}
+			}
+			else
+			{
+				const PxReal rd = rsqrtf(dSq);
+				const PxReal d = dSq * rd;
+				const PxVec3 nij = xij * rd;
+				float2 force = collisionForces[writeOffset];
+				float2 newForce;
+				const PxReal denomW = xi4.w + xj4.w;
+				const PxReal w = (denomW > 0.0f) ? (xi4.w / denomW) : 0.0f;
+				const PxReal e = d - solidRestDistance;
+				PxReal adhesionClamp = 0.0f;
+				if (d < cohesionRadius && invAura > 0.0f)
+					adhesionClamp = PxMax(0.0f, adhesion * oct(1.0f - e * invAura) * e);
+
+				const PxReal mtd = PxClamp(PxMin(e, PxMax(-force.x, adhesionClamp)), -solidRestDistance, solidRestDistance);
+				newForce.x = force.x + mtd;
+				newForce.y = force.y;
+
+				if (newForce.x != 0.0f)
+				{
+					const PxReal deltaF = w * mtd;
+					solidDelta -= nij * deltaF;
+
+					if (friction > 0.0f)
+					{
+						const PxVec3 j = xiDelta - xjDelta;
+						const PxReal jn = j.dot(nij);
+						const PxVec3 jt = j - jn * nij;
+						const PxReal jtSq = jt.dot(jt);
+						if (jtSq > 0.0f)
+						{
+							const PxReal len = PxSqrt(jtSq);
+							const PxReal maxForce = PxMax(-newForce.x, 0.0f) * friction;
+							const PxReal clampedForce = min(maxForce, len + newForce.y);
+							const PxReal deltaForce = clampedForce - newForce.y;
+							newForce.y += deltaForce;
+							solidDelta -= jt * (deltaForce * w / len);
+						}
+					}
+					solidWeight += 1.0f;
+				}
+				newForce.x = PxMin(newForce.x, 0.0f);
+				collisionForces[writeOffset] = newForce;
+			}
+		}
+	}
+
+	// Exact PhysX Jacobi mass-splitting normalization (coeff / max(weight * relaxation, 1)):
+	// unconditionally stable for all N_nbr (1..96), column heights, and outerIters (4..32).
+	PxVec3 totalDelta(0.0f);
+	if (fluidWeight > 0.0f)
+	{
+		const PxReal fluidScale = coeff / PxMax(fluidWeight * data.mRelaxationFactor, 1.0f);
+		totalDelta += fluidDelta * fluidScale;
+	}
+	if (solidWeight > 0.0f)
+	{
+		const PxReal solidScale = coeff / PxMax(solidWeight * data.mRelaxationFactor, 1.0f);
+		totalDelta += solidDelta * solidScale;
+	}
+
+	accumDeltaP[p] = make_float4(totalDelta.x, totalDelta.y, totalDelta.z, 0.0f);
+}
+
+// Per-particle apply + sequential Gauss-Seidel one-way static mesh / heightfield collision.
+// Runs immediately after ps_avbdSolveDensityAndOneWayLaunch so sorted positions/velocities are
+// updated strictly between kernels with zero cross-warp Jacobi races.
+extern "C" __global__ __launch_bounds__(PxgParticleSystemKernelBlockDim::PS_SOLVE, 4) void ps_avbdApplyDensityAndOneWayLaunch(
+	PxgParticleSystem* particleSystems,
+	const PxU32* activeParticleSystems,
+	const PxgSolverSharedDescBase* sharedDesc,
+	const PxReal invOuterIters,
+	const PxReal timeAlpha)
+{
+	__shared__ __align__(16) PxU8 particleSystemMemory[sizeof(PxgParticleSystem)];
+	PxgParticleSystem& shParticleSystem = *(reinterpret_cast<PxgParticleSystem*>(particleSystemMemory));
+
+	const PxU32 particleId = activeParticleSystems[blockIdx.y];
+	const float* sIterData = reinterpret_cast<float*>(&particleSystems[particleId]);
+	float* dIterData = reinterpret_cast<float*>(particleSystemMemory);
+	blockCopy<float>(dIterData, sIterData, sizeof(PxgParticleSystem));
+	__syncthreads();
+
+	const PxU32 numParticles = shParticleSystem.mCommonData.mNumParticles;
+	const PxU32 p = blockIdx.x * blockDim.x + threadIdx.x;
+	if (p >= numParticles)
+		return;
+
+	float4* PX_RESTRICT sortedNewPositions = shParticleSystem.mSortedPositions_InvMass;
+	float4* PX_RESTRICT sortedDeltaP = shParticleSystem.mSortedDeltaP;
+	float4* PX_RESTRICT sortedVel = shParticleSystem.mSortedVelocities;
+	float4* PX_RESTRICT accumDeltaP = shParticleSystem.mAccumDeltaP;
+
+	const float4 ad4 = accumDeltaP[p];
+	accumDeltaP[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+	const float4 xi4 = sortedNewPositions[p];
+	if (xi4.w == 0.0f)
+		return;
+
+	const PxgParticleSystemData& data = shParticleSystem.mData;
+	const PxReal dt = sharedDesc->dt;
+	const PxReal subDt = dt * invOuterIters;
+	const PxReal invSubDt = (subDt > 0.0f) ? (1.0f / subDt) : 0.0f;
+
+	const PxVec3 xiBefore(xi4.x, xi4.y, xi4.z);
+	PxVec3 xi(xi4.x + ad4.x, xi4.y + ad4.y, xi4.z + ad4.z);
+	PxVec3 xiDelta = PxLoad3(sortedDeltaP[p]) + PxVec3(ad4.x, ad4.y, ad4.z);
+	const PxVec3 vi = PxLoad3(sortedVel[p]);
+
+	const PxU32 oneWayCount = PxMin(PxgParticleContactInfo::MaxStaticContactsPerParticle, shParticleSystem.mOneWayContactCount[p]);
+	if (oneWayCount > 0u)
+	{
+		const PxU32 phase = shParticleSystem.mSortedPhaseArray[p];
+		const PxU32 group = PxGetGroup(phase);
+		const PxU32 mi = shParticleSystem.mPhaseGroupToMaterialHandle[group];
+		const PxsPBDMaterialData& mat = getParticleMaterial<PxsPBDMaterialData>(shParticleSystem.mParticleMaterials, mi,
+			shParticleSystem.mParticleMaterialStride);
+
+		const PxgParticleContactInfo* PX_RESTRICT contacts = shParticleSystem.mOneWayContactInfos;
+		float2* PX_RESTRICT appliedForces = shParticleSystem.mOneWayForces;
+		const PxReal frictionCoefficient = mat.friction;
+		const PxReal adhesionRadiusScale = mat.adhesionRadiusScale;
+		const PxReal adhesion = mat.adhesion;
+		const PxReal restOffset = data.mRestOffset;
+		const PxReal adhesionRadius = restOffset * adhesionRadiusScale - restOffset;
+
+		for (PxU32 c = 0u, cOff = p; c < oneWayCount; ++c, cOff += numParticles)
+		{
+			const float4 normalPenW = contacts[cOff].mNormal_PenW;
+			const PxVec3 nOut(normalPenW.x, normalPenW.y, normalPenW.z);
+			float2 appliedForce = appliedForces[cOff];
+
+			const PxReal sep = normalPenW.w + nOut.dot(xiDelta);
+			PX_UNUSED(timeAlpha);
+			PxReal clamp = -appliedForce.x;
+			if (adhesionRadiusScale > 0.0f && adhesion > 0.0f && adhesionRadius > 1.0e-6f && sep < adhesionRadius)
+			{
+				clamp = PxMin(clamp, -PxMax(0.0f, adhesion * quart(1.0f - sep / adhesionRadius) * PxMax(0.0f, sep)));
+			}
+
+			const PxReal dN = PxMax(clamp, -sep);
+			const PxReal fnNew = PxMax(0.0f, appliedForce.x + dN);
+
+			if (dN != 0.0f)
+			{
+				xi += nOut * dN;
+				xiDelta += nOut * dN;
+			}
+
+			if (frictionCoefficient > 0.0f && dN > 0.0f)
+			{
+				const PxVec3 subMove = (vi * subDt) + (xi - xiBefore);
+				const PxVec3 tang = subMove - nOut * nOut.dot(subMove);
+				const PxReal tangSq = tang.magnitudeSquared();
+				if (tangSq > 1.0e-14f)
+				{
+					const PxReal tangLen = PxSqrt(tangSq);
+					const PxReal maxFric = dN * frictionCoefficient;
+					const PxReal deltaFr = PxMin(tangLen, maxFric);
+					if (deltaFr > 0.0f)
+					{
+						const PxVec3 corr = tang * (deltaFr / tangLen);
+						xi -= corr;
+						xiDelta -= corr;
+						appliedForce.y += deltaFr;
+					}
+				}
+			}
+
+			appliedForce.x = fnNew;
+			appliedForces[cOff] = appliedForce;
+		}
+	}
+
+	const PxVec3 posCorr = xi - xiBefore;
+	sortedNewPositions[p] = make_float4(xi.x, xi.y, xi.z, xi4.w);
+	sortedDeltaP[p] = make_float4(xiDelta.x, xiDelta.y, xiDelta.z, xi4.w);
+	PxVec3 vNew = vi + posCorr * invSubDt;
+	const PxReal maxVel = data.mMaxVelocity;
+	if (maxVel < 1.0e15f)
+	{
+		const PxReal vNewSq = vNew.magnitudeSquared();
+		if (vNewSq > maxVel * maxVel)
+			vNew *= (maxVel * rsqrtf(vNewSq));
+	}
+	sortedVel[p] = make_float4(vNew.x, vNew.y, vNew.z, xi4.w);
+}
+
+extern "C" __global__ __launch_bounds__(PxgParticleSystemKernelBlockDim::PS_SOLVE, 4) void ps_avbdFinalizeVelocityLaunch(
+	PxgParticleSystem* particleSystems,
+	const PxU32* activeParticleSystems,
+	const PxgSolverSharedDescBase* sharedDesc)
+{
+	__shared__ __align__(16) PxU8 particleSystemMemory[sizeof(PxgParticleSystem)];
+	PxgParticleSystem& shParticleSystem = *(reinterpret_cast<PxgParticleSystem*>(particleSystemMemory));
+
+	const PxU32 particleId = activeParticleSystems[blockIdx.y];
+	const float* sIterData = reinterpret_cast<float*>(&particleSystems[particleId]);
+	float* dIterData = reinterpret_cast<float*>(particleSystemMemory);
+	blockCopy<float>(dIterData, sIterData, sizeof(PxgParticleSystem));
+	__syncthreads();
+
+	const PxU32 numParticles = shParticleSystem.mCommonData.mNumParticles;
+	const PxU32 p = blockIdx.x * blockDim.x + threadIdx.x;
+	if (p >= numParticles)
+		return;
+
+	// Preserve substepped end-of-step velocity while gently damping single-substep thermal spikes
+	// whenever instantaneous speed exceeds the full-step chord speed (matching PhysX finalize).
+	const float4 v4 = shParticleSystem.mSortedVelocities[p];
+	if (v4.w > 0.0f)
+	{
+		PxVec3 v(v4.x, v4.y, v4.z);
+		if (!v.isFinite())
+		{
+			v = PxVec3(0.0f);
+		}
+		else
+		{
+			const float4 dp4 = shParticleSystem.mSortedDeltaP[p];
+			const PxReal invDt = sharedDesc->invDtF32;
+			const PxVec3 chordVel(dp4.x * invDt, dp4.y * invDt, dp4.z * invDt);
+			const PxReal vSq = v.magnitudeSquared();
+			const PxReal chordSq = chordVel.magnitudeSquared();
+			// Only damp genuine oscillatory/thermal spikes (|v| > sqrt(2) * |chordVel|),
+			// leaving smooth waves and curved flow trajectories completely undamped.
+			if (vSq > 2.0f * chordSq)
+			{
+				const PxReal kVelScale = 0.85f;
+				v = v * kVelScale + chordVel * (1.0f - kVelScale);
+			}
+			const PxReal maxVel = shParticleSystem.mData.mMaxVelocity;
+			if (maxVel < 1.0e15f)
+			{
+				const PxReal clampedSq = v.magnitudeSquared();
+				if (clampedSq > maxVel * maxVel)
+					v *= (maxVel * rsqrtf(clampedSq));
+			}
+		}
+		shParticleSystem.mSortedVelocities[p] = make_float4(v.x, v.y, v.z, v4.w);
+	}
+	shParticleSystem.mAccumDeltaP[p] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+}
 

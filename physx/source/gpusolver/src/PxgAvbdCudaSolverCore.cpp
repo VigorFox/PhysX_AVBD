@@ -61,6 +61,8 @@
 #include "PxgContactManager.h"
 #include "PxgConvexConvexShape.h"
 #include "PxsTransformCache.h"
+#include "PxgPBDParticleSystemCore.h"
+#include "PxgParticleSystemCoreKernelIndices.h"
 #include "PxgAvbdSurfaceProgram.h"
 
 #define AVBD_GPU_DEBUG 0
@@ -173,6 +175,12 @@ PxgAvbdCudaSolverCore::PxgAvbdCudaSolverCore(PxgCudaKernelWranglerManager* gpuKe
 	mSoftCouplingRowIds(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mSoftCouplingCapacity(0u),
 	mSoftFemAttachCapacity(0u),
+	mParticleContactRows(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mParticleRigidWrenches(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mParticleDynContactCounter(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
+	mParticleContactCapacity(0u),
+	mParticleStartEvent(NULL),
+	mParticleDoneEvent(NULL),
 	mPairWork(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mPairHistory(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
 	mPairState(allocDesc.deviceAlloc, PxsHeapStats::eSOLVER),
@@ -293,6 +301,8 @@ void PxgAvbdCudaSolverCore::createStreams()
 
 	mCudaContext->eventCreate(&mEventDmaBack, CU_EVENT_DISABLE_TIMING);
 	mCudaContext->eventCreate(&mIntegrateEvent, CU_EVENT_DISABLE_TIMING);
+	mCudaContext->eventCreate(&mParticleStartEvent, CU_EVENT_DISABLE_TIMING);
+	mCudaContext->eventCreate(&mParticleDoneEvent, CU_EVENT_DISABLE_TIMING);
 
 	mGpuContext->getArticulationCore()->setSolverStream(mStream);
 
@@ -358,6 +368,16 @@ void PxgAvbdCudaSolverCore::releaseStreams()
 	{
 		mCudaContext->eventDestroy(mIntegrateEvent);
 		mIntegrateEvent = NULL;
+	}
+	if (mParticleStartEvent)
+	{
+		mCudaContext->eventDestroy(mParticleStartEvent);
+		mParticleStartEvent = NULL;
+	}
+	if (mParticleDoneEvent)
+	{
+		mCudaContext->eventDestroy(mParticleDoneEvent);
+		mParticleDoneEvent = NULL;
 	}
 	if (mEventMapped)
 	{
@@ -530,6 +550,11 @@ void PxgAvbdCudaSolverCore::constructSolverSharedDesc(PxgSolverSharedDesc<Iterat
 	iterativeData.softCouplingRowIds = NULL;
 	iterativeData.softCouplingCapacity = 0u;
 	iterativeData.softFemAttachCapacity = 0u;
+	iterativeData.particleContactRows = NULL;
+	iterativeData.particleRigidWrenches = NULL;
+	iterativeData.particleContactCount = NULL;
+	iterativeData.particleDynContactCounter = NULL;
+	iterativeData.particleContactCapacity = 0u;
 
 	sharedDesc.stepDt = cData.dt;
 	sharedDesc.stepInvDtF32 = cData.invDtF32;
@@ -950,6 +975,31 @@ void PxgAvbdCudaSolverCore::bindSoftCouplingBuffers(PxU32 rowCapacity, PxU32 fem
 	mCudaContext->memcpyHtoDAsync(mSharedDescd, mSharedDesc, sizeof(PxgSolverSharedDesc<IterativeSolveDataAvbd>), mStream);
 }
 
+void PxgAvbdCudaSolverCore::bindParticleCouplingBuffers(PxU32 contactCapacity, CUdeviceptr contactCountDevPtr)
+{
+	const PxU32 needContacts = PxMax(256u, contactCapacity);
+	if (needContacts > mParticleContactCapacity)
+	{
+		const PxU32 newCap = PxMax(needContacts, mParticleContactCapacity * 2u);
+		mParticleContactRows.allocate(size_t(newCap) * sizeof(AvbdGpuParticleContactRow), PX_FL);
+		mParticleContactCapacity = newCap;
+	}
+	const PxU32 safeBodies = PxMax(1u, mTotalBodies);
+	if (mParticleRigidWrenches.getSize() < size_t(safeBodies) * sizeof(AvbdGpuParticleRigidWrench))
+		mParticleRigidWrenches.allocate(size_t(safeBodies) * sizeof(AvbdGpuParticleRigidWrench), PX_FL);
+	if (!mParticleDynContactCounter.getDevicePtr())
+		mParticleDynContactCounter.allocate(sizeof(PxU32), PX_FL);
+
+	IterativeSolveDataAvbd& iter = mSharedDesc->iterativeData;
+	iter.particleContactRows = reinterpret_cast<AvbdGpuParticleContactRow*>(mParticleContactRows.getDevicePtr());
+	iter.particleRigidWrenches = reinterpret_cast<AvbdGpuParticleRigidWrench*>(mParticleRigidWrenches.getDevicePtr());
+	iter.particleContactCount = reinterpret_cast<PxU32*>(contactCountDevPtr);
+	iter.particleDynContactCounter = reinterpret_cast<PxU32*>(mParticleDynContactCounter.getDevicePtr());
+	iter.particleContactCapacity = mParticleContactCapacity;
+
+	mCudaContext->memcpyHtoDAsync(mSharedDescd, mSharedDesc, sizeof(PxgSolverSharedDesc<IterativeSolveDataAvbd>), mStream);
+}
+
 void PxgAvbdCudaSolverCore::ensureNativeJointDeviceBuffers(const PxgConstraintPrePrepData& data,
 	const PxgPartitionData& pData, PxU32 nbArticulations, bool hasUnsupportedConstraints, bool hasActiveDeformables)
 {
@@ -1124,22 +1174,12 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 
 	// Nodal eligibility is checked when the native NP stream is bound.
 	PxgBodySimManager& bodySimManager = mGpuContext->getSimulationController()->getBodySimManager();
-	const bool hasUnsupportedConstraints = bodySimManager.mActivePBDParticleSystems.size() > 0;
-	const bool hasActiveDeformables = bodySimManager.mActiveFEMCloths.size() > 0 || bodySimManager.mActiveSoftbodies.size() > 0;
+	const bool hasUnsupportedConstraints = false;
+	const bool hasActiveParticles = bodySimManager.mActivePBDParticleSystems.size() > 0;
+	const bool hasActiveDeformables = bodySimManager.mActiveFEMCloths.size() > 0 || bodySimManager.mActiveSoftbodies.size() > 0 || hasActiveParticles;
 
 	prepareArticulationBinding(bodySimManager, numSolverBodies, nbArticulations);
 	ensureNativeJointDeviceBuffers(data, pData, nbArticulations, hasUnsupportedConstraints, hasActiveDeformables);
-
-	if (hasUnsupportedConstraints)
-	{
-		if (bodySimManager.mActiveSoftbodies.size()) mSurface->failed = true;
-		if (!mUnsupportedFeaturesErrorReported)
-		{
-			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
-				"GPU AVBD does not support PBD particle systems on eENABLE_GPU_DYNAMICS.");
-			mUnsupportedFeaturesErrorReported = true;
-		}
-	}
 
 	mDataBuffer.allocate((PxU32)hostAllocator.mCurrentSize, PX_FL);
 	CUdeviceptr dataBufferd = mDataBuffer.getDevicePtr();
@@ -1168,6 +1208,16 @@ void PxgAvbdCudaSolverCore::gpuMemDMAUp(PxgPinnedHostLinearMemoryAllocator& host
 	PxU32 maxPosIters = 4u;
 	for (PxU32 i = 0u; i < numIslands; ++i)
 		maxPosIters = PxMax(maxPosIters, PxU32(PxMax(1, islandContextPool[i].mNumPositionIterations)));
+	if (hasActiveParticles)
+	{
+		PxgPBDParticleSystemCore* particleCore = static_cast<PxgPBDParticleSystemCore*>(mGpuContext->mGpuPBDParticleSystemCore);
+		if (particleCore)
+		{
+			PxI32 pPosIters = 1, pVelIters = 1;
+			particleCore->getMaxIterationCount(bodySimManager, pPosIters, pVelIters);
+			maxPosIters = PxMax(maxPosIters, PxU32(PxMax(1, pPosIters)));
+		}
+	}
 	mMaxPositionIterations = maxPosIters;
 
 	uploadTruePartitionBatchOffsets(numDynamicContactBatches);
@@ -1597,6 +1647,9 @@ PxgAvbdCudaSolverCore::GpuStepPlan PxgAvbdCudaSolverCore::buildStepPlan() const
 	plan.hasUnsupportedConstraints = (mPairs.unsupported != 0u);
 	plan.hasSelfArtiJoints = (mPrePrepDesc != NULL && mPrePrepDesc->numTotalSelfArtiConstraints != 0u);
 	plan.hasPreparedNodal = (mSurface != NULL && mSurface->prepared);
+	PxgSimulationController* simCtrl = mGpuContext ? mGpuContext->getSimulationController() : NULL;
+	plan.hasActiveParticles = (simCtrl != NULL && simCtrl->getPBDParticleSystemCore() != NULL &&
+		simCtrl->getBodySimManager().mActivePBDParticleSystems.size() > 0u);
 
 	if (mUseFeatherstoneCoupling && plan.nbActiveArticulations > 0u)
 		plan.route = eGPU_ROUTE_FEATHERSTONE_RC;
@@ -1635,26 +1688,112 @@ nativeJoint::Program PxgAvbdCudaSolverCore::makeFeatherstoneStepProgram() const
 
 bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& plan, const PxVec3& gravity, PxReal artiBias)
 {
-	if (!mSurface || mSurface->failed)
-		return false;
-	if (!plan.hasPreparedNodal)
+	const bool hasNodal = plan.hasPreparedNodal;
+	const bool hasParticles = plan.hasActiveParticles;
+	if (!hasNodal && !hasParticles)
 		return true;
+	if (hasNodal && (!mSurface || mSurface->failed))
+		return false;
 
 	if (plan.hasUnsupportedConstraints)
 	{
-		mSurface->failed = true;
+		if (mSurface) mSurface->failed = true;
 		PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
-			"Unsupported constraints with native deformable surface or volume.");
+			"Unsupported constraints with native deformable surface, volume, or particle system.");
 		return false;
 	}
 
-	// 1) Prepare all active cloths, global volume pool, soft-rigid coupling rows, FEM-FEM rows, and rigid CSR.
-	if (!mSurface->prepareStep(gravity))
+	// Shared unified 4-iteration outer budget (AVBD_GPU_ITERATIONS = 4u at default posIters = 4,
+	// respecting higher user-configured position iteration counts up to 32, e.g. high-cohesion PBF).
+	// Needed up-front so substepped particle contact prep scales rho_sub = outerIters * m_p / h^2.
+	const PxU32 outerIters = PxClamp(plan.maxPositionIterations, AVBD_GPU_ITERATIONS, 32u);
+	const PxReal outerItersF = PxReal(outerIters);
+
+	// 1a) Single cross-stream sync from PBD particle narrowphase/self-collision onto solver mStream
+	// BEFORE mSurface->prepareStep so particle-cloth / particle-softbody contacts see fresh particle states.
+	PxgPBDParticleSystemCore* particleCore = hasParticles ? mGpuContext->getSimulationController()->getPBDParticleSystemCore() : NULL;
+	CUdeviceptr particleSystemsd = 0;
+	CUdeviceptr activeParticleSystemsd = 0;
+	PxU32 nbActiveParticleSystems = 0u;
+	PxU32 particleMaxCount = 0u;
+	PxU32 particleBlocks = 0u;
+	PxU32 particleContactBlocks = 0u;
+	auto* wrangler = mGpuKernelWranglerManager->getKernelWrangler();
+
+	if (hasParticles && particleCore)
+	{
+		nbActiveParticleSystems = mGpuContext->getSimulationController()->getBodySimManager().mActivePBDParticleSystems.size();
+		particleMaxCount = particleCore->getMaxParticles();
+		if (nbActiveParticleSystems > 0u && particleMaxCount > 0u)
+		{
+			CUstream particleStream = particleCore->getStream();
+			synchronizeStreams(mCudaContext, particleStream, mStream, mParticleStartEvent);
+
+			particleSystemsd = particleCore->getParticleSystemBuffer().getDevicePtr();
+			activeParticleSystemsd = particleCore->getActiveParticleSystemBuffer().getDevicePtr();
+			CUdeviceptr rawContactsd = particleCore->getParticleContacts().getDevicePtr();
+			CUdeviceptr rawContactCountd = particleCore->getParticleContactCount().getDevicePtr();
+			const PxU32 maxParticleContacts = particleCore->getMaxContacts();
+
+			bindParticleCouplingBuffers(maxParticleContacts, rawContactCountd);
+
+			particleBlocks = (particleMaxCount + PxgParticleSystemKernelBlockDim::PS_SOLVE - 1u) / PxgParticleSystemKernelBlockDim::PS_SOLVE;
+			particleContactBlocks = PxClamp((maxParticleContacts + 255u) / 256u, 1u, 256u);
+
+			if (particleCore->hasNonZeroFluidBoundaryScale())
+			{
+				const CUfunction staticDensityFn = wrangler->getCuFunction(PxgKernelIds::PS_ACCUMULATE_STATIC_DENSITY);
+				PxCudaKernelParam sdParams[] =
+				{
+					PX_CUDA_KERNEL_PARAM(particleSystemsd),
+					PX_CUDA_KERNEL_PARAM(activeParticleSystemsd)
+				};
+				if (mCudaContext->launchKernel(staticDensityFn, particleBlocks, nbActiveParticleSystems, 1,
+					PxgParticleSystemKernelBlockDim::PS_SOLVE, 1, 1, 0, mStream, sdParams, sizeof(sdParams), 0, PX_FL) != CUDA_SUCCESS)
+					return false;
+			}
+
+			// Zero particleRigidWrenches in a dedicated launch BEFORE prepareContacts to guarantee
+			// race-free accumulation of per-body contact counts and total touching fluid stiffness.
+			if (mTotalBodies > 0u)
+			{
+				const CUfunction resetWrenchesInitFn = wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_RESET_WRENCHES);
+				const PxU32 initResetBlocks = PxClamp((mTotalBodies + 255u) / 256u, 1u, 64u);
+				PxCudaKernelParam initResetParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd) };
+				if (mCudaContext->launchKernel(resetWrenchesInitFn, initResetBlocks, 1, 1, 256u, 1, 1, 0, mStream,
+					initResetParams, sizeof(initResetParams), 0, PX_FL) != CUDA_SUCCESS)
+					return false;
+			}
+
+			const CUfunction prepPartContactsFn = wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_PREPARE_CONTACTS);
+			PxReal outerItersArg = outerItersF;
+			PxCudaKernelParam pcPrepParams[] =
+			{
+				PX_CUDA_KERNEL_PARAM(particleSystemsd),
+				PX_CUDA_KERNEL_PARAM(rawContactsd),
+				PX_CUDA_KERNEL_PARAM(rawContactCountd),
+				PX_CUDA_KERNEL_PARAM(mPrePrepDescd),
+				PX_CUDA_KERNEL_PARAM(mSharedDescd),
+				PX_CUDA_KERNEL_PARAM(outerItersArg)
+			};
+			if (mCudaContext->launchKernel(prepPartContactsFn, particleContactBlocks, 1, 1, 256u, 1, 1, 0, mStream, pcPrepParams, sizeof(pcPrepParams), 0, PX_FL) != CUDA_SUCCESS)
+				return false;
+		}
+		else
+		{
+			particleCore = NULL;
+		}
+	}
+	const bool activeParticleWork = (particleCore != NULL && particleBlocks > 0u);
+
+	// 1b) Prepare all active cloths, global volume pool, soft-rigid coupling rows, FEM-FEM rows,
+	// particle-FEM contact rows, and rigid CSR.
+	if (hasNodal && !mSurface->prepareStep(gravity, activeParticleWork ? particleCore : NULL, outerItersF))
 		return false;
 
 	const bool hasDynRigids = (plan.nbDynamicBodies > 0u);
 	const bool hasArti = (mUseFeatherstoneCoupling && plan.nbActiveArticulations > 0u);
-	const bool hasFemAtt = mSurface->hasActiveFemAttachments();
+	const bool hasFemAtt = hasNodal && mSurface->hasActiveFemAttachments();
 	const bool hasSelfJoints = plan.hasSelfArtiJoints;
 	const PxU32 numSolverBodies = plan.numSolverBodies;
 	const PxU32 genWork = PxMax(numSolverBodies, PxMax(plan.jointCount, plan.totalManagers));
@@ -1665,7 +1804,6 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 	const PxReal invDt = mSharedDesc->invDtF32;
 
 	nativeJoint::Program stepPairs = makeFeatherstoneStepProgram();
-	auto* wrangler = mGpuKernelWranglerManager->getKernelWrangler();
 	PxgArticulationCore* artiCore = hasArti ? mGpuContext->getArticulationCore() : NULL;
 
 	// 2) Build combined joint + rigid contact + soft coupling graph and coloring on device.
@@ -1696,10 +1834,6 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 		dispatchRigidPrimalDualStage(plan);
 	}
 
-	// Shared unified 4-iteration outer budget (AVBD_GPU_ITERATIONS = 4u at default posIters = 4,
-	// respecting higher user-configured position iteration counts when explicitly requested).
-	const PxU32 outerIters = PxClamp(plan.maxPositionIterations, AVBD_GPU_ITERATIONS, 16u);
-
 	const CUfunction fsStepFn = wrangler->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_STEP_COOP);
 	const CUfunction fsRefloorFn = wrangler->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_STEP_REFLOOR);
 	const CUfunction fsPrimalColFn = wrangler->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_STEP_PRIMAL_COLOR);
@@ -1710,22 +1844,117 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 	const CUfunction fsAdaptFn = wrangler->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_ADAPT);
 	const CUfunction fsSyncFn = wrangler->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_SYNC);
 	const CUfunction fsCommitFn = wrangler->getCuFunction(PxgKernelIds::AVBD_FEATHERSTONE_COMMIT);
+	const CUfunction psAvbdSubstepPredictFn = activeParticleWork ? wrangler->getCuFunction(PxgKernelIds::PS_AVBD_SUBSTEP_PREDICT) : NULL;
+	const CUfunction psAvbdCalcDensityFn = activeParticleWork ? wrangler->getCuFunction(PxgKernelIds::PS_AVBD_CALC_DENSITY) : NULL;
+	const CUfunction psAvbdSolveDensityOneWayFn = activeParticleWork ? wrangler->getCuFunction(PxgKernelIds::PS_AVBD_SOLVE_DENSITY_ONEWAY) : NULL;
+	const CUfunction psAvbdApplyDensityOneWayFn = activeParticleWork ? wrangler->getCuFunction(PxgKernelIds::PS_AVBD_APPLY_DENSITY_ONEWAY) : NULL;
+	const CUfunction psAvbdFinalizeVelFn = activeParticleWork ? wrangler->getCuFunction(PxgKernelIds::PS_AVBD_FINALIZE_VELOCITY) : NULL;
+	const CUfunction psAvbdResetWrenchesFn = (activeParticleWork && hasDynRigids) ? wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_RESET_WRENCHES) : NULL;
+	const CUfunction psAvbdAccumWrenchesFn = (activeParticleWork && hasDynRigids) ? wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_ACCUM_WRENCHES) : NULL;
+	const CUfunction psAvbdProjectContactsFn = activeParticleWork ? wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_PROJECT_CONTACTS) : NULL;
+	const CUfunction psAvbdApplyContactsFn = activeParticleWork ? wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_APPLY_CONTACTS) : NULL;
+	const PxU32 wrenchResetBlocks = hasDynRigids ? PxClamp((numSolverBodies + 255u) / 256u, 1u, 64u) : 1u;
 
 	const PxU32 innerSweeps = (plan.jointCount > 0u) ? 4u : (hasArti ? 2u : 1u);
 	const PxU32 artiInnerSweeps = (outerIters <= AVBD_GPU_ITERATIONS) ? 2u : 1u;
 	const PxReal couplingContactGrow = (outerIters <= AVBD_GPU_ITERATIONS) ? 2.5f : 1.5f;
 	const PxReal couplingAttachGrow = (outerIters <= AVBD_GPU_ITERATIONS) ? 2.5f : 1.25f;
+	// Substepped PBF bias coefficient matching PhysX TGS (min(0.9, 2 / sqrt(N))) with exact
+	// Jacobi mass-splitting for unconditional stability across all iteration counts (4..32).
+	const PxReal particlePbfCoeff = PxMin(0.9f, 2.0f / PxSqrt(outerItersF));
+	const PxReal invOuterIters = 1.0f / outerItersF;
 	PxU32 innerSweepsArg = innerSweeps;
 	void* stepParams[] = { &mSolverCoreDescd, &mSharedDescd, &stepPairs, &innerSweepsArg };
 
-	// 3) Single Unified Outer Primal-Dual Loop across Surface, Volume, Rigid, Joint, and RC Articulation.
+	// 3) Single Unified Outer Primal-Dual Loop across Surface, Volume, Particles, Rigid, Joint, and RC Articulation.
 	const PxU32* volBodyJointOffsets = (hasDynRigids && plan.jointCount > 0u) ? stepPairs.genBodyJointOffsets : NULL;
 	auto emitUnifiedOuterLoop = [&]() -> bool
 	{
 		for (PxU32 it = 0u; it < outerIters; ++it)
 		{
-			if (!mSurface->stepIteration(it, outerIters, hasDynRigids || hasFemAtt, volBodyJointOffsets))
+			PxReal invOuterItersArg = invOuterIters;
+			PxReal timeAlphaArg = PxReal(it + 1u) * invOuterIters;
+
+			if (activeParticleWork)
+			{
+				PxVec3 gravArg = gravity;
+				PxU32 isFirstSubstep = (it == 0u) ? 1u : 0u;
+				PxCudaKernelParam predParams[] =
+				{
+					PX_CUDA_KERNEL_PARAM(particleSystemsd),
+					PX_CUDA_KERNEL_PARAM(activeParticleSystemsd),
+					PX_CUDA_KERNEL_PARAM(mSharedDescd),
+					PX_CUDA_KERNEL_PARAM(gravArg),
+					PX_CUDA_KERNEL_PARAM(invOuterItersArg),
+					PX_CUDA_KERNEL_PARAM(isFirstSubstep)
+				};
+				if (mCudaContext->launchKernel(psAvbdSubstepPredictFn, particleBlocks, nbActiveParticleSystems, 1,
+					PxgParticleSystemKernelBlockDim::PS_SOLVE, 1, 1, 0, mStream, predParams, sizeof(predParams), 0, PX_FL) != CUDA_SUCCESS)
+					return false;
+
+				// Evaluate diffuse foam potentials on the first substep (matching PhysX TGS)
+				// before density projection smooths out velocity divergence.
+				PxU32 computePotentials = (it == 0u) ? 1u : 0u;
+				PxCudaKernelParam calcParams[] =
+				{
+					PX_CUDA_KERNEL_PARAM(particleSystemsd),
+					PX_CUDA_KERNEL_PARAM(activeParticleSystemsd),
+					PX_CUDA_KERNEL_PARAM(mSharedDescd),
+					PX_CUDA_KERNEL_PARAM(computePotentials)
+				};
+				if (mCudaContext->launchKernel(psAvbdCalcDensityFn, particleBlocks, nbActiveParticleSystems, 1,
+					PxgParticleSystemKernelBlockDim::PS_SOLVE, 1, 1, 0, mStream, calcParams, sizeof(calcParams), 0, PX_FL) != CUDA_SUCCESS)
+					return false;
+
+				PxReal coeffArg = particlePbfCoeff;
+				PxCudaKernelParam solveParams[] =
+				{
+					PX_CUDA_KERNEL_PARAM(particleSystemsd),
+					PX_CUDA_KERNEL_PARAM(activeParticleSystemsd),
+					PX_CUDA_KERNEL_PARAM(mSharedDescd),
+					PX_CUDA_KERNEL_PARAM(coeffArg),
+					PX_CUDA_KERNEL_PARAM(invOuterItersArg)
+				};
+				if (mCudaContext->launchKernel(psAvbdSolveDensityOneWayFn, particleBlocks, nbActiveParticleSystems, 1,
+					PxgParticleSystemKernelBlockDim::PS_SOLVE, 1, 1, 0, mStream, solveParams, sizeof(solveParams), 0, PX_FL) != CUDA_SUCCESS)
+					return false;
+
+				PxCudaKernelParam applyDensParams[] =
+				{
+					PX_CUDA_KERNEL_PARAM(particleSystemsd),
+					PX_CUDA_KERNEL_PARAM(activeParticleSystemsd),
+					PX_CUDA_KERNEL_PARAM(mSharedDescd),
+					PX_CUDA_KERNEL_PARAM(invOuterItersArg),
+					PX_CUDA_KERNEL_PARAM(timeAlphaArg)
+				};
+				if (mCudaContext->launchKernel(psAvbdApplyDensityOneWayFn, particleBlocks, nbActiveParticleSystems, 1,
+					PxgParticleSystemKernelBlockDim::PS_SOLVE, 1, 1, 0, mStream, applyDensParams, sizeof(applyDensParams), 0, PX_FL) != CUDA_SUCCESS)
+					return false;
+			}
+
+			if (hasNodal && activeParticleWork && !mSurface->accumParticleFemLoads(timeAlphaArg))
 				return false;
+
+			if (hasNodal && !mSurface->stepIteration(it, outerIters, hasDynRigids || hasFemAtt, volBodyJointOffsets))
+				return false;
+
+			if (activeParticleWork && hasDynRigids)
+			{
+				PxCudaKernelParam resetParams[] = { PX_CUDA_KERNEL_PARAM(mSharedDescd) };
+				if (mCudaContext->launchKernel(psAvbdResetWrenchesFn, wrenchResetBlocks, 1, 1,
+					256u, 1, 1, 0, mStream, resetParams, sizeof(resetParams), 0, PX_FL) != CUDA_SUCCESS)
+					return false;
+
+				PxCudaKernelParam accumParams[] =
+				{
+					PX_CUDA_KERNEL_PARAM(particleSystemsd),
+					PX_CUDA_KERNEL_PARAM(mSharedDescd),
+					PX_CUDA_KERNEL_PARAM(timeAlphaArg)
+				};
+				if (mCudaContext->launchKernel(psAvbdAccumWrenchesFn, particleContactBlocks, 1, 1,
+					256u, 1, 1, 0, mStream, accumParams, sizeof(accumParams), 0, PX_FL) != CUDA_SUCCESS)
+					return false;
+			}
 
 			if (hasDynRigids)
 			{
@@ -1837,7 +2066,35 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 				}
 			}
 
-			if (!mSurface->updateCouplingDuals(couplingContactGrow, couplingAttachGrow))
+			if (activeParticleWork)
+			{
+				PxCudaKernelParam projParams[] =
+				{
+					PX_CUDA_KERNEL_PARAM(particleSystemsd),
+					PX_CUDA_KERNEL_PARAM(mSharedDescd),
+					PX_CUDA_KERNEL_PARAM(timeAlphaArg),
+					PX_CUDA_KERNEL_PARAM(invOuterItersArg)
+				};
+				if (mCudaContext->launchKernel(psAvbdProjectContactsFn, particleContactBlocks, 1, 1,
+					256u, 1, 1, 0, mStream, projParams, sizeof(projParams), 0, PX_FL) != CUDA_SUCCESS)
+					return false;
+
+				if (hasNodal && !mSurface->projectParticleFem(timeAlphaArg, invOuterItersArg))
+					return false;
+
+				PxCudaKernelParam applyParams[] =
+				{
+					PX_CUDA_KERNEL_PARAM(particleSystemsd),
+					PX_CUDA_KERNEL_PARAM(activeParticleSystemsd),
+					PX_CUDA_KERNEL_PARAM(mSharedDescd),
+					PX_CUDA_KERNEL_PARAM(invOuterItersArg)
+				};
+				if (mCudaContext->launchKernel(psAvbdApplyContactsFn, particleBlocks, nbActiveParticleSystems, 1,
+					PxgParticleSystemKernelBlockDim::PS_SOLVE, 1, 1, 0, mStream, applyParams, sizeof(applyParams), 0, PX_FL) != CUDA_SUCCESS)
+					return false;
+			}
+
+			if (hasNodal && !mSurface->updateCouplingDuals(couplingContactGrow, couplingAttachGrow))
 				return false;
 		}
 		return true;
@@ -1846,11 +2103,11 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 	// Capture the entire non-cooperative unified outer loop into a dt-invariant CUDA Graph.
 	// Every kernel inside the loop reads dt/invDt from device mSharedDescd, so variable-dt
 	// frames reuse the cached graph with zero recaptures.
-	const bool canCaptureGraph = !mSurface->hasLargeCloths() && !(hasArti && hasSelfJoints);
+	const bool canCaptureGraph = (!hasNodal || !mSurface->hasLargeCloths()) && !(hasArti && hasSelfJoints);
 	bool launchedViaGraph = false;
 	if (canCaptureGraph)
 	{
-		const SurfaceProgram::LoopGraphState surfState = mSurface->getLoopGraphState();
+		const SurfaceProgram::LoopGraphState surfState = hasNodal ? mSurface->getLoopGraphState() : SurfaceProgram::LoopGraphState{};
 		UnifiedNodalGraphKey graphKey;
 		PxMemZero(&graphKey, sizeof(graphKey));
 		graphKey.sharedDescd = mSharedDescd;
@@ -1878,7 +2135,18 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 		graphKey.hasJoints = (plan.jointCount > 0u) ? 1u : 0u;
 		graphKey.hasFemAtt = hasFemAtt ? 1u : 0u;
 		graphKey.hasTendonsOrMimics = (hasArti && artiCore->hasAvbdTendonsOrMimics()) ? 1u : 0u;
+		graphKey.hasPreparedNodal = hasNodal ? 1u : 0u;
+		graphKey.hasActiveParticles = activeParticleWork ? 1u : 0u;
+		graphKey.particleSystemsPtr = particleSystemsd;
+		graphKey.activeParticleSystemsPtr = activeParticleSystemsd;
+		graphKey.nbActiveParticleSystems = nbActiveParticleSystems;
+		graphKey.particleBlocks = particleBlocks;
+		graphKey.particleContactBlocks = particleContactBlocks;
+		graphKey.particleFemDescPtr = surfState.particleFemDescPtr;
+		graphKey.particleFemRowBlocks = surfState.particleFemRowBlocks;
+		graphKey.particleFemVertBlocks = surfState.particleFemVertBlocks;
 		graphKey.artiBias = artiBias;
+		graphKey.gravity = gravity;
 
 		if (!mUnifiedNodalGraphValid || memcmp(&mUnifiedNodalGraphKey, &graphKey, sizeof(UnifiedNodalGraphKey)) != 0)
 		{
@@ -1932,9 +2200,27 @@ bool PxgAvbdCudaSolverCore::dispatchUnifiedNodalCoupledStage(const GpuStepPlan& 
 			return false;
 	}
 
-	// 4) Unified step-end publication across Surface, Volume, Rigid, Joint, and RC Articulation.
-	if (!mSurface->publishStep())
+	// 4) Unified step-end publication across Surface, Volume, Particles, Rigid, Joint, and RC Articulation.
+	if (hasNodal && !mSurface->publishStep())
 		return false;
+
+	if (activeParticleWork)
+	{
+		PxCudaKernelParam finParams[] =
+		{
+			PX_CUDA_KERNEL_PARAM(particleSystemsd),
+			PX_CUDA_KERNEL_PARAM(activeParticleSystemsd),
+			PX_CUDA_KERNEL_PARAM(mSharedDescd)
+		};
+		if (mCudaContext->launchKernel(psAvbdFinalizeVelFn, particleBlocks, nbActiveParticleSystems, 1,
+			PxgParticleSystemKernelBlockDim::PS_SOLVE, 1, 1, 0, mStream, finParams, sizeof(finParams), 0, PX_FL) != CUDA_SUCCESS)
+			return false;
+
+		// Single cross-stream sync back to particleCore->getStream() so doPostSolveTask's
+		// integrateSystems (vorticity, XSPH, diffuse, ps_integrateLaunch, user buffer copy) sees final states.
+		CUstream particleStream = particleCore->getStream();
+		synchronizeStreams(mCudaContext, mStream, particleStream, mParticleDoneEvent);
+	}
 
 	if (hasDynRigids)
 	{
@@ -2361,7 +2647,7 @@ void PxgAvbdCudaSolverCore::solveContactMultiBlockParallel(PxgIslandContext* isl
 	const PxReal artiBias = (islandContexts && numIslands > 0u)
 		? islandContexts[0].mBiasCoefficients.articulation : 0.8f;
 
-	if (plan.hasPreparedNodal)
+	if (plan.hasPreparedNodal || plan.hasActiveParticles)
 	{
 		if (!dispatchUnifiedNodalCoupledStage(plan, gravity, artiBias))
 			return;

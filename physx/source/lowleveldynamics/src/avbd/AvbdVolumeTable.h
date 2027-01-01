@@ -120,6 +120,7 @@ struct AvbdGlobalVolumePool
 	PxReal* vertStiff;                          // totalVerts (nodal elastic stiffness for contact conditioning)
 	PxU32* coupleHeads;                         // totalVerts (AvbdGpuCouplingRow list)
 	PxU32* femAttachHeads;                      // totalVerts (AvbdGpuFemAttachRow list)
+	const AvbdGpuParticleFemVertLoad* particleFemLoads; // totalVerts (O(1) particle-fluid load, NULL if no particles)
 	PxReal* tetMinJ;                            // totalTets
 	PxMat33* startMetrics;                      // totalTets (NULL when no actor has elasticityDamping)
 	PxU32* actorInvalid;                        // nbActiveActors

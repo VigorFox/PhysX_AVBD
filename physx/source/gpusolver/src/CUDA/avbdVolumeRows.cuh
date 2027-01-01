@@ -291,6 +291,29 @@ __device__ __noinline__ void solveVertex3x3(
 		}
 	}
 
+	// 3b) O(1) aggregated particle-fluid contact load & added-mass Hessian on vertex v.
+	if (pool.particleFemLoads)
+	{
+		const AvbdGpuParticleFemVertLoad ld = pool.particleFemLoads[v];
+		const PxReal hTrace = ld.h00 + ld.h11 + ld.h22;
+		if (hTrace > 0.0f || ld.gx != 0.0f || ld.gy != 0.0f || ld.gz != 0.0f)
+		{
+			const PxMat33 hLd(
+				PxVec3(ld.h00, ld.h01, ld.h02),
+				PxVec3(ld.h01, ld.h11, ld.h12),
+				PxVec3(ld.h02, ld.h12, ld.h22));
+			const PxVec3 dpRef = p - PxVec3(ld.refX, ld.refY, ld.refZ);
+			const PxVec3 gw = PxVec3(ld.gx, ld.gy, ld.gz) + hLd * dpRef;
+			g += gw;
+			H += hLd;
+			if (hasVisc)
+			{
+				qg += gw;
+				qh += hLd;
+			}
+		}
+	}
+
 	// 4) Solve 3x3 SPD system: H * dp = -g.
 	PxVec3 dp(0.0f);
 	if (!support.solve(H, g, dp))
@@ -685,6 +708,28 @@ __device__ __forceinline__ void solveVertex3x3SubWarp8(
 					}
 				}
 				ref = (side == 0u) ? fRow.next0[k] : fRow.next1[k];
+			}
+		}
+
+		if (pool.particleFemLoads)
+		{
+			const AvbdGpuParticleFemVertLoad ld = pool.particleFemLoads[v];
+			const PxReal hTrace = ld.h00 + ld.h11 + ld.h22;
+			if (hTrace > 0.0f || ld.gx != 0.0f || ld.gy != 0.0f || ld.gz != 0.0f)
+			{
+				const PxMat33 hLd(
+					PxVec3(ld.h00, ld.h01, ld.h02),
+					PxVec3(ld.h01, ld.h11, ld.h12),
+					PxVec3(ld.h02, ld.h12, ld.h22));
+				const PxVec3 dpRef = p - PxVec3(ld.refX, ld.refY, ld.refZ);
+				const PxVec3 gw = PxVec3(ld.gx, ld.gy, ld.gz) + hLd * dpRef;
+				g += gw;
+				H += hLd;
+				if (hasVisc)
+				{
+					qg += gw;
+					qh += hLd;
+				}
 			}
 		}
 

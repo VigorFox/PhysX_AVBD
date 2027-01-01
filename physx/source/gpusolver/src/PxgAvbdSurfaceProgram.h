@@ -136,6 +136,10 @@ public:
 	CUfunction softCoupleCsr = NULL;
 	CUfunction softCoupleSyncFem = NULL;
 	CUfunction softCoupleDual = NULL;
+	CUfunction particleFemPrepare = NULL;
+	CUfunction particleFemResetLoads = NULL;
+	CUfunction particleFemAccumLoads = NULL;
+	CUfunction particleFemProject = NULL;
 
 	// Surface scene-wide device buffers.
 	PxgTypedCudaBuffer<float> queryDistances;
@@ -143,6 +147,19 @@ public:
 	PxgTypedCudaBuffer<SurfaceTable> activeClothTablesDev;
 	PxgTypedCudaBuffer<PxU32> clothSlotToActiveDev;
 	PxgTypedCudaBuffer<PxU32> compactClothIndicesDev;
+	PxgTypedCudaBuffer<PxU32> activeClothVertOffsetsDev;
+	PxgTypedCudaBuffer<PxU32> activeClothSlotsDev;
+	PxgTypedCudaBuffer<AvbdGpuParticleFemDesc> particleFemDescDev;
+	PxgTypedCudaBuffer<AvbdGpuParticleFemContactRow> particleFemRowsDev;
+	PxgTypedCudaBuffer<PxU32> particleFemCountDev;
+	PxgTypedCudaBuffer<AvbdGpuParticleFemVertLoad> particleFemLoadsDev;
+	PxU32 mParticleFemRowCap = 0u;
+	PxU32 mParticleFemRowBlocks = 0u;
+	PxU32 mParticleFemVertBlocks = 0u;
+	PxU32 mTotalActiveClothVerts = 0u;
+	bool mParticleFemActive = false;
+	PxArray<PxU32> mHostActiveClothVertOffsets;
+	PxArray<PxU32> mHostActiveClothSlots;
 
 	// Global batched volume SoA pool device buffers.
 	AvbdGlobalVolumePool volPool = {};
@@ -265,7 +282,12 @@ public:
 		softCoupleSyncFem = wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_COUPLE_SYNC_FEM);
 		softCoupleDual = wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_COUPLE_DUAL);
 		femFemCompile = wrangler->getCuFunction(PxgKernelIds::AVBD_FEM_FEM_COMPILE);
-		if (softCoupleReset && softCoupleCsr && softCoupleSyncFem && softCoupleDual && femFemCompile)
+		particleFemPrepare = wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_FEM_PREPARE);
+		particleFemResetLoads = wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_FEM_RESET_LOADS);
+		particleFemAccumLoads = wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_FEM_ACCUM_LOADS);
+		particleFemProject = wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_FEM_PROJECT);
+		if (softCoupleReset && softCoupleCsr && softCoupleSyncFem && softCoupleDual && femFemCompile &&
+			particleFemPrepare && particleFemResetLoads && particleFemAccumLoads && particleFemProject)
 			return true;
 		fatalError = true;
 		failed = true;
@@ -733,6 +755,9 @@ public:
 		PxU32 volTotalVerts;
 		PxU32 volNbColors;
 		PxU32 couplingBlocks;
+		CUdeviceptr particleFemDescPtr;
+		PxU32 particleFemRowBlocks;
+		PxU32 particleFemVertBlocks;
 	};
 
 	LoopGraphState getLoopGraphState() const
@@ -749,6 +774,9 @@ public:
 		st.volTotalVerts = (volPool.nbActiveActors > 0u) ? volPool.totalVerts : 0u;
 		st.volNbColors = (volPool.nbActiveActors > 0u) ? volPool.nbColors : 0u;
 		st.couplingBlocks = PxClamp((PxMax(mTotalCouplingEst, mFemAttachCap) + 255u) / 256u, 1u, 64u);
+		st.particleFemDescPtr = mParticleFemActive ? particleFemDescDev.getDevicePtr() : 0;
+		st.particleFemRowBlocks = mParticleFemActive ? mParticleFemRowBlocks : 0u;
+		st.particleFemVertBlocks = mParticleFemActive ? mParticleFemVertBlocks : 0u;
 		return st;
 	}
 
@@ -760,6 +788,12 @@ public:
 		, activeClothTablesDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
 		, clothSlotToActiveDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
 		, compactClothIndicesDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, activeClothVertOffsetsDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, activeClothSlotsDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, particleFemDescDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, particleFemRowsDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, particleFemCountDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, particleFemLoadsDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
 		, volPoolDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
 		, volActorsDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
 	{
@@ -971,15 +1005,45 @@ public:
 		prepared = (!mActiveClothIndices.empty() || !mActiveVolumeIndices.empty()) && !failed;
 	}
 
-	bool prepareStep(const PxVec3& gravity)
+	bool prepareStep(const PxVec3& gravity, PxgPBDParticleSystemCore* particleCore = NULL, PxReal particleOuterItersF = 4.0f)
 	{
 		if (failed || !prepared)
 			return false;
+		mParticleFemActive = false;
+		mTotalActiveClothVerts = 0u;
 		auto* controller = solver.mGpuContext->getSimulationController();
 		auto* simCore = controller->getSimulationCore();
 		const auto& simMgr = controller->getBodySimManager();
 		const PxU32 numRigid = PxMax(1u, solver.mTotalBodies);
 		const PxU32 hasJoints = (solver.mPairs.count > 0u || solver.mNbActiveArticulations > 0u) ? 1u : 0u;
+
+		// Pre-allocate unified per-FEM-vertex particle-fluid load buffer so activeClothTablesDev
+		// and volPoolDev bind valid pointers on their single upload.
+		const bool hasActiveParticles = (particleCore != NULL &&
+			simMgr.mActivePBDParticleSystems.size() > 0u &&
+			particleCore->getMaxParticles() > 0u &&
+			particleCore->getNbTotalParticleSystems() > 0u);
+		mHostActiveClothVertOffsets.forceSize_Unsafe(0);
+		mHostActiveClothSlots.forceSize_Unsafe(0);
+		PxU32 cVertCursor = 0u;
+		for (PxU32 i = 0u; i < mActiveClothIndices.size(); ++i)
+		{
+			const ClothAsset& ca = *mCloths[mActiveClothIndices[i]];
+			mHostActiveClothVertOffsets.pushBack(cVertCursor);
+			mHostActiveClothSlots.pushBack(ca.slot);
+			cVertCursor += ca.table.count;
+		}
+		mHostActiveClothVertOffsets.pushBack(cVertCursor);
+		mTotalActiveClothVerts = cVertCursor;
+		const PxU32 totalFemVerts = mTotalActiveClothVerts + ((volPool.nbActiveActors > 0u) ? volPool.totalVerts : 0u);
+		const AvbdGpuParticleFemVertLoad* pfLoadsBase = NULL;
+		if (hasActiveParticles && totalFemVerts > 0u)
+		{
+			const size_t needBytes = size_t(totalFemVerts) * sizeof(AvbdGpuParticleFemVertLoad);
+			if (particleFemLoadsDev.getSize() < needBytes)
+				particleFemLoadsDev.allocate(needBytes, PX_FL);
+			pfLoadsBase = reinterpret_cast<const AvbdGpuParticleFemVertLoad*>(particleFemLoadsDev.getDevicePtr());
+		}
 
 		// 1) Reset unified coupling counters and per-body coupling counts.
 		{
@@ -1008,6 +1072,7 @@ public:
 				t.gravity = (surf && (surf->getCore().actorFlags & PxActorFlag::eDISABLE_GRAVITY)) ? PxVec3(0.f) : gravity;
 				t.linearDamping = surf ? PxMax(0.f, surf->getCore().linearDamping) : 0.f;
 				t.maxLinearVelocity = surf ? surf->getCore().maxLinearVelocity : PX_MAX_REAL;
+				t.particleFemLoads = pfLoadsBase ? (pfLoadsBase + mHostActiveClothVertOffsets[i]) : NULL;
 				mHostActiveClothTables.pushBack(t);
 				mMaxActiveClothVerts = PxMax(mMaxActiveClothVerts, t.count);
 				if (t.slot < mHostClothSlotToActive.size())
@@ -1149,6 +1214,7 @@ public:
 			volPool.nbRigidAttach = simCore->getNbRigidSoftBodyAttachments();
 			volPool.rawAttach = volPool.nbRigidAttach ? reinterpret_cast<const PxgFEMRigidAttachment*>(simCore->getRigidSoftBodyAttachments().mPtr) : NULL;
 			volPool.activeAttachIds = volPool.nbRigidAttach ? reinterpret_cast<const PxU32*>(simCore->getActiveRigidSoftBodyAttachments().mPtr) : NULL;
+			volPool.particleFemLoads = pfLoadsBase ? (pfLoadsBase + mTotalActiveClothVerts) : NULL;
 			const CUdeviceptr prevPoolPtr = volPoolDev.getDevicePtr();
 			volPoolDev.allocate(sizeof(AvbdGlobalVolumePool), PX_FL);
 			const bool poolChanged = !volPoolUploaded || prevPoolPtr != volPoolDev.getDevicePtr() ||
@@ -1256,6 +1322,102 @@ public:
 			void* csrArgs[] = { &solver.mSharedDescd };
 			if (!check(solver.mCudaContext->launchKernel(softCoupleCsr, 1u, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, csrArgs, NULL, PX_FL), "build soft coupling CSR"))
 				return false;
+		}
+
+		// 5b) Compile particle <-> cloth & particle <-> softbody contacts BEFORE surfacePrepareBatch
+		//     so any cloth touching fluid increments femAttachCount and joins the unified 4-iter loop.
+		if (hasActiveParticles && totalFemVerts > 0u)
+		{
+			const PxU32 nbTotalPS = particleCore->getNbTotalParticleSystems();
+			if (!mActiveClothIndices.empty())
+			{
+				activeClothVertOffsetsDev.allocate(size_t(mHostActiveClothVertOffsets.size()) * sizeof(PxU32), PX_FL);
+				activeClothSlotsDev.allocate(size_t(mHostActiveClothSlots.size()) * sizeof(PxU32), PX_FL);
+				if (!check(solver.mCudaContext->memcpyHtoDAsync(activeClothVertOffsetsDev.getDevicePtr(),
+						mHostActiveClothVertOffsets.begin(), size_t(mHostActiveClothVertOffsets.size()) * sizeof(PxU32), solver.mStream), "upload cloth vert offsets") ||
+					!check(solver.mCudaContext->memcpyHtoDAsync(activeClothSlotsDev.getDevicePtr(),
+						mHostActiveClothSlots.begin(), size_t(mHostActiveClothSlots.size()) * sizeof(PxU32), solver.mStream), "upload cloth slots"))
+					return false;
+			}
+
+			auto* clothCore = !mActiveClothIndices.empty() ? controller->getFEMClothCore() : NULL;
+			auto* sbCore = (volPool.nbActiveActors > 0u) ? controller->getSoftBodyCore() : NULL;
+			const PxU32 clothCap = clothCore ? PxU32(clothCore->getParticleContactInfos().getSize() / sizeof(PxgFemOtherContactInfo)) : 0u;
+			const PxU32 volCap = sbCore ? PxU32(sbCore->getParticleContactInfos().getSize() / sizeof(PxgFemOtherContactInfo)) : 0u;
+			const PxU32 needRows = PxMax(256u, clothCap + volCap);
+			if (needRows > mParticleFemRowCap)
+			{
+				const PxU32 newCap = PxMax(needRows, mParticleFemRowCap * 2u);
+				particleFemRowsDev.allocate(size_t(newCap) * sizeof(AvbdGpuParticleFemContactRow), PX_FL);
+				mParticleFemRowCap = newCap;
+			}
+			if (!particleFemCountDev.getDevicePtr())
+				particleFemCountDev.allocate(sizeof(PxU32), PX_FL);
+			if (!particleFemDescDev.getDevicePtr())
+				particleFemDescDev.allocate(sizeof(AvbdGpuParticleFemDesc), PX_FL);
+
+			auto* materials = solver.mGpuContext->getNarrowphaseCore();
+			const auto& clothMatBuf = materials->mGpuFEMClothMaterialManager.mGpuMaterialBuffer;
+			const auto& softMatBuf = materials->mGpuFEMMaterialManager.mGpuMaterialBuffer;
+
+			AvbdGpuParticleFemDesc pfDesc = {};
+			pfDesc.particleSystems = reinterpret_cast<PxgParticleSystem*>(particleCore->getParticleSystemBuffer().getDevicePtr());
+			pfDesc.nbTotalParticleSystems = nbTotalPS;
+
+			pfDesc.cloths = !mActiveClothIndices.empty() ? reinterpret_cast<PxgFEMCloth*>(simCore->getFEMClothBuffer().getDevicePtr()) : NULL;
+			pfDesc.clothTables = !mActiveClothIndices.empty() ? reinterpret_cast<const SurfaceTable*>(activeClothTablesDev.getDevicePtr()) : NULL;
+			pfDesc.clothSlotToActive = !mActiveClothIndices.empty() ? reinterpret_cast<const PxU32*>(clothSlotToActiveDev.getDevicePtr()) : NULL;
+			pfDesc.activeClothVertOffsets = !mActiveClothIndices.empty() ? reinterpret_cast<const PxU32*>(activeClothVertOffsetsDev.getDevicePtr()) : NULL;
+			pfDesc.activeClothSlots = !mActiveClothIndices.empty() ? reinterpret_cast<const PxU32*>(activeClothSlotsDev.getDevicePtr()) : NULL;
+			pfDesc.nbActiveCloths = mActiveClothIndices.size();
+			pfDesc.numClothSlots = mNumClothSlots;
+			pfDesc.totalClothVerts = mTotalActiveClothVerts;
+
+			pfDesc.softBodies = (volPool.nbActiveActors > 0u) ? softBodies : NULL;
+			pfDesc.volPool = (volPool.nbActiveActors > 0u) ? reinterpret_cast<const AvbdGlobalVolumePool*>(volPoolDev.getDevicePtr()) : NULL;
+			pfDesc.totalFemVerts = totalFemVerts;
+
+			if (clothCore && clothCap > 0u)
+			{
+				pfDesc.clothContactInfos = clothCore->getParticleContactInfos().getTypedPtr();
+				pfDesc.clothNormalPens = clothCore->getParticleNormalPens().getTypedPtr();
+				pfDesc.clothBarycentrics = clothCore->getParticleBarycentrics().getTypedPtr();
+				pfDesc.clothContactCount = clothCore->getParticleContactCount().getTypedPtr();
+				pfDesc.clothContactCapacity = clothCap;
+			}
+			if (sbCore && volCap > 0u)
+			{
+				pfDesc.volContactInfos = sbCore->getParticleContactInfos().getTypedPtr();
+				pfDesc.volNormalPens = sbCore->getParticleNormalPens().getTypedPtr();
+				pfDesc.volBarycentrics = sbCore->getParticleBarycentrics().getTypedPtr();
+				pfDesc.volContactCount = sbCore->getParticleContactCount().getTypedPtr();
+				pfDesc.volContactCapacity = volCap;
+			}
+			pfDesc.clothMaterials = reinterpret_cast<const PxsDeformableSurfaceMaterialData*>(clothMatBuf.getDevicePtr());
+			pfDesc.clothMaterialCount = PxU32(clothMatBuf.getSize() / sizeof(PxsDeformableSurfaceMaterialData));
+			pfDesc.volMaterials = reinterpret_cast<const PxsDeformableVolumeMaterialData*>(softMatBuf.getDevicePtr());
+			pfDesc.volMaterialCount = PxU32(softMatBuf.getSize() / sizeof(PxsDeformableVolumeMaterialData));
+
+			pfDesc.rows = reinterpret_cast<AvbdGpuParticleFemContactRow*>(particleFemRowsDev.getDevicePtr());
+			pfDesc.rowCount = reinterpret_cast<PxU32*>(particleFemCountDev.getDevicePtr());
+			pfDesc.rowCapacity = mParticleFemRowCap;
+			pfDesc.vertLoads = reinterpret_cast<AvbdGpuParticleFemVertLoad*>(particleFemLoadsDev.getDevicePtr());
+
+			if (!check(solver.mCudaContext->memcpyHtoDAsync(particleFemDescDev.getDevicePtr(), &pfDesc,
+					sizeof(AvbdGpuParticleFemDesc), solver.mStream), "upload particle-FEM desc") ||
+				!check(solver.mCudaContext->memsetD32Async(particleFemCountDev.getDevicePtr(), 0u, 1u, solver.mStream), "zero particle-FEM count"))
+				return false;
+
+			CUdeviceptr descPtr = particleFemDescDev.getDevicePtr();
+			mParticleFemRowBlocks = PxClamp((needRows + 255u) / 256u, 1u, 128u);
+			mParticleFemVertBlocks = PxClamp((totalFemVerts + 255u) / 256u, 1u, 128u);
+			PxReal outerItersArg = particleOuterItersF;
+			void* prepArgs[] = { &descPtr, &solver.mSharedDescd, &outerItersArg };
+			void* resetArgs[] = { &descPtr };
+			if (!check(solver.mCudaContext->launchKernel(particleFemPrepare, mParticleFemRowBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, prepArgs, NULL, PX_FL), "particle-FEM prepare") ||
+				!check(solver.mCudaContext->launchKernel(particleFemResetLoads, mParticleFemVertBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, resetArgs, NULL, PX_FL), "particle-FEM reset loads init"))
+				return false;
+			mParticleFemActive = true;
 		}
 
 		// 6) Prepare surfaces (uncoupled compact sheets finish in 4 substeps; coupled/large sheets build OGC + seed).
@@ -1370,6 +1532,29 @@ public:
 				return false;
 		}
 		return !failed;
+	}
+
+	bool accumParticleFemLoads(PxReal timeAlpha)
+	{
+		if (failed || !mParticleFemActive)
+			return !failed;
+		CUdeviceptr descPtr = particleFemDescDev.getDevicePtr();
+		PxReal alphaArg = timeAlpha;
+		void* resetArgs[] = { &descPtr };
+		void* accumArgs[] = { &descPtr, &alphaArg };
+		return check(solver.mCudaContext->launchKernel(particleFemResetLoads, mParticleFemVertBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, resetArgs, NULL, PX_FL), "particle-FEM reset loads") &&
+			check(solver.mCudaContext->launchKernel(particleFemAccumLoads, mParticleFemRowBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, accumArgs, NULL, PX_FL), "particle-FEM accum loads");
+	}
+
+	bool projectParticleFem(PxReal timeAlpha, PxReal invOuterIters)
+	{
+		if (failed || !mParticleFemActive)
+			return !failed;
+		CUdeviceptr descPtr = particleFemDescDev.getDevicePtr();
+		PxReal alphaArg = timeAlpha;
+		PxReal invNArg = invOuterIters;
+		void* pfArgs[] = { &descPtr, &solver.mSharedDescd, &alphaArg, &invNArg };
+		return check(solver.mCudaContext->launchKernel(particleFemProject, mParticleFemRowBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, pfArgs, NULL, PX_FL), "particle-FEM project");
 	}
 
 	bool updateCouplingDuals(PxReal contactGrow, PxReal attachGrow)
