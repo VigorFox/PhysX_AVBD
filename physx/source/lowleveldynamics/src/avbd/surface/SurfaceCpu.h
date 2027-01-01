@@ -203,8 +203,12 @@ public:
         work.pushBack({ProlongWrite,t.count,0});
         work.pushBack({Recenter,0,0});
         work.pushBack({Snapshot,t.count,0});
-        for(PxU32 c=0;c<t.colors;++c)
+        const bool revColors=(iteration&1u)!=0u;
+        for(PxU32 ci=0;ci<t.colors;++ci)
+        {
+            const PxU32 c=revColors?(t.colors-1u-ci):ci;
             work.pushBack({Color,t.colorEnds[c+1]-t.colorEnds[c],t.colorEnds[c]});
+        }
         work.pushBack({Dual,0,0});
         if(iteration+1==iterations)
             work.pushBack({Accept,t.count,0});

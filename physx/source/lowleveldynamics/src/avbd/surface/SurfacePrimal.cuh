@@ -647,8 +647,10 @@ AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt
     recenterSurfaceEndPlanes(t,fc,tid,stride);
     for(PxU32 i=tid;i<t.count;i+=stride)t.snapshot[i]=xyz(fc.mPosition_InvMass[i]);
     surfaceBarrier<BlockLocal>();
-    for(PxU32 c=0;c<t.colors;++c)
+    const bool revColors=(iteration&1u)!=0u;
+    for(PxU32 ci=0;ci<t.colors;++ci)
     {
+        const PxU32 c=revColors?(t.colors-1u-ci):ci;
         for(PxU32 j=t.colorEnds[c]+tid;j<t.colorEnds[c+1];j+=stride)
             solveSurfaceNode<false>(t,fc,t.order[j],dt,substepped,livePoses);
         surfaceBarrier<BlockLocal>();

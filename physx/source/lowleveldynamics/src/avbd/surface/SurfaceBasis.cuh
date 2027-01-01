@@ -31,23 +31,16 @@
 AVBD_SHEET_FN void restrictSurfaceBasis(const SurfaceTable& t, const SurfaceView& fc,
     float dt, const SurfaceLevel& level, PxU32 i, PxU32 lane, PxU32 width)
 {
-        PxVec3 g(0), moment(0), centroid(0);
-        const PxU32 begin=level.offsets[i],end=level.offsets[i+1];
-        const PxVec3 pivot=begin<end?xyz(fc.mPosition_InvMass[level.terms[begin].vertex]):PxVec3(0);
-        float mass=0, second=0, extraStiff=0;
+        (void)fc;
+        PxVec3 g(0);
+        float mass=0, extraStiff=0;
         for(PxU32 j=level.offsets[i]+lane;j<level.offsets[i+1];j+=width)
         {
             const auto term=level.terms[j];
             const auto inv=t.state[term.vertex].invMass;
             if(inv>0)
             {
-                const PxVec3 arm=xyz(fc.mPosition_InvMass[term.vertex])-pivot;
-                const float m=term.weight/inv;
-                const PxVec3 force=t.residual[term.vertex]*term.weight;
-                centroid+=arm*m;
-                second+=arm.magnitudeSquared()*m;
-                moment+=arm.cross(force);
-                g+=force;
+                g+=t.residual[term.vertex]*term.weight;
                 mass+=term.weight/inv;
                 extraStiff+=t.snapshot[term.vertex].x*term.weight;
             }
@@ -58,25 +51,20 @@ AVBD_SHEET_FN void restrictSurfaceBasis(const SurfaceTable& t, const SurfaceView
             g.x+=__shfl_down_sync(0xffffffffu,g.x,offset);
             g.y+=__shfl_down_sync(0xffffffffu,g.y,offset);
             g.z+=__shfl_down_sync(0xffffffffu,g.z,offset);
-            for(PxU32 c=0;c<3;++c)
-            {
-                centroid[c]+=__shfl_down_sync(0xffffffffu,centroid[c],offset);
-                moment[c]+=__shfl_down_sync(0xffffffffu,moment[c],offset);
-            }
-            second+=__shfl_down_sync(0xffffffffu,second,offset);
             mass+=__shfl_down_sync(0xffffffffu,mass,offset);
             extraStiff+=__shfl_down_sync(0xffffffffu,extraStiff,offset);
         }
 #endif
         if(!lane)
         {
+            // Use the assembled Galerkin diagonal (already bounded by the P-wave
+            // modulus 2*mu+lambda >= ~1.56x average 2D membrane stiffness, covering
+            // Q1 Jacobi spectral radius ~1.33-1.45 without 2.5-2.85x element-L1
+            // over-damping) and pure translational prolongation (no unbounded
+            // linearized cluster rotations that induce tangential shear pinches).
             const float dampFactor=1.f+PxMax(0.f,t.elasticDamp/dt);
-            const float diagonal=level.stiffness[i]*dampFactor+extraStiff+mass/(dt*dt);
+            const float diagonal=level.diagonal[i]*dampFactor+extraStiff+mass/(dt*dt);
             level.delta[i]=diagonal>0?-g/diagonal:PxVec3(0);
-            const PxVec3 center=mass>0?centroid/mass:PxVec3(0);
-            const float radius2=mass>0?second/mass-center.magnitudeSquared():0;
-            level.centers[i]=pivot+center;
-            level.rotations[i]=radius2>0&&diagonal>0?-(moment-center.cross(g))/(diagonal*radius2):PxVec3(0);
         }
 }
 
@@ -88,10 +76,7 @@ AVBD_SHEET_FN PxVec3 prolongSurfaceBasisPos(const SurfaceTable& t, const Surface
         const auto b=level.interpolation[v];
         PxVec3 delta(0);
         for(PxU32 k=0;k<4;++k)
-        {
-            const PxU32 i=b.id[k];
-            delta+=(level.delta[i]+level.rotations[i].cross(xyz(x)-level.centers[i]))*b.w[k];
-        }
+            delta+=level.delta[b.id[k]]*b.w[k];
         const auto normal=t.supportNormals[v];
         delta-=normal*normal.dot(delta);
         return projectSurfaceOgc(t,fc,v,admissibleRigid(t,fc,v,xyz(x)+delta),xyz(x));

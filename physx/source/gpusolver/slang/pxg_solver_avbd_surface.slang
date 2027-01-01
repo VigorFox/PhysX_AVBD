@@ -2496,19 +2496,11 @@ void avbdSurfSeedSpv(AvbdSurfTableSpv t, float4* posArr, uint tid, uint stride)
 
 void avbdSurfRestrictBasisSpv(AvbdSurfTableSpv t, float4* posArr, float dt, AvbdSurfLevelSpv level, uint i)
 {
+    (void)posArr;
     PxgVec3 g = pxgVec3Zero();
-    PxgVec3 moment = pxgVec3Zero();
-    PxgVec3 centroid = pxgVec3Zero();
     const uint beg = level.offsets[i];
     const uint end = level.offsets[i + 1u];
-    PxgVec3 pivot = pxgVec3Zero();
-    if (beg < end)
-    {
-        const float4 pf = posArr[level.terms[beg].vertex];
-        pivot = pxgVec3(pf.x, pf.y, pf.z);
-    }
     float mass = 0.0f;
-    float second = 0.0f;
     float extraStiff = 0.0f;
     for (uint j = beg; j < end; ++j)
     {
@@ -2516,27 +2508,14 @@ void avbdSurfRestrictBasisSpv(AvbdSurfTableSpv t, float4* posArr, float dt, Avbd
         const float inv = t.state[term.vertex].invMass;
         if (inv > 0.0f)
         {
-            const float4 pf = posArr[term.vertex];
-            const PxgVec3 arm = pxgVec3(pf.x, pf.y, pf.z) - pivot;
-            const float m = term.weight / inv;
-            const PxgVec3 force = t.residual[term.vertex] * term.weight;
-            centroid = centroid + arm * m;
-            second += pxgDot(arm, arm) * m;
-            moment = moment + pxgCross(arm, force);
-            g = g + force;
-            mass += m;
+            g = g + t.residual[term.vertex] * term.weight;
+            mass += term.weight / inv;
             extraStiff += t.snapshot[term.vertex].x * term.weight;
         }
     }
     const float dampFactor = 1.0f + max(0.0f, t.elasticDamp / dt);
-    const float diag = level.stiffness[i] * dampFactor + extraStiff + mass / (dt * dt);
+    const float diag = level.diagonal[i] * dampFactor + extraStiff + mass / (dt * dt);
     level.delta[i] = (diag > 0.0f) ? (g * (-1.0f / diag)) : pxgVec3Zero();
-    const PxgVec3 center = (mass > 0.0f) ? (centroid * (1.0f / mass)) : pxgVec3Zero();
-    const float radius2 = (mass > 0.0f) ? (second / mass - pxgDot(center, center)) : 0.0f;
-    level.centers[i] = pivot + center;
-    level.rotations[i] = (radius2 > 0.0f && diag > 0.0f)
-        ? ((moment - pxgCross(center, g)) * (-1.0f / (diag * radius2)))
-        : pxgVec3Zero();
 }
 
 PxgVec3 avbdSurfProlongBasisPosSpv(AvbdSurfTableSpv t, float4* posArr, AvbdSurfLevelSpv level, uint v)
@@ -2548,10 +2527,7 @@ PxgVec3 avbdSurfProlongBasisPosSpv(AvbdSurfTableSpv t, float4* posArr, AvbdSurfL
     const AvbdSurfBasisNodeSpv b = level.interpolation[v];
     PxgVec3 delta = pxgVec3Zero();
     for (uint k = 0u; k < 4u; ++k)
-    {
-        const uint i = b.id[k];
-        delta = delta + (level.delta[i] + pxgCross(level.rotations[i], x - level.centers[i])) * b.w[k];
-    }
+        delta = delta + level.delta[b.id[k]] * b.w[k];
     const PxgVec3 normal = t.supportNormals[v];
     delta = delta - normal * pxgDot(normal, delta);
     const PxgVec3 cand = avbdSurfAdmissibleRigidSpv(false, t, posArr, v, x + delta);
@@ -2672,8 +2648,10 @@ void avbdSurfPrimalSpv(
     avbdSurfBasisPrimalSpv(t, posArr, dt, tid, stride, lvl, livePoses);
     avbdSurfRecenterEndPlanesSpv(t, tid, stride);
     pxgStorageGroupBarrier();
-    for (uint c = 0u; c < t.colors; ++c)
+    const bool revColors = (iteration & 1u) != 0u;
+    for (uint ci = 0u; ci < t.colors; ++ci)
     {
+        const uint c = revColors ? (t.colors - 1u - ci) : ci;
         const uint cBeg = t.colorEnds[c];
         const uint cEnd = t.colorEnds[c + 1u];
         for (uint j = cBeg + tid; j < cEnd; j += stride)
@@ -4039,8 +4017,7 @@ void avbdGpuSurfaceIterCoopLaunch(
 }
 
 groupshared float4 gSurfRestrictASpv[32];
-groupshared float4 gSurfRestrictBSpv[32];
-groupshared float4 gSurfRestrictCSpv[32];
+groupshared float gSurfRestrictBSpv[32];
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -4465,16 +4442,9 @@ void avbdGpuSurfaceRestrictLaunch(
     const float dt = sharedDesc->dt;
     const uint beg = level.offsets[i];
     const uint end = level.offsets[i + 1u];
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
-    PxgVec3 pivot = pxgVec3Zero();
-    if (mode == 0u && beg < end)
-    {
-        const float4 pf = cloth.positionInvMass[level.terms[beg].vertex];
-        pivot = pxgVec3(pf.x, pf.y, pf.z);
-    }
-    float4 accA = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 accB = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 accC = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    (void)cloths;
+    float4 accG = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float accExtra = 0.0f;
     for (uint j = beg + lane; j < end; j += 32u)
     {
         const AvbdSurfBasisTermSpv term = level.terms[j];
@@ -4485,29 +4455,24 @@ void avbdGpuSurfaceRestrictLaunch(
             const PxgVec3 res = table.residual[term.vertex];
             if (mode == 0u)
             {
-                const float4 pf = cloth.positionInvMass[term.vertex];
-                const PxgVec3 arm = pxgVec3(pf.x, pf.y, pf.z) - pivot;
                 const PxgVec3 force = res * term.weight;
-                const PxgVec3 mom = pxgCross(arm, force);
-                accA += float4(arm.x * m, arm.y * m, arm.z * m, m);
-                accB += float4(force.x, force.y, force.z, pxgDot(arm, arm) * m);
-                accC += float4(mom.x, mom.y, mom.z, table.snapshot[term.vertex].x * term.weight);
+                accG += float4(force.x, force.y, force.z, m);
+                accExtra += table.snapshot[term.vertex].x * term.weight;
             }
             else if (mode == 1u)
             {
-                accA += float4(0.0f, 0.0f, 0.0f, m);
-                accB += float4(res.x * term.weight, res.y * term.weight, res.z * term.weight, 0.0f);
+                const PxgVec3 force = res * term.weight;
+                accG += float4(force.x, force.y, force.z, m);
             }
             else
             {
-                accA += float4(0.0f, 0.0f, 0.0f, m);
-                accB += float4(res.x * m, res.y * m, res.z * m, 0.0f);
+                const PxgVec3 force = res * m;
+                accG += float4(force.x, force.y, force.z, m);
             }
         }
     }
-    gSurfRestrictASpv[lane] = accA;
-    gSurfRestrictBSpv[lane] = accB;
-    gSurfRestrictCSpv[lane] = accC;
+    gSurfRestrictASpv[lane] = accG;
+    gSurfRestrictBSpv[lane] = accExtra;
     [unroll]
     for (uint s = 16u; s > 0u; s >>= 1u)
     {
@@ -4516,28 +4481,19 @@ void avbdGpuSurfaceRestrictLaunch(
         {
             gSurfRestrictASpv[lane] += gSurfRestrictASpv[lane + s];
             gSurfRestrictBSpv[lane] += gSurfRestrictBSpv[lane + s];
-            gSurfRestrictCSpv[lane] += gSurfRestrictCSpv[lane + s];
         }
     }
     if (lane == 0u)
     {
-        accA = gSurfRestrictASpv[0];
-        accB = gSurfRestrictBSpv[0];
-        accC = gSurfRestrictCSpv[0];
-        const float mass = accA.w;
-        const PxgVec3 g = pxgVec3(accB.x, accB.y, accB.z);
+        accG = gSurfRestrictASpv[0];
+        accExtra = gSurfRestrictBSpv[0];
+        const float mass = accG.w;
+        const PxgVec3 g = pxgVec3(accG.x, accG.y, accG.z);
         if (mode == 0u)
         {
             const float dampFactor = 1.0f + max(0.0f, table.elasticDamp / dt);
-            const float diag = level.stiffness[i] * dampFactor + accC.w + mass / (dt * dt);
+            const float diag = level.diagonal[i] * dampFactor + accExtra + mass / (dt * dt);
             level.delta[i] = (diag > 0.0f) ? (g * (-1.0f / diag)) : pxgVec3Zero();
-            const PxgVec3 center = (mass > 0.0f) ? (pxgVec3(accA.x, accA.y, accA.z) * (1.0f / mass)) : pxgVec3Zero();
-            const float radius2 = (mass > 0.0f) ? (accB.w / mass - pxgDot(center, center)) : 0.0f;
-            level.centers[i] = pivot + center;
-            const PxgVec3 mom = pxgVec3(accC.x, accC.y, accC.z);
-            level.rotations[i] = (radius2 > 0.0f && diag > 0.0f)
-                ? ((mom - pxgCross(center, g)) * (-1.0f / (diag * radius2)))
-                : pxgVec3Zero();
         }
         else if (mode == 1u)
         {
@@ -6284,20 +6240,11 @@ void avbdSurfSeedWgsl(AvbdSurfTableWgsl t, uint posArr, uint tid, uint stride)
 [noinline]
 void avbdSurfRestrictBasisWgsl(AvbdSurfTableWgsl t, uint posArr, float dt, AvbdSurfLevelWgsl level, uint i)
 {
+    (void)posArr;
     PxgVec3 g = pxgVec3Zero();
-    PxgVec3 moment = pxgVec3Zero();
-    PxgVec3 centroid = pxgVec3Zero();
     const uint beg = pxgArenaU(level.offsets + i * 4u);
     const uint end = pxgArenaU(level.offsets + (i + 1u) * 4u);
-    PxgVec3 pivot = pxgVec3Zero();
-    if (beg < end)
-    {
-        const uint pv = pxgArenaU(level.terms + beg * 8u);
-        const float4 pf = pxgArenaLdFloat4(posArr + pv * 16u);
-        pivot = pxgVec3(pf.x, pf.y, pf.z);
-    }
     float mass = 0.0f;
-    float second = 0.0f;
     float extraStiff = 0.0f;
     for (uint j = beg; j < end; ++j)
     {
@@ -6306,26 +6253,14 @@ void avbdSurfRestrictBasisWgsl(AvbdSurfTableWgsl t, uint posArr, float dt, AvbdS
         const float inv = pxgArenaF(t.state + tv * 40u + 36u);
         if (inv > 0.0f)
         {
-            const float4 pf = pxgArenaLdFloat4(posArr + tv * 16u);
-            const PxgVec3 arm = pxgVec3(pf.x, pf.y, pf.z) - pivot;
-            const float m = tw / inv;
-            const PxgVec3 force = pxgArenaLdVec3(t.residual + tv * 12u) * tw;
-            centroid = centroid + arm * m;
-            second += pxgDot(arm, arm) * m;
-            moment = moment + pxgCross(arm, force);
-            g = g + force;
-            mass += m;
+            g = g + pxgArenaLdVec3(t.residual + tv * 12u) * tw;
+            mass += tw / inv;
             extraStiff += pxgArenaF(t.snapshot + tv * 12u) * tw;
         }
     }
     const float dampFactor = 1.0f + max(0.0f, t.elasticDamp / dt);
-    const float diag = pxgArenaF(level.stiffness + i * 4u) * dampFactor + extraStiff + mass / (dt * dt);
+    const float diag = pxgArenaF(level.diagonal + i * 4u) * dampFactor + extraStiff + mass / (dt * dt);
     pxgArenaStVec3(level.delta + i * 12u, (diag > 0.0f) ? (g * (-1.0f / diag)) : pxgVec3Zero());
-    const PxgVec3 center = (mass > 0.0f) ? (centroid * (1.0f / mass)) : pxgVec3Zero();
-    const float radius2 = (mass > 0.0f) ? (second / mass - pxgDot(center, center)) : 0.0f;
-    pxgArenaStVec3(level.centers + i * 12u, pivot + center);
-    pxgArenaStVec3(level.rotations + i * 12u,
-        (radius2 > 0.0f && diag > 0.0f) ? ((moment - pxgCross(center, g)) * (-1.0f / (diag * radius2))) : pxgVec3Zero());
 }
 
 PxgVec3 avbdSurfProlongBasisPosWgsl(AvbdSurfTableWgsl t, uint posArr, AvbdSurfLevelWgsl level, uint v)
@@ -6340,10 +6275,7 @@ PxgVec3 avbdSurfProlongBasisPosWgsl(AvbdSurfTableWgsl t, uint posArr, AvbdSurfLe
     {
         const uint i = pxgArenaU(bAddr + k * 4u);
         const float w = pxgArenaF(bAddr + 16u + k * 4u);
-        const PxgVec3 di = pxgArenaLdVec3(level.delta + i * 12u);
-        const PxgVec3 ri = pxgArenaLdVec3(level.rotations + i * 12u);
-        const PxgVec3 ci = pxgArenaLdVec3(level.centers + i * 12u);
-        delta = delta + (di + pxgCross(ri, x - ci)) * w;
+        delta = delta + pxgArenaLdVec3(level.delta + i * 12u) * w;
     }
     const PxgVec3 normal = pxgArenaLdVec3(t.supportNormals + v * 12u);
     delta = delta - normal * pxgDot(normal, delta);
@@ -6468,8 +6400,10 @@ void avbdSurfPrimalWgsl(
     avbdSurfRecenterEndPlanesWgsl(t, tid, stride);
     pxgStorageGroupBarrier();
     const uint numColors = pxgWgUniform(t.colors);
-    for (uint c = 0u; c < numColors; ++c)
+    const bool revColors = pxgWgUniformB((iteration & 1u) != 0u);
+    for (uint ci = 0u; ci < numColors; ++ci)
     {
+        const uint c = revColors ? (numColors - 1u - ci) : ci;
         const uint cBeg = pxgArenaU(t.colorEnds + c * 4u);
         const uint cEnd = pxgArenaU(t.colorEnds + (c + 1u) * 4u);
         for (uint j = cBeg + tid; j < cEnd; j += stride)
@@ -7935,8 +7869,7 @@ groupshared float gSurfDtWgsl;
 groupshared uint gSurfLivePosesWgsl;
 groupshared uint gSurfCountersWgsl;
 groupshared float4 gSurfRestrictAWgsl[32];
-groupshared float4 gSurfRestrictBWgsl[32];
-groupshared float4 gSurfRestrictCWgsl[32];
+groupshared float gSurfRestrictBWgsl[32];
 
 [shader("compute")]
 [numthreads(256, 1, 1)]
@@ -8461,18 +8394,10 @@ void avbdGpuSurfaceRestrictLaunch(
         return;
     const uint lane = gtid.x;
     const float dt = gSurfDtWgsl;
-    const uint posArr = gSurfClothWgsl.positionInvMass;
     const uint beg = pxgArenaU(level.offsets + i * 4u);
     const uint end = pxgArenaU(level.offsets + (i + 1u) * 4u);
-    PxgVec3 pivot = pxgVec3Zero();
-    if (mode == 0u && beg < end)
-    {
-        const uint pv = pxgArenaU(level.terms + beg * 8u);
-        pivot = pxgArenaLdVec3(posArr + pv * 16u);
-    }
-    float4 accA = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 accB = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 accC = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 accG = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float accExtra = 0.0f;
     for (uint j = beg + lane; j < end; j += 32u)
     {
         const uint tv = pxgArenaU(level.terms + j * 8u);
@@ -8484,28 +8409,24 @@ void avbdGpuSurfaceRestrictLaunch(
             const PxgVec3 res = pxgArenaLdVec3(table.residual + tv * 12u);
             if (mode == 0u)
             {
-                const PxgVec3 arm = pxgArenaLdVec3(posArr + tv * 16u) - pivot;
                 const PxgVec3 force = res * tw;
-                const PxgVec3 mom = pxgCross(arm, force);
-                accA += float4(arm.x * m, arm.y * m, arm.z * m, m);
-                accB += float4(force.x, force.y, force.z, pxgDot(arm, arm) * m);
-                accC += float4(mom.x, mom.y, mom.z, pxgArenaF(table.snapshot + tv * 12u) * tw);
+                accG += float4(force.x, force.y, force.z, m);
+                accExtra += pxgArenaF(table.snapshot + tv * 12u) * tw;
             }
             else if (mode == 1u)
             {
-                accA += float4(0.0f, 0.0f, 0.0f, m);
-                accB += float4(res.x * tw, res.y * tw, res.z * tw, 0.0f);
+                const PxgVec3 force = res * tw;
+                accG += float4(force.x, force.y, force.z, m);
             }
             else
             {
-                accA += float4(0.0f, 0.0f, 0.0f, m);
-                accB += float4(res.x * m, res.y * m, res.z * m, 0.0f);
+                const PxgVec3 force = res * m;
+                accG += float4(force.x, force.y, force.z, m);
             }
         }
     }
-    gSurfRestrictAWgsl[lane] = accA;
-    gSurfRestrictBWgsl[lane] = accB;
-    gSurfRestrictCWgsl[lane] = accC;
+    gSurfRestrictAWgsl[lane] = accG;
+    gSurfRestrictBWgsl[lane] = accExtra;
     [unroll]
     for (uint s = 16u; s > 0u; s >>= 1u)
     {
@@ -8514,27 +8435,19 @@ void avbdGpuSurfaceRestrictLaunch(
         {
             gSurfRestrictAWgsl[lane] += gSurfRestrictAWgsl[lane + s];
             gSurfRestrictBWgsl[lane] += gSurfRestrictBWgsl[lane + s];
-            gSurfRestrictCWgsl[lane] += gSurfRestrictCWgsl[lane + s];
         }
     }
     if (lane == 0u)
     {
-        accA = gSurfRestrictAWgsl[0];
-        accB = gSurfRestrictBWgsl[0];
-        accC = gSurfRestrictCWgsl[0];
-        const float mass = accA.w;
-        const PxgVec3 g = pxgVec3(accB.x, accB.y, accB.z);
+        accG = gSurfRestrictAWgsl[0];
+        accExtra = gSurfRestrictBWgsl[0];
+        const float mass = accG.w;
+        const PxgVec3 g = pxgVec3(accG.x, accG.y, accG.z);
         if (mode == 0u)
         {
             const float dampFactor = 1.0f + max(0.0f, table.elasticDamp / dt);
-            const float diag = pxgArenaF(level.stiffness + i * 4u) * dampFactor + accC.w + mass / (dt * dt);
+            const float diag = pxgArenaF(level.diagonal + i * 4u) * dampFactor + accExtra + mass / (dt * dt);
             pxgArenaStVec3(level.delta + i * 12u, (diag > 0.0f) ? (g * (-1.0f / diag)) : pxgVec3Zero());
-            const PxgVec3 center = (mass > 0.0f) ? (pxgVec3(accA.x, accA.y, accA.z) * (1.0f / mass)) : pxgVec3Zero();
-            const float radius2 = (mass > 0.0f) ? (accB.w / mass - pxgDot(center, center)) : 0.0f;
-            pxgArenaStVec3(level.centers + i * 12u, pivot + center);
-            const PxgVec3 mom = pxgVec3(accC.x, accC.y, accC.z);
-            pxgArenaStVec3(level.rotations + i * 12u,
-                (radius2 > 0.0f && diag > 0.0f) ? ((mom - pxgCross(center, g)) * (-1.0f / (diag * radius2))) : pxgVec3Zero());
         }
         else if (mode == 1u)
         {

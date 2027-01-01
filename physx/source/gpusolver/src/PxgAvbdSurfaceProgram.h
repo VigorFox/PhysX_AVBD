@@ -1625,8 +1625,10 @@ public:
 				const PxU32 bLvl = (iterIdx < 2u) ? (2u - iterIdx) : 0u;
 				if (!runBasis(bLvl) || !runRec(0u, 0u, featWork))
 					return false;
-				for (PxU32 c = 0u; c < t.colors; ++c)
+				const bool revColors = ((iterIdx & 1u) != 0u);
+				for (PxU32 ci = 0u; ci < t.colors; ++ci)
 				{
+					const PxU32 c = revColors ? (t.colors - 1u - ci) : ci;
 					const PxU32 cWork = (c < asset.hostColorCounts.size()) ? asset.hostColorCounts[c] : t.count;
 					if (cWork > 0u)
 					{
