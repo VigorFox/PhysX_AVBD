@@ -106,23 +106,29 @@ namespace physx
 		mCudaContext->eventCreate(&mConstraintPrepSoftBodyParticleEvent, CU_EVENT_DISABLE_TIMING);
 		mCudaContext->eventCreate(&mSolveSoftBodyParticleEvent, CU_EVENT_DISABLE_TIMING);
 
-		const PxU32 contactSize = maxContacts * sizeof(float4);
+		const bool leanAvbdSoftBody = gpuContext &&
+			(gpuContext->getSolverType() == PxSolverType::eAVBD) && !mCudaContext->isCudaBackend();
+		const PxU32 xpbdContacts = leanAvbdSoftBody ? 1u : maxContacts;
 
-		//soft body vs cloth contact buffer
-		mSCContactPointBuffer.allocate(contactSize, PX_FL);
-		mSCContactNormalPenBuffer.allocate(contactSize, PX_FL);
-		mSCContactBarycentricBuffer0.allocate(contactSize, PX_FL);
-		mSCContactBarycentricBuffer1.allocate(contactSize, PX_FL);
-		mSCContactInfoBuffer.allocate(maxContacts * sizeof(PxgFemFemContactInfo), PX_FL);
+		// Soft body vs cloth contact buffers are allocated lazily via
+		// ensureClothVsSoftBodyContactBuffers() when cloth-vs-softbody NP runs
+		// (saves 80 MB per softbody core in scenes without cloth).
+		mSCContactPointBuffer.allocate(sizeof(float4), PX_FL);
+		mSCContactNormalPenBuffer.allocate(sizeof(float4), PX_FL);
+		mSCContactBarycentricBuffer0.allocate(sizeof(float4), PX_FL);
+		mSCContactBarycentricBuffer1.allocate(sizeof(float4), PX_FL);
+		mSCContactInfoBuffer.allocate(sizeof(PxgFemFemContactInfo), PX_FL);
 		mSCTotalContactCountBuffer.allocate(sizeof(PxU32), PX_FL);
 		mPrevSCContactCountBuffer.allocate(sizeof(PxU32), PX_FL);
-		mSCLambdaNBuf.allocate(maxContacts * sizeof(PxReal), PX_FL);
+		mCudaContext->memsetD32(mSCTotalContactCountBuffer.getDevicePtr(), 0, 1);
+		mCudaContext->memsetD32(mPrevSCContactCountBuffer.getDevicePtr(), 0, 1);
+		mSCLambdaNBuf.allocate(xpbdContacts * sizeof(PxReal), PX_FL);
 	
 		//KS - we divide by 32 because this is a block data format
-		mFemConstraintBuf.allocate(((maxContacts + 31) / 32) * sizeof(PxgSoftBodySoftBodyConstraintBlock), PX_FL);
+		mFemConstraintBuf.allocate(((xpbdContacts + 31) / 32) * sizeof(PxgSoftBodySoftBodyConstraintBlock), PX_FL);
 
 		//don't know what it should be yet!
-		mSCConstraintBuf.allocate(((maxContacts + 31) / 32) * sizeof(PxgSoftBodySoftBodyConstraintBlock), PX_FL);
+		mSCConstraintBuf.allocate(((xpbdContacts + 31) / 32) * sizeof(PxgSoftBodySoftBodyConstraintBlock), PX_FL);
 	}
 
 	PxgSoftBodyCore::~PxgSoftBodyCore()
@@ -2381,7 +2387,7 @@ namespace physx
 
 				//CUdeviceptr contactsd = mSPSortedContactPointBuffer.getDevicePtr();
 				PxgDevicePointer<PxU32> blockOffsetd = mTempBlockCellsHistogramBuf.getTypedDevicePtr();
-				CUdeviceptr offsetd = mTempCellsHistogramBuf.getDevicePtr();
+				CUdeviceptr offsetd = ensureTempCellsHistogram().getDevicePtr();
 				PxgDevicePointer<PxU32> pairCountd = mTempHistogramCountBuf.getTypedDevicePtr();
 				PxgDevicePointer<PxU32> startd = mTempContactBuf.getTypedDevicePtr();
 				PxgDevicePointer<PxU32> endd = mTempContactRemapBuf.getTypedDevicePtr();
@@ -2483,6 +2489,7 @@ namespace physx
 	//Prepare soft body vs cloth contact constraints
 	void PxgSoftBodyCore::prepSoftBodyClothConstraint()
 	{
+		ensureClothVsSoftBodyContactBuffers();
 		PxgSimulationCore* simCore = mSimController->getSimulationCore();
 		PxgDevicePointer<PxgSoftBody> softbodiesd = simCore->getSoftBodyBuffer().getTypedDevicePtr();
 		PxgDevicePointer<PxgFEMCloth> clothesd = simCore->getFEMClothBuffer().getTypedDevicePtr();
@@ -3173,8 +3180,22 @@ namespace physx
 		return writer;
 	}
 
+	void PxgSoftBodyCore::ensureClothVsSoftBodyContactBuffers()
+	{
+		const size_t needPts = size_t(mMaxContacts) * sizeof(float4);
+		if (mSCContactPointBuffer.getSize() < needPts)
+		{
+			mSCContactPointBuffer.allocate(needPts, PX_FL);
+			mSCContactNormalPenBuffer.allocate(needPts, PX_FL);
+			mSCContactBarycentricBuffer0.allocate(needPts, PX_FL);
+			mSCContactBarycentricBuffer1.allocate(needPts, PX_FL);
+			mSCContactInfoBuffer.allocate(size_t(mMaxContacts) * sizeof(PxgFemFemContactInfo), PX_FL);
+		}
+	}
+
 	PxgSoftBodyContactWriter PxgSoftBodyCore::createClothVsSoftBodyContactWriter(PxU32 clothMaxContacts)
 	{
+		ensureClothVsSoftBodyContactBuffers();
 		PxgSoftBodyContactWriter writer;
 		writer.totalContactCount = getClothVsSoftBodyContactCount().getTypedPtr();
 		writer.outPoint = getClothVsSoftBodyContacts().getTypedPtr();

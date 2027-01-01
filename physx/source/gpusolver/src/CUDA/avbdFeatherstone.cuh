@@ -832,7 +832,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneInitCoop
 		const bool dyn = (poses[b].isDynamic != 0u);
 		const PxU32 jCnt = dyn ? jobs.bodyJointCount[b] : 0u;
 		const PxU32 sCnt = (dyn && iter.softCouplingCounts) ? iter.softCouplingCounts[b] : 0u;
-		const PxU32 seed = (jCnt > 0u ? 1u : 0u) | (sCnt > 0u ? 2u : 0u) | ((dyn && b >= iter.numRigidBodies) ? 4u : 0u);
+		const PxU32 pCnt = dyn ? softCoupling::particleWrenchCount(iter, b) : 0u;
+		// Bit 0: joints, Bit 1: cloth/softbody, Bit 2: RC articulation, Bit 3: particle fluid only.
+		const PxU32 seed = (jCnt > 0u ? 1u : 0u) | (sCnt > 0u ? 2u : 0u) |
+			((dyn && b >= iter.numRigidBodies) ? 4u : 0u) | (pCnt > 0u ? 8u : 0u);
 		jobs.genBodyColors[b] = b;
 		jobs.genBodyJointCursors[b] = seed;
 		iter.bodiesCold[b].pairLane = seed;
@@ -917,7 +920,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneInitCoop
 		for (PxU32 b = tid; b < numSolverBodies; b += stride)
 		{
 			const PxU32 root = jobs.genBodyColors[b];
-			iter.bodiesCold[b].pairLane = (poses[b].isDynamic && jobs.genBodyJointCursors[root] != 0u) ? 1u : 0u;
+			const PxU32 rootSeed = jobs.genBodyJointCursors[root];
+			// pairLane == 0: pure rigid; 1: joint/FEM/RC coupled; 2: free particle-coupled rigid (retains restitution).
+			iter.bodiesCold[b].pairLane = (poses[b].isDynamic && rootSeed != 0u)
+				? (((rootSeed & 7u) != 0u) ? 1u : 2u) : 0u;
 		}
 		avbdGridSync();
 
@@ -926,11 +932,32 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneInitCoop
 			const AvbdGpuRowPrimal& row = iter.rowsPrimal[r];
 			const PxU32 bA = row.bodyA;
 			const PxU32 bB = row.bodyB;
-			const bool coupledA = (bA < numSolverBodies) && (poses[bA].isDynamic != 0u) && (iter.bodiesCold[bA].pairLane != 0u);
-			const bool coupledB = (bB < numSolverBodies) && (poses[bB].isDynamic != 0u) && (iter.bodiesCold[bB].pairLane != 0u);
+			const bool dynA = (bA < numSolverBodies) && (poses[bA].isDynamic != 0u);
+			const bool dynB = (bB < numSolverBodies) && (poses[bB].isDynamic != 0u);
+			const bool coupledA = dynA && (iter.bodiesCold[bA].pairLane != 0u);
+			const bool coupledB = dynB && (iter.bodiesCold[bB].pairLane != 0u);
 			if (coupledA || coupledB)
 			{
 				iter.rowsPrimal[r].flags |= PxU32(eAVBD_GPU_ROW_COUPLED_JOINT);
+				if (iter.particleRigidWrenches)
+				{
+					const PxReal kFluidA = (dynA && iter.particleRigidWrenches[bA].count > 0u) ? iter.particleRigidWrenches[bA].h[0] : 0.0f;
+					const PxReal kFluidB = (dynB && iter.particleRigidWrenches[bB].count > 0u) ? iter.particleRigidWrenches[bB].h[0] : 0.0f;
+					const PxReal kFluid = PxMax(kFluidA, kFluidB);
+					if (kFluid > 0.0f)
+					{
+						// Condition rigid contact penalty against coupled fluid added-mass stiffness
+						// so heavy fluid waves cannot push dynamic bodies into static walls/floors.
+						avbdApplyContactPenaltyFloor(iter.duals[r].penalty.x, AVBD_CONTACT_CONDITIONING * kFluid);
+						const bool staticOther = (!dynA || !dynB);
+						if (staticOther && iter.rowsCold[r].normalC0 < 0.0f)
+						{
+							const PxReal c0Neg = iter.rowsCold[r].normalC0;
+							const PxReal recover = PxMin(-0.25f * c0Neg, 0.025f * PxMax(iter.lengthScale, 1.0e-3f));
+							iter.rowsPrimal[r].normalBias = iter.rowsCold[r].offset - (c0Neg + recover);
+						}
+					}
+				}
 				if (jobs.artiExtJointCount && bA >= iter.numRigidBodies && bB >= iter.numRigidBodies &&
 					bA < numSolverBodies && bB < numSolverBodies)
 				{
@@ -950,7 +977,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneInitCoop
 	else
 	{
 		for (PxU32 b = tid; b < numSolverBodies; b += stride)
-			iter.bodiesCold[b].pairLane = (iter.bodiesCold[b].pairLane != 0u) ? 1u : 0u;
+		{
+			const PxU32 seed = iter.bodiesCold[b].pairLane;
+			iter.bodiesCold[b].pairLane = (poses[b].isDynamic && seed != 0u)
+				? (((seed & 7u) != 0u) ? 1u : 2u) : 0u;
+		}
 		avbdGridSync();
 	}
 
@@ -967,8 +998,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneInitCoop
 		const PxU32 jCnt = coupled ? jobs.bodyJointCount[b] : 0u;
 		const PxU32 cCnt = coupled ? iter.bodyRowCounts[b] : 0u;
 		const PxU32 sCnt = (coupled && iter.softCouplingCounts) ? iter.softCouplingCounts[b] : 0u;
+		const PxU32 pCnt = coupled ? softCoupling::particleWrenchCount(iter, b) : 0u;
 		localJSum += jCnt;
-		localASum += (jCnt > 0u || cCnt > 0u || sCnt > 0u) ? 1u : 0u;
+		localASum += (jCnt > 0u || cCnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 	}
 
 	__shared__ PxU32 shJ[128];
@@ -1047,7 +1079,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneInitCoop
 		const PxU32 jCnt = coupled ? jobs.bodyJointCount[b] : 0u;
 		const PxU32 cCnt = coupled ? iter.bodyRowCounts[b] : 0u;
 		const PxU32 sCnt = (coupled && iter.softCouplingCounts) ? iter.softCouplingCounts[b] : 0u;
-		const PxU32 act = (jCnt > 0u || cCnt > 0u || sCnt > 0u) ? 1u : 0u;
+		const PxU32 pCnt = coupled ? softCoupling::particleWrenchCount(iter, b) : 0u;
+		const PxU32 act = (jCnt > 0u || cCnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
 		shJ[threadIdx.x] = jCnt;
 		shA[threadIdx.x] = act;

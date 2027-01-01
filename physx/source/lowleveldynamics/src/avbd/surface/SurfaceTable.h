@@ -141,12 +141,13 @@ struct SurfaceTable
     SurfacePosition* featNrmGap;     // 728: (n.xyz, gap)
     SurfaceIndices* featIdsA;        // 736: (id0, id1, id2, na)
     SurfaceIndices* featIdsB;        // 744: (id3, id4, id5, nb)
-    SurfacePosition* forceFeats;     // 752: dense 6xfloat4 (96B) force-active OGC features
+    SurfacePosition* forceFeats;     // 752: dense 5xfloat4 (80B) force-active OGC features
     PxU32* forceFeatCount;           // 760: active count of forceFeats (points to featureCount + 1)
     SurfacePosition* featFlrA;       // 768: (f0, f1, f2, asfloat(forceFeatIdx))
     SurfacePosition* featFlrB;       // 776: (f3, f4, f5, seedPad)
     PxU32* featNext;                 // 784: [6 * featureCapacity]
-}; // 792 bytes
+    const AvbdGpuParticleFemVertLoad* particleFemLoads; // 792: O(1) particle-fluid load, NULL if no particles
+}; // 800 bytes
 }
 
 #endif // DY_AVBD_SURFACE_TABLE_H

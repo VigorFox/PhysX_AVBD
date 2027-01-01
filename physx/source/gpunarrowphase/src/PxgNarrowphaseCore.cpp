@@ -3563,7 +3563,7 @@ void PxgGpuNarrowphaseCore::testSDKParticleSystemGpu(PxgGpuContactManagers& gpuM
 {
 	PX_PROFILE_ZONE("PxgGpuNarrowphaseCore.testSDKParticleSystemGpu", 0);
 	PxgParticleSystemCore* particleCore = mGpuContext->getGpuParticleSystemCore();
-	const bool isTGS = mGpuContext->isTGS();
+	const bool isTGS = mGpuContext->isTGS() || (mGpuContext->getSolverType() == PxSolverType::eAVBD);
 	const PxReal toleranceLength = mNphaseImplContext->getToleranceLength();
 	PxScopedCudaLock lock(*mCudaContextManager);
 
@@ -3582,7 +3582,7 @@ void PxgGpuNarrowphaseCore::testSDKParticleSystemGpu(PxgGpuContactManagers& gpuM
 	
 
 	PxgParticleSystem* particleSystemsd = reinterpret_cast<PxgParticleSystem*>(particleCore->getParticleSystemBuffer().getDevicePtr());
-	PxU32* tempCellsHistogramd = reinterpret_cast<PxU32*>(particleCore->getTempCellsHistogram().getDevicePtr());
+	PxU32* tempCellsHistogramd = reinterpret_cast<PxU32*>(particleCore->getTempCellsHistogram(numTests).getDevicePtr());
 	PxU32* tempBlockCellsHistogramd = reinterpret_cast<PxU32*>(particleCore->getTempBlockCellsHistogram().getDevicePtr());
 	PxU32* totalPairsd = reinterpret_cast<PxU32*>(particleCore->getTempHistogramCount().getDevicePtr());
 
@@ -3849,6 +3849,7 @@ void PxgGpuNarrowphaseCore::testSDKParticleSoftbody(PxgGpuContactManagers& gpuMa
 #endif
 	}
 
+	softBodyCore->ensureParticleContactBuffers();
 	PxgDevicePointer<float4> contactsd = softBodyCore->getParticleContacts().getTypedDevicePtr();
 	PxgDevicePointer<float4> barycentricsd = softBodyCore->getParticleBarycentrics().getTypedDevicePtr();
 	PxgDevicePointer<PxgFemOtherContactInfo> contactInfosd = softBodyCore->getParticleContactInfos().getTypedDevicePtr();
@@ -4122,7 +4123,7 @@ void PxgGpuNarrowphaseCore::testSDKConvexParticle(PxgGpuContactManagers& gpuMana
 {
 	PX_PROFILE_ZONE("PxgGpuNarrowphaseCore.testSDKConvexParticle", 0);
 	PxgParticleSystemCore* particleCore = mGpuContext->getGpuParticleSystemCore();
-	const bool isTGS = mGpuContext->isTGS();
+	const bool isTGS = mGpuContext->isTGS() || (mGpuContext->getSolverType() == PxSolverType::eAVBD);
 	const PxReal toleranceLength = mNphaseImplContext->getToleranceLength();
 	PxScopedCudaLock lock(*mCudaContextManager);
 
@@ -4140,7 +4141,7 @@ void PxgGpuNarrowphaseCore::testSDKConvexParticle(PxgGpuContactManagers& gpuMana
 	PxBounds3* boundsd = reinterpret_cast<PxBounds3*>(mGpuContext->mGpuBp->getBoundsBuffer().getDevicePtr());
 
 	PxgParticleSystem* particleSystemsd = reinterpret_cast<PxgParticleSystem*>(particleCore->getParticleSystemBuffer().getDevicePtr());
-	PxU32* tempCellsHistogramd = reinterpret_cast<PxU32*>(particleCore->getTempCellsHistogram().getDevicePtr());
+	PxU32* tempCellsHistogramd = reinterpret_cast<PxU32*>(particleCore->getTempCellsHistogram(numTests).getDevicePtr());
 	PxU32* tempBlockCellsHistogramd = reinterpret_cast<PxU32*>(particleCore->getTempBlockCellsHistogram().getDevicePtr());
 	PxU32* totalPairsd = reinterpret_cast<PxU32*>(particleCore->getTempHistogramCount().getDevicePtr());
 
@@ -4358,7 +4359,7 @@ void PxgGpuNarrowphaseCore::testSDKParticleTriMesh(PxgGpuContactManagers& gpuMan
 {
 	PX_PROFILE_ZONE("PxgGpuNarrowphaseCore.testSDKParticleTriMesh", 0);
 	PxgParticleSystemCore* particleCore = mGpuContext->getGpuParticleSystemCore();
-	const bool isTGS = mGpuContext->isTGS();
+	const bool isTGS = mGpuContext->isTGS() || (mGpuContext->getSolverType() == PxSolverType::eAVBD);
 	const PxReal toleranceLength = mNphaseImplContext->getToleranceLength();
 
 	PxScopedCudaLock lock(*mCudaContextManager);
@@ -4455,7 +4456,7 @@ void PxgGpuNarrowphaseCore::testSDKParticleHeightfield(PxgGpuContactManagers& gp
 	PX_PROFILE_ZONE("PxgGpuNarrowphaseCore.testSDKParticleHeightfield", 0);
 	PxgParticleSystemCore* particleCore = mGpuContext->getGpuParticleSystemCore();
 
-	const bool isTGS = mGpuContext->isTGS();
+	const bool isTGS = mGpuContext->isTGS() || (mGpuContext->getSolverType() == PxSolverType::eAVBD);
 	const PxReal toleranceLength = mNphaseImplContext->getToleranceLength();
 
 	PxScopedCudaLock lock(*mCudaContextManager);
@@ -5006,6 +5007,7 @@ void PxgGpuNarrowphaseCore::testSDKSoftbodyCloth(PxgGpuContactManagers& gpuManag
 	PxgDevicePointer<PxgSoftBody> softBodiesd = simulationCore->getSoftBodyBuffer().getTypedDevicePtr();
 	PxgDevicePointer<PxgFEMCloth> femClothesd = simulationCore->getFEMClothBuffer().getTypedDevicePtr();
 
+	softBodyCore->ensureClothVsSoftBodyContactBuffers();
 	PxgDevicePointer<float4> contactsd = softBodyCore->getClothVsSoftBodyContacts().getTypedDevicePtr();
 	PxgDevicePointer<float4> barycentricsd1 = softBodyCore->getClothVsSoftBodyBarycentrics1().getTypedDevicePtr();
 	PxgDevicePointer<PxgFemFemContactInfo> contactInfosd = softBodyCore->getClothVsSoftBodyContactInfos().getTypedDevicePtr();

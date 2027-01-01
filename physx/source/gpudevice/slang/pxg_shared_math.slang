@@ -51,20 +51,38 @@ static const float PXG_PARTICLE_FORWARD_PROJECTION_STEP_SCALE_DIFFUSE = 1.0f;
 int3 pxgCalcGridPos(float4 particlePos, float cellWidth)
 {
     int3 gridPos;
-    gridPos.x = int(floor(particlePos.x / cellWidth));
-    gridPos.y = int(floor(particlePos.y / cellWidth));
-    gridPos.z = int(floor(particlePos.z / cellWidth));
+    const float invCellWidth = 1.0f / cellWidth;
+    gridPos.x = int(floor(particlePos.x * invCellWidth));
+    gridPos.y = int(floor(particlePos.y * invCellWidth));
+    gridPos.z = int(floor(particlePos.z * invCellWidth));
     return gridPos;
 }
 
+uint pxgExpandBits10(uint v)
+{
+    v = (v | (v << 16u)) & 0x030000FFu;
+    v = (v | (v <<  8u)) & 0x0300F00Fu;
+    v = (v | (v <<  4u)) & 0x030C30C3u;
+    v = (v | (v <<  2u)) & 0x09249249u;
+    return v;
+}
+
 // Grid address from position (wrap-around).
+// Uses 3D Morton (Z-order) bijection for power-of-2 cubic grids (<= 1024^3) to maximize
+// L1/L2 spatial locality across 3x3x3 neighborhood lookups, falling back to linear layout otherwise.
 uint pxgCalcGridHash(int3 gridPos, uint3 gridSize)
 {
-    gridPos.x = gridPos.x & (int(gridSize.x) - 1);
-    gridPos.y = gridPos.y & (int(gridSize.y) - 1);
-    gridPos.z = gridPos.z & (int(gridSize.z) - 1);
+    const uint ux = uint(gridPos.x) & (gridSize.x - 1u);
+    const uint uy = uint(gridPos.y) & (gridSize.y - 1u);
+    const uint uz = uint(gridPos.z) & (gridSize.z - 1u);
 
-    return ((uint(gridPos.z) * gridSize.y) * gridSize.x) + (uint(gridPos.y) * gridSize.x) + uint(gridPos.x);
+    if (gridSize.x == gridSize.y && gridSize.y == gridSize.z &&
+        gridSize.x <= 1024u && (gridSize.x & (gridSize.x - 1u)) == 0u)
+    {
+        return pxgExpandBits10(ux) | (pxgExpandBits10(uy) << 1u) | (pxgExpandBits10(uz) << 2u);
+    }
+
+    return ((uz * gridSize.y) * gridSize.x) + (uy * gridSize.x) + ux;
 }
 
 uint pxgCalcGridHashPeriodic(int3 gridPos, int3 gridSize, int3 periodGridSize)

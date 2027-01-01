@@ -38,21 +38,39 @@ PX_FORCE_INLINE static __device__ int3 calcGridPos(const float4& particlePos, co
 {
 	int3 gridPos;
 
-	gridPos.x = floor((particlePos.x) / cellWidth);
-	gridPos.y = floor((particlePos.y) / cellWidth);
-	gridPos.z = floor((particlePos.z) / cellWidth);
+	const PxReal invCellWidth = 1.0f / cellWidth;
+	gridPos.x = static_cast<int>(floorf(particlePos.x * invCellWidth));
+	gridPos.y = static_cast<int>(floorf(particlePos.y * invCellWidth));
+	gridPos.z = static_cast<int>(floorf(particlePos.z * invCellWidth));
 
 	return gridPos;
 }
 
+PX_FORCE_INLINE static __device__ PxU32 expandBits10(PxU32 v)
+{
+	v = (v | (v << 16)) & 0x030000FFu;
+	v = (v | (v <<  8)) & 0x0300F00Fu;
+	v = (v | (v <<  4)) & 0x030C30C3u;
+	v = (v | (v <<  2)) & 0x09249249u;
+	return v;
+}
+
 // calculate address in grid from position (wrap-around)
+// Uses 3D Morton (Z-order) bijection for power-of-2 cubic grids (<= 1024^3) to maximize
+// L1/L2 spatial locality across 3x3x3 neighborhood lookups, falling back to linear layout otherwise.
 PX_FORCE_INLINE static __device__ PxU32 calcGridHash(int3 gridPos, uint3 gridSize)
 {
-	gridPos.x = gridPos.x & (gridSize.x - 1);
-	gridPos.y = gridPos.y & (gridSize.y - 1);
-	gridPos.z = gridPos.z & (gridSize.z - 1);
+	const PxU32 ux = PxU32(gridPos.x) & (gridSize.x - 1u);
+	const PxU32 uy = PxU32(gridPos.y) & (gridSize.y - 1u);
+	const PxU32 uz = PxU32(gridPos.z) & (gridSize.z - 1u);
 
-	return ((gridPos.z * gridSize.y) * gridSize.x) + (gridPos.y * gridSize.x) + gridPos.x;
+	if (gridSize.x == gridSize.y && gridSize.y == gridSize.z &&
+		gridSize.x <= 1024u && (gridSize.x & (gridSize.x - 1u)) == 0u)
+	{
+		return expandBits10(ux) | (expandBits10(uy) << 1) | (expandBits10(uz) << 2);
+	}
+
+	return ((uz * gridSize.y) * gridSize.x) + (uy * gridSize.x) + ux;
 }
 
 PX_FORCE_INLINE static __device__ PxU32 calcGridHashPeriodic(int3 gridPos, int3 gridSize, int3 periodGridSize)

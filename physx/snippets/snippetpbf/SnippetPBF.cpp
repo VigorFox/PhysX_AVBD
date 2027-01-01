@@ -33,12 +33,17 @@
 
 #include <ctype.h>
 #include <stdlib.h>
+#include <string.h>
 #include "PxPhysicsAPI.h"
 #include "../snippetcommon/SnippetPrint.h"
 #include "../snippetcommon/SnippetPVD.h"
+#include "../snippetcommon/SnippetWebGpuConfig.h"
 #include "../snippetutils/SnippetUtils.h"
 #include "extensions/PxParticleExt.h"
 #include "extensions/PxCudaHelpersExt.h"
+#if PX_EMSCRIPTEN
+#include <emscripten.h>
+#endif
 
 using namespace physx;
 using namespace ExtGpu;
@@ -56,9 +61,27 @@ static PxPBDParticleSystem*				gParticleSystem		= NULL;
 static PxParticleAndDiffuseBuffer*		gParticleBuffer 	= NULL;
 static bool								gIsRunning			= true;
 static bool								gStep				= true;
+static bool								gMoveOut			= false;
+static PxSolverType::Enum				gSolverType			= PxSolverType::eTGS;
+static bool								gUseSolverOverride	= false;
+static bool								gPendingSolverReset	= false;
 
 
-PxRigidDynamic* movingWall;
+PxRigidDynamic* movingWall = NULL;
+
+void snippetPbfSetSolverOverride(bool useOverride, PxSolverType::Enum solverType)
+{
+	gUseSolverOverride = useOverride;
+	gSolverType = solverType;
+}
+
+bool snippetPbfConsumeRecreateRequest()
+{
+	if (!gPendingSolverReset)
+		return false;
+	gPendingSolverReset = false;
+	return true;
+}
 
 static void initObstacles()
 {
@@ -96,19 +119,18 @@ static void initScene()
 	sceneDesc.flags |= PxSceneFlag::eENABLE_PCM;
 	sceneDesc.flags |= PxSceneFlag::eENABLE_GPU_DYNAMICS;
 	sceneDesc.broadPhaseType = PxBroadPhaseType::eGPU;
-	sceneDesc.solverType = PxSolverType::eTGS;
 #if PX_EMSCRIPTEN
-	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 8 * 1024 * 1024;
-	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 32768;
-	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 8192;
-	sceneDesc.gpuDynamicsConfig.heapCapacity = 16 * 1024 * 1024;
-	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 16384;
-	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
-	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
-	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 1024;
-	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 1024;
-	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 524288;
-	sceneDesc.gpuDynamicsConfig.collisionStackSize = 32 * 1024 * 1024;
+	if (!gUseSolverOverride)
+	{
+		if (EM_ASM_INT({ return new URLSearchParams(location.search).get('solver') === 'avbd' ? 1 : 0; }))
+			snippetPbfSetSolverOverride(true, PxSolverType::eAVBD);
+	}
+#endif
+	sceneDesc.solverType = gUseSolverOverride ? gSolverType : PxSolverType::eTGS;
+	printf("[PBF_SOLVER] %s\n", sceneDesc.solverType == PxSolverType::eAVBD ? "AVBD" : "TGS");
+	fflush(stdout);
+#if PX_EMSCRIPTEN
+	SnippetUtils::applyWebGpuDynamicsConfig(sceneDesc, gCudaContextManager, SnippetUtils::eWEBGPU_PROFILE_PARTICLE);
 #endif
 	gScene = gPhysics->createScene(sceneDesc);
 }
@@ -235,28 +257,10 @@ PxParticleAndDiffuseBuffer* getParticleBuffer()
 
 
 // -----------------------------------------------------------------------------------------------------------------
-void initPhysics(bool /*interactive*/)
+static void initSceneContent()
 {
-	gFoundation = PxCreateFoundation(PX_PHYSICS_VERSION, gAllocator, gErrorCallback);
-
-	gPvd = PxCreatePvd(*gFoundation);
-	PxPvdTransport* transport = PxDefaultPvdSocketTransportCreate(PVD_HOST, 5425, 10);
-	gPvd->connect(*transport, PxPvdInstrumentationFlag::eALL);
-
-	gPhysics = PxCreatePhysics(PX_PHYSICS_VERSION, *gFoundation, PxTolerancesScale(), true, gPvd);
-
-	// initialize cuda
-#if PX_EMSCRIPTEN
-	setenv("PXG_WEBGPU_ARENA_MB", "1792", 1);
-#endif
-	PxCudaContextManagerDesc cudaContextManagerDesc;
-	gCudaContextManager = PxCreateCudaContextManager(*gFoundation, cudaContextManagerDesc, PxGetProfilerCallback());
-	if (gCudaContextManager && !gCudaContextManager->contextIsValid())
-	{
-		PX_RELEASE(gCudaContextManager);
-		printf("Failed to initialize cuda context.\n");
-		printf("The particle feature is currently only supported on GPU.\n");
-	}
+	gMoveOut = false;
+	movingWall = NULL;
 
 	initScene();
 
@@ -276,8 +280,12 @@ void initPhysics(bool /*interactive*/)
 	const PxReal fluidDensity = 1000.0f;
 	const size_t arenaBytes = gCudaContextManager ? gCudaContextManager->getDeviceTotalMemBytes() : 0;
 	const bool canFitLarge = (arenaBytes >= size_t(1500) * 1024u * 1024u);
-	const PxU32 maxDiffuseParticles = canFitLarge ? 500000u : 100000u;
-	initParticles(50, canFitLarge ? 300u : 120u, 30, PxVec3(-2.5f, 3.f, 0.5f), 0.1f, fluidDensity, maxDiffuseParticles);
+	const bool compactArena = (arenaBytes > 0u && arenaBytes <= size_t(384) * 1024u * 1024u);
+	const PxU32 numY = canFitLarge ? 300u : (compactArena ? 48u : 120u);
+	const PxU32 maxDiffuseParticles = canFitLarge ? 500000u : (compactArena ? 40000u : 100000u);
+	printf("[PBF_GRID] 50x%ux30 diffuse=%u arena=%uMB\n",
+		unsigned(numY), unsigned(maxDiffuseParticles), unsigned(arenaBytes / (1024u * 1024u)));
+	initParticles(50, numY, 30, PxVec3(-2.5f, 3.f, 0.5f), 0.1f, fluidDensity, maxDiffuseParticles);
 #else
 	bool useLargeFluid = true;
 	bool useMovingWall = true;
@@ -325,6 +333,50 @@ void initPhysics(bool /*interactive*/)
 	shape->release();
 }
 
+static void cleanupSceneContent()
+{
+	if (gParticleSystem && gParticleBuffer)
+		gParticleSystem->removeParticleBuffer(gParticleBuffer);
+	PX_RELEASE(gParticleBuffer);
+	gParticleSystem = NULL;
+	movingWall = NULL;
+	PX_RELEASE(gScene);
+	PX_RELEASE(gDispatcher);
+	PX_RELEASE(gMaterial);
+}
+
+void snippetPbfRebuildScene()
+{
+	cleanupSceneContent();
+	initSceneContent();
+}
+
+void initPhysics(bool /*interactive*/)
+{
+	gFoundation = PxCreateFoundation(PX_PHYSICS_VERSION, gAllocator, gErrorCallback);
+
+	gPvd = PxCreatePvd(*gFoundation);
+	PxPvdTransport* transport = PxDefaultPvdSocketTransportCreate(PVD_HOST, 5425, 10);
+	gPvd->connect(*transport, PxPvdInstrumentationFlag::eALL);
+
+	gPhysics = PxCreatePhysics(PX_PHYSICS_VERSION, *gFoundation, PxTolerancesScale(), true, gPvd);
+
+	// initialize cuda
+#if PX_EMSCRIPTEN
+	setenv("PXG_WEBGPU_ARENA_MB", "1792", 0);
+#endif
+	PxCudaContextManagerDesc cudaContextManagerDesc;
+	gCudaContextManager = PxCreateCudaContextManager(*gFoundation, cudaContextManagerDesc, PxGetProfilerCallback());
+	if (gCudaContextManager && !gCudaContextManager->contextIsValid())
+	{
+		PX_RELEASE(gCudaContextManager);
+		printf("Failed to initialize cuda context.\n");
+		printf("The particle feature is currently only supported on GPU.\n");
+	}
+
+	initSceneContent();
+}
+
 // ---------------------------------------------------
 
 void stepPhysics(bool /*interactive*/)
@@ -336,20 +388,19 @@ void stepPhysics(bool /*interactive*/)
 
 		if (movingWall)
 		{
-			static bool moveOut = false;
 			const PxReal speed = 3.0f;
 			PxTransform pose = movingWall->getGlobalPose();
-			if (moveOut)
+			if (gMoveOut)
 			{
 				pose.p.x += dt * speed;
 				if (pose.p.x > -7.f)
-					moveOut = false;
+					gMoveOut = false;
 			}
 			else
 			{
 				pose.p.x -= dt * speed;
 				if (pose.p.x < -15.f)
-					moveOut = true;
+					gMoveOut = true;
 			}
 			movingWall->setKinematicTarget(pose);
 		}
@@ -362,8 +413,7 @@ void stepPhysics(bool /*interactive*/)
 	
 void cleanupPhysics(bool /*interactive*/)
 {
-	PX_RELEASE(gScene);
-	PX_RELEASE(gDispatcher);
+	cleanupSceneContent();
 	PX_RELEASE(gPhysics);
 	PX_RELEASE(gCudaContextManager);
 	if(gPvd)
@@ -383,11 +433,34 @@ void keyPress(unsigned char key, const PxTransform& /*camera*/)
 	{
 	case 'P':	gIsRunning = !gIsRunning;	break;
 	case 'O':	gIsRunning = false; gStep = true;	break;
+	case 'S':
+		snippetPbfSetSolverOverride(true, (gScene && gScene->getSolverType() == PxSolverType::eAVBD) ? PxSolverType::eTGS : PxSolverType::eAVBD);
+		gPendingSolverReset = true;
+		break;
 	}
 }
 
-int snippetMain(int, const char*const*)
+int snippetMain(int argc, const char*const* argv)
 {
+	for (int i = 1; i < argc; ++i)
+	{
+		const char* arg = argv[i];
+		if (!arg)
+			continue;
+		if (strcmp(arg, "--solver=avbd") == 0)
+			snippetPbfSetSolverOverride(true, PxSolverType::eAVBD);
+		else if (strcmp(arg, "--solver=tgs") == 0)
+			snippetPbfSetSolverOverride(true, PxSolverType::eTGS);
+		else if (strcmp(arg, "--solver") == 0 && i + 1 < argc && argv[i + 1])
+		{
+			++i;
+			if (strcmp(argv[i], "avbd") == 0)
+				snippetPbfSetSolverOverride(true, PxSolverType::eAVBD);
+			else if (strcmp(argv[i], "tgs") == 0)
+				snippetPbfSetSolverOverride(true, PxSolverType::eTGS);
+		}
+	}
+
 #ifdef RENDER_SNIPPET
 	extern void renderLoop();
 	renderLoop();

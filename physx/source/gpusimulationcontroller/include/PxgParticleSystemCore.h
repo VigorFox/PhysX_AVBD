@@ -61,6 +61,7 @@ namespace physx
 		virtual void selfCollision() = 0;
 		void resetContactCounts();
 		void sortContacts(const PxU32 nbActiveParticleSystems);
+		void clampContactsForAvbd();
 
 
 		virtual void gpuMemDmaUpParticleSystem(PxgBodySimManager& bodySimManager, CUstream stream) = 0;
@@ -83,7 +84,8 @@ namespace physx
 
 		PxgTypedCudaBuffer<PxgParticleSystem>& getParticleSystemBuffer() { return mParticleSystemBuffer;  }
 		PxgTypedCudaBuffer<PxU32>& getActiveParticleSystemBuffer() { return mActiveParticleSystemBuffer; }
-		PxgCudaBuffer& getTempCellsHistogram() { return mTempCellsHistogramBuf; }
+		PxgCudaBuffer& ensureTempCellsHistogram(PxU32 minElements = 0u);
+		PxgCudaBuffer& getTempCellsHistogram(PxU32 minElements = 0u) { return ensureTempCellsHistogram(minElements); }
 		PxgTypedCudaBuffer<PxU32>& getTempBlockCellsHistogram() { return mTempBlockCellsHistogramBuf; }
 		PxgTypedCudaBuffer<PxU32>& getTempHistogramCount() { return mTempHistogramCountBuf; }
 
@@ -106,6 +108,9 @@ namespace physx
 		void gpuDMAActiveParticleIndices(const PxU32* activeParticleSystems, const PxU32 numActiveParticleSystems, CUstream stream);
 		
 		PX_FORCE_INLINE PxU32 getMaxParticles() { return mMaxParticles; }
+		PX_FORCE_INLINE PxU32 getMaxContacts() const { return mMaxContacts; }
+		PX_FORCE_INLINE PxU32 getNbTotalParticleSystems() const { return mNbTotalParticleSystems; }
+		PX_FORCE_INLINE bool hasNonZeroFluidBoundaryScale() const { return mHasNonZeroFluidBoundaryScale; }
 
 		PxU32 getHostContactCount() { return mHostContactCount.get(); }
 

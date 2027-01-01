@@ -354,6 +354,93 @@ __device__ __noinline__ PxReal evalScalarEnergyOnRigid(
 	return parallelRows ? sumCouplingWarp(energy) : energy;
 }
 
+__device__ __forceinline__ PxU32 particleWrenchCount(const IterativeSolveDataAvbd& iter, PxU32 b)
+{
+	return (iter.particleRigidWrenches != NULL) ? iter.particleRigidWrenches[b].count : 0u;
+}
+
+// O(1) rigid-body accumulation of aggregated particle-fluid 6x6 Hessian & wrench,
+// linearized consistently around (pw.refP, pw.refQ) so multi-sweep joints / RC articulations
+// and Armijo line search never double-count impulses across inner sweeps.
+template<bool UpdateEnergy>
+__device__ __forceinline__ bool gatherParticleOnRigid(
+	const IterativeSolveDataAvbd& iter,
+	PxU32 b,
+	const PxTransform& pose,
+	PxReal h[21],
+	PxReal rhs[6],
+	bool scalarObjective,
+	PxReal& initialEnergy)
+{
+	if (!iter.particleRigidWrenches)
+		return false;
+	const AvbdGpuParticleRigidWrench& pw = iter.particleRigidWrenches[b];
+	if (pw.count == 0u)
+		return false;
+
+	const PxVec3 dp = pose.p - pw.refP;
+	const PxVec3 dth = avbdGpuQuatLogWorld(pw.refQ, pose.q);
+	const PxReal dq[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+
+	#pragma unroll
+	for (int i = 0; i < 21; ++i)
+		h[i] += pw.h[i];
+
+	PxReal quadE = 0.0f;
+	PxReal linE = 0.0f;
+	#pragma unroll
+	for (int a = 0; a < 6; ++a)
+	{
+		PxReal hDq = pw.h[symIdx6(a, a)] * dq[a];
+		#pragma unroll
+		for (int c = 0; c < a; ++c)
+			hDq += pw.h[symIdx6(c, a)] * dq[c];
+		#pragma unroll
+		for (int c = a + 1; c < 6; ++c)
+			hDq += pw.h[symIdx6(a, c)] * dq[c];
+		rhs[a] += pw.rhs[a] - hDq;
+		if (UpdateEnergy && scalarObjective)
+		{
+			quadE += 0.5f * dq[a] * hDq;
+			linE -= dq[a] * pw.rhs[a];
+		}
+	}
+	if (UpdateEnergy && scalarObjective)
+		initialEnergy += quadE + linE;
+	return true;
+}
+
+__device__ __forceinline__ PxReal evalParticleScalarEnergyOnRigid(
+	const IterativeSolveDataAvbd& iter,
+	PxU32 b,
+	const PxTransform& cand)
+{
+	if (!iter.particleRigidWrenches)
+		return 0.0f;
+	const AvbdGpuParticleRigidWrench& pw = iter.particleRigidWrenches[b];
+	if (pw.count == 0u)
+		return 0.0f;
+
+	const PxVec3 dp = cand.p - pw.refP;
+	const PxVec3 dth = avbdGpuQuatLogWorld(pw.refQ, cand.q);
+	const PxReal dq[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+
+	PxReal energy = 0.0f;
+	#pragma unroll
+	for (int a = 0; a < 6; ++a)
+	{
+		PxReal hDq = pw.h[symIdx6(a, a)] * dq[a];
+		#pragma unroll
+		for (int c = 0; c < a; ++c)
+			hDq += pw.h[symIdx6(c, a)] * dq[c];
+		#pragma unroll
+		for (int c = a + 1; c < 6; ++c)
+			hDq += pw.h[symIdx6(a, c)] * dq[c];
+		energy += 0.5f * dq[a] * hDq - dq[a] * pw.rhs[a];
+	}
+	return energy;
+}
+
 } // namespace softCoupling
 } // namespace physx
 

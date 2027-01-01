@@ -7,6 +7,7 @@
 #include <vector>
 #include "PxPhysicsAPI.h"
 #include "../snippetcommon/SnippetPVD.h"
+#include "../snippetcommon/SnippetWebGpuConfig.h"
 #include "../snippetutils/SnippetUtils.h"
 #if !PX_EMSCRIPTEN
 #include "SnippetChainmailHeadless.h"
@@ -124,17 +125,7 @@ static void buildChainmailScene()
 		desc.broadPhaseType = PxBroadPhaseType::eGPU;
 		desc.flags |= PxSceneFlag::eENABLE_GPU_DYNAMICS;
 #if PX_EMSCRIPTEN
-		desc.gpuDynamicsConfig.tempBufferCapacity = 8 * 1024 * 1024;
-		desc.gpuDynamicsConfig.maxRigidContactCount = 65536;
-		desc.gpuDynamicsConfig.maxRigidPatchCount = 16384;
-		desc.gpuDynamicsConfig.heapCapacity = 16 * 1024 * 1024;
-		desc.gpuDynamicsConfig.foundLostPairsCapacity = 16384;
-		desc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
-		desc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
-		desc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 1024;
-		desc.gpuDynamicsConfig.maxDeformableVolumeContacts = 1024;
-		desc.gpuDynamicsConfig.maxParticleContacts = 1024;
-		desc.gpuDynamicsConfig.collisionStackSize = 16 * 1024 * 1024;
+		SnippetUtils::applyWebGpuDynamicsConfig(desc, gCudaContextManager, SnippetUtils::eWEBGPU_PROFILE_RIGID);
 #endif
 	}
 #endif

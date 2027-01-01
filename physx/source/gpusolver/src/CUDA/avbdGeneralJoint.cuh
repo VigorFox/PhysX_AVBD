@@ -852,6 +852,8 @@ __device__ __noinline__ PxReal evalGeneralBodyScalarEnergy(const Program& p, con
 	}
 	if (iter.softCouplingRows && iter.softCouplingCounts && iter.softCouplingCounts[b] != 0u)
 		energy += softCoupling::evalScalarEnergyOnRigid(iter, b, refPose, cand, parallelRows);
+	if (softCoupling::particleWrenchCount(iter, b) != 0u)
+		energy += softCoupling::evalParticleScalarEnergyOnRigid(iter, b, cand);
 	return energy;
 }
 
@@ -1699,7 +1701,8 @@ __device__ __noinline__ bool solveFastLockPrimalBody(const Program& p, const Ite
 	const PxU32 jBegin = p.genBodyJointOffsets[b];
 	const PxU32 jEnd = p.genBodyJointOffsets[b + 1u];
 	const PxU32 sCnt = (iter.softCouplingRows && iter.softCouplingCounts) ? iter.softCouplingCounts[b] : 0u;
-	if (cBegin == cEnd && jBegin == jEnd && sCnt == 0u)
+	const PxU32 pCnt = softCoupling::particleWrenchCount(iter, b);
+	if (cBegin == cEnd && jBegin == jEnd && sCnt == 0u && pCnt == 0u)
 		return true;
 
 	const AvbdGpuBodyPrimal& bp = iter.bodiesPrimal[b];
@@ -2007,6 +2010,8 @@ __device__ __noinline__ bool solveFastLockPrimalBody(const Program& p, const Ite
 	bool hasSoftFriction = false;
 	if (sCnt != 0u)
 		hasSoftFriction = softCoupling::gatherOnRigid<true>(iter, b, pose, h, rhs, scalarObjective, initialEnergy);
+	if (pCnt != 0u)
+		softCoupling::gatherParticleOnRigid<true>(iter, b, pose, h, rhs, scalarObjective, initialEnergy);
 
 	const PxVec3 gradLin(-rhs[0], -rhs[1], -rhs[2]);
 	const PxVec3 gradAng(-rhs[3], -rhs[4], -rhs[5]);
@@ -2065,7 +2070,8 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 	const PxU32 jBegin = p.genBodyJointOffsets[b];
 	const PxU32 jEnd = p.genBodyJointOffsets[b + 1u];
 	const PxU32 sCnt = (iter.softCouplingRows && iter.softCouplingCounts) ? iter.softCouplingCounts[b] : 0u;
-	if (cBegin == cEnd && jBegin == jEnd && sCnt == 0u)
+	const PxU32 pCnt = softCoupling::particleWrenchCount(iter, b);
+	if (cBegin == cEnd && jBegin == jEnd && sCnt == 0u && pCnt == 0u)
 		return true;
 
 	const AvbdGpuBodyPrimal& bp = iter.bodiesPrimal[b];
@@ -2550,6 +2556,8 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 	bool hasSoftFriction = false;
 	if (sCnt != 0u)
 		hasSoftFriction = softCoupling::gatherOnRigid<true>(iter, b, pose, h, rhs, scalarObjective, initialEnergy, parallelRows);
+	if (pCnt != 0u)
+		softCoupling::gatherParticleOnRigid<true>(iter, b, pose, h, rhs, scalarObjective, initialEnergy);
 
 	const PxVec3 gradLin(-rhs[0], -rhs[1], -rhs[2]);
 	const PxVec3 gradAng(-rhs[3], -rhs[4], -rhs[5]);

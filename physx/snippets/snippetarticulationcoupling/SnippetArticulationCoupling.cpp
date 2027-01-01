@@ -33,6 +33,7 @@
 
 #include "SnippetArticulationCoupling.h"
 #include "../snippetutils/SnippetUtils.h"
+#include "../snippetcommon/SnippetWebGpuConfig.h"
 #include "extensions/PxMaximalArticulation.h"
 #include "extensions/PxDeformableSurfaceExt.h"
 #include "extensions/PxCudaHelpersExt.h"
@@ -1258,17 +1259,10 @@ static bool buildScene()
 		desc.broadPhaseType = PxBroadPhaseType::eGPU;
 		desc.flags |= PxSceneFlag::eENABLE_GPU_DYNAMICS;
 #if PX_EMSCRIPTEN
-		desc.gpuDynamicsConfig.tempBufferCapacity = 8 * 1024 * 1024;
-		desc.gpuDynamicsConfig.maxRigidContactCount = 65536;
-		desc.gpuDynamicsConfig.maxRigidPatchCount = 16384;
-		desc.gpuDynamicsConfig.heapCapacity = 16 * 1024 * 1024;
-		desc.gpuDynamicsConfig.foundLostPairsCapacity = 16384;
-		desc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
-		desc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
+		SnippetUtils::applyWebGpuDynamicsConfig(desc, gArena.cudaManager, SnippetUtils::eWEBGPU_PROFILE_RIGID);
 		desc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 65536;
 		desc.gpuDynamicsConfig.maxDeformableVolumeContacts = 4096;
 		desc.gpuDynamicsConfig.maxParticleContacts = 4096;
-		desc.gpuDynamicsConfig.collisionStackSize = 16 * 1024 * 1024;
 #else
 		desc.gpuDynamicsConfig.maxRigidContactCount = 512 * 1024;
 		desc.gpuDynamicsConfig.maxRigidPatchCount = 128 * 1024;

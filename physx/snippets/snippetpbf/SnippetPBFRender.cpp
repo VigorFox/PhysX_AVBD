@@ -47,6 +47,8 @@ extern void cleanupPhysics(bool interactive);
 extern void keyPress(unsigned char key, const PxTransform& camera);
 extern PxPBDParticleSystem* getParticleSystem();
 extern PxParticleAndDiffuseBuffer* getParticleBuffer();
+extern bool snippetPbfConsumeRecreateRequest();
+extern void snippetPbfRebuildScene();
 
 extern int getNumDiffuseParticles();
 
@@ -212,6 +214,13 @@ void clearupParticleBuffers()
 
 void renderCallback()
 {
+	if (snippetPbfConsumeRecreateRequest())
+	{
+		clearupParticleBuffers();
+		snippetPbfRebuildScene();
+		allocParticleBuffers();
+	}
+
 	onBeforeRenderParticles();
 
 	stepPhysics(true);

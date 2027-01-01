@@ -164,6 +164,14 @@ namespace physx
 		PxU32 mSoftCouplingCapacity;
 		PxU32 mSoftFemAttachCapacity;
 
+		// Unified GPU AVBD particle-rigid coupling buffers & stream sync events.
+		PxgTypedCudaBuffer<AvbdGpuParticleContactRow> mParticleContactRows;
+		PxgTypedCudaBuffer<AvbdGpuParticleRigidWrench> mParticleRigidWrenches;
+		PxgTypedCudaBuffer<PxU32> mParticleDynContactCounter;
+		PxU32 mParticleContactCapacity;
+		CUevent mParticleStartEvent;
+		CUevent mParticleDoneEvent;
+
 		// Native GPU joint buffers (Mode A disjoint pairs + Mode B coupled Schur networks).
 		PxgTypedCudaBuffer<nativeJoint::Work> mPairWork;
 		PxgTypedCudaBuffer<nativeJoint::History> mPairHistory;
@@ -273,7 +281,18 @@ namespace physx
 			PxU32 hasJoints;
 			PxU32 hasFemAtt;
 			PxU32 hasTendonsOrMimics;
+			PxU32 hasPreparedNodal;
+			PxU32 hasActiveParticles;
+			CUdeviceptr particleSystemsPtr;
+			CUdeviceptr activeParticleSystemsPtr;
+			PxU32 nbActiveParticleSystems;
+			PxU32 particleBlocks;
+			PxU32 particleContactBlocks;
+			CUdeviceptr particleFemDescPtr;
+			PxU32 particleFemRowBlocks;
+			PxU32 particleFemVertBlocks;
 			PxReal artiBias;
+			PxVec3 gravity;
 		};
 		UnifiedNodalGraphKey mUnifiedNodalGraphKey;
 		void* mUnifiedNodalGraphExec;
@@ -302,6 +321,7 @@ namespace physx
 			bool hasUnsupportedConstraints;
 			bool hasSelfArtiJoints;
 			bool hasPreparedNodal;
+			bool hasActiveParticles;
 		};
 
 		void radixSort(const PxU32 nbPasses);
@@ -319,6 +339,7 @@ namespace physx
 		void ensureNativeJointDeviceBuffers(const PxgConstraintPrePrepData& data, const PxgPartitionData& pData,
 			PxU32 nbArticulations, bool hasUnsupportedConstraints, bool hasActiveDeformables);
 		void bindSoftCouplingBuffers(PxU32 rowCapacity, PxU32 femAttachCapacity);
+		void bindParticleCouplingBuffers(PxU32 contactCapacity, CUdeviceptr contactCountDevPtr);
 		void uploadTruePartitionBatchOffsets(PxU32 numDynamicContactBatches);
 		GpuStepPlan buildStepPlan() const;
 		nativeJoint::Program makeFeatherstoneStepProgram() const;

@@ -343,6 +343,8 @@ struct VulkanBackendState
 		uint64_t seq = 0;
 		uint32_t grid[3] = {};
 		uint32_t block[3] = {};
+		uint32_t pcBytes = 0;
+		uint8_t pc[160] = {};
 	};
 	static constexpr uint32_t kRecentDispatchCap = 16;
 	RecentDispatch recentDispatches[kRecentDispatchCap] = {};
@@ -758,6 +760,18 @@ struct VulkanBackendState
 				std::fprintf(stderr, "  seq=%llu %s grid=(%u,%u,%u) block=(%u,%u,%u)\n",
 					static_cast<unsigned long long>(rd.seq), rd.name,
 					rd.grid[0], rd.grid[1], rd.grid[2], rd.block[0], rd.block[1], rd.block[2]);
+				if(rd.pcBytes > 0)
+				{
+					std::fprintf(stderr, "    pc(%u):", rd.pcBytes);
+					const uint32_t nq = PxMin<uint32_t>(rd.pcBytes / 8u, 20u);
+					for(uint32_t q = 0; q < nq; ++q)
+					{
+						uint64_t val = 0;
+						std::memcpy(&val, rd.pc + q * 8u, 8u);
+						std::fprintf(stderr, " [%u]=0x%llx", q * 8u, static_cast<unsigned long long>(val));
+					}
+					std::fprintf(stderr, "\n");
+				}
 			}
 			std::fflush(stderr);
 		}
@@ -2122,6 +2136,9 @@ public:
 			rd.seq = seq;
 			rd.grid[0] = gridDimX; rd.grid[1] = gridDimY; rd.grid[2] = gridDimZ;
 			rd.block[0] = blockDimX; rd.block[1] = blockDimY; rd.block[2] = blockDimZ;
+			rd.pcBytes = PxMin<uint32_t>(kf->meta.pushConstantBytes, uint32_t(sizeof(rd.pc)));
+			if(rd.pcBytes > 0)
+				std::memcpy(rd.pc, pushBuf, rd.pcBytes);
 			++mState.recentDispatchHead;
 		}
 		b.empty = false;

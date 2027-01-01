@@ -100,7 +100,7 @@ namespace physx
 		void createActivatedDeactivatedLists();
 
 
-		PxgCudaBuffer& getTempCellsHistogram() { return mTempCellsHistogramBuf; }
+		PxgCudaBuffer& getTempCellsHistogram() { return ensureTempCellsHistogram(); }
 		PxgTypedCudaBuffer<PxU32>& getTempBlockCellsHistogram() { return mTempBlockCellsHistogramBuf; }
 		PxgTypedCudaBuffer<PxU32>& getTempHistogramCount() { return mTempHistogramCountBuf; }
 
@@ -112,6 +112,7 @@ namespace physx
 		PxgTypedCudaBuffer<PxgFemFemContactInfo>& getClothVsSoftBodyContactInfos() { return mSCContactInfoBuffer; }
 		PxgTypedCudaBuffer<PxU32>& getClothVsSoftBodyContactCount() { return mSCTotalContactCountBuffer; }
 		PxgTypedCudaBuffer<PxU32>& getPrevClothVsSoftBodyContactCount() { return mPrevSCContactCountBuffer; }
+		void ensureClothVsSoftBodyContactBuffers();
 
 		// Create a soft body contact writer for softbody-vs-softbody or self-collision
 		PxgSoftBodyContactWriter createSoftBodyContactWriter();

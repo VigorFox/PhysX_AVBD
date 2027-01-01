@@ -13,3 +13,4 @@
 #include "pxg_solver_avbd_featherstone.slang"
 #include "pxg_solver_avbd_volume.slang"
 #include "pxg_solver_avbd_surface.slang"
+#include "pxg_solver_avbd_particle.slang"

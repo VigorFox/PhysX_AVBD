@@ -60,6 +60,11 @@ static const uint AVBD_FEM_ATT_VOL1 = 1u << 2;
 static const uint AVBD_FEM_ATT_CONTACT = 1u << 3;
 static const uint AVBD_FEM_ATT_SELF = 1u << 4;
 
+static const uint AVBD_PARTICLE_CONTACT_ACTIVE = 1u << 0u;
+static const uint AVBD_PARTICLE_CONTACT_DYNAMIC_RIGID = 1u << 1u;
+static const uint AVBD_PFEM_ACTIVE = 1u << 0u;
+static const uint AVBD_PFEM_IS_VOLUME = 1u << 1u;
+
 static const uint AVBD_EMBED_MAX_GEN_ROWS = 12u;
 static const uint AVBD_EMBED_MAX_GEN_COLORS = 32u;
 static const uint AVBD_EMBED_MAX_GEN_COLOR_ROUNDS = 64u;
@@ -1124,6 +1129,62 @@ struct AvbdCouplingCounters
     uint overflow;         // 12
 };                         // 16
 
+struct AvbdGpuParticleFemVertLoad
+{
+    float gx, gy, gz;      // 0..11
+    float h00, h01, h02;   // 12..23
+    float h11, h12, h22;   // 24..35
+    float refX, refY, refZ;// 36..47
+};                         // 48
+
+struct AvbdGpuParticleContactRow
+{
+    PxgVec3 normal;        // 0..11
+    float gap;             // 12
+    PxgVec3 localAnchor;   // 16..27
+    float rho;             // 28
+    PxgVec3 startAnchor;   // 32..43
+    float rhoT;            // 44
+    PxgVec3 dual;          // 48..59
+    float friction;        // 60
+    float adhesion;        // 64
+    float adhesionRadius;  // 68
+    float invMassP;        // 72
+    float pad0;            // 76
+    uint bodyId;           // 80
+    uint particleSysId;    // 84
+    uint particleIdx;      // 88
+    uint flags;            // 92
+};                         // 96
+
+struct AvbdGpuParticleRigidWrench
+{
+    float h[21];           // 0..83
+    float rhs[6];          // 84..107
+    uint count;            // 108
+    PxgVec3 refP;          // 112..123
+    uint pad0;             // 124
+    PxgQuat refQ;          // 128..143
+};                         // 144
+
+struct AvbdGpuParticleFemContactRow
+{
+    PxgVec3 normal;        // 0..11
+    float gap;             // 12
+    PxgVec3 dual;          // 16..27
+    float rho;             // 28
+    float weights[4];      // 32..47
+    uint nodes[4];         // 48..63
+    uint particleSysId;    // 64
+    uint particleIdx;      // 68
+    uint actorSlot;        // 72
+    uint femVertBase;      // 76
+    float friction;        // 80
+    float invMassP;        // 84
+    float rhoT;            // 88
+    uint arityAndFlags;    // 92
+};                         // 96
+
 struct AvbdIterativeSolveData
 {
     PxgBlockConstraintBatch* blockConstraintBatch; // 0
@@ -1215,7 +1276,13 @@ struct AvbdIterativeSolveData
     uint* softCouplingRowIds;                      // 608
     uint softCouplingCapacity;                     // 616
     uint softFemAttachCapacity;                    // 620
-};                                                 // 624
+    AvbdGpuParticleContactRow* particleContactRows;    // 624
+    AvbdGpuParticleRigidWrench* particleRigidWrenches; // 632
+    uint* particleContactCount;                    // 640
+    uint* particleDynContactCounter;               // 648
+    uint particleContactCapacity;                  // 656
+    uint padParticleEnd;                           // 660
+};                                                 // 664
 
 struct PxgSolverSharedDescAvbd
 {
@@ -6043,6 +6110,11 @@ struct AvbdSharedDescWgsl
     uint softCouplingRowIds;
     uint softCouplingCapacity;
     uint softFemAttachCapacity;
+    uint particleContactRows;
+    uint particleRigidWrenches;
+    uint particleContactCount;
+    uint particleDynContactCounter;
+    uint particleContactCapacity;
 };
 
 uint avbdNodeIdWgsl(PxgNodeIndexWgsl n) { return n.lo; }
@@ -6075,6 +6147,11 @@ AvbdSharedDescWgsl avbdLdSharedDescWgsl(uint w)
     s.softCouplingRowIds = pxgArenaU(it + 608u);
     s.softCouplingCapacity = pxgArenaU(it + 616u);
     s.softFemAttachCapacity = pxgArenaU(it + 620u);
+    s.particleContactRows = pxgArenaU(it + 624u);
+    s.particleRigidWrenches = pxgArenaU(it + 632u);
+    s.particleContactCount = pxgArenaU(it + 640u);
+    s.particleDynContactCounter = pxgArenaU(it + 648u);
+    s.particleContactCapacity = pxgArenaU(it + 656u);
     return s;
 }
 

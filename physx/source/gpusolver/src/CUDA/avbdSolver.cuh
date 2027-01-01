@@ -46,6 +46,14 @@ namespace physx
 	struct PxgBodySim;
 	class PxAlignedTransform;
 	class PxNodeIndex;
+	class PxgParticleSystem;
+	class PxgFEMCloth;
+	class PxgSoftBody;
+	struct PxgFemOtherContactInfo;
+	struct PxsDeformableSurfaceMaterialData;
+	struct PxsDeformableVolumeMaterialData;
+	struct SurfaceTable;
+	struct AvbdGlobalVolumePool;
 
 	namespace Sc
 	{
@@ -486,6 +494,123 @@ namespace physx
 		PxU32* softCouplingRowIds;
 		PxU32 softCouplingCapacity;
 		PxU32 softFemAttachCapacity;
+
+		// Unified GPU AVBD particle-rigid coupling state.
+		struct AvbdGpuParticleContactRow* particleContactRows;
+		struct AvbdGpuParticleRigidWrench* particleRigidWrenches;
+		PxU32* particleContactCount;
+		PxU32* particleDynContactCounter;
+		PxU32 particleContactCapacity;
+	};
+
+	enum AvbdGpuParticleContactFlags
+	{
+		eAVBD_PARTICLE_CONTACT_ACTIVE = 1u << 0,
+		eAVBD_PARTICLE_CONTACT_DYNAMIC_RIGID = 1u << 1
+	};
+
+	// Compact per-contact AVBD particle-primitive row (96 bytes, 16-byte aligned).
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuParticleContactRow
+	{
+		PxVec3 normal;            // outward unit normal from rigid/static obstacle toward particle
+		PxReal gap;               // signed gap at start-of-step poses
+		PxVec3 localAnchor;       // contact surface point in rigid start-pose local frame
+		PxReal rho;               // normal AL penalty stiffness (N/m)
+		PxVec3 startAnchor;       // contact surface point in world space at start of step
+		PxReal rhoT;              // tangential Huber-Coulomb stiffness (N/m)
+		PxVec3 dual;              // AL dual force (N): normal + tangential
+		PxReal friction;          // Coulomb friction coefficient
+		PxReal adhesion;          // particle adhesion strength
+		PxReal adhesionRadius;    // adhesion cutoff distance
+		PxReal invMassP;          // particle inverse mass
+		PxReal pad0;
+		PxU32 bodyId;             // unified AVBD solver body index (0 = static)
+		PxU32 particleSysId;      // index into PxgParticleSystem array
+		PxU32 particleIdx;        // sorted particle index
+		PxU32 flags;              // AvbdGpuParticleContactFlags
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	// Compact per-rigid-body aggregated wrench from all incident particle contacts (144 bytes, 16-byte aligned).
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuParticleRigidWrench
+	{
+		PxReal h[21];             // symmetric upper-triangle 6x6 Hessian (N/m, N, N*m/rad)
+		PxReal rhs[6];            // net force (N) and torque (N*m) applied by particles on rigid body at (refP, refQ)
+		PxU32 count;              // number of active incident particle contacts
+		PxVec3 refP;              // rigid position where (h, rhs) was linearized
+		PxU32 pad0;
+		PxQuat refQ;              // rigid orientation where (h, rhs) was linearized
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	enum AvbdGpuParticleFemFlags
+	{
+		eAVBD_PFEM_ACTIVE = 1u << 0,
+		eAVBD_PFEM_IS_VOLUME = 1u << 1
+	};
+
+	// Compact per-contact AVBD particle-cloth / particle-softbody row (112 bytes, 16-byte aligned).
+	PX_ALIGN_PREFIX(16)
+	struct AvbdGpuParticleFemContactRow
+	{
+		PxVec3 normal;            // outward unit normal from cloth/softbody toward particle
+		PxReal gap;               // start-of-step signed gap such that cn = gap + delta.dot(normal)
+		PxVec3 dual;              // AL dual force dE/d(delta) (exact Newton's 3rd law)
+		PxReal rho;               // exact Schur-eliminated added-mass stiffness (m_p / h^2)
+		PxReal weights[4];        // barycentric weights (3 for cloth tri, 4 for volume tet)
+		PxU32 nodes[4];           // cloth local vertex indices OR global volume pool vertex indices
+		PxU32 particleSysId;      // particle system slot
+		PxU32 particleIdx;        // sorted particle index
+		PxU32 actorSlot;          // cloth slot (for cloth) or active volume index (for volume)
+		PxU32 femVertBase;        // flat offset into vertLoads (clothVertBase or totalClothVerts)
+		PxReal friction;          // combined Coulomb friction coefficient
+		PxReal invMassP;          // particle inverse mass
+		PxReal rhoT;              // tangential AL metric
+		PxU32 arityAndFlags;      // (arity & 7u) | (flags << 4)
+	}
+	PX_ALIGN_SUFFIX(16);
+
+	struct AvbdGpuParticleFemDesc
+	{
+		PxgParticleSystem* particleSystems;
+		PxU32 nbTotalParticleSystems;
+
+		PxgFEMCloth* cloths;
+		const SurfaceTable* clothTables;
+		const PxU32* clothSlotToActive;
+		const PxU32* activeClothVertOffsets;
+		const PxU32* activeClothSlots;
+		PxU32 nbActiveCloths;
+		PxU32 numClothSlots;
+		PxU32 totalClothVerts;
+
+		const PxgSoftBody* softBodies;
+		const AvbdGlobalVolumePool* volPool;
+		PxU32 totalFemVerts;
+
+		const PxgFemOtherContactInfo* clothContactInfos;
+		const float4* clothNormalPens;
+		const float4* clothBarycentrics;
+		const PxU32* clothContactCount;
+		PxU32 clothContactCapacity;
+
+		const PxgFemOtherContactInfo* volContactInfos;
+		const float4* volNormalPens;
+		const float4* volBarycentrics;
+		const PxU32* volContactCount;
+		PxU32 volContactCapacity;
+
+		const PxsDeformableSurfaceMaterialData* clothMaterials;
+		PxU32 clothMaterialCount;
+		const PxsDeformableVolumeMaterialData* volMaterials;
+		PxU32 volMaterialCount;
+
+		AvbdGpuParticleFemContactRow* rows;
+		PxU32* rowCount;
+		PxU32 rowCapacity;
+		AvbdGpuParticleFemVertLoad* vertLoads;
 	};
 
 	struct AvbdGpuPreIntDesc

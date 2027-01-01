@@ -1040,7 +1040,8 @@ void avbdSolvePrimalBodySpv(uint b, AvbdGpuLivePose* poses, AvbdIterativeSolveDa
     const uint end = iter.bodyOffsets[b + 1u];
     const uint sCnt = (uint64_t(iter.softCouplingRows) != 0ull && uint64_t(iter.softCouplingCounts) != 0ull)
         ? iter.softCouplingCounts[b] : 0u;
-    if (begin == end && sCnt == 0u)
+    const uint pCnt = avbdParticleWrenchCountSpv(iter, b);
+    if (begin == end && sCnt == 0u && pCnt == 0u)
         return;
 
     const AvbdGpuLivePose lp = poses[b];
@@ -1084,6 +1085,11 @@ void avbdSolvePrimalBodySpv(uint b, AvbdGpuLivePose* poses, AvbdIterativeSolveDa
     {
         float dummyEnergy = 0.0f;
         avbdSoftGatherOnRigidSpv(iter, b, pose, h, rhs, false, false, dummyEnergy);
+    }
+    if (pCnt != 0u)
+    {
+        float dummyEnergy = 0.0f;
+        avbdParticleGatherOnRigidSpv(iter, b, pose, h, rhs, false, false, dummyEnergy);
     }
 
     float x[6];
@@ -2363,7 +2369,8 @@ void avbdGpuGraphAndColorCoopLaunch(
         const bool isDyn = (b < n && iter.livePoses[b].isDynamic != 0u);
         const uint cnt = isDyn ? iter.bodyRowCounts[b] : 0u;
         const uint sCnt = (isDyn && uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
-        const uint hasC = (cnt > 0u || sCnt > 0u) ? 1u : 0u;
+        const uint pCnt = isDyn ? avbdParticleWrenchCountSpv(iter, b) : 0u;
+        const uint hasC = (cnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdRigidShRow[tid] = cnt;
         gAvbdRigidShContact[tid] = hasC;
@@ -2828,7 +2835,12 @@ void avbdGpuVelocityPrepareLaunch(
             }
         }
 
-        if ((rowP.flags & AVBD_GPU_ROW_COUPLED_JOINT) != 0u)
+        const bool dynA = (b0 < iter.totalBodies) && (iter.livePoses[b0].isDynamic != 0u);
+        const bool dynB = (b1 < iter.totalBodies) && (iter.livePoses[b1].isDynamic != 0u);
+        const bool particleOnlyCoupled = ((rowP.flags & AVBD_GPU_ROW_COUPLED_JOINT) != 0u) &&
+            (!dynA || iter.bodiesCold[b0].pairLane == 2u) &&
+            (!dynB || iter.bodiesCold[b1].pairLane == 2u);
+        if ((rowP.flags & AVBD_GPU_ROW_COUPLED_JOINT) != 0u && !particleOnlyCoupled)
         {
             AvbdGpuVelNormalCoreRO roCore;
             roCore.n = pxgVec3Zero();
@@ -2938,7 +2950,7 @@ void avbdGpuVelocityPrepareLaunch(
         float nImp = 0.0f;
         float tImp0 = 0.0f;
         float tImp1 = 0.0f;
-        if (rowC.fresh == 0u && !finiteBudget)
+        if (rowC.fresh == 0u && !finiteBudget && !particleOnlyCoupled)
         {
             nImp = max(0.0f, -dual.force.x * dt);
             tImp0 = -dual.force.y * dt;
@@ -3674,8 +3686,9 @@ void avbdGpuGraphScanBlocksLaunch(
         const bool isDyn = (iter.livePoses[b].isDynamic != 0u);
         const uint cnt = isDyn ? iter.bodyRowCounts[b] : 0u;
         const uint sCnt = (isDyn && uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
+        const uint pCnt = isDyn ? avbdParticleWrenchCountSpv(iter, b) : 0u;
         localR += cnt;
-        localC += (cnt > 0u || sCnt > 0u) ? 1u : 0u;
+        localC += (cnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
     }
 
     gAvbdRigidShRow[tid] = localR;
@@ -3815,7 +3828,8 @@ void avbdGpuGraphScanScatterLaunch(
         const bool isDyn = (b < bEnd && iter.livePoses[b].isDynamic != 0u);
         const uint cnt = isDyn ? iter.bodyRowCounts[b] : 0u;
         const uint sCnt = (isDyn && uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
-        const uint hasC = (cnt > 0u || sCnt > 0u) ? 1u : 0u;
+        const uint pCnt = isDyn ? avbdParticleWrenchCountSpv(iter, b) : 0u;
+        const uint hasC = (cnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdRigidShRow[tid] = cnt;
         gAvbdRigidShContact[tid] = hasC;
@@ -5418,6 +5432,11 @@ struct AvbdFullIterWgsl
     uint softCouplingRowIds;
     uint softCouplingCapacity;
     uint softFemAttachCapacity;
+    uint particleContactRows;
+    uint particleRigidWrenches;
+    uint particleContactCount;
+    uint particleDynContactCounter;
+    uint particleContactCapacity;
     float dt;
     float invDtF32;
 };
@@ -5515,6 +5534,11 @@ AvbdFullIterWgsl avbdLdFullIterWgsl(uint sharedDesc)
     d.softCouplingRowIds = pxgArenaU(it + 608u);
     d.softCouplingCapacity = pxgArenaU(it + 616u);
     d.softFemAttachCapacity = pxgArenaU(it + 620u);
+    d.particleContactRows = pxgArenaU(it + 624u);
+    d.particleRigidWrenches = pxgArenaU(it + 632u);
+    d.particleContactCount = pxgArenaU(it + 640u);
+    d.particleDynContactCounter = pxgArenaU(it + 648u);
+    d.particleContactCapacity = pxgArenaU(it + 656u);
     return d;
 }
 
@@ -6023,7 +6047,8 @@ void avbdSolvePrimalBodyWgsl(uint b, AvbdFullIterWgsl iter)
     const uint end = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
     const uint sCnt = (iter.softCouplingRows != 0u && iter.softCouplingCounts != 0u)
         ? pxgArenaU(iter.softCouplingCounts + b * 4u) : 0u;
-    if (begin == end && sCnt == 0u)
+    const uint pCnt = avbdParticleWrenchCountWgsl(iter.particleRigidWrenches, b);
+    if (begin == end && sCnt == 0u && pCnt == 0u)
         return;
 
     const uint lpAddr = iter.livePoses + b * 32u;
@@ -6068,6 +6093,11 @@ void avbdSolvePrimalBodyWgsl(uint b, AvbdFullIterWgsl iter)
         float dummyEnergy = 0.0f;
         avbdSoftGatherOnRigidArrWgsl(iter.softCouplingRows, iter.softCouplingCounts,
             iter.softCouplingOffsets, iter.softCouplingRowIds, b, pose, h, rhs, false, false, dummyEnergy);
+    }
+    if (pCnt != 0u)
+    {
+        float dummyEnergy = 0.0f;
+        avbdParticleGatherOnRigidArrWgsl(iter.particleRigidWrenches, b, pose, h, rhs, false, false, dummyEnergy);
     }
 
     float x[6];
@@ -7412,7 +7442,8 @@ void avbdGpuGraphAndColorCoopLaunch(
         const bool isDyn = (b < n && pxgArenaU(iter.livePoses + b * 32u + 12u) != 0u);
         const uint cnt = isDyn ? pxgArenaU(iter.bodyRowCounts + b * 4u) : 0u;
         const uint sCnt = (isDyn && iter.softCouplingCounts != 0u) ? pxgArenaU(iter.softCouplingCounts + b * 4u) : 0u;
-        const uint hasC = (cnt > 0u || sCnt > 0u) ? 1u : 0u;
+        const uint pCnt = isDyn ? avbdParticleWrenchCountWgsl(iter.particleRigidWrenches, b) : 0u;
+        const uint hasC = (cnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdRigidShRow[tid] = cnt;
         gAvbdRigidShContact[tid] = hasC;
@@ -7898,7 +7929,12 @@ void avbdGpuVelocityPrepareLaunch(
             }
         }
 
-        if ((rowP.flags & AVBD_GPU_ROW_COUPLED_JOINT) != 0u)
+        const bool dynA = (b0 < iter.totalBodies) && (pxgArenaU(iter.livePoses + b0 * 32u + 12u) != 0u);
+        const bool dynB = (b1 < iter.totalBodies) && (pxgArenaU(iter.livePoses + b1 * 32u + 12u) != 0u);
+        const bool particleOnlyCoupled = ((rowP.flags & AVBD_GPU_ROW_COUPLED_JOINT) != 0u) &&
+            (!dynA || pxgArenaU(iter.bodiesCold + b0 * 112u + 104u) == 2u) &&
+            (!dynB || pxgArenaU(iter.bodiesCold + b1 * 112u + 104u) == 2u);
+        if ((rowP.flags & AVBD_GPU_ROW_COUPLED_JOINT) != 0u && !particleOnlyCoupled)
         {
             AvbdVelCoreVal roCore;
             roCore.n = pxgVec3Zero();
@@ -8011,7 +8047,7 @@ void avbdGpuVelocityPrepareLaunch(
         float nImp = 0.0f;
         float tImp0 = 0.0f;
         float tImp1 = 0.0f;
-        if (rcFresh == 0u && !finiteBudget)
+        if (rcFresh == 0u && !finiteBudget && !particleOnlyCoupled)
         {
             nImp = max(0.0f, -dual.force.x * dt);
             tImp0 = -dual.force.y * dt;
@@ -8764,8 +8800,9 @@ void avbdGpuGraphScanBlocksLaunch(
         const bool isDyn = (pxgArenaU(iter.livePoses + b * 32u + 12u) != 0u);
         const uint cnt = isDyn ? pxgArenaU(iter.bodyRowCounts + b * 4u) : 0u;
         const uint sCnt = (isDyn && iter.softCouplingCounts != 0u) ? pxgArenaU(iter.softCouplingCounts + b * 4u) : 0u;
+        const uint pCnt = isDyn ? avbdParticleWrenchCountWgsl(iter.particleRigidWrenches, b) : 0u;
         localR += cnt;
-        localC += (cnt > 0u || sCnt > 0u) ? 1u : 0u;
+        localC += (cnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
     }
 
     gAvbdRigidShRow[tid] = localR;
@@ -8905,7 +8942,8 @@ void avbdGpuGraphScanScatterLaunch(
         const bool isDyn = (b < bEnd && pxgArenaU(iter.livePoses + b * 32u + 12u) != 0u);
         const uint cnt = isDyn ? pxgArenaU(iter.bodyRowCounts + b * 4u) : 0u;
         const uint sCnt = (isDyn && iter.softCouplingCounts != 0u) ? pxgArenaU(iter.softCouplingCounts + b * 4u) : 0u;
-        const uint hasC = (cnt > 0u || sCnt > 0u) ? 1u : 0u;
+        const uint pCnt = isDyn ? avbdParticleWrenchCountWgsl(iter.particleRigidWrenches, b) : 0u;
+        const uint hasC = (cnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdRigidShRow[tid] = cnt;
         gAvbdRigidShContact[tid] = hasC;

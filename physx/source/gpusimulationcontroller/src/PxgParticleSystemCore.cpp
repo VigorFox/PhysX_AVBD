@@ -395,19 +395,27 @@ namespace physx
 
 #if 1
 
-		mTempCellsHistogramBuf.allocate(1024 * 1024 * 64, PX_FL);
+		// mTempCellsHistogramBuf (64 MB) is allocated lazily via ensureTempCellsHistogram()
+		// on first particle narrowphase / constraintPrep launch.
 		mTempBlockCellsHistogramBuf.allocate(PxgParticleSystemKernelGridDim::BOUNDCELLUPDATE * sizeof(PxU32), PX_FL);
 		mTempHistogramCountBuf.allocate(sizeof(PxU32), PX_FL);
 
+		// AVBD particle solver consumes unsorted mPrimitiveContactsBuf directly and never
+		// runs TGS/PGS sortContacts, prepPrimitiveConstraint, or solvePrimitiveCollision*.
+		// Keep those TGS/PGS-only buffers at 1-slot minimal size in AVBD mode (~312 MB saved at 1M contacts).
+		const bool leanAvbdParticles = (mGpuContext && mGpuContext->getSolverType() == PxSolverType::eAVBD);
+		const PxU32 tgsContacts = leanAvbdParticles ? 1u : mMaxContacts;
+
 		const PxU32 contactBufSize = mMaxContacts * sizeof(PxgParticlePrimitiveContact);
-		const PxU32 constraintBufSize = ((mMaxContacts+31)/32) * sizeof(PxgParticlePrimitiveConstraintBlock);
-		const PxU32 appliedForceSize = mMaxContacts * sizeof(float2);
+		const PxU32 tgsContactBufSize = tgsContacts * sizeof(PxgParticlePrimitiveContact);
+		const PxU32 constraintBufSize = ((tgsContacts+31)/32) * sizeof(PxgParticlePrimitiveConstraintBlock);
+		const PxU32 appliedForceSize = tgsContacts * sizeof(float2);
 
 		mPrimitiveContactsBuf.allocate(contactBufSize, PX_FL);
 		mPrimitiveContactCountBuf.allocate(sizeof(PxU32), PX_FL);
 
-		mPrimitiveContactSortedByParticleBuf.allocate(contactBufSize, PX_FL);
-		mPrimitiveContactSortedByRigidBuf.allocate(contactBufSize, PX_FL);
+		mPrimitiveContactSortedByParticleBuf.allocate(tgsContactBufSize, PX_FL);
+		mPrimitiveContactSortedByRigidBuf.allocate(tgsContactBufSize, PX_FL);
 
 		mPrimitiveConstraintSortedByParticleBuf.allocate(constraintBufSize, PX_FL);
 		mPrimitiveConstraintSortedByRigidBuf.allocate(constraintBufSize, PX_FL);
@@ -415,8 +423,8 @@ namespace physx
 		mPrimitiveConstraintAppliedParticleForces.allocate(appliedForceSize, PX_FL);
 		mPrimitiveConstraintAppliedRigidForces.allocate(appliedForceSize, PX_FL);
 
-		mDeltaVelParticleBuf.allocate(mMaxContacts *sizeof(float4), PX_FL);
-		mDeltaVelRigidBuf.allocate(mMaxContacts *sizeof(float4)*2, PX_FL);
+		mDeltaVelParticleBuf.allocate(tgsContacts *sizeof(float4), PX_FL);
+		mDeltaVelRigidBuf.allocate(tgsContacts *sizeof(float4)*2, PX_FL);
 
 		mTempBlockDeltaVelBuf.allocate(sizeof(PxVec4) * 2 * PxgParticleSystemKernelGridDim::ACCUMULATE_DELTA, PX_FL);
 		mTempBlockRigidIdBuf.allocate(sizeof(PxU64) * PxgParticleSystemKernelGridDim::ACCUMULATE_DELTA, PX_FL);
@@ -429,6 +437,18 @@ namespace physx
 
 		mCurrentTMIndex = 0;
 
+	}
+
+	PxgCudaBuffer& PxgParticleSystemCore::ensureTempCellsHistogram(PxU32 minElements)
+	{
+		const size_t minElts = PxMax<size_t>(size_t(minElements), PxMax<size_t>(size_t(mMaxContacts), size_t(65536u)));
+		const size_t needBytes = minElts * sizeof(PxU32);
+		if (mTempCellsHistogramBuf.getSize() < needBytes)
+		{
+			const size_t growBytes = PxMax<size_t>(needBytes, mTempCellsHistogramBuf.getSize() * 2u);
+			mTempCellsHistogramBuf.allocate(growBytes, PX_FL);
+		}
+		return mTempCellsHistogramBuf;
 	}
 
 	PxgParticleSystemCore::~PxgParticleSystemCore()
@@ -508,7 +528,8 @@ namespace physx
 		{
 			const PxU32 numThreadPerBlock = PxgParticleSystemKernelBlockDim::UPDATEGRID;
 			const PxU32 numBlocks = (numParticles + numThreadPerBlock - 1) / numThreadPerBlock;
-			CUresult result = mCudaContext->launchKernel(findCellKernelFunction, numBlocks, 1, 2, numThreadPerBlock, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
+			const PxU32 gridDimZ = (particleSystem.mCommonData.mMaxDiffuseParticles > 0u) ? 2u : 1u;
+			CUresult result = mCudaContext->launchKernel(findCellKernelFunction, numBlocks, 1, gridDimZ, numThreadPerBlock, 1, 1, 0, mStream, kernelParams, sizeof(kernelParams), 0, PX_FL);
 			PX_ASSERT(result == CUDA_SUCCESS);
 			PX_UNUSED(result);
 
@@ -633,8 +654,9 @@ namespace physx
 	void PxgParticleSystemCore::preIntegrateSystem(CUdeviceptr particleSystemsd, CUdeviceptr activeParticleSystemsd, const PxU32 nbActiveParticles,
 		const PxVec3 gravity, const PxReal dt, CUstream bpStream)
 	{
-	    const bool isTGS = mGpuContext->isTGS();
-	    const bool externalForcesEveryTgsIterationEnabled = mGpuContext->isExternalForcesEveryTgsIterationEnabled();
+	    const bool isAvbd = (mGpuContext->getSolverType() == PxSolverType::eAVBD);
+	    const bool isTGS = mGpuContext->isTGS() || isAvbd;
+	    const bool externalForcesEveryTgsIterationEnabled = mGpuContext->isExternalForcesEveryTgsIterationEnabled() || isAvbd;
 
 		if (mMaxParticles)
 		{
@@ -673,7 +695,7 @@ namespace physx
 	void PxgParticleSystemCore::updateBound(const PxgParticleSystem& sys, PxgParticleSystem* particleSystems,
 		PxBounds3* boundArray, PxReal* contactDists, CUstream bpStream)
 	{
-		const bool isTGS = mGpuContext->isTGS();
+		const bool isTGS = mGpuContext->isTGS() || (mGpuContext->getSolverType() == PxSolverType::eAVBD);
 		const CUfunction updateBoundFirstKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::PS_UPDATE_BOUND_FRIST);
 		const CUfunction updateBoundSecondKernelFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::PS_UPDATE_BOUND_SECOND);
 
@@ -904,6 +926,20 @@ namespace physx
 		mCudaContext->memsetD32Async(totalContactCountsd, 0, 1, mStream);
 
 		mHostContactCount.get() = 0;
+	}
+
+	void PxgParticleSystemCore::clampContactsForAvbd()
+	{
+		CUdeviceptr totalContactCountsd = mPrimitiveContactCountBuf.getDevicePtr();
+		CUfunction clampFunction = mGpuKernelWranglerManager->getKernelWrangler()->getCuFunction(PxgKernelIds::CLAMP_MAX_VALUE);
+		PxCudaKernelParam clampParams[] =
+		{
+			PX_CUDA_KERNEL_PARAM(totalContactCountsd),
+			PX_CUDA_KERNEL_PARAM(mMaxContacts)
+		};
+		CUresult resultR = mCudaContext->launchKernel(clampFunction, 1, 1, 1, 1, 1, 1, 0, mStream, clampParams, sizeof(clampParams), 0, PX_FL);
+		if (resultR != CUDA_SUCCESS)
+			PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "GPU clampContactsForAvbd fail to launch kernel!!\n");
 	}
 
 	//sort contacts based on (1)rigid body index (2)particle id 
@@ -1333,7 +1369,7 @@ namespace physx
 		{
 			CUdeviceptr contactsd = mPrimitiveContactSortedByParticleBuf.getDevicePtr();
 			CUdeviceptr blockOffsetd = mTempBlockCellsHistogramBuf.getDevicePtr();
-			CUdeviceptr offsetd = mTempCellsHistogramBuf.getDevicePtr();
+			CUdeviceptr offsetd = ensureTempCellsHistogram().getDevicePtr();
 			CUdeviceptr pairCountd = mTempHistogramCountBuf.getDevicePtr();
 			CUdeviceptr startd = mTempContactBuf.getDevicePtr();
 			CUdeviceptr	endd = mTempContactRemapBuf.getDevicePtr();

@@ -3064,7 +3064,7 @@ void ps_reorderPrimitiveContactsLaunch(
 }
 #else
 [shader("compute")]
-[numthreads(256, 1, 1)]
+[numthreads(512, 1, 1)]
 void ps_reorderPrimitiveContactsLaunch(
     PxgParticlePrimitiveContact* particleContacts,
     int* numParticleContacts,
@@ -3078,13 +3078,14 @@ void ps_reorderPrimitiveContactsLaunch(
     uint gridBlocks)
 {
     const uint totalNumContacts = uint(*numParticleContacts);
+    const uint localDimX = 512u;
+    const uint totalThreads = localDimX * gridBlocks;
 
-    const uint numIternations = (totalNumContacts + groupDim.x * gridBlocks - 1u) / groupDim.x *
-        gridBlocks;
+    const uint numIternations = (totalNumContacts + totalThreads - 1u) / totalThreads;
 
     for (uint i = 0; i < numIternations; ++i)
     {
-        const uint index = groupThreadId.x + groupId.x * groupDim.x + i * groupDim.x * gridBlocks;
+        const uint index = groupThreadId.x + groupId.x * localDimX + i * totalThreads;
         if (index >= totalNumContacts)
             return;
 
@@ -3321,7 +3322,7 @@ struct PxgPartPsTreeContactGenTraverser : PxgPartBv32Traverser
         uint id = 0u;
         if (globalParticleIndex < numParticles)
         {
-            if ((rigidId.mInd & 0xffffffffull) == 0xffffffffull && (rigidId.mInd >> 32ull) == 0xffffffffull)
+            if ((rigidId.mInd & 0xffffffffull) == 0xffffffffull)
             {
                 if (contactCount != 0u)
                 {
@@ -3725,7 +3726,7 @@ void ps_sdfMeshCollisonLaunch(
             }
         }
 
-        if ((rigidId.mInd & 0xffffffffull) == 0xffffffffull && (rigidId.mInd >> 32ull) == 0xffffffffull)
+        if ((rigidId.mInd & 0xffffffffull) == 0xffffffffull)
         {
             if (candidateContact)
             {
@@ -3991,7 +3992,7 @@ void ps_heightfieldCollisonLaunch(
 
         contactCounts = min(contactCounts, 6u);
         uint contactWritten = 0u;
-        if ((rigidId.mInd & 0xffffffffull) == 0xffffffffull && (rigidId.mInd >> 32ull) == 0xffffffffull)
+        if ((rigidId.mInd & 0xffffffffull) == 0xffffffffull)
         {
             if (contactCounts != 0u)
             {
@@ -6757,7 +6758,7 @@ struct PxgPartPsTreeContactGenTraverserWgsl : PxgPartBv32Traverser
         uint id = 0u;
         if (globalParticleIndex < numParticles)
         {
-            if (rigidIdLo == 0xffffffffu && rigidIdHi == 0xffffffffu)
+            if (rigidIdLo == 0xffffffffu)
             {
                 if (contactCount != 0u)
                 {
@@ -6966,7 +6967,6 @@ void ps_meshCollisonLaunch(
     uint particleSystems,
     uint shapeToRigidRemapTable,
     PxgParticleContactWriterWgsl writer,
-    uint numWarpsPerBlock,
     uint3 groupThreadId : SV_GroupThreadID,
     uint3 groupId : SV_GroupID,
     uint3 groupDim,
@@ -6974,7 +6974,7 @@ void ps_meshCollisonLaunch(
 {
     pxgPartPsMeshMidphaseCollisionWgsl(isTGS != 0u, tolerenceLength, cmInputs, transformCache,
         contactDistance, restDistances, gpuShapes, particleSystems, shapeToRigidRemapTable, writer,
-        numWarpsPerBlock, groupThreadId, groupId, groupDim, gridBlocks);
+        groupDim.y, groupThreadId, groupId, groupDim, gridBlocks);
 }
 
 
@@ -7903,7 +7903,7 @@ void ps_heightfieldCollisonLaunch(
 
         contactCounts = min(contactCounts, 6u);
         uint contactWritten = 0u;
-        if (rigidIdLo == 0xffffffffu && rigidIdHi == 0xffffffffu)
+        if (rigidIdLo == 0xffffffffu)
         {
             if (contactCounts != 0u)
             {
@@ -8221,7 +8221,7 @@ void ps_sdfMeshCollisonLaunch(
             }
         }
 
-        if (rigidIdLo == 0xffffffffu && rigidIdHi == 0xffffffffu)
+        if (rigidIdLo == 0xffffffffu)
         {
             if (candidateContact)
             {

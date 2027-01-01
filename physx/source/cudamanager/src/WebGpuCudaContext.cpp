@@ -1866,23 +1866,26 @@ public:
 	static constexpr uint32_t kMaxDispatchesPerBatch = 2048u;
 	static constexpr uint32_t kGlobalSlotStride = 256u;
 	static constexpr size_t kActiveGranularity = 16384u;
-	static constexpr size_t kUploadRingBytes = 16ull * 1024ull * 1024ull;
-	static constexpr size_t kDefaultCopyScratchBytes = 8ull * 1024ull * 1024ull;
+#if PX_EMSCRIPTEN
+	static constexpr size_t kUploadRingBytes = 4ull * 1024ull * 1024ull;
+#else
+	static constexpr size_t kUploadRingBytes = 8ull * 1024ull * 1024ull;
+#endif
 	static constexpr size_t kAtomicScratchBytes = 16ull * 1024ull * 1024ull;
 	static constexpr size_t kIndirectStageBytes = 64ull * 1024ull;
 	size_t indirectStageCursor = 0;
 	size_t stagedIndirectArenaOff = 0;
 	size_t stagedIndirectBytes = 0;
 	size_t stagedIndirectDstOff = 0;
-	static constexpr size_t kPendingDtoHBufBytes = 8ull * 1024ull * 1024ull;
+	static constexpr size_t kPendingDtoHBufBytes = 2ull * 1024ull * 1024ull;
 	static constexpr size_t kMaxPendingDtoHBufBytes = 64ull * 1024ull * 1024ull;
 	static constexpr uint32_t kMaxDiffRecords = 524287u;
 	static constexpr size_t kDiffBufBytes = 4194560u; // alignUp((1 + 524287 * 2) * 4, 256)
 	static constexpr size_t kInitialStagingBytes = 4ull * 1024ull * 1024ull + kDiffBufBytes;
 #if PX_EMSCRIPTEN
-	static constexpr size_t kInitialShadowBytes = 64ull * 1024ull * 1024ull;
+	static constexpr size_t kInitialShadowBytes = 8ull * 1024ull * 1024ull;
 #else
-	static constexpr size_t kInitialShadowBytes = 128ull * 1024ull * 1024ull;
+	static constexpr size_t kInitialShadowBytes = 16ull * 1024ull * 1024ull;
 #endif
 	std::string wgslDir;
 	bool lazyPipelines = false;
@@ -2018,12 +2021,13 @@ public:
 		const uint32_t usage = gpudevice::WebGpuComputeDevice::eStorage
 			| gpudevice::WebGpuComputeDevice::eCopySrc
 			| gpudevice::WebGpuComputeDevice::eCopyDst;
-		const size_t candidates[7] = {
+		const size_t candidates[8] = {
 			alignDown(targetArena, kArenaAlign),
 			alignDown(PxMin<size_t>(targetArena, 1536ull * 1024ull * 1024ull), kArenaAlign),
 			alignDown(PxMin<size_t>(targetArena, 1024ull * 1024ull * 1024ull), kArenaAlign),
 			alignDown(PxMin<size_t>(targetArena, 768ull * 1024ull * 1024ull), kArenaAlign),
 			alignDown(PxMin<size_t>(targetArena, 512ull * 1024ull * 1024ull), kArenaAlign),
+			alignDown(PxMin<size_t>(targetArena, 384ull * 1024ull * 1024ull), kArenaAlign),
 			alignDown(PxMin<size_t>(targetArena, 256ull * 1024ull * 1024ull), kArenaAlign),
 			alignDown(PxMin<size_t>(maxBind, 128ull * 1024ull * 1024ull), kArenaAlign)
 		};
@@ -2048,12 +2052,7 @@ public:
 				"WebGpuCudaContext: mega-arena allocation failed", PX_FL);
 			return false;
 		}
-		if(!device.createBuffer(atomicScratch, kAtomicScratchBytes, usage))
-		{
-			errorCallback.reportError(PxErrorCode::eOUT_OF_MEMORY,
-				"WebGpuCudaContext: atomic scratch allocation failed", PX_FL);
-			return false;
-		}
+		// atomicScratch, copyScratchBuf, and pendingDtoHBuf are allocated lazily on first demand.
 		const uint32_t indirectUsage = gpudevice::WebGpuComputeDevice::eCopyDst
 			| gpudevice::WebGpuComputeDevice::eIndirect;
 		if(!device.createBuffer(indirectStageBuf, kIndirectStageBytes, indirectUsage))
@@ -2095,20 +2094,8 @@ public:
 				"WebGpuCudaContext: upload ring buffer allocation failed", PX_FL);
 			return false;
 		}
-		if(!device.createBuffer(copyScratchBuf, kDefaultCopyScratchBytes, xferUsage))
-		{
-			errorCallback.reportError(PxErrorCode::eOUT_OF_MEMORY,
-				"WebGpuCudaContext: copy scratch buffer allocation failed", PX_FL);
-			return false;
-		}
-		copyScratchBytes = copyScratchBuf.size;
-		if(!device.createBuffer(pendingDtoHBuf, kPendingDtoHBufBytes, xferUsage))
-		{
-			errorCallback.reportError(PxErrorCode::eOUT_OF_MEMORY,
-				"WebGpuCudaContext: pending DtoH buffer allocation failed", PX_FL);
-			return false;
-		}
-		pendingDtoHBufBytes = pendingDtoHBuf.size;
+		copyScratchBytes = 0;
+		pendingDtoHBufBytes = 0;
 		shadowBufBytes = alignDown(PxMin<size_t>(kInitialShadowBytes, arenaBytes), kArenaAlign);
 		if(shadowBufBytes < kArenaAlign)
 			shadowBufBytes = kArenaAlign;
@@ -2223,7 +2210,19 @@ public:
 			}
 		}
 		if(bump + need > arenaBytes)
+		{
+			size_t maxFree = 0, totalFree = 0;
+			for(const auto& kv : freeBlocks)
+			{
+				totalFree += kv.second;
+				if(kv.second > maxFree) maxFree = kv.second;
+			}
+			std::fprintf(stderr,
+				"[PXG_WEBGPU_OOM] need=%zu alloc=%zu bump=%zu cap=%zu maxFree=%zu totalFree=%zu nFree=%zu nLive=%zu\n",
+				need, allocatedBytes, bump, arenaBytes, maxFree, totalFree, freeBlocks.size(), live.size());
+			std::fflush(stderr);
 			return false;
+		}
 		outOff = bump;
 		bump += need;
 		live[outOff] = need;
@@ -4228,7 +4227,17 @@ public:
 		return true;
 	}
 
-	void fillStorageSlots(const WebGpuKernelEntry& entry, gpudevice::WebGpuBufferBinding (&slots)[2]) const
+	bool ensureAtomicScratch()
+	{
+		if(atomicScratch.handle)
+			return true;
+		const uint32_t usage = gpudevice::WebGpuComputeDevice::eStorage
+			| gpudevice::WebGpuComputeDevice::eCopySrc
+			| gpudevice::WebGpuComputeDevice::eCopyDst;
+		return device.createBuffer(atomicScratch, kAtomicScratchBytes, usage);
+	}
+
+	bool fillStorageSlots(const WebGpuKernelEntry& entry, gpudevice::WebGpuBufferBinding (&slots)[2])
 	{
 		for(uint32_t i = 0; i < 2u; ++i)
 		{
@@ -4236,12 +4245,15 @@ public:
 			slots[i].offset = 0;
 			slots[i].range = arena.size;
 		}
-		if(entry.atomicSlot >= 0 && entry.atomicSlot < 2 && atomicScratch.handle)
+		if(entry.atomicSlot >= 0 && entry.atomicSlot < 2)
 		{
+			if(!ensureAtomicScratch())
+				return false;
 			slots[entry.atomicSlot].buffer = &atomicScratch;
 			slots[entry.atomicSlot].offset = 0;
 			slots[entry.atomicSlot].range = atomicScratch.size;
 		}
+		return true;
 	}
 
 	bool ensurePipeline(WebGpuKernelEntry& e)
@@ -4263,7 +4275,12 @@ public:
 			return false;
 		}
 		gpudevice::WebGpuBufferBinding slots[2];
-		fillStorageSlots(e, slots);
+		if(!fillStorageSlots(e, slots))
+		{
+			device.destroyPipelineSet(e.pipes);
+			e.pipelineFailed = true;
+			return false;
+		}
 		const uint32_t slotCount = e.storageSlotCount <= 2u ? e.storageSlotCount : 2u;
 		if(!device.updateBindGroups(e.pipes, uniformBuf, globalDimsBuf, slots, slotCount, nullptr, 0, 0))
 		{
@@ -4420,7 +4437,12 @@ public:
 				{
 					WebGpuKernelEntry* e = batch[base + i];
 					e->pipes = pipeOuts[i];
-					fillStorageSlots(*e, slots);
+					if(!fillStorageSlots(*e, slots))
+					{
+						device.destroyPipelineSet(e->pipes);
+						e->pipelineFailed = true;
+						continue;
+					}
 					const uint32_t slotCount = e->storageSlotCount <= 2u ? e->storageSlotCount : 2u;
 					if(!device.updateBindGroups(e->pipes, uniformBuf, globalDimsBuf, slots, slotCount, nullptr, 0, 0))
 					{
@@ -5226,7 +5248,8 @@ public:
 		if(!e->bindGroupsReady)
 		{
 			gpudevice::WebGpuBufferBinding slots[2];
-			fillStorageSlots(*e, slots);
+			if(!fillStorageSlots(*e, slots))
+				return last = CUDA_ERROR_OUT_OF_MEMORY;
 			const uint32_t slotCount = e->storageSlotCount <= 2u ? e->storageSlotCount : 2u;
 			if(!device.updateBindGroups(e->pipes, uniformBuf, globalDimsBuf, slots, slotCount,
 				nullptr, 0, 0))
@@ -5374,6 +5397,8 @@ public:
 				device.cmdCopyBuffer(arena, indArenaOff, indirectStageBuf, indBufOff, 12u);
 			}
 		}
+		if(atomicMirrorCount > 0u && !ensureAtomicScratch())
+			return last = CUDA_ERROR_OUT_OF_MEMORY;
 		for(uint32_t mi = 0; mi < atomicMirrorCount; ++mi)
 			device.cmdCopyBuffer(arena, atomicMirrors[mi].arenaOff, atomicScratch, size_t(atomicMirrors[mi].slot) * 4u, atomicMirrors[mi].bytes);
 		if(!device.beginComputePass())

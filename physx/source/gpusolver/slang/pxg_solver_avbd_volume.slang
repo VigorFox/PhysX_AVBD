@@ -600,7 +600,8 @@ struct AvbdGlobalVolumePoolSpv
     uint* activeAttachIds;               // 296
     uint nbRigidAttach;                  // 304
     uint padEnd;                         // 308
-}; // 312
+    AvbdGpuParticleFemVertLoad* particleFemLoads; // 312
+}; // 320
 
 PxgVec3 avbdSoftEvalFemPointSpv(
     bool isVolume, uint actorSlot, uint arity, uint nodes[4], float weights[4],
@@ -1204,6 +1205,28 @@ void avbdVolSolveVertex3x3Spv(AvbdGlobalVolumePoolSpv pool, AvbdIterativeSolveDa
                 }
             }
             ref = (side == 0u) ? fRow.next0[k] : fRow.next1[k];
+        }
+    }
+
+    if (uint64_t(pool.particleFemLoads) != 0ull)
+    {
+        const AvbdGpuParticleFemVertLoad ld = pool.particleFemLoads[v];
+        const float hTrace = ld.h00 + ld.h11 + ld.h22;
+        if (hTrace > 0.0f || ld.gx != 0.0f || ld.gy != 0.0f || ld.gz != 0.0f)
+        {
+            const PxgMat33 hLd = pxgMat33(
+                pxgVec3(ld.h00, ld.h01, ld.h02),
+                pxgVec3(ld.h01, ld.h11, ld.h12),
+                pxgVec3(ld.h02, ld.h12, ld.h22));
+            const PxgVec3 dpRef = p - pxgVec3(ld.refX, ld.refY, ld.refZ);
+            const PxgVec3 gw = pxgVec3(ld.gx, ld.gy, ld.gz) + pxgMat33Transform(hLd, dpRef);
+            g = g + gw;
+            H = avbdVolMat33Add(H, hLd);
+            if (hasVisc)
+            {
+                qg = qg + gw;
+                qh = avbdVolMat33Add(qh, hLd);
+            }
         }
     }
 
@@ -3407,7 +3430,7 @@ struct AvbdVolPoolWgsl
     uint npInfo, npPoints, npNormals, npBary, npRigidMat, npVolMat;
     uint npRigidMatCount, npVolMatCount, npCapacity;
     uint rigidContacts, volumeContacts;
-    uint rawAttach, activeAttachIds, nbRigidAttach;
+    uint rawAttach, activeAttachIds, nbRigidAttach, particleFemLoads;
 };
 
 AvbdVolPoolWgsl avbdVolLdPoolWgsl(uint p)
@@ -3456,6 +3479,7 @@ AvbdVolPoolWgsl avbdVolLdPoolWgsl(uint p)
     o.rawAttach = pxgArenaU(p + 288u);
     o.activeAttachIds = pxgArenaU(p + 296u);
     o.nbRigidAttach = pxgArenaU(p + 304u);
+    o.particleFemLoads = pxgArenaU(p + 312u);
     return o;
 }
 
@@ -4128,6 +4152,37 @@ void avbdVolSolveVertex3x3Wgsl(AvbdVolPoolWgsl pool, AvbdFullIterWgsl iter, uint
                 }
             }
             ref = pxgArenaU(fBase + ((side == 0u) ? 160u : 176u) + k * 4u);
+        }
+    }
+
+    if (pool.particleFemLoads != 0u)
+    {
+        const uint ldBase = pool.particleFemLoads + v * 48u;
+        const float gx = pxgArenaF(ldBase + 0u);
+        const float gy = pxgArenaF(ldBase + 4u);
+        const float gz = pxgArenaF(ldBase + 8u);
+        const float h00 = pxgArenaF(ldBase + 12u);
+        const float h01 = pxgArenaF(ldBase + 16u);
+        const float h02 = pxgArenaF(ldBase + 20u);
+        const float h11 = pxgArenaF(ldBase + 24u);
+        const float h12 = pxgArenaF(ldBase + 28u);
+        const float h22 = pxgArenaF(ldBase + 32u);
+        const float hTrace = h00 + h11 + h22;
+        if (hTrace > 0.0f || gx != 0.0f || gy != 0.0f || gz != 0.0f)
+        {
+            const PxgMat33 hLd = pxgMat33(
+                pxgVec3(h00, h01, h02),
+                pxgVec3(h01, h11, h12),
+                pxgVec3(h02, h12, h22));
+            const PxgVec3 dpRef = p - pxgArenaLdVec3(ldBase + 36u);
+            const PxgVec3 gw = pxgVec3(gx, gy, gz) + pxgMat33Transform(hLd, dpRef);
+            g = g + gw;
+            H = avbdVolMat33Add(H, hLd);
+            if (hasVisc)
+            {
+                qg = qg + gw;
+                qh = avbdVolMat33Add(qh, hLd);
+            }
         }
     }
 

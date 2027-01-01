@@ -105,11 +105,15 @@ PxgFEMCore::PxgFEMCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, PxCudaCo
 
 	mContactCountsPrevTimestep.resize(ContactCounts::eCOUNT, 0);
 
-	// Slang AVBD cloth consumes unsorted NP rigid/VT/EE streams directly and never
-	// runs XPBD radix-sort, rigid/particle constraint prep, or particle-cloth passes.
-	const bool leanAvbdCloth = (statType == PxsHeapStats::eSHARED_FEMCLOTH) && gpuContext &&
+	// Slang AVBD cloth/softbody consumes unsorted NP rigid/VT/EE/particle streams directly and
+	// never runs XPBD radix-sort or XPBD rigid/particle constraint prep passes.
+	const bool isAvbdSlang = gpuContext &&
 		(gpuContext->getSolverType() == PxSolverType::eAVBD) && !mCudaContext->isCudaBackend();
-	const PxU32 xpbdContacts = leanAvbdCloth ? 1u : maxContacts;
+	const bool leanAvbdCloth = (statType == PxsHeapStats::eSHARED_FEMCLOTH) && isAvbdSlang;
+	const bool leanAvbdFem = ((statType == PxsHeapStats::eSHARED_FEMCLOTH) ||
+		(statType == PxsHeapStats::eSHARED_SOFTBODY)) && isAvbdSlang;
+	const PxU32 xpbdContacts = leanAvbdFem ? 1u : maxContacts;
+	const PxU32 femFemContacts = leanAvbdCloth ? 1u : maxContacts;
 
 	//fem vs rigid contact buffer
 	mRigidContactPointBuf.allocateElements(maxContacts, PX_FL);
@@ -132,13 +136,15 @@ PxgFEMCore::PxgFEMCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, PxCudaCo
 	mRigidPrevContactCountBuf.allocateElements(1, PX_FL);
 
 	//fem vs fem contact buffer
-	mFemContactPointBuffer.allocateElements(xpbdContacts, PX_FL);
-	mFemContactNormalPenBuffer.allocateElements(xpbdContacts, PX_FL);
-	mFemContactBarycentric0Buffer.allocateElements(xpbdContacts, PX_FL);
-	mFemContactBarycentric1Buffer.allocateElements(xpbdContacts, PX_FL);
+	mFemContactPointBuffer.allocateElements(femFemContacts, PX_FL);
+	mFemContactNormalPenBuffer.allocateElements(femFemContacts, PX_FL);
+	mFemContactBarycentric0Buffer.allocateElements(femFemContacts, PX_FL);
+	mFemContactBarycentric1Buffer.allocateElements(femFemContacts, PX_FL);
 
 	mVolumeContactOrVTContactInfoBuffer.allocateElements(maxContacts, PX_FL);
-	mEEContactInfoBuffer.allocateElements(maxContacts, PX_FL);
+	// Volumes never emit edge-edge pairs (saves 16 MB per softbody core).
+	const PxU32 eeContacts = (statType == PxsHeapStats::eSHARED_SOFTBODY) ? 1u : maxContacts;
+	mEEContactInfoBuffer.allocateElements(eeContacts, PX_FL);
 	mVolumeContactOrVTContactCountBuffer.allocateElements(1, PX_FL);
 	mEEContactCountBuffer.allocateElements(1, PX_FL);
 	// The first cloth sort can precede a VT refresh. Volumes never emit
@@ -172,7 +178,8 @@ PxgFEMCore::PxgFEMCore(PxgCudaKernelWranglerManager* gpuKernelWrangler, PxCudaCo
 	mTempBlockDeltaVelBuf.allocateElements(2 * PxgSoftBodyKernelGridDim::SB_ACCUMULATE_DELTA, PX_FL);
 	mTempBlockRigidIdBuf.allocateElements(PxgSoftBodyKernelGridDim::SB_ACCUMULATE_DELTA, PX_FL);
 
-	mTempCellsHistogramBuf.allocate(1024 * 1024 * 64, PX_FL);
+	// mTempCellsHistogramBuf is allocated lazily via ensureTempCellsHistogram() only when
+	// particle-vs-FEM contact range finding actually runs (saves 64 MB per FEM core).
 	mTempBlockCellsHistogramBuf.allocateElements(32, PX_FL);
 	mTempHistogramCountBuf.allocateElements(1, PX_FL);
 
@@ -334,6 +341,26 @@ void PxgFEMCore::accumulateRigidDeltas(PxgDevicePointer<PxgPrePrepDesc> prePrepD
 	}
 }
 
+PxgCudaBuffer& PxgFEMCore::ensureTempCellsHistogram()
+{
+	const size_t needBytes = PxMax<size_t>(size_t(mMaxContacts) * sizeof(PxU32), size_t(256u) * 1024u);
+	if (mTempCellsHistogramBuf.getSize() < needBytes)
+		mTempCellsHistogramBuf.allocate(needBytes, PX_FL);
+	return mTempCellsHistogramBuf;
+}
+
+void PxgFEMCore::ensureParticleContactBuffers()
+{
+	const size_t needPts = size_t(mMaxContacts) * sizeof(float4);
+	if (mParticleContactPointBuffer.getSize() < needPts)
+	{
+		mParticleContactPointBuffer.allocateElements(mMaxContacts, PX_FL);
+		mParticleContactNormalPenBuffer.allocateElements(mMaxContacts, PX_FL);
+		mParticleContactBarycentricBuffer.allocateElements(mMaxContacts, PX_FL);
+		mParticleContactInfoBuffer.allocateElements(mMaxContacts, PX_FL);
+	}
+}
+
 PxgFEMContactWriter PxgFEMCore::createContactWriter(bool useParticleForSorting)
 {
 	//Ensure a rigid index has the same size as an encoded particle index
@@ -342,6 +369,7 @@ PxgFEMContactWriter PxgFEMCore::createContactWriter(bool useParticleForSorting)
 	PxgFEMContactWriter writer;
 	if (useParticleForSorting)
 	{
+		ensureParticleContactBuffers();
 		writer.outPoint = getParticleContacts().getTypedPtr();
 		writer.outNormalPen = getParticleNormalPens().getTypedPtr();
 		writer.outBarycentric = getParticleBarycentrics().getTypedPtr();

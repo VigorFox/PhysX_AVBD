@@ -140,6 +140,7 @@ struct AvbdGlobalVolumePool
 	const PxgFEMRigidAttachment* rawAttach;
 	const PxU32* activeAttachIds;
 	PxU32 nbRigidAttach;
+	const AvbdGpuParticleFemVertLoad* particleFemLoads; // totalVerts (O(1) particle-fluid load, NULL if no particles)
 };
 }
 

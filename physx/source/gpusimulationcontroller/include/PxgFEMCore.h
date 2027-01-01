@@ -78,6 +78,9 @@ namespace physx
 		PX_FORCE_INLINE PxgTypedCudaBuffer<PxU32>& getParticleContactCount() { return mParticleTotalContactCountBuffer; }
 		PX_FORCE_INLINE PxgTypedCudaBuffer<PxU32>& getPrevParticleContactCount() { return mPrevParticleContactCountBuffer; }
 
+		PxgCudaBuffer& ensureTempCellsHistogram();
+		void ensureParticleContactBuffers();
+
 		PX_FORCE_INLINE PxgDevicePointer<PxReal> getSpeculativeCCDContactOffset() { return mSpeculativeCCDContactOffset.getTypedDevicePtr(); }
 
 		// Create a contact writer initialized with this core's buffers

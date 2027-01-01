@@ -38,6 +38,7 @@
 #include "extensions/PxDeformableSurfaceExt.h"
 #include "../snippetcommon/SnippetPrint.h"
 #include "../snippetcommon/SnippetPVD.h"
+#include "../snippetcommon/SnippetWebGpuConfig.h"
 #include "../snippetutils/SnippetUtils.h"
 #include "../snippetdeformablesurface/SnippetDeformableSurface.h"
 #include "../snippetdeformablesurface/SnippetDeformableSurfaceHeadless.h"
@@ -401,23 +402,8 @@ void initDeformableSurfacePhysics(bool connectPvd)
 #endif
 	sceneDesc.solverType = gUseSolverOverride ? gSolverOverride : PxSolverType::eTGS;
 #if PX_EMSCRIPTEN
-	const size_t totalArenaBytes = gCudaContextManager ? gCudaContextManager->getDeviceTotalMemBytes() : 0u;
-	const bool compactArena = (totalArenaBytes > 0u && totalArenaBytes <= 384ull * 1024ull * 1024ull);
 	printf("[CLOTH_SOLVER] %s\n", sceneDesc.solverType == PxSolverType::eAVBD ? "AVBD" : "XPBD/TGS");
-
-	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = (compactArena ? 8 : 16) * 1024 * 1024;
-	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 65536;
-	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 16384;
-	sceneDesc.gpuDynamicsConfig.heapCapacity = (compactArena ? 8 : 16) * 1024 * 1024;
-	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 32768;
-	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
-	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
-	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = (sceneDesc.solverType == PxSolverType::eAVBD)
-		? (compactArena ? 65536 : 131072)
-		: (compactArena ? 262144 : 655360);
-	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 65536;
-	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 65536;
-	sceneDesc.gpuDynamicsConfig.collisionStackSize = (compactArena ? 16 : 32) * 1024 * 1024;
+	SnippetUtils::applyWebGpuDynamicsConfig(sceneDesc, gCudaContextManager, SnippetUtils::eWEBGPU_PROFILE_CLOTH);
 #endif
 
 	gScene = gPhysics->createScene(sceneDesc);

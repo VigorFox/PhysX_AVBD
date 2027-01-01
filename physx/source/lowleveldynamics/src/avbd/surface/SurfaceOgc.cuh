@@ -150,7 +150,18 @@ AVBD_SHEET_FN void buildSurfaceOgc(const SurfaceTable& t,SurfaceView& fc,float d
     if(t.diagnostics[3])return;
     for(PxU32 v=tid;v<t.count;v+=stride)packSurfacePlaneRange(t,v);
     surfaceBarrier<BlockLocal>();
-    if(!tid){atomicMax(t.diagnostics+4,*t.featureCount);if(*t.featureCount)surfaceAdd(t.diagnostics+5,1u);}
+    if(!tid)
+    {
+        const PxU32 fcNow = *t.featureCount;
+        const PxU32 plNow = *t.planeCount;
+        atomicMax(t.diagnostics+4, fcNow);
+        if(fcNow) surfaceAdd(t.diagnostics+5, 1u);
+        if(t.failure &&
+           (fcNow > (t.featureCapacity / 5u) * 3u ||
+            pairCount > (t.pairCapacity / 5u) * 3u ||
+            plNow > ((6u * t.featureCapacity) / 5u) * 3u))
+            atomicOr((unsigned int*)(t.failure + 2), 1u << (t.slot & 31u));
+    }
 }
 
 #endif

@@ -350,6 +350,83 @@ float avbdSoftEvalScalarEnergyOnRigidSpv(
     return energy;
 }
 
+uint avbdParticleWrenchCountSpv(AvbdIterativeSolveData iter, uint b)
+{
+    return (uint64_t(iter.particleRigidWrenches) != 0ull) ? iter.particleRigidWrenches[b].count : 0u;
+}
+
+bool avbdParticleGatherOnRigidSpv(
+    AvbdIterativeSolveData iter,
+    uint b,
+    PxgTransform pose,
+    inout float h[21],
+    inout float rhs[6],
+    bool updateEnergy,
+    bool scalarObjective,
+    inout float initialEnergy)
+{
+    if (uint64_t(iter.particleRigidWrenches) == 0ull)
+        return false;
+    const AvbdGpuParticleRigidWrench pw = iter.particleRigidWrenches[b];
+    if (pw.count == 0u)
+        return false;
+
+    const PxgVec3 dp = pose.p - pw.refP;
+    const PxgVec3 dth = avbdEmbedQuatDeltaApply(pw.refQ, pose.q);
+    const float dq[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+
+    for (uint i = 0u; i < 21u; ++i)
+        h[i] += pw.h[i];
+
+    float quadE = 0.0f;
+    float linE = 0.0f;
+    for (uint a = 0u; a < 6u; ++a)
+    {
+        float hDq = pw.h[avbdSymIdx(a, a)] * dq[a];
+        for (uint c = 0u; c < a; ++c)
+            hDq += pw.h[avbdSymIdx(c, a)] * dq[c];
+        for (uint c = a + 1u; c < 6u; ++c)
+            hDq += pw.h[avbdSymIdx(a, c)] * dq[c];
+        rhs[a] += pw.rhs[a] - hDq;
+        if (updateEnergy && scalarObjective)
+        {
+            quadE += 0.5f * dq[a] * hDq;
+            linE -= dq[a] * pw.rhs[a];
+        }
+    }
+    if (updateEnergy && scalarObjective)
+        initialEnergy += quadE + linE;
+    return true;
+}
+
+float avbdParticleEvalScalarEnergyOnRigidSpv(
+    AvbdIterativeSolveData iter,
+    uint b,
+    PxgTransform cand)
+{
+    if (uint64_t(iter.particleRigidWrenches) == 0ull)
+        return 0.0f;
+    const AvbdGpuParticleRigidWrench pw = iter.particleRigidWrenches[b];
+    if (pw.count == 0u)
+        return 0.0f;
+
+    const PxgVec3 dp = cand.p - pw.refP;
+    const PxgVec3 dth = avbdEmbedQuatDeltaApply(pw.refQ, cand.q);
+    const float dq[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+
+    float energy = 0.0f;
+    for (uint a = 0u; a < 6u; ++a)
+    {
+        float hDq = pw.h[avbdSymIdx(a, a)] * dq[a];
+        for (uint c = 0u; c < a; ++c)
+            hDq += pw.h[avbdSymIdx(c, a)] * dq[c];
+        for (uint c = a + 1u; c < 6u; ++c)
+            hDq += pw.h[avbdSymIdx(a, c)] * dq[c];
+        energy += 0.5f * dq[a] * hDq - dq[a] * pw.rhs[a];
+    }
+    return energy;
+}
+
 #else // PXG_WGSL
 
 // Exact x64 MSVC Host-ABI byte offsets:
@@ -577,6 +654,144 @@ float avbdSoftEvalScalarEnergyOnRigidWgsl(
             const PxgVec3 f = dual + err * rRho;
             energy += 0.5f * pxgDot(f, f) / rRho;
         }
+    }
+    return energy;
+}
+
+// AvbdGpuParticleRigidWrench = 144B (h[21]@0..83, rhs[6]@84..107, count@108, refP@112..123, pad0@124, refQ@128..143)
+uint avbdParticleWrenchCountWgsl(uint wrenchesPtr, uint b)
+{
+    return (wrenchesPtr != 0u) ? pxgArenaU(wrenchesPtr + b * 144u + 108u) : 0u;
+}
+
+bool avbdParticleGatherOnRigidArrWgsl(
+    uint wrenchesPtr, uint b, PxgTransform pose,
+    inout float h[21], inout float rhs[6],
+    bool updateEnergy, bool scalarObjective, inout float initialEnergy)
+{
+    if (wrenchesPtr == 0u)
+        return false;
+    const uint wBase = wrenchesPtr + b * 144u;
+    if (pxgArenaU(wBase + 108u) == 0u)
+        return false;
+
+    const PxgVec3 refP = pxgArenaLdVec3(wBase + 112u);
+    const PxgQuat refQ = pxgArenaLdQuat(wBase + 128u);
+    const PxgVec3 dp = pose.p - refP;
+    const PxgVec3 dth = avbdEmbedQuatDeltaApply(refQ, pose.q);
+    const float dq[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+
+    float ph[21];
+    for (uint i = 0u; i < 21u; ++i)
+    {
+        const float v = pxgArenaF(wBase + i * 4u);
+        ph[i] = v;
+        h[i] += v;
+    }
+
+    float quadE = 0.0f;
+    float linE = 0.0f;
+    for (uint a = 0u; a < 6u; ++a)
+    {
+        float hDq = ph[avbdSymIdx(a, a)] * dq[a];
+        for (uint c = 0u; c < a; ++c)
+            hDq += ph[avbdSymIdx(c, a)] * dq[c];
+        for (uint c = a + 1u; c < 6u; ++c)
+            hDq += ph[avbdSymIdx(a, c)] * dq[c];
+        const float rVal = pxgArenaF(wBase + 84u + a * 4u);
+        rhs[a] += rVal - hDq;
+        if (updateEnergy && scalarObjective)
+        {
+            quadE += 0.5f * dq[a] * hDq;
+            linE -= dq[a] * rVal;
+        }
+    }
+    if (updateEnergy && scalarObjective)
+        initialEnergy += quadE + linE;
+    return true;
+}
+
+bool avbdParticleGatherOnRigidSymWgsl(
+    uint wrenchesPtr, uint b, PxgTransform pose,
+    inout AvbdSym6 h, inout AvbdVec6 rhs,
+    bool updateEnergy, bool scalarObjective, inout float initialEnergy)
+{
+    if (wrenchesPtr == 0u)
+        return false;
+    const uint wBase = wrenchesPtr + b * 144u;
+    if (pxgArenaU(wBase + 108u) == 0u)
+        return false;
+
+    const PxgVec3 refP = pxgArenaLdVec3(wBase + 112u);
+    const PxgQuat refQ = pxgArenaLdQuat(wBase + 128u);
+    const PxgVec3 dp = pose.p - refP;
+    const PxgVec3 dth = avbdEmbedQuatDeltaApply(refQ, pose.q);
+    const float dq[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+
+    float ph[21];
+    for (uint i = 0u; i < 21u; ++i)
+        ph[i] = pxgArenaF(wBase + i * 4u);
+
+    h.m00 += ph[0];  h.m01 += ph[1];  h.m02 += ph[2];  h.m03 += ph[3];  h.m04 += ph[4];  h.m05 += ph[5];
+    h.m11 += ph[6];  h.m12 += ph[7];  h.m13 += ph[8];  h.m14 += ph[9];  h.m15 += ph[10];
+    h.m22 += ph[11]; h.m23 += ph[12]; h.m24 += ph[13]; h.m25 += ph[14];
+    h.m33 += ph[15]; h.m34 += ph[16]; h.m35 += ph[17];
+    h.m44 += ph[18]; h.m45 += ph[19];
+    h.m55 += ph[20];
+
+    float deltaRhs[6];
+    float quadE = 0.0f;
+    float linE = 0.0f;
+    for (uint a = 0u; a < 6u; ++a)
+    {
+        float hDq = ph[avbdSymIdx(a, a)] * dq[a];
+        for (uint c = 0u; c < a; ++c)
+            hDq += ph[avbdSymIdx(c, a)] * dq[c];
+        for (uint c = a + 1u; c < 6u; ++c)
+            hDq += ph[avbdSymIdx(a, c)] * dq[c];
+        const float rVal = pxgArenaF(wBase + 84u + a * 4u);
+        deltaRhs[a] = rVal - hDq;
+        if (updateEnergy && scalarObjective)
+        {
+            quadE += 0.5f * dq[a] * hDq;
+            linE -= dq[a] * rVal;
+        }
+    }
+    rhs.v0 += deltaRhs[0]; rhs.v1 += deltaRhs[1]; rhs.v2 += deltaRhs[2];
+    rhs.v3 += deltaRhs[3]; rhs.v4 += deltaRhs[4]; rhs.v5 += deltaRhs[5];
+    if (updateEnergy && scalarObjective)
+        initialEnergy += quadE + linE;
+    return true;
+}
+
+float avbdParticleEvalScalarEnergyOnRigidWgsl(uint wrenchesPtr, uint b, PxgTransform cand)
+{
+    if (wrenchesPtr == 0u)
+        return 0.0f;
+    const uint wBase = wrenchesPtr + b * 144u;
+    if (pxgArenaU(wBase + 108u) == 0u)
+        return 0.0f;
+
+    const PxgVec3 refP = pxgArenaLdVec3(wBase + 112u);
+    const PxgQuat refQ = pxgArenaLdQuat(wBase + 128u);
+    const PxgVec3 dp = cand.p - refP;
+    const PxgVec3 dth = avbdEmbedQuatDeltaApply(refQ, cand.q);
+    const float dq[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
+
+    float ph[21];
+    for (uint i = 0u; i < 21u; ++i)
+        ph[i] = pxgArenaF(wBase + i * 4u);
+
+    float energy = 0.0f;
+    for (uint a = 0u; a < 6u; ++a)
+    {
+        float hDq = ph[avbdSymIdx(a, a)] * dq[a];
+        for (uint c = 0u; c < a; ++c)
+            hDq += ph[avbdSymIdx(c, a)] * dq[c];
+        for (uint c = a + 1u; c < 6u; ++c)
+            hDq += ph[avbdSymIdx(a, c)] * dq[c];
+        const float rVal = pxgArenaF(wBase + 84u + a * 4u);
+        energy += 0.5f * dq[a] * hDq - dq[a] * rVal;
     }
     return energy;
 }

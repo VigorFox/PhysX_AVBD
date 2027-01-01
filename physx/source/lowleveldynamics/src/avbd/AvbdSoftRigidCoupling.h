@@ -119,6 +119,18 @@ struct AvbdCouplingCounters
 	PxU32 numFemAttachRows;
 	PxU32 overflow;
 };
+
+// Aggregated O(1) per-FEM-vertex particle-fluid contact gradient, symmetric 3x3 PSD Hessian,
+// and reference linearization position (48 bytes, 16-byte aligned).
+PX_ALIGN_PREFIX(16)
+struct AvbdGpuParticleFemVertLoad
+{
+	PxReal gx, gy, gz;
+	PxReal h00, h01, h02;
+	PxReal h11, h12, h22;
+	PxReal refX, refY, refZ;
+}
+PX_ALIGN_SUFFIX(16);
 }
 
 #endif // DY_AVBD_SOFT_RIGID_COUPLING_H

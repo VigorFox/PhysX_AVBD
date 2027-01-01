@@ -101,15 +101,15 @@ AVBD_SHEET_FN void surfaceStoreVertRadius(const SurfaceTable& t, PxU32 v, const 
     if (t.state[v].invMass > 0.f)
     {
         const float load = (t.featureCapacity > 0u) ? (float(prevTotalFeat) / float(t.featureCapacity)) : 0.f;
-        if (load <= 0.45f && prevPlanes <= 160u)
+        if (load <= 0.65f && prevPlanes <= 160u)
         {
             rv = (curR < baseRad) ? PxMin(elasticRad, curR * 1.15f + 0.02f * baseRad) : elasticRad;
         }
         else
         {
-            const float pressure = PxClamp((load - 0.45f) / 0.35f, 0.f, 1.f);
+            const float pressure = PxClamp((load - 0.65f) / 0.25f, 0.f, 1.f);
             const float targetPlanes = 160.f + (48.f - 160.f) * pressure;
-            const float softFloor = (load < 0.75f)
+            const float softFloor = (load < 0.85f)
                 ? PxClamp(PxMax(minRad, 1.5f * dxEl), minRad, baseRad)
                 : minRad;
             if (float(prevPlanes) > targetPlanes)
@@ -563,6 +563,22 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
                 }
             }
             ref=(side==0u)?fRow.next0[k]:fRow.next1[k];
+        }
+    }
+    if(t.particleFemLoads)
+    {
+        const AvbdGpuParticleFemVertLoad ld=t.particleFemLoads[id];
+        const float hTrace=ld.h00+ld.h11+ld.h22;
+        if(hTrace>0.f || ld.gx!=0.f || ld.gy!=0.f || ld.gz!=0.f)
+        {
+            const PxMat33 hLd(
+                PxVec3(ld.h00,ld.h01,ld.h02),
+                PxVec3(ld.h01,ld.h11,ld.h12),
+                PxVec3(ld.h02,ld.h12,ld.h22));
+            const PxVec3 dpRef=p-PxVec3(ld.refX,ld.refY,ld.refZ);
+            g+=PxVec3(ld.gx,ld.gy,ld.gz)+hLd*dpRef;
+            if(residualOnly) extraStiff+=hTrace;
+            if(needMetric) H+=hLd;
         }
     }
 #endif

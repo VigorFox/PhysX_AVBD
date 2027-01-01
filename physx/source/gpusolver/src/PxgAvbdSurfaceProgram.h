@@ -40,6 +40,7 @@
 #include "PxgFEMCloth.h"
 #include "PxgFEMClothCore.h"
 #include "PxgSoftBodyCore.h"
+#include "PxgPBDParticleSystemCore.h"
 #include "PxgSimulationCore.h"
 #include "PxgSimulationController.h"
 #include "PxgCudaMemoryAllocator.h"
@@ -66,6 +67,10 @@ public:
 	public:
 		SurfaceTable table = {};
 		PxArray<void*> allocations;
+		PxArray<void*> ogcAllocations;
+		size_t ogcAllocatedBytes = 0u;
+		PxU32 ogcMaxFeatCap = 0u;
+		bool ogcAtCeiling = false;
 		PxArray<PxU32> hostColorCounts;
 		PxgTypedCudaBuffer<PxU32> totals;
 		PxgTypedCudaBuffer<PxU32> flagsBuf; // [0]=dynamicCount, [1]=femAttachCount, [2]=solvedStandalone
@@ -82,13 +87,39 @@ public:
 		{
 		}
 
+		void releaseOgcAllocations(PxgHeapMemoryAllocator& alloc)
+		{
+			for (PxU32 i = 0u; i < ogcAllocations.size(); ++i)
+				alloc.deallocate(ogcAllocations[i]);
+			ogcAllocations.clear();
+			ogcAllocatedBytes = 0u;
+			table.features = NULL;
+			table.featNrmGap = NULL;
+			table.featIdsA = NULL;
+			table.featIdsB = NULL;
+			table.forceFeats = NULL;
+			table.featFlrA = NULL;
+			table.featFlrB = NULL;
+			table.featNext = NULL;
+			table.pairs = NULL;
+			table.planes = NULL;
+			table.planeRows = NULL;
+			table.forceRefs = NULL;
+			table.planeShift = NULL;
+			table.featureCapacity = 0u;
+			table.pairCapacity = 0u;
+		}
+
 		void releaseAllocations(PxgHeapMemoryAllocator& alloc)
 		{
+			releaseOgcAllocations(alloc);
 			for (PxU32 i = 0u; i < allocations.size(); ++i)
 				alloc.deallocate(allocations[i]);
 			allocations.clear();
 			hostColorCounts.clear();
 			bakedMesh = NULL;
+			ogcMaxFeatCap = 0u;
+			ogcAtCeiling = false;
 			grid = 0u;
 		}
 	};
@@ -149,6 +180,10 @@ public:
 	CUfunction softCoupleCsr = NULL;
 	CUfunction softCoupleSyncFem = NULL;
 	CUfunction softCoupleDual = NULL;
+	CUfunction particleFemPrepare = NULL;
+	CUfunction particleFemResetLoads = NULL;
+	CUfunction particleFemAccumLoads = NULL;
+	CUfunction particleFemProject = NULL;
 
 	// Surface scene-wide device buffers.
 	PxgTypedCudaBuffer<float> queryDistances;
@@ -156,6 +191,19 @@ public:
 	PxgTypedCudaBuffer<SurfaceTable> activeClothTablesDev;
 	PxgTypedCudaBuffer<PxU32> clothSlotToActiveDev;
 	PxgTypedCudaBuffer<PxU32> compactClothIndicesDev;
+	PxgTypedCudaBuffer<PxU32> activeClothVertOffsetsDev;
+	PxgTypedCudaBuffer<PxU32> activeClothSlotsDev;
+	PxgTypedCudaBuffer<AvbdGpuParticleFemDesc> particleFemDescDev;
+	PxgTypedCudaBuffer<AvbdGpuParticleFemContactRow> particleFemRowsDev;
+	PxgTypedCudaBuffer<PxU32> particleFemCountDev;
+	PxgTypedCudaBuffer<AvbdGpuParticleFemVertLoad> particleFemLoadsDev;
+	PxU32 mParticleFemRowCap = 0u;
+	PxU32 mParticleFemRowBlocks = 0u;
+	PxU32 mParticleFemVertBlocks = 0u;
+	PxU32 mTotalActiveClothVerts = 0u;
+	bool mParticleFemActive = false;
+	PxArray<PxU32> mHostActiveClothVertOffsets;
+	PxArray<PxU32> mHostActiveClothSlots;
 	PxgTypedCudaBuffer<AvbdFemContactNp> femNpDev;
 	AvbdFemContactNp* femNpHost = NULL;
 
@@ -190,7 +238,7 @@ public:
 
 	const PxgFEMCloth* clothBuffer = NULL;
 	PxgSoftBody* softBodies = NULL;
-	PxU32* mappedFailure = NULL; // [0]: cloth failure, [1]: volume failure
+	PxU32* mappedFailure = NULL; // [0]: cloth failure, [1]: volume failure, [2]: cloth proactive OGC grow mask
 	volatile PxU32* deviceClothFailure = NULL;
 	volatile PxU32* deviceVolumeFailure = NULL;
 	PxU32 mNumClothSlots = 0u;
@@ -240,7 +288,7 @@ public:
 	{
 		if (mappedFailure)
 			return true;
-		mappedFailure = PX_PINNED_MEMORY_ALLOC_FLAGS(PxU32, *solver.mCudaContextManager, 2,
+		mappedFailure = PX_PINNED_MEMORY_ALLOC_FLAGS(PxU32, *solver.mCudaContextManager, 3,
 			CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP);
 		if (!mappedFailure)
 		{
@@ -251,11 +299,85 @@ public:
 		}
 		mappedFailure[0] = 0u;
 		mappedFailure[1] = 0u;
+		mappedFailure[2] = 0u;
 		CUdeviceptr deviceStatus = 0;
 		if (!check(solver.mCudaContext->memHostGetDevicePointer(&deviceStatus, mappedFailure, 0), "status mapping"))
 			return false;
 		deviceClothFailure = reinterpret_cast<volatile PxU32*>(deviceStatus);
 		deviceVolumeFailure = reinterpret_cast<volatile PxU32*>(deviceStatus + sizeof(PxU32));
+		return true;
+	}
+
+	size_t ogcBytesPerFeature() const
+	{
+		const bool isCuda = solver.mCudaContext->isCudaBackend();
+		// Non-CUDA forceFeats is compacted to 5 * float4 (80B; cSum UNORM16 packed in id1.zw).
+		// table.pairs is aliased onto table.planes (disjoint lifetimes), adding 0 bytes.
+		const size_t featStructBytes = isCuda
+			? sizeof(SurfaceFeature)
+			: (size_t(10u) * sizeof(SurfacePosition) + size_t(6u) * sizeof(PxU32));
+		return featStructBytes + sizeof(float) +
+			size_t(6u) * (sizeof(float4) + sizeof(PxU32) + sizeof(PxU32));
+	}
+
+	PxU32 computeOgcMaxFit(PxU32 ceilingCap, size_t reclaimedBytes) const
+	{
+		size_t freeMem = 0u, totalMem = 0u;
+		solver.mCudaContextManager->getDeviceMemoryInfo(freeMem, totalMem);
+		if (freeMem == 0u)
+			return ceilingCap;
+		const size_t availMem = freeMem + reclaimedBytes;
+		// Keep 40% of availMem (capped at 80 MB on large arenas) reserved for subsequent
+		// PhysX GPU runtime allocations (matches 256 MB mobile safety + 768 MB desktop headroom).
+		const size_t minReserve = PxMin<size_t>((availMem * 40u) / 100u, size_t(80u) * 1024u * 1024u);
+		const size_t maxOgcBudget = (availMem > minReserve) ? (availMem - minReserve) : 0u;
+		const size_t bpf = ogcBytesPerFeature();
+		const PxU32 fitFeat = PxU32(PxMin<size_t>(ceilingCap, maxOgcBudget / bpf));
+		return PxMax(1024u, fitFeat);
+	}
+
+	bool allocateOgcBuffers(ClothAsset& asset, PxU32 desiredFeatCap, const char*& failReason)
+	{
+		const bool isCuda = solver.mCudaContext->isCudaBackend();
+		SurfaceTable& table = asset.table;
+		const PxU32 maxCap = asset.ogcMaxFeatCap;
+		const PxU32 fitCap = computeOgcMaxFit(maxCap, asset.ogcAllocatedBytes);
+		const PxU32 featureCap = PxClamp(desiredFeatCap, PxMin(1024u, fitCap), fitCap);
+		// Disjoint lifetimes: table.pairs (uint2, 8B) aliases table.planes (float4, 16B) at 0 extra bytes,
+		// yielding 12 * featureCap pair slots inside 6 * featureCap * 16B.
+		const PxU32 pairCap = 12u * featureCap;
+		asset.releaseOgcAllocations(deviceAlloc);
+
+		table.featureCapacity = featureCap;
+		table.pairCapacity = pairCap;
+		const size_t maxIncidence = size_t(6u) * table.featureCapacity;
+		if (isCuda)
+		{
+			table.features = allocateInto<SurfaceFeature>(asset.ogcAllocations, table.featureCapacity);
+		}
+		else
+		{
+			table.features = NULL;
+			table.featNrmGap = allocateInto<SurfacePosition>(asset.ogcAllocations, table.featureCapacity);
+			table.featIdsA = allocateInto<SurfaceIndices>(asset.ogcAllocations, table.featureCapacity);
+			table.featIdsB = allocateInto<SurfaceIndices>(asset.ogcAllocations, table.featureCapacity);
+			table.forceFeats = allocateInto<SurfacePosition>(asset.ogcAllocations, size_t(5u) * table.featureCapacity);
+			table.featFlrA = allocateInto<SurfacePosition>(asset.ogcAllocations, table.featureCapacity);
+			table.featFlrB = allocateInto<SurfacePosition>(asset.ogcAllocations, table.featureCapacity);
+			table.featNext = allocateInto<PxU32>(asset.ogcAllocations, maxIncidence);
+		}
+		table.planes = allocateInto<float4>(asset.ogcAllocations, maxIncidence);
+		table.pairs = reinterpret_cast<uint2*>(table.planes);
+		table.planeRows = allocateInto<PxU32>(asset.ogcAllocations, maxIncidence);
+		table.forceRefs = allocateInto<PxU32>(asset.ogcAllocations, maxIncidence);
+		table.planeShift = allocateInto<float>(asset.ogcAllocations, table.featureCapacity);
+		if (failed)
+		{
+			failReason = "ogc_alloc";
+			return false;
+		}
+		asset.ogcAllocatedBytes = size_t(featureCap) * ogcBytesPerFeature();
+		asset.ogcAtCeiling = (featureCap >= maxCap) || (featureCap >= (fitCap * 95u) / 100u);
 		return true;
 	}
 
@@ -276,7 +398,8 @@ public:
 
 	bool resolveCouplingKernels()
 	{
-		if (softCoupleReset && softCoupleCsr && softCoupleSyncFem && softCoupleDual && femFemCompile)
+		if (softCoupleReset && softCoupleCsr && softCoupleSyncFem && softCoupleDual && femFemCompile &&
+			particleFemPrepare && particleFemResetLoads && particleFemAccumLoads && particleFemProject)
 			return !failed;
 		auto* wrangler = solver.mGpuKernelWranglerManager->getKernelWrangler();
 		softCoupleReset = wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_COUPLE_RESET);
@@ -284,7 +407,12 @@ public:
 		softCoupleSyncFem = wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_COUPLE_SYNC_FEM);
 		softCoupleDual = wrangler->getCuFunction(PxgKernelIds::AVBD_SOFT_COUPLE_DUAL);
 		femFemCompile = wrangler->getCuFunction(PxgKernelIds::AVBD_FEM_FEM_COMPILE);
-		if (softCoupleReset && softCoupleCsr && softCoupleSyncFem && softCoupleDual && femFemCompile)
+		particleFemPrepare = wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_FEM_PREPARE);
+		particleFemResetLoads = wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_FEM_RESET_LOADS);
+		particleFemAccumLoads = wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_FEM_ACCUM_LOADS);
+		particleFemProject = wrangler->getCuFunction(PxgKernelIds::AVBD_PARTICLE_FEM_PROJECT);
+		if (softCoupleReset && softCoupleCsr && softCoupleSyncFem && softCoupleDual && femFemCompile &&
+			particleFemPrepare && particleFemResetLoads && particleFemAccumLoads && particleFemProject)
 			return true;
 		fatalError = true;
 		failed = true;
@@ -514,7 +642,7 @@ public:
 			asset->flagsBuf.allocate(3u * sizeof(PxU32), PX_FL);
 			if (failed) { failReason = "static_alloc"; return false; }
 
-			PX_COMPILE_TIME_ASSERT(sizeof(SurfaceTable) == 792u);
+			PX_COMPILE_TIME_ASSERT(sizeof(SurfaceTable) == 800u);
 			// Separate 16-byte aligned triangle & hinge CSR buffers for branch-free GPU primal loops.
 			PxArray<PxU32> elemToKindIdx(cook.elements.size(), PX_MAX_U32);
 			PxArray<SurfaceIndices> hTriNodes, hHingeNodes;
@@ -583,57 +711,18 @@ public:
 			table.snapshot4 = allocateInto<SurfacePosition>(asset->allocations, table.count);
 			table.selfCounts = allocateInto<PxU32>(asset->allocations, table.count);
 
-			// Size OGC self-collision working buffers with awareness of remaining device/arena memory
-			// so bounded-arena backends (WebGPU desktop/mobile) never OOM while keeping full fail-closed checks.
-			PxU32 featureCap = 32u * table.count;
-			if (featureCap > (PX_MAX_U32 >> 5u))
+			// Dynamic OGC self-collision working buffers: start lightweight (8 * verts, min 4096)
+			// and grow proactively on demand up to 32 * verts (bounded by arena reserve) when
+			// GPU signals >60% utilization via mappedFailure[2].
+			const PxU32 ceilingCap = 32u * table.count;
+			if (ceilingCap > (PX_MAX_U32 >> 5u))
 				{ failReason = "feature_cap_overflow"; return false; }
-			const PxU32 pairMult = isCuda ? 6u : 5u;
-			PxU32 pairCap = pairMult * featureCap;
-			const size_t featStructBytes = isCuda
-				? sizeof(SurfaceFeature)
-				: (size_t(11u) * sizeof(SurfacePosition) + size_t(6u) * sizeof(PxU32));
-			const size_t bytesPerFeature = featStructBytes + sizeof(float) +
-				size_t(6u) * (sizeof(float4) + sizeof(PxU32) + sizeof(PxU32));
-			const size_t bytesPerPair = sizeof(uint2);
-			const size_t desiredOgcBytes = size_t(featureCap) * bytesPerFeature + size_t(pairCap) * bytesPerPair;
+			asset->ogcMaxFeatCap = ceilingCap;
+			const PxU32 initFeatCap = PxMax(4096u, 8u * table.count);
+			if (!allocateOgcBuffers(*asset, initFeatCap, failReason))
+				return false;
 			size_t freeMem = 0u, totalMem = 0u;
 			solver.mCudaContextManager->getDeviceMemoryInfo(freeMem, totalMem);
-			// Keep 40% of freeMem (capped at 80 MB on large arenas) reserved for subsequent PhysX GPU
-			// runtime allocations: matches proven 256 MB mobile safety while giving 768 MB desktop ~920K+ featCap.
-			const size_t minReserve = PxMin<size_t>((freeMem * 40u) / 100u, size_t(80u) * 1024u * 1024u);
-			const size_t maxOgcBudget = (freeMem > minReserve) ? (freeMem - minReserve) : 0u;
-			if (freeMem > 0u && desiredOgcBytes > maxOgcBudget)
-			{
-				const size_t bytesPerCombined = bytesPerFeature + size_t(pairMult) * bytesPerPair;
-				const PxU32 fitFeat = PxU32(PxMin<size_t>(featureCap, maxOgcBudget / bytesPerCombined));
-				featureCap = PxMax(1024u, fitFeat);
-				pairCap = PxMax(4096u, pairMult * featureCap);
-			}
-			table.featureCapacity = featureCap;
-			table.pairCapacity = pairCap;
-			const size_t maxIncidence = size_t(6u) * table.featureCapacity;
-			if (isCuda)
-			{
-				table.features = allocateInto<SurfaceFeature>(asset->allocations, table.featureCapacity);
-			}
-			else
-			{
-				table.features = NULL;
-				table.featNrmGap = allocateInto<SurfacePosition>(asset->allocations, table.featureCapacity);
-				table.featIdsA = allocateInto<SurfaceIndices>(asset->allocations, table.featureCapacity);
-				table.featIdsB = allocateInto<SurfaceIndices>(asset->allocations, table.featureCapacity);
-				table.forceFeats = allocateInto<SurfacePosition>(asset->allocations, size_t(6u) * table.featureCapacity);
-				table.featFlrA = allocateInto<SurfacePosition>(asset->allocations, table.featureCapacity);
-				table.featFlrB = allocateInto<SurfacePosition>(asset->allocations, table.featureCapacity);
-				table.featNext = allocateInto<PxU32>(asset->allocations, maxIncidence);
-			}
-			table.pairs = allocateInto<uint2>(asset->allocations, table.pairCapacity);
-			table.planes = allocateInto<float4>(asset->allocations, maxIncidence);
-			table.planeRows = allocateInto<PxU32>(asset->allocations, maxIncidence);
-			table.forceRefs = allocateInto<PxU32>(asset->allocations, maxIncidence);
-			table.planeShift = allocateInto<float>(asset->allocations, table.featureCapacity);
-			if (failed) { failReason = "ogc_alloc"; return false; }
 
 			table.diagnostics = reinterpret_cast<PxU32*>(asset->totals.getDevicePtr());
 			PxU32* fPtr = reinterpret_cast<PxU32*>(asset->flagsBuf.getDevicePtr());
@@ -906,6 +995,9 @@ public:
 		PxU32 volTotalVerts;
 		PxU32 volNbColors;
 		PxU32 couplingBlocks;
+		CUdeviceptr particleFemDescPtr;
+		PxU32 particleFemRowBlocks;
+		PxU32 particleFemVertBlocks;
 	};
 
 	LoopGraphState getLoopGraphState() const
@@ -922,6 +1014,9 @@ public:
 		st.volTotalVerts = (volPool.nbActiveActors > 0u) ? volPool.totalVerts : 0u;
 		st.volNbColors = (volPool.nbActiveActors > 0u) ? volPool.nbColors : 0u;
 		st.couplingBlocks = PxClamp((PxMax(mTotalCouplingEst, mFemAttachCap) + 255u) / 256u, 1u, 64u);
+		st.particleFemDescPtr = mParticleFemActive ? particleFemDescDev.getDevicePtr() : 0;
+		st.particleFemRowBlocks = mParticleFemActive ? mParticleFemRowBlocks : 0u;
+		st.particleFemVertBlocks = mParticleFemActive ? mParticleFemVertBlocks : 0u;
 		return st;
 	}
 
@@ -933,6 +1028,12 @@ public:
 		, activeClothTablesDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
 		, clothSlotToActiveDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
 		, compactClothIndicesDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, activeClothVertOffsetsDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, activeClothSlotsDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, particleFemDescDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, particleFemRowsDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, particleFemCountDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
+		, particleFemLoadsDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
 		, femNpDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
 		, volPoolDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
 		, volActorsDev(alloc.deviceAlloc, PxsHeapStats::eSOLVER)
@@ -976,13 +1077,80 @@ public:
 		if (fatalError)
 			return;
 
-		if (mappedFailure && *static_cast<volatile PxU32*>(mappedFailure))
+		PxU32 clothFailureReason = 0u;
+		PxU32 growMask = 0u;
+		if (mappedFailure)
 		{
-			const PxU32 reason = *static_cast<volatile PxU32*>(mappedFailure);
+			clothFailureReason = *static_cast<volatile PxU32*>(mappedFailure);
+			growMask = *static_cast<volatile PxU32*>(mappedFailure + 2);
+		}
+		const bool capOverflow = (clothFailureReason & 0xEu) != 0u;
+		if (clothFailureReason != 0u)
+		{
 			mappedFailure[0] = 0u;
 			++mClothRejectedCount;
 			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
-				"CUDA surface rejected the previous step (reason=0x%x); the last valid positions were retained.", reason);
+				"CUDA surface rejected the previous step (reason=0x%x); the last valid positions were retained.", clothFailureReason);
+		}
+		if ((growMask != 0u || capOverflow) && !mCloths.empty())
+		{
+			bool anyNeedGrow = false;
+			for (PxU32 i = 0u; i < mCloths.size(); ++i)
+			{
+				ClothAsset* a = mCloths[i];
+				if (!a->bakedMesh || a->ogcAtCeiling)
+					continue;
+				const bool flagged = capOverflow || ((growMask & (1u << (a->slot & 31u))) != 0u);
+				if (flagged && a->table.featureCapacity < a->ogcMaxFeatCap)
+				{
+					const PxU32 fitCap = computeOgcMaxFit(a->ogcMaxFeatCap, a->ogcAllocatedBytes);
+					if (fitCap > a->table.featureCapacity + PxMax(1024u, a->table.featureCapacity / 8u))
+					{
+						anyNeedGrow = true;
+						break;
+					}
+					else
+					{
+						a->ogcAtCeiling = true;
+					}
+				}
+			}
+			if (anyNeedGrow)
+			{
+				if (solver.mStream)
+					solver.mCudaContext->streamSynchronize(solver.mStream);
+				if (mappedFailure)
+					mappedFailure[2] = 0u;
+				for (PxU32 i = 0u; i < mCloths.size(); ++i)
+				{
+					ClothAsset* a = mCloths[i];
+					if (!a->bakedMesh || a->ogcAtCeiling)
+						continue;
+					const bool flagged = capOverflow || ((growMask & (1u << (a->slot & 31u))) != 0u);
+					if (!flagged || a->table.featureCapacity >= a->ogcMaxFeatCap)
+						continue;
+					const PxU32 oldCap = a->table.featureCapacity;
+					const PxU32 fitCap = computeOgcMaxFit(a->ogcMaxFeatCap, a->ogcAllocatedBytes);
+					const PxU32 targetCap = PxMin(fitCap, PxMax(oldCap * 2u, oldCap + 4096u));
+					if (targetCap > oldCap + PxMax(1024u, oldCap / 8u))
+					{
+						const char* growErr = "ogc_grow";
+						if (!allocateOgcBuffers(*a, targetCap, growErr))
+							return;
+						if (std::getenv("PHYSX_AVBD_SURFACE_STATS"))
+							std::printf("[NATIVE_SURFACE_OGC_GROW] slot=%u featCap=%u->%u pairCap=%u\n",
+								a->slot, oldCap, a->table.featureCapacity, a->table.pairCapacity);
+					}
+					else
+					{
+						a->ogcAtCeiling = true;
+					}
+				}
+			}
+			else if (mappedFailure)
+			{
+				mappedFailure[2] = 0u;
+			}
 		}
 
 		const PxU32 nbCloths = controller->getNbActiveFEMCloths();
@@ -1150,15 +1318,45 @@ public:
 		prepared = (!mActiveClothIndices.empty() || !mActiveVolumeIndices.empty()) && !failed;
 	}
 
-	bool prepareStep(const PxVec3& gravity)
+	bool prepareStep(const PxVec3& gravity, PxgPBDParticleSystemCore* particleCore = NULL, PxReal particleOuterItersF = 4.0f)
 	{
 		if (failed || !prepared)
 			return false;
+		mParticleFemActive = false;
+		mTotalActiveClothVerts = 0u;
 		auto* controller = solver.mGpuContext->getSimulationController();
 		auto* simCore = controller->getSimulationCore();
 		const auto& simMgr = controller->getBodySimManager();
 		const PxU32 numRigid = PxMax(1u, solver.mTotalBodies);
 		const PxU32 hasJoints = (solver.mPairs.count > 0u || solver.mNbActiveArticulations > 0u) ? 1u : 0u;
+
+		// Pre-allocate unified per-FEM-vertex particle-fluid load buffer so activeClothTablesDev
+		// and volPoolDev bind valid pointers on their single upload.
+		const bool hasActiveParticles = (particleCore != NULL &&
+			simMgr.mActivePBDParticleSystems.size() > 0u &&
+			particleCore->getMaxParticles() > 0u &&
+			particleCore->getNbTotalParticleSystems() > 0u);
+		mHostActiveClothVertOffsets.forceSize_Unsafe(0);
+		mHostActiveClothSlots.forceSize_Unsafe(0);
+		PxU32 cVertCursor = 0u;
+		for (PxU32 i = 0u; i < mActiveClothIndices.size(); ++i)
+		{
+			const ClothAsset& ca = *mCloths[mActiveClothIndices[i]];
+			mHostActiveClothVertOffsets.pushBack(cVertCursor);
+			mHostActiveClothSlots.pushBack(ca.slot);
+			cVertCursor += ca.table.count;
+		}
+		mHostActiveClothVertOffsets.pushBack(cVertCursor);
+		mTotalActiveClothVerts = cVertCursor;
+		const PxU32 totalFemVerts = mTotalActiveClothVerts + ((volPool.nbActiveActors > 0u) ? volPool.totalVerts : 0u);
+		const AvbdGpuParticleFemVertLoad* pfLoadsBase = NULL;
+		if (hasActiveParticles && totalFemVerts > 0u)
+		{
+			const size_t needBytes = size_t(totalFemVerts) * sizeof(AvbdGpuParticleFemVertLoad);
+			if (particleFemLoadsDev.getSize() < needBytes)
+				particleFemLoadsDev.allocate(needBytes, PX_FL);
+			pfLoadsBase = reinterpret_cast<const AvbdGpuParticleFemVertLoad*>(particleFemLoadsDev.getDevicePtr());
+		}
 
 		// 1) Reset unified coupling counters and per-body coupling counts.
 		{
@@ -1187,6 +1385,7 @@ public:
 				t.gravity = (surf && (surf->getCore().actorFlags & PxActorFlag::eDISABLE_GRAVITY)) ? PxVec3(0.f) : gravity;
 				t.linearDamping = surf ? PxMax(0.f, surf->getCore().linearDamping) : 0.f;
 				t.maxLinearVelocity = surf ? surf->getCore().maxLinearVelocity : PX_MAX_REAL;
+				t.particleFemLoads = pfLoadsBase ? (pfLoadsBase + mHostActiveClothVertOffsets[i]) : NULL;
 				mHostActiveClothTables.pushBack(t);
 				mMaxActiveClothVerts = PxMax(mMaxActiveClothVerts, t.count);
 				if (t.slot < mHostClothSlotToActive.size())
@@ -1328,6 +1527,7 @@ public:
 			volPool.nbRigidAttach = simCore->getNbRigidSoftBodyAttachments();
 			volPool.rawAttach = volPool.nbRigidAttach ? reinterpret_cast<const PxgFEMRigidAttachment*>(simCore->getRigidSoftBodyAttachments().mPtr) : NULL;
 			volPool.activeAttachIds = volPool.nbRigidAttach ? reinterpret_cast<const PxU32*>(simCore->getActiveRigidSoftBodyAttachments().mPtr) : NULL;
+			volPool.particleFemLoads = pfLoadsBase ? (pfLoadsBase + mTotalActiveClothVerts) : NULL;
 			const CUdeviceptr prevPoolPtr = volPoolDev.getDevicePtr();
 			volPoolDev.allocate(sizeof(AvbdGlobalVolumePool), PX_FL);
 			const bool poolChanged = !volPoolUploaded || prevPoolPtr != volPoolDev.getDevicePtr() ||
@@ -1452,11 +1652,107 @@ public:
 				return false;
 		}
 
+		// 5b) Compile particle <-> cloth & particle <-> softbody contacts BEFORE surfacePrepareBatch
+		//     so any cloth touching fluid increments femAttachCount and joins the unified 4-iter loop.
+		if (hasActiveParticles && totalFemVerts > 0u)
+		{
+			const PxU32 nbTotalPS = particleCore->getNbTotalParticleSystems();
+			if (!mActiveClothIndices.empty())
+			{
+				activeClothVertOffsetsDev.allocate(size_t(mHostActiveClothVertOffsets.size()) * sizeof(PxU32), PX_FL);
+				activeClothSlotsDev.allocate(size_t(mHostActiveClothSlots.size()) * sizeof(PxU32), PX_FL);
+				if (!check(solver.mCudaContext->memcpyHtoDAsync(activeClothVertOffsetsDev.getDevicePtr(),
+						mHostActiveClothVertOffsets.begin(), size_t(mHostActiveClothVertOffsets.size()) * sizeof(PxU32), solver.mStream), "upload cloth vert offsets") ||
+					!check(solver.mCudaContext->memcpyHtoDAsync(activeClothSlotsDev.getDevicePtr(),
+						mHostActiveClothSlots.begin(), size_t(mHostActiveClothSlots.size()) * sizeof(PxU32), solver.mStream), "upload cloth slots"))
+					return false;
+			}
+
+			auto* clothCore = !mActiveClothIndices.empty() ? controller->getFEMClothCore() : NULL;
+			auto* sbCore = (volPool.nbActiveActors > 0u) ? controller->getSoftBodyCore() : NULL;
+			const PxU32 clothCap = clothCore ? PxU32(clothCore->getParticleContactInfos().getSize() / sizeof(PxgFemOtherContactInfo)) : 0u;
+			const PxU32 volCap = sbCore ? PxU32(sbCore->getParticleContactInfos().getSize() / sizeof(PxgFemOtherContactInfo)) : 0u;
+			const PxU32 needRows = PxMax(256u, clothCap + volCap);
+			if (needRows > mParticleFemRowCap)
+			{
+				const PxU32 newCap = PxMax(needRows, mParticleFemRowCap * 2u);
+				particleFemRowsDev.allocate(size_t(newCap) * sizeof(AvbdGpuParticleFemContactRow), PX_FL);
+				mParticleFemRowCap = newCap;
+			}
+			if (!particleFemCountDev.getDevicePtr())
+				particleFemCountDev.allocate(sizeof(PxU32), PX_FL);
+			if (!particleFemDescDev.getDevicePtr())
+				particleFemDescDev.allocate(sizeof(AvbdGpuParticleFemDesc), PX_FL);
+
+			auto* materials = solver.mGpuContext->getNarrowphaseCore();
+			const auto& clothMatBuf = materials->mGpuFEMClothMaterialManager.mGpuMaterialBuffer;
+			const auto& softMatBuf = materials->mGpuFEMMaterialManager.mGpuMaterialBuffer;
+
+			AvbdGpuParticleFemDesc pfDesc = {};
+			pfDesc.particleSystems = reinterpret_cast<PxgParticleSystem*>(particleCore->getParticleSystemBuffer().getDevicePtr());
+			pfDesc.nbTotalParticleSystems = nbTotalPS;
+
+			pfDesc.cloths = !mActiveClothIndices.empty() ? reinterpret_cast<PxgFEMCloth*>(simCore->getFEMClothBuffer().getDevicePtr()) : NULL;
+			pfDesc.clothTables = !mActiveClothIndices.empty() ? reinterpret_cast<const SurfaceTable*>(activeClothTablesDev.getDevicePtr()) : NULL;
+			pfDesc.clothSlotToActive = !mActiveClothIndices.empty() ? reinterpret_cast<const PxU32*>(clothSlotToActiveDev.getDevicePtr()) : NULL;
+			pfDesc.activeClothVertOffsets = !mActiveClothIndices.empty() ? reinterpret_cast<const PxU32*>(activeClothVertOffsetsDev.getDevicePtr()) : NULL;
+			pfDesc.activeClothSlots = !mActiveClothIndices.empty() ? reinterpret_cast<const PxU32*>(activeClothSlotsDev.getDevicePtr()) : NULL;
+			pfDesc.nbActiveCloths = mActiveClothIndices.size();
+			pfDesc.numClothSlots = mNumClothSlots;
+			pfDesc.totalClothVerts = mTotalActiveClothVerts;
+
+			pfDesc.softBodies = (volPool.nbActiveActors > 0u) ? softBodies : NULL;
+			pfDesc.volPool = (volPool.nbActiveActors > 0u) ? reinterpret_cast<const AvbdGlobalVolumePool*>(volPoolDev.getDevicePtr()) : NULL;
+			pfDesc.totalFemVerts = totalFemVerts;
+
+			if (clothCore && clothCap > 0u)
+			{
+				pfDesc.clothContactInfos = clothCore->getParticleContactInfos().getTypedPtr();
+				pfDesc.clothNormalPens = clothCore->getParticleNormalPens().getTypedPtr();
+				pfDesc.clothBarycentrics = clothCore->getParticleBarycentrics().getTypedPtr();
+				pfDesc.clothContactCount = clothCore->getParticleContactCount().getTypedPtr();
+				pfDesc.clothContactCapacity = clothCap;
+			}
+			if (sbCore && volCap > 0u)
+			{
+				pfDesc.volContactInfos = sbCore->getParticleContactInfos().getTypedPtr();
+				pfDesc.volNormalPens = sbCore->getParticleNormalPens().getTypedPtr();
+				pfDesc.volBarycentrics = sbCore->getParticleBarycentrics().getTypedPtr();
+				pfDesc.volContactCount = sbCore->getParticleContactCount().getTypedPtr();
+				pfDesc.volContactCapacity = volCap;
+			}
+			pfDesc.clothMaterials = reinterpret_cast<const PxsDeformableSurfaceMaterialData*>(clothMatBuf.getDevicePtr());
+			pfDesc.clothMaterialCount = PxU32(clothMatBuf.getSize() / sizeof(PxsDeformableSurfaceMaterialData));
+			pfDesc.volMaterials = reinterpret_cast<const PxsDeformableVolumeMaterialData*>(softMatBuf.getDevicePtr());
+			pfDesc.volMaterialCount = PxU32(softMatBuf.getSize() / sizeof(PxsDeformableVolumeMaterialData));
+
+			pfDesc.rows = reinterpret_cast<AvbdGpuParticleFemContactRow*>(particleFemRowsDev.getDevicePtr());
+			pfDesc.rowCount = reinterpret_cast<PxU32*>(particleFemCountDev.getDevicePtr());
+			pfDesc.rowCapacity = mParticleFemRowCap;
+			pfDesc.vertLoads = reinterpret_cast<AvbdGpuParticleFemVertLoad*>(particleFemLoadsDev.getDevicePtr());
+
+			if (!check(solver.mCudaContext->memcpyHtoDAsync(particleFemDescDev.getDevicePtr(), &pfDesc,
+					sizeof(AvbdGpuParticleFemDesc), solver.mStream), "upload particle-FEM desc") ||
+				!check(solver.mCudaContext->memsetD32Async(particleFemCountDev.getDevicePtr(), 0u, 1u, solver.mStream), "zero particle-FEM count"))
+				return false;
+
+			CUdeviceptr descPtr = particleFemDescDev.getDevicePtr();
+			mParticleFemRowBlocks = PxClamp((needRows + 255u) / 256u, 1u, 128u);
+			mParticleFemVertBlocks = PxClamp((totalFemVerts + 255u) / 256u, 1u, 128u);
+			PxReal outerItersArg = particleOuterItersF;
+			void* prepArgs[] = { &descPtr, &solver.mSharedDescd, &outerItersArg };
+			void* resetArgs[] = { &descPtr };
+			if (!check(solver.mCudaContext->launchKernel(particleFemPrepare, mParticleFemRowBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, prepArgs, NULL, PX_FL), "particle-FEM prepare") ||
+				!check(solver.mCudaContext->launchKernel(particleFemResetLoads, mParticleFemVertBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, resetArgs, NULL, PX_FL), "particle-FEM reset loads init"))
+				return false;
+			mParticleFemActive = true;
+		}
+
 		// 6) Prepare surfaces (uncoupled compact sheets finish in 4 substeps; coupled/large sheets build OGC + seed).
 		if (!mCompactClothLocalIndices.empty())
 		{
 			const bool hostCoupledCompact = !solver.mCudaContext->isCudaBackend() &&
-				(mHasDynamicRigids || mHasRigidClothAttach || hasActiveFemAttachments());
+				(mHasDynamicRigids || mHasRigidClothAttach || hasActiveFemAttachments() || mParticleFemActive);
 			if (hostCoupledCompact && surfacePrepareCoop)
 			{
 				for (PxU32 ci = 0u; ci < mCompactClothLocalIndices.size(); ++ci)
@@ -1585,7 +1881,7 @@ public:
 				const PxU32 featWork = PxMax(t.count, t.faces * 4u);
 				const bool useLean = (t.elasticDamp == 0.0f) && (t.bendDamp == 0.0f) &&
 					(t.attachCount == 0u) && !mHasDynamicRigids && !mHasRigidClothAttach &&
-					!hasActiveFemAttachments() && surfaceIterNodeLean && surfaceIterResidualLean;
+					!hasActiveFemAttachments() && !mParticleFemActive && surfaceIterNodeLean && surfaceIterResidualLean;
 				auto runRec = [&](PxU32 phase, PxU32 param, PxU32 workItems) -> bool
 				{
 					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 255u) / 256u, 1u, 1024u);
@@ -1736,6 +2032,29 @@ public:
 				return false;
 		}
 		return !failed;
+	}
+
+	bool accumParticleFemLoads(PxReal timeAlpha)
+	{
+		if (failed || !mParticleFemActive)
+			return !failed;
+		CUdeviceptr descPtr = particleFemDescDev.getDevicePtr();
+		PxReal alphaArg = timeAlpha;
+		void* resetArgs[] = { &descPtr };
+		void* accumArgs[] = { &descPtr, &alphaArg };
+		return check(solver.mCudaContext->launchKernel(particleFemResetLoads, mParticleFemVertBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, resetArgs, NULL, PX_FL), "particle-FEM reset loads") &&
+			check(solver.mCudaContext->launchKernel(particleFemAccumLoads, mParticleFemRowBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, accumArgs, NULL, PX_FL), "particle-FEM accum loads");
+	}
+
+	bool projectParticleFem(PxReal timeAlpha, PxReal invOuterIters)
+	{
+		if (failed || !mParticleFemActive)
+			return !failed;
+		CUdeviceptr descPtr = particleFemDescDev.getDevicePtr();
+		PxReal alphaArg = timeAlpha;
+		PxReal invNArg = invOuterIters;
+		void* pfArgs[] = { &descPtr, &solver.mSharedDescd, &alphaArg, &invNArg };
+		return check(solver.mCudaContext->launchKernel(particleFemProject, mParticleFemRowBlocks, 1u, 1u, 256u, 1u, 1u, 0u, solver.mStream, pfArgs, NULL, PX_FL), "particle-FEM project");
 	}
 
 	bool updateCouplingDuals(PxReal contactGrow, PxReal attachGrow)

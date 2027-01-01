@@ -1968,6 +1968,8 @@ float avbdGenEvalBodyScalarEnergySpv(
     }
     if (uint64_t(iter.softCouplingRows) != 0ull && uint64_t(iter.softCouplingCounts) != 0ull && iter.softCouplingCounts[b] != 0u)
         energy += avbdSoftEvalScalarEnergyOnRigidSpv(iter, b, refPose, cand);
+    if (avbdParticleWrenchCountSpv(iter, b) != 0u)
+        energy += avbdParticleEvalScalarEnergyOnRigidSpv(iter, b, cand);
     return energy;
 }
 
@@ -1985,7 +1987,8 @@ bool avbdGenSolvePrimalBodySpv(
     const uint jEnd = p.genBodyJointOffsets[b + 1u];
     const uint sCnt = (uint64_t(iter.softCouplingRows) != 0ull && uint64_t(iter.softCouplingCounts) != 0ull)
         ? iter.softCouplingCounts[b] : 0u;
-    if (cBegin == cEnd && jBegin == jEnd && sCnt == 0u)
+    const uint pCnt = avbdParticleWrenchCountSpv(iter, b);
+    if (cBegin == cEnd && jBegin == jEnd && sCnt == 0u && pCnt == 0u)
         return true;
 
     const AvbdGpuBodyPrimal bp = iter.bodiesPrimal[b];
@@ -2048,7 +2051,7 @@ bool avbdGenSolvePrimalBodySpv(
     }
 
     bool scalarObjective = true;
-    bool anyNonlinearOrBound = (cBegin != cEnd) || (sCnt != 0u);
+    bool anyNonlinearOrBound = (cBegin != cEnd) || (sCnt != 0u) || (pCnt != 0u);
 
     // 1) Incident contacts.
     for (uint slot = cBegin; slot < cEnd; ++slot)
@@ -2262,6 +2265,8 @@ bool avbdGenSolvePrimalBodySpv(
         if (hasSoftFriction)
             scalarObjective = false;
     }
+    if (pCnt != 0u)
+        avbdParticleGatherOnRigidSpv(iter, b, pose, h, rhs, true, scalarObjective, initialEnergy);
 
     const float grad[6] = { -rhs[0], -rhs[1], -rhs[2], -rhs[3], -rhs[4], -rhs[5] };
     float xv[6];
@@ -2582,7 +2587,8 @@ bool avbdGenColorGraphAndScatterSpv(
         const uint jCnt = dyn ? jobs.bodyJointCount[b] : 0u;
         const uint cCnt = dyn ? iter.bodyRowCounts[b] : 0u;
         const uint sCnt = (dyn && uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
-        const uint act = (jCnt > 0u || cCnt > 0u || sCnt > 0u) ? 1u : 0u;
+        const uint pCnt = dyn ? avbdParticleWrenchCountSpv(iter, b) : 0u;
+        const uint act = (jCnt > 0u || cCnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdEmbedShJ[tid] = jCnt;
         gAvbdEmbedShA[tid] = act;
@@ -2605,7 +2611,9 @@ bool avbdGenColorGraphAndScatterSpv(
             const uint exclA = carryA + ((tid > 0u) ? gAvbdEmbedShA[tid - 1u] : 0u);
             jobs.genBodyJointOffsets[b] = exclJ;
             jobs.genBodyJointCursors[b] = exclJ;
-            iter.bodiesCold[b].pairLane = (jCnt > 0u || sCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u;
+            iter.bodiesCold[b].pairLane =
+                ((jCnt > 0u || sCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u) |
+                ((pCnt > 0u) ? 2u : 0u);
             if (act != 0u)
             {
                 jobs.genActiveBodies[exclA] = b;
@@ -2686,14 +2694,15 @@ bool avbdGenColorGraphAndScatterSpv(
                 {
                     const uint pA = iter.bodiesCold[bA].pairLane;
                     const uint pB = iter.bodiesCold[bB].pairLane;
-                    if (pA != 0u && pB == 0u)
+                    const uint merged = pA | pB;
+                    if (merged != pB)
                     {
-                        pxgAtomicExch(&jobs.genBodyJointCursors[bB], 1u);
+                        pxgAtomicOr(&jobs.genBodyJointCursors[bB], merged);
                         pxgAtomicExch(&jobs.state->nextGroupCursor, 1u);
                     }
-                    else if (pB != 0u && pA == 0u)
+                    if (merged != pA)
                     {
-                        pxgAtomicExch(&jobs.genBodyJointCursors[bA], 1u);
+                        pxgAtomicOr(&jobs.genBodyJointCursors[bA], merged);
                         pxgAtomicExch(&jobs.state->nextGroupCursor, 1u);
                     }
                 }
@@ -2712,10 +2721,32 @@ bool avbdGenColorGraphAndScatterSpv(
             const AvbdGpuRowPrimal row = iter.rowsPrimal[r];
             const uint bA = row.bodyA;
             const uint bB = row.bodyB;
-            const bool coupledA = (bA < numSolverBodies) && (poses[bA].isDynamic != 0u) && (iter.bodiesCold[bA].pairLane != 0u);
-            const bool coupledB = (bB < numSolverBodies) && (poses[bB].isDynamic != 0u) && (iter.bodiesCold[bB].pairLane != 0u);
+            const bool dynA = (bA < numSolverBodies) && (poses[bA].isDynamic != 0u);
+            const bool dynB = (bB < numSolverBodies) && (poses[bB].isDynamic != 0u);
+            const bool coupledA = dynA && (iter.bodiesCold[bA].pairLane != 0u);
+            const bool coupledB = dynB && (iter.bodiesCold[bB].pairLane != 0u);
             if (coupledA || coupledB)
+            {
                 iter.rowsPrimal[r].flags |= AVBD_GPU_ROW_COUPLED_JOINT;
+                if (uint64_t(iter.particleRigidWrenches) != 0ull)
+                {
+                    const float kFluidA = (dynA && iter.particleRigidWrenches[bA].count > 0u) ? iter.particleRigidWrenches[bA].h[0] : 0.0f;
+                    const float kFluidB = (dynB && iter.particleRigidWrenches[bB].count > 0u) ? iter.particleRigidWrenches[bB].h[0] : 0.0f;
+                    const float kFluid = max(kFluidA, kFluidB);
+                    if (kFluid > 0.0f)
+                    {
+                        float penX = iter.duals[r].penalty.x;
+                        avbdApplyContactPenaltyFloor(penX, AVBD_CONTACT_CONDITIONING * kFluid);
+                        iter.duals[r].penalty.x = penX;
+                        if ((!dynA || !dynB) && iter.rowsCold[r].normalC0 < 0.0f)
+                        {
+                            const float c0Neg = iter.rowsCold[r].normalC0;
+                            const float recover = min(-0.25f * c0Neg, 0.025f * max(iter.lengthScale, 1.0e-3f));
+                            iter.rowsPrimal[r].normalBias = iter.rowsCold[r].offset - (c0Neg + recover);
+                        }
+                    }
+                }
+            }
             else
                 iter.rowsPrimal[r].flags &= ~AVBD_GPU_ROW_COUPLED_JOINT;
         }
@@ -3188,8 +3219,9 @@ void avbdGpuJointSetupCoopLaunch(
     const float dt = sharedDesc->dt;
     const float invDt = sharedDesc->invDtF32;
     const uint tid = gtid.x;
+    const bool hasDynParticles = (uint64_t(iter.particleDynContactCounter) != 0ull && *iter.particleDynContactCounter > 0u);
     const bool hasDynSoft = (uint64_t(iter.softCouplingRows) != 0ull && uint64_t(iter.softCouplingCounters) != 0ull &&
-        iter.softCouplingCounters->numDynamicRows > 0u);
+        iter.softCouplingCounters->numDynamicRows > 0u) || hasDynParticles;
     const bool needsGeneralInit = (p.count > 0u || iter.nbActiveArticulations > 0u || hasDynSoft);
 
     if (tid == 0u)
@@ -3895,8 +3927,9 @@ void avbdGpuJointSetupZeroLaunch(
     const float dt = sharedDesc->dt;
     const float invDt = sharedDesc->invDtF32;
     const uint b = gid.x * 128u + gtid.x;
+    const bool hasDynParticles = (uint64_t(iter.particleDynContactCounter) != 0ull && *iter.particleDynContactCounter > 0u);
     const bool hasDynSoft = (uint64_t(iter.softCouplingRows) != 0ull && uint64_t(iter.softCouplingCounters) != 0ull &&
-        iter.softCouplingCounters->numDynamicRows > 0u);
+        iter.softCouplingCounters->numDynamicRows > 0u) || hasDynParticles;
 
     if (b == 0u)
     {
@@ -4254,8 +4287,9 @@ void avbdGpuJointSetupFinalizeLaunch(
     }
     if (p.count == 0u)
     {
+        const bool hasDynParticles = (uint64_t(iter.particleDynContactCounter) != 0ull && *iter.particleDynContactCounter > 0u);
         const bool hasDynSoft = (uint64_t(iter.softCouplingRows) != 0ull && uint64_t(iter.softCouplingCounters) != 0ull &&
-            iter.softCouplingCounters->numDynamicRows > 0u);
+            iter.softCouplingCounters->numDynamicRows > 0u) || hasDynParticles;
         if (iter.nbActiveArticulations > 0u || hasDynSoft)
             p.state->mode = AVBD_JOINT_MODE_GENERAL_COLORED;
         return;
@@ -4427,8 +4461,9 @@ void avbdGpuGenGraphScanBlocksLaunch(
             const uint jCnt = jobs.bodyJointCount[b];
             const uint cCnt = iter.bodyRowCounts[b];
             const uint sCnt = (uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
+            const uint pCnt = avbdParticleWrenchCountSpv(iter, b);
             localJ += jCnt;
-            localA += (jCnt > 0u || cCnt > 0u || sCnt > 0u) ? 1u : 0u;
+            localA += (jCnt > 0u || cCnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
         }
     }
     gAvbdEmbedShJ[tid] = localJ;
@@ -4557,7 +4592,8 @@ void avbdGpuGenGraphScanScatterLaunch(
         const uint jCnt = dyn ? jobs.bodyJointCount[b] : 0u;
         const uint cCnt = dyn ? iter.bodyRowCounts[b] : 0u;
         const uint sCnt = (dyn && uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
-        const uint act = (jCnt > 0u || cCnt > 0u || sCnt > 0u) ? 1u : 0u;
+        const uint pCnt = dyn ? avbdParticleWrenchCountSpv(iter, b) : 0u;
+        const uint act = (jCnt > 0u || cCnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdEmbedShJ[tid] = jCnt;
         gAvbdEmbedShA[tid] = act;
@@ -4580,7 +4616,9 @@ void avbdGpuGenGraphScanScatterLaunch(
             const uint exclA = carryA + ((tid > 0u) ? gAvbdEmbedShA[tid - 1u] : 0u);
             jobs.genBodyJointOffsets[b] = exclJ;
             jobs.genBodyJointCursors[b] = exclJ;
-            iter.bodiesCold[b].pairLane = (jCnt > 0u || sCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u;
+            iter.bodiesCold[b].pairLane =
+                ((jCnt > 0u || sCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u) |
+                ((pCnt > 0u) ? 2u : 0u);
             if (act != 0u)
             {
                 jobs.genActiveBodies[exclA] = b;
@@ -4682,14 +4720,15 @@ void avbdGpuGenGraphPropStepLaunch(
     {
         const uint pA = iter.bodiesCold[bA].pairLane;
         const uint pB = iter.bodiesCold[bB].pairLane;
-        if (pA != 0u && pB == 0u)
+        const uint merged = pA | pB;
+        if (merged != pB)
         {
-            pxgAtomicExch(&jobs.genBodyJointCursors[bB], 1u);
+            pxgAtomicOr(&jobs.genBodyJointCursors[bB], merged);
             pxgAtomicExch(&jobs.state->nextGroupCursor, 1u);
         }
-        else if (pB != 0u && pA == 0u)
+        if (merged != pA)
         {
-            pxgAtomicExch(&jobs.genBodyJointCursors[bA], 1u);
+            pxgAtomicOr(&jobs.genBodyJointCursors[bA], merged);
             pxgAtomicExch(&jobs.state->nextGroupCursor, 1u);
         }
     }
@@ -4730,14 +4769,15 @@ void avbdGpuGenGraphPropTailLaunch(
             {
                 const uint pA = iter.bodiesCold[bA].pairLane;
                 const uint pB = iter.bodiesCold[bB].pairLane;
-                if (pA != 0u && pB == 0u)
+                const uint merged = pA | pB;
+                if (merged != pB)
                 {
-                    pxgAtomicExch(&jobs.genBodyJointCursors[bB], 1u);
+                    pxgAtomicOr(&jobs.genBodyJointCursors[bB], merged);
                     pxgAtomicExch(&jobs.state->nextGroupCursor, 1u);
                 }
-                else if (pB != 0u && pA == 0u)
+                if (merged != pA)
                 {
-                    pxgAtomicExch(&jobs.genBodyJointCursors[bA], 1u);
+                    pxgAtomicOr(&jobs.genBodyJointCursors[bA], merged);
                     pxgAtomicExch(&jobs.state->nextGroupCursor, 1u);
                 }
             }
@@ -4772,10 +4812,32 @@ void avbdGpuGenGraphMarkCoupledLaunch(
     const AvbdGpuRowPrimal row = iter.rowsPrimal[r];
     const uint bA = row.bodyA;
     const uint bB = row.bodyB;
-    const bool coupledA = (bA < n) && (iter.livePoses[bA].isDynamic != 0u) && (iter.bodiesCold[bA].pairLane != 0u);
-    const bool coupledB = (bB < n) && (iter.livePoses[bB].isDynamic != 0u) && (iter.bodiesCold[bB].pairLane != 0u);
+    const bool dynA = (bA < n) && (iter.livePoses[bA].isDynamic != 0u);
+    const bool dynB = (bB < n) && (iter.livePoses[bB].isDynamic != 0u);
+    const bool coupledA = dynA && (iter.bodiesCold[bA].pairLane != 0u);
+    const bool coupledB = dynB && (iter.bodiesCold[bB].pairLane != 0u);
     if (coupledA || coupledB)
+    {
         iter.rowsPrimal[r].flags |= AVBD_GPU_ROW_COUPLED_JOINT;
+        if (uint64_t(iter.particleRigidWrenches) != 0ull)
+        {
+            const float kFluidA = (dynA && iter.particleRigidWrenches[bA].count > 0u) ? iter.particleRigidWrenches[bA].h[0] : 0.0f;
+            const float kFluidB = (dynB && iter.particleRigidWrenches[bB].count > 0u) ? iter.particleRigidWrenches[bB].h[0] : 0.0f;
+            const float kFluid = max(kFluidA, kFluidB);
+            if (kFluid > 0.0f)
+            {
+                float penX = iter.duals[r].penalty.x;
+                avbdApplyContactPenaltyFloor(penX, AVBD_CONTACT_CONDITIONING * kFluid);
+                iter.duals[r].penalty.x = penX;
+                if ((!dynA || !dynB) && iter.rowsCold[r].normalC0 < 0.0f)
+                {
+                    const float c0Neg = iter.rowsCold[r].normalC0;
+                    const float recover = min(-0.25f * c0Neg, 0.025f * max(iter.lengthScale, 1.0e-3f));
+                    iter.rowsPrimal[r].normalBias = iter.rowsCold[r].offset - (c0Neg + recover);
+                }
+            }
+        }
+    }
     else
         iter.rowsPrimal[r].flags &= ~AVBD_GPU_ROW_COUPLED_JOINT;
 }
@@ -6611,6 +6673,8 @@ float avbdGenEvalBodyScalarEnergyWgsl<let kAllowArticInternal : bool>(
     if (iter.softCouplingRows != 0u && iter.softCouplingCounts != 0u && pxgArenaU(iter.softCouplingCounts + b * 4u) != 0u)
         energy += avbdSoftEvalScalarEnergyOnRigidWgsl(iter.softCouplingRows, iter.softCouplingCounts,
             iter.softCouplingOffsets, iter.softCouplingRowIds, b, refPose, cand);
+    if (avbdParticleWrenchCountWgsl(iter.particleRigidWrenches, b) != 0u)
+        energy += avbdParticleEvalScalarEnergyOnRigidWgsl(iter.particleRigidWrenches, b, cand);
     return energy;
 }
 
@@ -6627,7 +6691,8 @@ bool avbdGenSolvePrimalBodyWgsl<let kAllowArticInternal : bool>(AvbdProgramWgsl 
     const uint jEnd = pxgArenaU(p.genBodyJointOffsets + (b + 1u) * 4u);
     const uint sCnt = (iter.softCouplingRows != 0u && iter.softCouplingCounts != 0u)
         ? pxgArenaU(iter.softCouplingCounts + b * 4u) : 0u;
-    if (cBegin == cEnd && jBegin == jEnd && sCnt == 0u)
+    const uint pCnt = avbdParticleWrenchCountWgsl(iter.particleRigidWrenches, b);
+    if (cBegin == cEnd && jBegin == jEnd && sCnt == 0u && pCnt == 0u)
         return true;
 
     const AvbdBodyPrimalWgsl bp = avbdLdBodyPrimalWgsl(iter.bodiesPrimal + b * 64u);
@@ -6680,7 +6745,7 @@ bool avbdGenSolvePrimalBodyWgsl<let kAllowArticInternal : bool>(AvbdProgramWgsl 
     }
 
     bool scalarObjective = true;
-    bool anyNonlinearOrBound = (cBegin != cEnd) || (sCnt != 0u);
+    bool anyNonlinearOrBound = (cBegin != cEnd) || (sCnt != 0u) || (pCnt != 0u);
 
     for (uint slot = cBegin; slot < cEnd; ++slot)
     {
@@ -6845,6 +6910,8 @@ bool avbdGenSolvePrimalBodyWgsl<let kAllowArticInternal : bool>(AvbdProgramWgsl 
         if (hasSoftFriction)
             scalarObjective = false;
     }
+    if (pCnt != 0u)
+        avbdParticleGatherOnRigidSymWgsl(iter.particleRigidWrenches, b, pose, h, rhs, true, scalarObjective, initialEnergy);
 
     const float g0 = -rhs.v0, g1 = -rhs.v1, g2 = -rhs.v2;
     const float g3 = -rhs.v3, g4 = -rhs.v4, g5 = -rhs.v5;
@@ -7170,7 +7237,8 @@ bool avbdGenColorGraphAndScatterWgsl(
         const uint jCnt = dyn ? pxgArenaU(jobs.bodyJointCount + b * 4u) : 0u;
         const uint cCnt = dyn ? pxgArenaU(iter.bodyRowCounts + b * 4u) : 0u;
         const uint sCnt = (dyn && iter.softCouplingCounts != 0u) ? pxgArenaU(iter.softCouplingCounts + b * 4u) : 0u;
-        const uint act = (jCnt > 0u || cCnt > 0u || sCnt > 0u) ? 1u : 0u;
+        const uint pCnt = dyn ? avbdParticleWrenchCountWgsl(iter.particleRigidWrenches, b) : 0u;
+        const uint act = (jCnt > 0u || cCnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdEmbedShJ[tid] = jCnt;
         gAvbdEmbedShA[tid] = act;
@@ -7193,7 +7261,9 @@ bool avbdGenColorGraphAndScatterWgsl(
             const uint exclA = carryA + ((tid > 0u) ? gAvbdEmbedShA[tid - 1u] : 0u);
             pxgArenaSetU(jobs.genBodyJointOffsets + b * 4u, exclJ);
             pxgArenaSetU(jobs.genBodyJointCursors + b * 4u, exclJ);
-            pxgArenaSetU(iter.bodiesCold + b * 112u + 104u, (jCnt > 0u || sCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u);
+            pxgArenaSetU(iter.bodiesCold + b * 112u + 104u,
+                ((jCnt > 0u || sCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u) |
+                ((pCnt > 0u) ? 2u : 0u));
             if (act != 0u)
             {
                 pxgArenaSetU(jobs.genActiveBodies + exclA * 4u, b);
@@ -7273,14 +7343,15 @@ bool avbdGenColorGraphAndScatterWgsl(
                 {
                     const uint pA = pxgArenaU(iter.bodiesCold + bA * 112u + 104u);
                     const uint pB = pxgArenaU(iter.bodiesCold + bB * 112u + 104u);
-                    if (pA != 0u && pB == 0u)
+                    const uint merged = pA | pB;
+                    if (merged != pB)
                     {
-                        pxgArenaAtomicExchangeU(jobs.genBodyJointCursors + bB * 4u, 1u);
+                        pxgArenaAtomicOr(jobs.genBodyJointCursors + bB * 4u, merged);
                         pxgArenaAtomicExchangeU(jobs.state + 36u, 1u);
                     }
-                    else if (pB != 0u && pA == 0u)
+                    if (merged != pA)
                     {
-                        pxgArenaAtomicExchangeU(jobs.genBodyJointCursors + bA * 4u, 1u);
+                        pxgArenaAtomicOr(jobs.genBodyJointCursors + bA * 4u, merged);
                         pxgArenaAtomicExchangeU(jobs.state + 36u, 1u);
                     }
                 }
@@ -7299,10 +7370,35 @@ bool avbdGenColorGraphAndScatterWgsl(
             const uint rBase = iter.rowsPrimal + r * 128u;
             const uint bA = pxgArenaU(rBase + 64u);
             const uint bB = pxgArenaU(rBase + 68u);
-            const bool coupledA = (bA < numSolverBodies) && (pxgArenaU(iter.livePoses + bA * 32u + 12u) != 0u) && (pxgArenaU(iter.bodiesCold + bA * 112u + 104u) != 0u);
-            const bool coupledB = (bB < numSolverBodies) && (pxgArenaU(iter.livePoses + bB * 32u + 12u) != 0u) && (pxgArenaU(iter.bodiesCold + bB * 112u + 104u) != 0u);
+            const bool dynA = (bA < numSolverBodies) && (pxgArenaU(iter.livePoses + bA * 32u + 12u) != 0u);
+            const bool dynB = (bB < numSolverBodies) && (pxgArenaU(iter.livePoses + bB * 32u + 12u) != 0u);
+            const bool coupledA = dynA && (pxgArenaU(iter.bodiesCold + bA * 112u + 104u) != 0u);
+            const bool coupledB = dynB && (pxgArenaU(iter.bodiesCold + bB * 112u + 104u) != 0u);
             if (coupledA || coupledB)
+            {
                 pxgArenaSetU(rBase + 72u, pxgArenaU(rBase + 72u) | AVBD_GPU_ROW_COUPLED_JOINT);
+                if (iter.particleRigidWrenches != 0u)
+                {
+                    const float kFluidA = (dynA && pxgArenaU(iter.particleRigidWrenches + bA * 144u + 108u) > 0u)
+                        ? pxgArenaF(iter.particleRigidWrenches + bA * 144u + 0u) : 0.0f;
+                    const float kFluidB = (dynB && pxgArenaU(iter.particleRigidWrenches + bB * 144u + 108u) > 0u)
+                        ? pxgArenaF(iter.particleRigidWrenches + bB * 144u + 0u) : 0.0f;
+                    const float kFluid = max(kFluidA, kFluidB);
+                    if (kFluid > 0.0f)
+                    {
+                        float penX = pxgArenaF(iter.duals + r * 32u + 16u);
+                        avbdApplyContactPenaltyFloor(penX, AVBD_CONTACT_CONDITIONING * kFluid);
+                        pxgArenaSetF(iter.duals + r * 32u + 16u, penX);
+                        const uint rcBase = iter.rowsCold + r * 80u;
+                        const float c0Neg = pxgArenaF(rcBase + 28u);
+                        if ((!dynA || !dynB) && c0Neg < 0.0f)
+                        {
+                            const float recover = min(-0.25f * c0Neg, 0.025f * max(iter.lengthScale, 1.0e-3f));
+                            pxgArenaSetF(rBase + 12u, pxgArenaF(rcBase + 24u) - (c0Neg + recover));
+                        }
+                    }
+                }
+            }
             else
                 pxgArenaSetU(rBase + 72u, pxgArenaU(rBase + 72u) & ~AVBD_GPU_ROW_COUPLED_JOINT);
         }
@@ -7803,8 +7899,9 @@ void avbdGpuJointSetupCoopLaunch(
     const float dt = iter.dt;
     const float invDt = iter.invDtF32;
     const uint tid = gtid.x;
-    const bool hasDynSoft = pxgWgUniformB(iter.softCouplingRows != 0u && iter.softCouplingCounters != 0u &&
-        pxgArenaU(iter.softCouplingCounters + 4u) > 0u);
+    const bool hasDynParticles = (iter.particleDynContactCounter != 0u && pxgArenaU(iter.particleDynContactCounter) > 0u);
+    const bool hasDynSoft = pxgWgUniformB((iter.softCouplingRows != 0u && iter.softCouplingCounters != 0u &&
+        pxgArenaU(iter.softCouplingCounters + 4u) > 0u) || hasDynParticles);
 
     if (tid == 0u)
     {
@@ -8487,8 +8584,9 @@ void avbdGpuJointSetupZeroLaunch(
     const AvbdProgramWgsl p = avbdLdProgramWgsl(pPtr);
     const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
     const uint b = gid.x * 128u + gtid.x;
+    const bool hasDynParticles = (iter.particleDynContactCounter != 0u && pxgArenaU(iter.particleDynContactCounter) > 0u);
     const bool hasDynSoft = (iter.softCouplingRows != 0u && iter.softCouplingCounters != 0u &&
-        pxgArenaU(iter.softCouplingCounters + 4u) > 0u);
+        pxgArenaU(iter.softCouplingCounters + 4u) > 0u) || hasDynParticles;
     if (b == 0u)
     {
         for (uint k = 0u; k < 18u; ++k)
@@ -8828,8 +8926,9 @@ void avbdGpuJointSetupFinalizeLaunch(
     }
     if (p.count == 0u)
     {
+        const bool hasDynParticles = (iter.particleDynContactCounter != 0u && pxgArenaU(iter.particleDynContactCounter) > 0u);
         const bool hasDynSoft = (iter.softCouplingRows != 0u && iter.softCouplingCounters != 0u &&
-            pxgArenaU(iter.softCouplingCounters + 4u) > 0u);
+            pxgArenaU(iter.softCouplingCounters + 4u) > 0u) || hasDynParticles;
         if (iter.nbActiveArticulations > 0u || hasDynSoft)
             pxgArenaSetU(p.state + 0u, AVBD_JOINT_MODE_GENERAL_COLORED);
         return;
@@ -9016,8 +9115,9 @@ void avbdGpuGenGraphScanBlocksLaunch(
             const uint jCnt = pxgArenaU(jobs.bodyJointCount + b * 4u);
             const uint cCnt = pxgArenaU(iter.bodyRowCounts + b * 4u);
             const uint sCnt = (iter.softCouplingCounts != 0u) ? pxgArenaU(iter.softCouplingCounts + b * 4u) : 0u;
+            const uint pCnt = avbdParticleWrenchCountWgsl(iter.particleRigidWrenches, b);
             localJ += jCnt;
-            localA += (jCnt > 0u || cCnt > 0u || sCnt > 0u) ? 1u : 0u;
+            localA += (jCnt > 0u || cCnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
         }
     }
     gAvbdEmbedShJ[tid] = localJ;
@@ -9146,7 +9246,8 @@ void avbdGpuGenGraphScanScatterLaunch(
         const uint jCnt = dyn ? pxgArenaU(jobs.bodyJointCount + b * 4u) : 0u;
         const uint cCnt = dyn ? pxgArenaU(iter.bodyRowCounts + b * 4u) : 0u;
         const uint sCnt = (dyn && iter.softCouplingCounts != 0u) ? pxgArenaU(iter.softCouplingCounts + b * 4u) : 0u;
-        const uint act = (jCnt > 0u || cCnt > 0u || sCnt > 0u) ? 1u : 0u;
+        const uint pCnt = dyn ? avbdParticleWrenchCountWgsl(iter.particleRigidWrenches, b) : 0u;
+        const uint act = (jCnt > 0u || cCnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdEmbedShJ[tid] = jCnt;
         gAvbdEmbedShA[tid] = act;
@@ -9169,7 +9270,9 @@ void avbdGpuGenGraphScanScatterLaunch(
             const uint exclA = carryA + ((tid > 0u) ? gAvbdEmbedShA[tid - 1u] : 0u);
             pxgArenaSetU(jobs.genBodyJointOffsets + b * 4u, exclJ);
             pxgArenaSetU(jobs.genBodyJointCursors + b * 4u, exclJ);
-            pxgArenaSetU(iter.bodiesCold + b * 112u + 104u, (jCnt > 0u || sCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u);
+            pxgArenaSetU(iter.bodiesCold + b * 112u + 104u,
+                ((jCnt > 0u || sCnt > 0u || (b >= iter.numRigidBodies && dyn)) ? 1u : 0u) |
+                ((pCnt > 0u) ? 2u : 0u));
             if (act != 0u)
             {
                 pxgArenaSetU(jobs.genActiveBodies + exclA * 4u, b);
@@ -9274,14 +9377,15 @@ void avbdGpuGenGraphPropStepLaunch(
     {
         const uint pA = pxgArenaU(iter.bodiesCold + bA * 112u + 104u);
         const uint pB = pxgArenaU(iter.bodiesCold + bB * 112u + 104u);
-        if (pA != 0u && pB == 0u)
+        const uint merged = pA | pB;
+        if (merged != pB)
         {
-            pxgArenaAtomicExchangeU(jobs.genBodyJointCursors + bB * 4u, 1u);
+            pxgArenaAtomicOr(jobs.genBodyJointCursors + bB * 4u, merged);
             pxgArenaAtomicExchangeU(jobs.state + 36u, 1u);
         }
-        else if (pB != 0u && pA == 0u)
+        if (merged != pA)
         {
-            pxgArenaAtomicExchangeU(jobs.genBodyJointCursors + bA * 4u, 1u);
+            pxgArenaAtomicOr(jobs.genBodyJointCursors + bA * 4u, merged);
             pxgArenaAtomicExchangeU(jobs.state + 36u, 1u);
         }
     }
@@ -9322,14 +9426,15 @@ void avbdGpuGenGraphPropTailLaunch(
             {
                 const uint pA = pxgArenaU(iter.bodiesCold + bA * 112u + 104u);
                 const uint pB = pxgArenaU(iter.bodiesCold + bB * 112u + 104u);
-                if (pA != 0u && pB == 0u)
+                const uint merged = pA | pB;
+                if (merged != pB)
                 {
-                    pxgArenaAtomicExchangeU(jobs.genBodyJointCursors + bB * 4u, 1u);
+                    pxgArenaAtomicOr(jobs.genBodyJointCursors + bB * 4u, merged);
                     pxgArenaAtomicExchangeU(jobs.state + 36u, 1u);
                 }
-                else if (pB != 0u && pA == 0u)
+                if (merged != pA)
                 {
-                    pxgArenaAtomicExchangeU(jobs.genBodyJointCursors + bA * 4u, 1u);
+                    pxgArenaAtomicOr(jobs.genBodyJointCursors + bA * 4u, merged);
                     pxgArenaAtomicExchangeU(jobs.state + 36u, 1u);
                 }
             }
@@ -9364,10 +9469,35 @@ void avbdGpuGenGraphMarkCoupledLaunch(
     const uint rBase = iter.rowsPrimal + r * 128u;
     const uint bA = pxgArenaU(rBase + 64u);
     const uint bB = pxgArenaU(rBase + 68u);
-    const bool coupledA = (bA < n) && (pxgArenaU(iter.livePoses + bA * 32u + 12u) != 0u) && (pxgArenaU(iter.bodiesCold + bA * 112u + 104u) != 0u);
-    const bool coupledB = (bB < n) && (pxgArenaU(iter.livePoses + bB * 32u + 12u) != 0u) && (pxgArenaU(iter.bodiesCold + bB * 112u + 104u) != 0u);
+    const bool dynA = (bA < n) && (pxgArenaU(iter.livePoses + bA * 32u + 12u) != 0u);
+    const bool dynB = (bB < n) && (pxgArenaU(iter.livePoses + bB * 32u + 12u) != 0u);
+    const bool coupledA = dynA && (pxgArenaU(iter.bodiesCold + bA * 112u + 104u) != 0u);
+    const bool coupledB = dynB && (pxgArenaU(iter.bodiesCold + bB * 112u + 104u) != 0u);
     if (coupledA || coupledB)
+    {
         pxgArenaSetU(rBase + 72u, pxgArenaU(rBase + 72u) | AVBD_GPU_ROW_COUPLED_JOINT);
+        if (iter.particleRigidWrenches != 0u)
+        {
+            const float kFluidA = (dynA && pxgArenaU(iter.particleRigidWrenches + bA * 144u + 108u) > 0u)
+                ? pxgArenaF(iter.particleRigidWrenches + bA * 144u + 0u) : 0.0f;
+            const float kFluidB = (dynB && pxgArenaU(iter.particleRigidWrenches + bB * 144u + 108u) > 0u)
+                ? pxgArenaF(iter.particleRigidWrenches + bB * 144u + 0u) : 0.0f;
+            const float kFluid = max(kFluidA, kFluidB);
+            if (kFluid > 0.0f)
+            {
+                float penX = pxgArenaF(iter.duals + r * 32u + 16u);
+                avbdApplyContactPenaltyFloor(penX, AVBD_CONTACT_CONDITIONING * kFluid);
+                pxgArenaSetF(iter.duals + r * 32u + 16u, penX);
+                const uint rcBase = iter.rowsCold + r * 80u;
+                const float c0Neg = pxgArenaF(rcBase + 28u);
+                if ((!dynA || !dynB) && c0Neg < 0.0f)
+                {
+                    const float recover = min(-0.25f * c0Neg, 0.025f * max(iter.lengthScale, 1.0e-3f));
+                    pxgArenaSetF(rBase + 12u, pxgArenaF(rcBase + 24u) - (c0Neg + recover));
+                }
+            }
+        }
+    }
     else
         pxgArenaSetU(rBase + 72u, pxgArenaU(rBase + 72u) & ~AVBD_GPU_ROW_COUPLED_JOINT);
 }

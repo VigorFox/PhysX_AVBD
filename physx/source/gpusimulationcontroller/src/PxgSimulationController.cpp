@@ -2804,11 +2804,16 @@ namespace physx
 		
 		if (nbActivePBDParticleSystems > 0)
 		{
-			PX_PROFILE_ZONE("GpuSimulationController.sortParticleContacts", 0);
-			mPBDParticleSystemCore->sortContacts(nbActivePBDParticleSystems);
-			//KS - technically, we want this call to be in the kernel above but it currently blocks NP results gathering. Need to figure
-			//out how to handle that better, e.g. by avoiding multiple syncs, using a NP stream etc.
-			//mParticleSystemCore->selfCollision();
+			if (mDynamicContext && mDynamicContext->getSolverType() == PxSolverType::eAVBD)
+			{
+				PX_PROFILE_ZONE("GpuSimulationController.clampParticleContactsAvbd", 0);
+				mPBDParticleSystemCore->clampContactsForAvbd();
+			}
+			else
+			{
+				PX_PROFILE_ZONE("GpuSimulationController.sortParticleContacts", 0);
+				mPBDParticleSystemCore->sortContacts(nbActivePBDParticleSystems);
+			}
 		}
 
 		if (nbActiveSoftbodies > 0)

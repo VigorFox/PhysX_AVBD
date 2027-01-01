@@ -217,9 +217,9 @@ SNIPPETS: list[dict] = [
         "title_zh": "PBF · GPU 粒子流体与泡沫",
         "subtitle": "PxPBDParticleSystem + Diffuse Foam + Wave Maker",
         "subtitle_zh": "PxPBDParticleSystem + Diffuse Foam + 造波挡板",
-        "desc": "Position-Based Fluid simulation (450k fluid + 500k diffuse foam = 950k particles) with surface tension, viscosity, moving wave-maker wall, buoyant crates, and point-cloud rendering.",
-        "desc_zh": "位置动力学流体粒子（45 万流体粒子 + 50 万泡沫白水粒子，总计 95 万粒子）与表面张力/粘性模拟，搭配运动造波墙、悬浮刚体木箱与官方点云渲染。",
-        "tags": ["PBD Fluid", "Diffuse Particles", "Fluid-Rigid Coupling"],
+        "desc": "Position-Based Fluid simulation (450k fluid + 500k diffuse foam = 950k particles) with surface tension, viscosity, moving wave-maker wall, buoyant crates, and live TGS / AVBD solver switch.",
+        "desc_zh": "位置动力学流体粒子（45 万流体粒子 + 50 万泡沫白水粒子，总计 95 万粒子）与表面张力/粘性模拟，搭配运动造波墙、悬浮刚体木箱，并支持 TGS / AVBD 求解器一键切换。",
+        "tags": ["PBD Fluid", "AVBD", "Diffuse Particles", "Fluid-Rigid Coupling"],
         "sources": [
             "snippetpbf/SnippetPBF.cpp",
             "snippetpbf/SnippetPBFRender.cpp",
@@ -400,7 +400,7 @@ def build_all(empp: Path, out_dir: Path, wgsl_dir: Path, target_ids: set[str] | 
     def compile_one(item: tuple[str, Path]) -> None:
         rel, obj = item
         src = SNIPPETS_ROOT / rel
-        deps = [src, *src.parent.glob("*.h")]
+        deps = [src, *src.parent.glob("*.h"), *(SNIPPETS_ROOT / "snippetcommon").glob("*.h")]
         latest_mtime = max(p.stat().st_mtime for p in deps)
         if obj.exists() and obj.stat().st_mtime >= latest_mtime:
             return
@@ -1236,6 +1236,9 @@ const I18N = {
     avbdSheetTitle: 'DeformableSurface · AVBD + OGC (Experimental)',
     avbdSheetBtn: 'AVBD (Exp.)',
     xpbdSheetBtn: 'XPBD / TGS',
+    avbdPbfTitle: 'PBF · GPU Particle Fluid & Foam (AVBD)',
+    avbdPbfBtn: 'AVBD Fluid',
+    tgsPbfBtn: 'PBD / TGS Fluid',
     clothOgc: 'O · Self-Collision: OGC',
     clothNative: 'O · Self-Collision: Native XPBD',
     modeCdnRaw: 'CDN (raw)',
@@ -1275,6 +1278,9 @@ const I18N = {
     avbdSheetTitle: 'DeformableSurface · AVBD + OGC（实验）',
     avbdSheetBtn: 'AVBD（实验）',
     xpbdSheetBtn: 'XPBD / TGS',
+    avbdPbfTitle: 'PBF · GPU 粒子流体与泡沫（AVBD）',
+    avbdPbfBtn: '切换 AVBD 流体',
+    tgsPbfBtn: '切换 TGS 流体',
     clothOgc: 'O · 自碰撞: OGC',
     clothNative: 'O · 自碰撞: 原生 XPBD',
     modeCdnRaw: 'CDN (raw)',
@@ -1340,12 +1346,15 @@ const helpLeadEl = document.getElementById('helpLead');
 const helpModeSepEl = document.getElementById('helpModeSep');
 const sheetDemo = snippetId === 'deformable_surface';
 const avbdSheet = sheetDemo && qs.get('solver') === 'avbd';
+const pbfDemo = snippetId === 'pbf';
+const avbdPbf = pbfDemo && qs.get('solver') === 'avbd';
 
 const ctrlBar = document.getElementById('ctrlBar');
 const pendingKeys = [];
 const actionButtons = {};
 const actionMeta = {};
 let sheetToggleBtn = null;
+let pbfToggleBtn = null;
 let clothSelfCollisionMode = 'OGC';
 let loadModeKey = null;
 let overlayState = { kind: 'init' };
@@ -1362,6 +1371,19 @@ if (sheetDemo) {
     location.assign(target.href);
   });
   ctrlBar.appendChild(sheetToggleBtn);
+}
+if (pbfDemo) {
+  pbfToggleBtn = document.createElement('button');
+  pbfToggleBtn.className = 'ctrl';
+  if (avbdPbf) pbfToggleBtn.classList.add('active');
+  pbfToggleBtn.addEventListener('click', () => {
+    const target = new URL(location.href);
+    target.searchParams.set('lang', currentLang);
+    if (avbdPbf) target.searchParams.delete('solver');
+    else target.searchParams.set('solver', 'avbd');
+    location.assign(target.href);
+  });
+  ctrlBar.appendChild(pbfToggleBtn);
 }
 for (const act of (snippetCfg.actions || [])) {
   if (avbdSheet && act.key === 'O') continue;
@@ -1425,7 +1447,7 @@ function updateOverlayText() {
 function renderViewerLanguage() {
   const t = tr();
   document.documentElement.lang = t.htmlLang;
-  const titleText = avbdSheet ? t.avbdSheetTitle : pickText(snippetCfg, 'title');
+  const titleText = avbdSheet ? t.avbdSheetTitle : (avbdPbf ? t.avbdPbfTitle : pickText(snippetCfg, 'title'));
   document.getElementById('snippetTitle').textContent = titleText;
   document.title = titleText;
   btnLangEn.classList.toggle('active', currentLang === 'en');
@@ -1438,6 +1460,7 @@ function renderViewerLanguage() {
   if (helpLeadEl) helpLeadEl.textContent = t.helpLead;
   if (helpModeSepEl) helpModeSepEl.textContent = t.helpModeSep;
   if (sheetToggleBtn) sheetToggleBtn.textContent = avbdSheet ? t.xpbdSheetBtn : t.avbdSheetBtn;
+  if (pbfToggleBtn) pbfToggleBtn.textContent = avbdPbf ? t.tgsPbfBtn : t.avbdPbfBtn;
   for (const [k, b] of Object.entries(actionButtons)) {
     if (snippetId === 'deformable_surface' && k === 'O') {
       b.textContent = clothSelfCollisionMode === 'NATIVE' ? t.clothNative : t.clothOgc;
@@ -2666,7 +2689,7 @@ async function gunzipBase64(b64) {
 
     let prewarmList = null;
     if (qs.get('noprewarm') !== '1') {
-      const prewarmKey = avbdSheet ? 'deformable_surface_avbd' : snippetCfg.id;
+      const prewarmKey = avbdSheet ? 'deformable_surface_avbd' : (avbdPbf ? 'pbf_avbd' : snippetCfg.id);
       try {
         if (!globalThis.__pxPrewarmManifest) {
           await loadScript(bustUrl(assetBase + 'prewarm_manifest.js'));
@@ -3113,7 +3136,7 @@ def verify_all(
             all_ok = False
         kernels = res.get("compiledKernels") or []
         if kernels:
-            mkey = f"{sid}_avbd" if (sid == "deformable_surface" and "solver=avbd" in query) else sid
+            mkey = f"{sid}_avbd" if (sid in ("deformable_surface", "pbf") and "solver=avbd" in query) else sid
             prev = manifest.get(mkey) if isinstance(manifest.get(mkey), list) else []
             manifest[mkey] = sorted(set(prev) | set(kernels))
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")

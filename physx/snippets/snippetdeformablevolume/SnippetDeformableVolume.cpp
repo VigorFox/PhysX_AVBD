@@ -34,6 +34,7 @@
 #include "PxPhysicsAPI.h"
 #include "../snippetcommon/SnippetPrint.h"
 #include "../snippetcommon/SnippetPVD.h"
+#include "../snippetcommon/SnippetWebGpuConfig.h"
 #include "../snippetutils/SnippetUtils.h"
 #include "../snippetdeformablevolume/SnippetDeformableVolume.h"
 #include "../snippetdeformablevolume/MeshGenerator.h"
@@ -215,17 +216,7 @@ void initPhysics(bool /*interactive*/)
 	sceneDesc.solverType = PxSolverType::eTGS;
 
 #if PX_EMSCRIPTEN
-	sceneDesc.gpuDynamicsConfig.tempBufferCapacity = 4 * 1024 * 1024;
-	sceneDesc.gpuDynamicsConfig.maxRigidContactCount = 65536;
-	sceneDesc.gpuDynamicsConfig.maxRigidPatchCount = 16384;
-	sceneDesc.gpuDynamicsConfig.heapCapacity = 8 * 1024 * 1024;
-	sceneDesc.gpuDynamicsConfig.foundLostPairsCapacity = 32768;
-	sceneDesc.gpuDynamicsConfig.foundLostAggregatePairsCapacity = 1024;
-	sceneDesc.gpuDynamicsConfig.totalAggregatePairsCapacity = 1024;
-	sceneDesc.gpuDynamicsConfig.maxDeformableSurfaceContacts = 65536;
-	sceneDesc.gpuDynamicsConfig.maxDeformableVolumeContacts = 65536;
-	sceneDesc.gpuDynamicsConfig.maxParticleContacts = 65536;
-	sceneDesc.gpuDynamicsConfig.collisionStackSize = 8 * 1024 * 1024;
+	SnippetUtils::applyWebGpuDynamicsConfig(sceneDesc, gCudaContextManager, SnippetUtils::eWEBGPU_PROFILE_VOLUME);
 #endif
 
 	gScene = gPhysics->createScene(sceneDesc);

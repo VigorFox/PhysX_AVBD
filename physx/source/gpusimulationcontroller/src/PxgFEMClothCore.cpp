@@ -475,7 +475,7 @@ namespace physx
 
 				// PxgDevicePointer<float4> contactsd = mSPSortedContactPointBuffer.getTypedDevicePtr();
 				PxgDevicePointer<PxU32> blockOffsetd = mTempBlockCellsHistogramBuf.getTypedDevicePtr();
-				CUdeviceptr offsetd = mTempCellsHistogramBuf.getDevicePtr();
+				CUdeviceptr offsetd = ensureTempCellsHistogram().getDevicePtr();
 				PxgDevicePointer<PxU32> pairCountd = mTempHistogramCountBuf.getTypedDevicePtr();
 				PxgDevicePointer<PxU32> startd = mTempContactBuf.getTypedDevicePtr();
 				PxgDevicePointer<PxU32> endd = mTempContactRemapBuf.getTypedDevicePtr();
