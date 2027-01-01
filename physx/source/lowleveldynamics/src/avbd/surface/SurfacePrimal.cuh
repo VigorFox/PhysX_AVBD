@@ -137,6 +137,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuSurfaceBeginAllLaunc
     const PxU32 stride = gridDim.x * blockDim.x;
     if(tid == 0u)
     {
+        if(t.diagnostics) t.diagnostics[3] = 0u;
         if(t.dynamicCount) *t.dynamicCount = 0u;
         if(t.femAttachCount) *t.femAttachCount = 0u;
         if(t.solvedStandalone) *t.solvedStandalone = 0u;
@@ -222,7 +223,7 @@ AVBD_SHEET_NOINLINE void solveStaticSurfaceContact(const SurfaceTable& t, PxU32 
     const auto& row=t.rows[bestRow];
     staticNormal=row.normal;
     PxVec3 u(0.f);
-    if(!avbdSolveNodal3(H,-staticNormal,u))return;
+    if(!avbdSolveNodal3<float>(H,-staticNormal,u,NULL,inertia))return;
     const float wn=staticNormal.dot(u);
     if(!(wn>0.f))return;
     const float fn=bestPen/wn;
@@ -537,7 +538,7 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
     bool hasStaticResidual=false;
     if(!residualOnly || hasStaticPlane)
     {
-        if(!avbdSolveNodal3(H,g,dp)){surfaceAdd(t.diagnostics+3,1u);return;}
+        if(!avbdSolveNodal3<float>(H,g,dp,NULL,inertia)){surfaceAdd(t.diagnostics+3,1u);return;}
         if(hasStaticPlane)
             solveStaticSurfaceContact<residualOnly>(t,id,state,p,inertia,g,H,dp,
                 staticNormal,staticResidual,extraStiff,hasStaticResidual);
@@ -635,15 +636,19 @@ AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt
             surfaceBarrier<BlockLocal>();
         }
     }
-    (void)totalIterations;
-    // Coarse-to-fine V-cycle (spans 8 -> 4 -> 2 -> 2) before colored Gauss-Seidel
-    // on every iteration so every coarse prolongation is polished by local 3x3 GS
-    // before dual updates and velocity publication.
-    const PxU32 maxLvl = (t.levels[2].count < 16u) ? 1u : 2u;
-    const PxU32 bLvl = (iteration < maxLvl) ? (maxLvl - iteration) : 0u;
-    recenterSurfaceEndPlanes(t,fc,tid,stride);
-    surfaceBarrier<BlockLocal>();
-    surfaceBasisPrimal<BlockLocal>(t,fc,dt,tid,stride,t.levels[bLvl],livePoses);
+    // Pre-smoothed fine-to-coarse V-cycle: run colored 3x3 GS BEFORE coarse
+    // basis restriction on non-final iterations (spans 2 -> 4 -> 8) so raw
+    // OGC-clipped seed residuals are smoothed prior to coarse projection, and
+    // run span-2 basis BEFORE final colored GS polish so BDF velocity
+    // publication always follows local contact/elastic convergence.
+    const bool finalIter = (iteration + 1u >= totalIterations);
+    const PxU32 numLevels = (t.levels[2].count < 16u) ? 2u : 3u;
+    if (finalIter)
+    {
+        recenterSurfaceEndPlanes(t,fc,tid,stride);
+        surfaceBarrier<BlockLocal>();
+        surfaceBasisPrimal<BlockLocal>(t,fc,dt,tid,stride,t.levels[0],livePoses);
+    }
     recenterSurfaceEndPlanes(t,fc,tid,stride);
     for(PxU32 i=tid;i<t.count;i+=stride)t.snapshot[i]=xyz(fc.mPosition_InvMass[i]);
     surfaceBarrier<BlockLocal>();
@@ -656,6 +661,12 @@ AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt
         surfaceBarrier<BlockLocal>();
     }
     recenterSurfaceEndPlanes(t,fc,tid,stride);
+    if (!finalIter)
+    {
+        surfaceBarrier<BlockLocal>();
+        surfaceBasisPrimal<BlockLocal>(t,fc,dt,tid,stride,t.levels[iteration % numLevels],livePoses);
+        recenterSurfaceEndPlanes(t,fc,tid,stride);
+    }
 }
 #endif
 AVBD_SHEET_FN void surfaceDual(const SurfaceTable& t,SurfaceView& fc,PxU32 tid,PxU32 stride, PxU32 end = PX_MAX_U32, float dynGrow = 4.f)
@@ -699,7 +710,11 @@ AVBD_SHEET_FN void publishSurface(const SurfaceTable& t,SurfaceView& fc,float dt
     {
         if(t.diagnostics[3])
         {
-            fc.mPosition_InvMass[i]=pack(t.state[i].frameStart,t.state[i].invMass);
+            const SurfacePosition fs=pack(t.state[i].frameStart,t.state[i].invMass);
+            fc.mPosition_InvMass[i]=fs;
+            fc.mVelocity_InvMass[i]=pack(PxVec3(0.f),t.state[i].invMass);
+            fc.mAccumulatedDeltaPos[i]=pack(PxVec3(0.f),t.state[i].invMass);
+            fc.mPrevPositionInContactOffset[i]=fs;
             continue;
         }
         const SurfacePosition x=fc.mPosition_InvMass[i];

@@ -198,6 +198,7 @@ public:
 	PxU32 mTotalCouplingEst = 256u;
 	PxU32 mFemAttachCap = 16u;
 	PxU32 mNbFemAttachments = 0u;
+	PxU32 mClothRejectedCount = 0u;
 	bool fatalError = false, failed = false, prepared = false, released = false;
 
 	bool check(CUresult err, const char* op)
@@ -967,6 +968,7 @@ public:
 		{
 			const PxU32 reason = *static_cast<volatile PxU32*>(mappedFailure);
 			mappedFailure[0] = 0u;
+			++mClothRejectedCount;
 			PxGetFoundation().error(PxErrorCode::eINVALID_OPERATION, PX_FL,
 				"CUDA surface rejected the previous step (reason=0x%x); the last valid positions were retained.", reason);
 		}
@@ -1618,13 +1620,16 @@ public:
 						return false;
 				}
 				const bool finalIter = (iterIdx + 1u >= totalIters);
-				// Coarse-to-fine V-cycle (spans 8 -> 4 -> 2 -> 2) before colored 3x3 GS
-				// on every iteration so dual updates and velocity publication always follow
-				// a local GS polish pass. Planes are already recentered at iteration entry
-				// (from iter 0 seed recenter or prior iteration's fused Dual+Recenter).
-				const PxU32 bLvl = (iterIdx < 2u) ? (2u - iterIdx) : 0u;
-				if (!runBasis(bLvl) || !runRec(0u, 0u, featWork))
-					return false;
+				// Pre-smoothed fine-to-coarse V-cycle: colored 3x3 GS runs before coarse
+				// basis on non-final iterations (spans 2 -> 4 -> 8) so raw OGC-clipped
+				// seed residuals do not alias into coarse hem kicks; final iteration runs
+				// span-2 basis before colored GS polish prior to BDF velocity writeback.
+				const PxU32 numLevels = (t.levels[2].count < 16u) ? 2u : 3u;
+				if (finalIter)
+				{
+					if (!runBasis(0u) || !runRec(0u, 0u, featWork))
+						return false;
+				}
 				const bool revColors = ((iterIdx & 1u) != 0u);
 				for (PxU32 ci = 0u; ci < t.colors; ++ci)
 				{
@@ -1635,6 +1640,11 @@ public:
 						if (!runNode(c, cWork) || !runRec(4u, c, cWork))
 							return false;
 					}
+				}
+				if (!finalIter)
+				{
+					if (!runBasis(iterIdx % numLevels))
+						return false;
 				}
 				{
 					// Non-final iters fuse OGC dual + post-GS recenter (flags=3);
@@ -1794,7 +1804,7 @@ public:
 						std::printf("[NATIVE_OGC] slot=%u maxFeatures=%u activeFrames=%u contact=%u topology=%u\n",
 							a->slot, stats[4], stats[5], stats[6], stats[7]);
 					}
-					if (stats[3] || sync || read)
+					if (stats[3] || mClothRejectedCount || sync || read)
 						PxGetFoundation().error(PxErrorCode::eINTERNAL_ERROR, PX_FL, "CUDA surface diagnostics failed.");
 				}
 			}
@@ -1837,6 +1847,7 @@ public:
 		mUploadedCompactClothIds.clear();
 		mClothMapsUploaded = false;
 		mHasFemContacts = false;
+		mClothRejectedCount = 0u;
 		prepared = false;
 	}
 };

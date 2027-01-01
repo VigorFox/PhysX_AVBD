@@ -408,20 +408,24 @@ PxgVec3 avbdSurfSym3Mul(AvbdSurfSym3 H, PxgVec3 v)
         H.s02 * v.x + H.s12 * v.y + H.d2 * v.z);
 }
 
-bool avbdSurfFactorSym3(AvbdSurfSym3 A, out AvbdSurfSym3 L)
+bool avbdSurfFactorSym3(AvbdSurfSym3 A, out AvbdSurfSym3 L, float minDiag = 0.0f)
 {
     L = avbdSurfSym3Zero();
-    if (!(A.d0 > 0.0f) || !avbdIsFiniteF(A.d0)) return false;
-    const float l00 = sqrt(A.d0);
+    if (!avbdIsFiniteF(A.d0) || !avbdIsFiniteF(A.d1) || !avbdIsFiniteF(A.d2) ||
+        !avbdIsFiniteF(A.s01) || !avbdIsFiniteF(A.s02) || !avbdIsFiniteF(A.s12))
+        return false;
+    const float d00 = max(A.d0, minDiag);
+    if (!(d00 > 0.0f)) return false;
+    const float l00 = sqrt(d00);
     const float inv0 = 1.0f / l00;
     const float l10 = A.s01 * inv0;
     const float l20 = A.s02 * inv0;
-    const float d11 = A.d1 - l10 * l10;
+    const float d11 = max(A.d1 - l10 * l10, minDiag);
     if (!(d11 > 0.0f) || !avbdIsFiniteF(d11)) return false;
     const float l11 = sqrt(d11);
     const float inv1 = 1.0f / l11;
     const float l21 = (A.s12 - l20 * l10) * inv1;
-    const float d22 = A.d2 - l20 * l20 - l21 * l21;
+    const float d22 = max(A.d2 - l20 * l20 - l21 * l21, minDiag);
     if (!(d22 > 0.0f) || !avbdIsFiniteF(d22)) return false;
     const float l22 = sqrt(d22);
     L.d0 = inv0;
@@ -2394,7 +2398,7 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
     if (!residualOnly || hasStaticPlane)
     {
         AvbdSurfSym3 L;
-        if (!avbdSurfFactorSym3(H, L) || !avbdSurfApplySym3(L, g, dp))
+        if (!avbdSurfFactorSym3(H, L, inertia) || !avbdSurfApplySym3(L, g, dp))
         {
             pxgAtomicOr(t.diagnostics + 3u, 0x40u);
             return;
@@ -2639,13 +2643,14 @@ void avbdSurfPrimalSpv(
             pxgStorageGroupBarrier();
         }
     }
-    (void)totalIterations;
-    const uint maxLvl = (t.levels[2].count < 16u) ? 1u : 2u;
-    const uint lvlIdx = (iteration < maxLvl) ? (maxLvl - iteration) : 0u;
-    const AvbdSurfLevelSpv lvl = (lvlIdx == 0u) ? t.levels[0] : ((lvlIdx == 1u) ? t.levels[1] : t.levels[2]);
-    avbdSurfRecenterEndPlanesSpv(t, tid, stride);
-    pxgStorageGroupBarrier();
-    avbdSurfBasisPrimalSpv(t, posArr, dt, tid, stride, lvl, livePoses);
+    const bool finalIter = (iteration + 1u >= totalIterations);
+    const uint numLevels = (t.levels[2].count < 16u) ? 2u : 3u;
+    if (finalIter)
+    {
+        avbdSurfRecenterEndPlanesSpv(t, tid, stride);
+        pxgStorageGroupBarrier();
+        avbdSurfBasisPrimalSpv(t, posArr, dt, tid, stride, t.levels[0], livePoses);
+    }
     avbdSurfRecenterEndPlanesSpv(t, tid, stride);
     pxgStorageGroupBarrier();
     const bool revColors = (iteration & 1u) != 0u;
@@ -2667,6 +2672,14 @@ void avbdSurfPrimalSpv(
         pxgStorageGroupBarrier();
     }
     avbdSurfRecenterEndPlanesSpv(t, tid, stride);
+    if (!finalIter)
+    {
+        pxgStorageGroupBarrier();
+        const uint lvlIdx = iteration % numLevels;
+        const AvbdSurfLevelSpv lvl = (lvlIdx == 0u) ? t.levels[0] : ((lvlIdx == 1u) ? t.levels[1] : t.levels[2]);
+        avbdSurfBasisPrimalSpv(t, posArr, dt, tid, stride, lvl, livePoses);
+        avbdSurfRecenterEndPlanesSpv(t, tid, stride);
+    }
 }
 
 void avbdSurfDualExSpv(AvbdSurfTableSpv t, float4* posArr, uint tid, uint stride, float dynGrow, uint flags)
@@ -2744,7 +2757,11 @@ void avbdSurfPublishSpv(AvbdSurfTableSpv t, AvbdSurfClothViewSpv fc, float dt, u
         if (failed)
         {
             const AvbdSurfStateSpv st = t.state[i];
-            fc.positionInvMass[i] = float4(st.frameStart.x, st.frameStart.y, st.frameStart.z, st.invMass);
+            const float4 fs = float4(st.frameStart.x, st.frameStart.y, st.frameStart.z, st.invMass);
+            fc.positionInvMass[i] = fs;
+            fc.velocityInvMass[i] = float4(0.0f, 0.0f, 0.0f, st.invMass);
+            fc.accumDeltaPos[i] = float4(0.0f, 0.0f, 0.0f, st.invMass);
+            fc.prevPosInContactOffset[i] = fs;
             continue;
         }
         const float4 x = fc.positionInvMass[i];
@@ -2899,6 +2916,7 @@ void avbdGpuSurfaceBeginAllLaunch(
     const uint stride = max(256u, pxgGridDimX() * 256u);
     if (tid == 0u)
     {
+        if (uint64_t(t.diagnostics) != 0ull) t.diagnostics[3] = 0u;
         if (uint64_t(t.dynamicCount) != 0ull) *t.dynamicCount = 0u;
         if (uint64_t(t.femAttachCount) != 0ull) *t.femAttachCount = 0u;
         if (uint64_t(t.solvedStandalone) != 0ull) *t.solvedStandalone = 0u;
@@ -6134,7 +6152,7 @@ void avbdSurfSolveNodeImplWgsl<let residualOnly : bool, let lean : bool>(
     if (!residualOnly || hasStaticPlane)
     {
         AvbdSurfSym3 L;
-        if (!avbdSurfFactorSym3(H, L) || !avbdSurfApplySym3(L, g, dp))
+        if (!avbdSurfFactorSym3(H, L, inertia) || !avbdSurfApplySym3(L, g, dp))
         {
             pxgArenaSetU(t.diagnostics + 12u, pxgArenaU(t.diagnostics + 12u) | 0x40u);
             return;
@@ -6390,13 +6408,15 @@ void avbdSurfPrimalWgsl(
             pxgStorageGroupBarrier();
         }
     }
-    (void)totalIterations;
+    const bool finalIter = pxgWgUniformB(iteration + 1u >= totalIterations);
     const uint lvl2Count = pxgWgUniform(pxgArenaU(t.levelsBase + 144u + 64u));
-    const uint maxLvl = (lvl2Count < 16u) ? 1u : 2u;
-    const uint lvlIdx = (iteration < maxLvl) ? (maxLvl - iteration) : 0u;
-    avbdSurfRecenterEndPlanesWgsl(t, tid, stride);
-    pxgStorageGroupBarrier();
-    avbdSurfBasisPrimalWgsl(t, posArr, dt, tid, stride, lvlIdx, livePoses);
+    const uint numLevels = (lvl2Count < 16u) ? 2u : 3u;
+    if (finalIter)
+    {
+        avbdSurfRecenterEndPlanesWgsl(t, tid, stride);
+        pxgStorageGroupBarrier();
+        avbdSurfBasisPrimalWgsl(t, posArr, dt, tid, stride, 0u, livePoses);
+    }
     avbdSurfRecenterEndPlanesWgsl(t, tid, stride);
     pxgStorageGroupBarrier();
     const uint numColors = pxgWgUniform(t.colors);
@@ -6419,6 +6439,13 @@ void avbdSurfPrimalWgsl(
         pxgStorageGroupBarrier();
     }
     avbdSurfRecenterEndPlanesWgsl(t, tid, stride);
+    if (!finalIter)
+    {
+        pxgStorageGroupBarrier();
+        const uint lvlIdx = pxgWgUniform(iteration % numLevels);
+        avbdSurfBasisPrimalWgsl(t, posArr, dt, tid, stride, lvlIdx, livePoses);
+        avbdSurfRecenterEndPlanesWgsl(t, tid, stride);
+    }
 }
 
 [noinline]
@@ -6504,7 +6531,11 @@ void avbdSurfPublishWgsl(AvbdSurfTableWgsl t, AvbdSurfClothWgsl fc, float dt, ui
         {
             const PxgVec3 fs = pxgArenaLdVec3(stAddr + 24u);
             const float im = pxgArenaF(stAddr + 36u);
-            pxgArenaStFloat4(fc.positionInvMass + i * 16u, float4(fs.x, fs.y, fs.z, im));
+            const float4 fs4 = float4(fs.x, fs.y, fs.z, im);
+            pxgArenaStFloat4(fc.positionInvMass + i * 16u, fs4);
+            pxgArenaStFloat4(fc.velocityInvMass + i * 16u, float4(0.0f, 0.0f, 0.0f, im));
+            pxgArenaStFloat4(fc.accumDeltaPos + i * 16u, float4(0.0f, 0.0f, 0.0f, im));
+            pxgArenaStFloat4(fc.prevPosInContactOffset + i * 16u, fs4);
             continue;
         }
         const float4 x = pxgArenaLdFloat4(fc.positionInvMass + i * 16u);
@@ -6669,6 +6700,7 @@ void avbdGpuSurfaceBeginAllLaunch(
     const uint stride = max(256u, pxgGridDimX() * 256u);
     if (tid == 0u)
     {
+        if (t.diagnostics != 0u) pxgArenaSetU(t.diagnostics + 12u, 0u);
         if (t.dynamicCount != 0u) pxgArenaSetU(t.dynamicCount, 0u);
         if (t.femAttachCount != 0u) pxgArenaSetU(t.femAttachCount, 0u);
         if (t.solvedStandalone != 0u) pxgArenaSetU(t.solvedStandalone, 0u);

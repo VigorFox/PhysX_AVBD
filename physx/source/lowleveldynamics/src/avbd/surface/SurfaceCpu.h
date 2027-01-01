@@ -163,8 +163,9 @@ public:
     {
         next=0; work.clear();
         const SurfaceTable& t=table;
-        const PxU32 maxLvl = (t.levels[2].count < 16u) ? 1u : 2u;
-        level = (iteration < maxLvl) ? (maxLvl - iteration) : 0u;
+        const bool finalIter=(iteration+1u>=iterations);
+        const PxU32 numLevels=(t.levels[2].count<16u)?2u:3u;
+        level=finalIter?0u:(iteration%numLevels);
         if(!iteration)
         {
             rowCount=contacts.size();
@@ -193,25 +194,45 @@ public:
                 work.pushBack({Reseed,t.count,0});
             }
         }
-        // Coarse-to-fine V-cycle (spans 8 -> 4 -> 2 -> 2) before colored Gauss-Seidel
-        // on every iteration so dual updates and velocity publication always follow GS polish.
-        work.pushBack({Recenter,0,0});
-        work.pushBack({Residual,t.count,0});
-        work.pushBack({Restrict,t.levels[level].count,0});
-        work.pushBack({Recenter,0,0});
-        work.pushBack({Prolong,t.count,0});
-        work.pushBack({ProlongWrite,t.count,0});
-        work.pushBack({Recenter,0,0});
-        work.pushBack({Snapshot,t.count,0});
+        // Pre-smoothed fine-to-coarse V-cycle: colored GS precedes coarse basis
+        // on non-final iterations (spans 2 -> 4 -> 8) so raw OGC-clipped seed
+        // residuals do not alias into coarse hem kicks; final iteration runs
+        // span-2 basis before colored GS polish prior to BDF velocity writeback.
         const bool revColors=(iteration&1u)!=0u;
-        for(PxU32 ci=0;ci<t.colors;++ci)
+        if(finalIter)
         {
-            const PxU32 c=revColors?(t.colors-1u-ci):ci;
-            work.pushBack({Color,t.colorEnds[c+1]-t.colorEnds[c],t.colorEnds[c]});
-        }
-        work.pushBack({Dual,0,0});
-        if(iteration+1==iterations)
+            work.pushBack({Recenter,0,0});
+            work.pushBack({Residual,t.count,0});
+            work.pushBack({Restrict,t.levels[0].count,0});
+            work.pushBack({Recenter,0,0});
+            work.pushBack({Prolong,t.count,0});
+            work.pushBack({ProlongWrite,t.count,0});
+            work.pushBack({Recenter,0,0});
+            work.pushBack({Snapshot,t.count,0});
+            for(PxU32 ci=0;ci<t.colors;++ci)
+            {
+                const PxU32 c=revColors?(t.colors-1u-ci):ci;
+                work.pushBack({Color,t.colorEnds[c+1]-t.colorEnds[c],t.colorEnds[c]});
+            }
+            work.pushBack({Dual,0,0});
             work.pushBack({Accept,t.count,0});
+        }
+        else
+        {
+            work.pushBack({Recenter,0,0});
+            work.pushBack({Snapshot,t.count,0});
+            for(PxU32 ci=0;ci<t.colors;++ci)
+            {
+                const PxU32 c=revColors?(t.colors-1u-ci):ci;
+                work.pushBack({Color,t.colorEnds[c+1]-t.colorEnds[c],t.colorEnds[c]});
+            }
+            work.pushBack({Residual,t.count,0});
+            work.pushBack({Restrict,t.levels[level].count,0});
+            work.pushBack({Recenter,0,0});
+            work.pushBack({Prolong,t.count,0});
+            work.pushBack({ProlongWrite,t.count,0});
+            work.pushBack({Dual,0,0});
+        }
     }
 
     void execute(PxU32 first,PxU32 end,float dt)

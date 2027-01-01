@@ -200,12 +200,22 @@ template<class T> PX_CUDA_CALLABLE inline AvbdNodalShellSampleT<T> avbdSampleNod
 
 // A true 3x3 SPD solve. Fixed work and nine matrix coefficients; no rotational
 // inertia, dummy angular unknowns, global correction, or iterative inner solve.
-template<class T> PX_CUDA_CALLABLE inline bool avbdFactorNodal3(const PxMat33T<T>& A,T (&L)[3][3])
+// When H = minDiag*I + M with M >= 0, every exact Cholesky Schur pivot satisfies
+// d_ii >= minDiag; clamping to minDiag restores the analytical lower bound when
+// FP32 outer-product rounding cancels low-stiffness normal pivots on slack cloth.
+template<class T> PX_CUDA_CALLABLE inline bool avbdFactorNodal3(const PxMat33T<T>& A,T (&L)[3][3],T minDiag=T(0))
 {
+    if(!A.column0.isFinite() || !A.column1.isFinite() || !A.column2.isFinite())return false;
     for(PxU32 i=0;i<3;++i)for(PxU32 j=0;j<=i;++j)
     {
         T value=A[j][i];for(PxU32 k=0;k<j;++k)value-=L[i][k]*L[j][k];
-        if(i==j){if(!(value>0) || !PxIsFinite(value))return false;L[i][j]=std::sqrt(value);}
+        if(i==j)
+        {
+            if(!PxIsFinite(value))return false;
+            if(value<minDiag)value=minDiag;
+            if(!(value>0))return false;
+            L[i][j]=std::sqrt(value);
+        }
         else L[i][j]=value/L[j][j];
     }
     return true;
@@ -246,9 +256,9 @@ template<class T> struct AvbdNodalPlaneRangeT
 typedef AvbdNodalPlaneRangeT<AvbdNodalReal> AvbdNodalPlaneRange;
 
 template<class T> PX_CUDA_CALLABLE inline bool avbdSolveNodal3(const PxMat33T<T>& A,const PxVec3T<T>& g,PxVec3T<T>& step,
-    const AvbdNodalPlaneRangeT<T>* range=NULL)
+    const AvbdNodalPlaneRangeT<T>* range=NULL,T minDiag=T(0))
 {
-    T L[3][3];if(!avbdFactorNodal3(A,L) || !avbdSolveFactoredNodal3(L,g,step))return false;
+    T L[3][3];if(!avbdFactorNodal3(A,L,minDiag) || !avbdSolveFactoredNodal3(L,g,step))return false;
     if(!range || !range->parallel || range->axis.isZero())return true;
     const T d=range->axis.dot(step),bound=PxClamp(d,range->low,range->high);
     if(d==bound)return true;
