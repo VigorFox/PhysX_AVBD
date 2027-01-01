@@ -31,13 +31,13 @@
 #include "foundation/PxMath.h"
 #include "foundation/PxPreprocessor.h"
 
-#if PX_LINUX && PX_CLANG
+#if (PX_LINUX || PX_OSX) && PX_CLANG
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdocumentation"
 #pragma clang diagnostic ignored "-Wdisabled-macro-expansion"
 #endif
 #include "cudamanager/PxCudaDriverApi.h"
-#if PX_LINUX && PX_CLANG
+#if (PX_LINUX || PX_OSX) && PX_CLANG
 #pragma clang diagnostic pop
 #endif
 #include "foundation/PxAllocator.h"

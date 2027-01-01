@@ -60,8 +60,10 @@ IF(PUBLIC_RELEASE)
         ${LL_SOURCE_DIR}/include/CudaKernelWrangler.h
         ${LL_SOURCE_DIR}/include/PxgMemoryTracker.h
         ${LL_SOURCE_DIR}/include/PxgSlangSpvPak.h
+        ${LL_SOURCE_DIR}/include/PxgSlangMetalPak.h
         ${LL_SOURCE_DIR}/include/VulkanCudaContext.h
         ${LL_SOURCE_DIR}/include/WebGpuCudaContext.h
+        ${LL_SOURCE_DIR}/include/MetalCudaContext.h
         ${PHYSX_SOURCE_DIR}/gpudevice/include/PxWebGpuCompute.h
         ${PHYSX_SOURCE_DIR}/physx/src/opensource/cudamanager/include/PhysXDeviceSettings.h
     )
@@ -81,12 +83,20 @@ ELSE()
         ${LL_SOURCE_DIR}/include/CudaKernelWrangler.h
         ${LL_SOURCE_DIR}/include/PxgMemoryTracker.h
         ${LL_SOURCE_DIR}/include/PxgSlangSpvPak.h
+        ${LL_SOURCE_DIR}/include/PxgSlangMetalPak.h
         ${LL_SOURCE_DIR}/include/VulkanCudaContext.h
         ${LL_SOURCE_DIR}/include/WebGpuCudaContext.h
+        ${LL_SOURCE_DIR}/include/MetalCudaContext.h
         ${PHYSX_SOURCE_DIR}/gpudevice/include/PxWebGpuCompute.h
         ${PHYSX_SOURCE_DIR}/physx/src/internal/cudamanager/include/PhysXDevice.h
         ${PHYSX_SOURCE_DIR}/physx/src/internal/cudamanager/include/PhysXDeviceSettings.h
     )
+ENDIF()
+
+IF(APPLE)
+	LIST(APPEND CUDACONTEXTMANAGER_SOURCE ${LL_SOURCE_DIR}/src/MetalCudaContext.mm)
+	SET_PROPERTY(SOURCE ${LL_SOURCE_DIR}/src/MetalCudaContext.mm
+		APPEND PROPERTY COMPILE_OPTIONS -fno-objc-arc)
 ENDIF()
 
 SOURCE_GROUP("src\\src" FILES ${CUDACONTEXTMANAGER_SOURCE} ${CUDACONTEXTMANAGER_SOURCE_HEADERS})
@@ -132,6 +142,11 @@ IF(EMSCRIPTEN)
 		${LL_SOURCE_DIR}/src/WebGpuCudaContext.cpp
 		${PHYSX_SOURCE_DIR}/gpudevice/src/PxWebGpuCompute.cpp
 		APPEND PROPERTY COMPILE_DEFINITIONS PX_PHYSX_WEBGPU=1)
+ELSEIF(APPLE)
+	TARGET_COMPILE_DEFINITIONS(PhysXCudaContextManager PRIVATE PX_PHYSX_METAL=1)
+	FIND_LIBRARY(PXG_METAL_FRAMEWORK Metal REQUIRED)
+	FIND_LIBRARY(PXG_FOUNDATION_FRAMEWORK Foundation REQUIRED)
+	TARGET_LINK_LIBRARIES(PhysXCudaContextManager PRIVATE ${PXG_METAL_FRAMEWORK} ${PXG_FOUNDATION_FRAMEWORK})
 ELSE()
 	SET(pxg_vulkan_hints "$ENV{VULKAN_SDK}/Include")
 	IF(WIN32)

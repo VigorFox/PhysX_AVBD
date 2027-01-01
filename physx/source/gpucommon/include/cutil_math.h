@@ -40,13 +40,13 @@
 
 #include "foundation/PxPreprocessor.h"
 
-#if PX_LINUX && PX_CLANG
+#if (PX_LINUX || PX_OSX) && PX_CLANG
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdocumentation"
 #endif
 #include <vector_types.h>
 #include "vector_functions.h" // why does this pull in the runtime api?
-#if PX_LINUX && PX_CLANG
+#if (PX_LINUX || PX_OSX) && PX_CLANG
 #pragma clang diagnostic pop
 #endif
 

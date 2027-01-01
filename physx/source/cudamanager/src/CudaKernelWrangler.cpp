@@ -39,13 +39,13 @@
 #endif
 #include "PxPhysXGpu.h"
 
-#if PX_LINUX && PX_CLANG
+#if (PX_LINUX || PX_OSX) && PX_CLANG
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdocumentation"
 #pragma clang diagnostic ignored "-Wdisabled-macro-expansion"
 #endif
 #include "cudamanager/PxCudaDriverApi.h"
-#if PX_LINUX && PX_CLANG
+#if (PX_LINUX || PX_OSX) && PX_CLANG
 #pragma clang diagnostic pop
 #endif
 
@@ -55,9 +55,13 @@
 #include "cudamanager/PxCudaContextManager.h"
 #include "cudamanager/PxCudaContext.h"
 #include "PxgSlangSpvPak.h"
+#include "PxgSlangMetalPak.h"
 
 #if PX_WINDOWS_FAMILY
 #include "foundation/windows/PxWindowsInclude.h"
+#elif PX_OSX
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
 #endif
 
 #include "CudaKernelWrangler.h"
@@ -205,6 +209,98 @@ static const void* locatePxgSpvPak(PxArray<PxU8>& tempStorage)
 	return NULL;
 }
 
+static bool tryReadMetalPakFile(const char* path, PxArray<PxU8>& storage)
+{
+	if (!path || !path[0])
+		return false;
+	FILE* fp = fopen(path, "rb");
+	if (!fp)
+		return false;
+	if (fseek(fp, 0, SEEK_END) != 0)
+	{
+		fclose(fp);
+		return false;
+	}
+	long fsz = ftell(fp);
+	if (fsz <= static_cast<long>(sizeof(PxgMetalPakHeader)) || fseek(fp, 0, SEEK_SET) != 0)
+	{
+		fclose(fp);
+		return false;
+	}
+	storage.resize(static_cast<PxU32>(fsz));
+	const size_t nread = fread(storage.begin(), 1, static_cast<size_t>(fsz), fp);
+	fclose(fp);
+	if (nread != static_cast<size_t>(fsz))
+	{
+		storage.clear();
+		return false;
+	}
+	const PxgMetalPakHeader* hdr = reinterpret_cast<const PxgMetalPakHeader*>(storage.begin());
+	if (hdr->magic != PXG_METAL_PAK_MAGIC || hdr->version != PXG_METAL_PAK_VERSION)
+	{
+		storage.clear();
+		return false;
+	}
+	return true;
+}
+
+static const void* locatePxgMetalPak(PxArray<PxU8>& tempStorage)
+{
+	if (const char* envPath = getenv("PXG_METAL_PAK"))
+	{
+		if (tryReadMetalPakFile(envPath, tempStorage))
+			return tempStorage.begin();
+	}
+	if (const char* envPath2 = getenv("PXG_METALPAK_PATH"))
+	{
+		if (tryReadMetalPakFile(envPath2, tempStorage))
+			return tempStorage.begin();
+	}
+
+#if PX_OSX
+	Dl_info dlInfo;
+	if (dladdr(reinterpret_cast<const void*>(&locatePxgMetalPak), &dlInfo) != 0 && dlInfo.dli_fname)
+	{
+		char dirBuf[1024] = {};
+		Pxsnprintf(dirBuf, sizeof(dirBuf) - 32, "%s", dlInfo.dli_fname);
+		char* sep = strrchr(dirBuf, '/');
+		if (sep)
+		{
+			strcpy(sep + 1, "pxg_kernels.metalpak");
+			if (tryReadMetalPakFile(dirBuf, tempStorage))
+				return tempStorage.begin();
+		}
+	}
+
+	{
+		char exeBuf[1024] = {};
+		uint32_t exeSize = sizeof(exeBuf) - 32;
+		if (_NSGetExecutablePath(exeBuf, &exeSize) == 0)
+		{
+			char* sep = strrchr(exeBuf, '/');
+			if (sep)
+			{
+				strcpy(sep + 1, "pxg_kernels.metalpak");
+				if (tryReadMetalPakFile(exeBuf, tempStorage))
+					return tempStorage.begin();
+			}
+		}
+	}
+#endif
+
+	const char* candidates[] = {
+		"pxg_kernels.metalpak",
+		"sdk_gpu_source_bin/pxg_slang_metal/pxg_kernels.metalpak",
+		"physx/compiler/mac-aarch64-slang-metal/sdk_gpu_source_bin/pxg_slang_metal/pxg_kernels.metalpak"
+	};
+	for (uint32_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i)
+	{
+		if (tryReadMetalPakFile(candidates[i], tempStorage))
+			return tempStorage.begin();
+	}
+	return NULL;
+}
+
 static bool isWgslPakDir(const char* dir)
 {
 	if (!dir || !dir[0])
@@ -338,6 +434,49 @@ KernelWrangler::KernelWrangler(PxCudaContextManager& cudaContextManager, PxError
 	{
 		if (mCudaContext && !mCudaContext->isCudaBackend())
 		{
+			if (mCudaContext->usesMetalBackend())
+			{
+				PxArray<PxU8> pakStorage;
+				const void* pakPtr = locatePxgMetalPak(pakStorage);
+				if (!pakPtr)
+				{
+					mErrorCallback.reportError(PxErrorCode::eINTERNAL_ERROR, "Failed to locate Slang Metal bundle (pxg_kernels.metalpak).", PX_FL);
+					mError = true;
+				}
+				else
+				{
+					CUmodule metalMod = NULL;
+					PxCUresult loadRes = mCudaContext->moduleLoadDataEx(&metalMod, pakPtr, 0, NULL, NULL);
+					if (loadRes != CUDA_SUCCESS || !metalMod)
+					{
+						char buffer[256];
+						Pxsnprintf(buffer, 256, "Failed to load Slang Metal bundle into Metal backend (error %u).", loadRes.value);
+						mErrorCallback.reportError(PxErrorCode::eINTERNAL_ERROR, buffer, PX_FL);
+						mError = true;
+					}
+					else
+					{
+						mSlangModules.pushBack(metalMod);
+						for (uint32_t i = 0; i < numFuncs; ++i)
+						{
+							if (!funcNames[i])
+								continue;
+							PxCUresult fnRes = mCudaContext->moduleGetFunction(&mCuFunctions[i], metalMod, funcNames[i]);
+							if (fnRes != CUDA_SUCCESS || !mCuFunctions[i])
+							{
+								char buffer[256];
+								Pxsnprintf(buffer, 256, "Missing Slang Metal kernel '%s' (error %u).", funcNames[i], fnRes.value);
+								mErrorCallback.reportError(PxErrorCode::eINTERNAL_ERROR, buffer, PX_FL);
+								mError = true;
+							}
+						}
+					}
+				}
+
+				mCudaContextManager.releaseContext();
+				return;
+			}
+
 			if (mCudaContext->usesWgslLayout())
 			{
 				mAllowUnresolvedFuncs = true;

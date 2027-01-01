@@ -261,7 +261,7 @@ Assert macro
 DLL export macros
 */
 #ifndef PX_C_EXPORT
-	#if PX_WINDOWS_FAMILY || PX_LINUX
+	#if PX_WINDOWS_FAMILY || PX_LINUX || PX_OSX
 		#define PX_C_EXPORT extern "C"
 	#else
 		#define PX_C_EXPORT
@@ -523,8 +523,8 @@ protected:                  \
 
 //#define DISABLE_CUDA_PHYSX
 #ifndef DISABLE_CUDA_PHYSX
-	//CUDA is currently supported on x86_64 windows and linux, ARM_64 linux, and Slang/WebGPU on wasm64 Emscripten
-	#define PX_SUPPORT_GPU_PHYSX ((PX_X64 && (PX_WINDOWS_FAMILY || PX_LINUX)) || (PX_A64 && PX_LINUX) || (PX_WASM64 && PX_EMSCRIPTEN))
+	//GPU PhysX is supported on x86_64 Windows/Linux, ARM64 Linux, macOS (Slang/Metal), and wasm64 Emscripten (Slang/WebGPU)
+	#define PX_SUPPORT_GPU_PHYSX ((PX_X64 && (PX_WINDOWS_FAMILY || PX_LINUX || PX_OSX)) || (PX_A64 && (PX_LINUX || PX_OSX)) || (PX_WASM64 && PX_EMSCRIPTEN))
 #else
 	#define PX_SUPPORT_GPU_PHYSX 0
 #endif

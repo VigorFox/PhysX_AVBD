@@ -37,9 +37,13 @@
 #include "common/windows/PxWindowsDelayLoadHook.h"
 #include "foundation/windows/PxWindowsInclude.h"
 #include "windows/CmWindowsModuleUpdateLoader.h"
-#elif PX_LINUX
+#elif PX_LINUX || PX_OSX
 #include <dlfcn.h>
-#endif // ~PX_LINUX
+#if PX_OSX
+#include <mach-o/dyld.h>
+#include <string.h>
+#endif
+#endif // ~PX_LINUX && ~PX_OSX
 
 #include "stdio.h"
 
@@ -202,7 +206,7 @@ namespace physx
 		}
 	}
 
-#elif PX_LINUX
+#elif PX_LINUX || PX_OSX
 
 	void PxLoadPhysxGPUModule(const char*)
 	{
@@ -210,6 +214,23 @@ namespace physx
 
 		if (s_library == NULL)
 		{
+#if PX_OSX
+			s_library = dlopen(gPhysXGpuLibraryName, RTLD_NOW);
+			if (!s_library)
+			{
+				char exeBuf[1024] = {};
+				uint32_t exeSize = sizeof(exeBuf) - 64;
+				if (_NSGetExecutablePath(exeBuf, &exeSize) == 0)
+				{
+					char* sep = strrchr(exeBuf, '/');
+					if (sep)
+					{
+						snprintf(sep + 1, sizeof(exeBuf) - static_cast<size_t>(sep + 1 - exeBuf), "%s", gPhysXGpuLibraryName);
+						s_library = dlopen(exeBuf, RTLD_NOW);
+					}
+				}
+			}
+#else
 			// load libcuda.so.1 here since gcc configured with --as-needed won't link to it
 			// if there is no call from the binary to it. Slang backends (Vulkan/WebGPU) can
 			// still run PhysXGpu without NVIDIA's libcuda driver.
@@ -229,6 +250,7 @@ namespace physx
 				return;
 #endif
 			}
+#endif
 		}
 
 		// no UpdateLoader

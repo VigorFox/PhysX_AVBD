@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<preset name="mac-aarch64-slang-metal" comment="macOS Apple Silicon PhysX with Slang -> Metal 3 UMA PhysXGpu (zero CUDA)">
+  <platform targetPlatform="mac64" compiler="clang" />
+  <CMakeSwitches>
+    <cmakeSwitch name="PX_BUILDSNIPPETS" value="False" comment="Snippets built separately or via tools/verify_mac_metal.py" />
+    <cmakeSwitch name="PX_BUILDPVDRUNTIME" value="False" comment="Disable OmniPVD runtime" />
+    <cmakeSwitch name="PX_GENERATE_STATIC_LIBRARIES" value="True" comment="Static PhysX core libs + shared libPhysXGpu_64.dylib" />
+    <cmakeSwitch name="PX_GENERATE_GPU_PROJECTS" value="False" comment="Zero CUDA build" />
+    <cmakeSwitch name="PX_GENERATE_GPU_STATIC_LIBRARIES" value="False" comment="Shared libPhysXGpu_64.dylib" />
+    <cmakeSwitch name="PX_PHYSX_GPU_SLANG" value="True" comment="Build PhysXGpu via Slang -> Metal 3 UMA backend" />
+    <cmakeSwitch name="PX_FLOAT_POINT_PRECISE_MATH" value="False" comment="Float point precise math" />
+  </CMakeSwitches>
+  <CMakeParams>
+    <cmakeParam name="CMAKE_INSTALL_PREFIX" value="install/mac-aarch64-slang-metal/PhysX" comment="Install path relative to PhysX SDK root" />
+  </CMakeParams>
+</preset>

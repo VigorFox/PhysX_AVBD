@@ -168,8 +168,46 @@ TARGET_LINK_LIBRARIES(PhysXGpu
 	PUBLIC ${PHYSXGPU_PLATFORM_LINKED_LIBS}
 )
 
+SET(pxg_metalpak_script "${PHYSX_ROOT_DIR}/../tools/build_pxg_metalpak.py")
+IF(APPLE AND PX_PHYSX_GPU_SLANG AND EXISTS "${pxg_metalpak_script}")
+	FIND_PROGRAM(PXG_PYTHON NAMES python3 python)
+	IF(PXG_PYTHON)
+		SET(pxg_metalpak_dir "${CMAKE_CURRENT_BINARY_DIR}/pxg_slang_metal")
+		SET(pxg_metalpak_out "${pxg_metalpak_dir}/pxg_kernels.metalpak")
+		SET(pxg_metalpak_cache "${pxg_metalpak_dir}/cache")
+		FILE(GLOB pxg_all_slang_sources CONFIGURE_DEPENDS
+			"${PHYSX_SOURCE_DIR}/gpucommon/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpubroadphase/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpunarrowphase/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpuarticulation/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpusolver/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpusimulationcontroller/slang/*.slang"
+			"${PHYSX_SOURCE_DIR}/gpudevice/slang/*.slang"
+		)
+		ADD_CUSTOM_COMMAND(
+			OUTPUT "${pxg_metalpak_out}"
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${pxg_metalpak_dir}"
+			COMMAND "${PXG_PYTHON}" "${pxg_metalpak_script}"
+				--out "${pxg_metalpak_out}"
+				--cache-dir "${pxg_metalpak_cache}"
+			DEPENDS ${pxg_all_slang_sources}
+				"${PHYSX_SOURCE_DIR}/gpucommon/include/PxgKernelNames.h"
+				"${pxg_metalpak_script}"
+			WORKING_DIRECTORY "${PHYSX_ROOT_DIR}/.."
+			COMMENT "Building PhysXGpu Slang Metal bundle (pxg_kernels.metalpak)"
+			VERBATIM
+		)
+		ADD_CUSTOM_TARGET(pxg_metalpak DEPENDS "${pxg_metalpak_out}")
+		ADD_DEPENDENCIES(PhysXGpu pxg_metalpak)
+		ADD_CUSTOM_COMMAND(TARGET PhysXGpu POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E copy_if_different "${pxg_metalpak_out}" "$<TARGET_FILE_DIR:PhysXGpu>/pxg_kernels.metalpak"
+			COMMENT "Copying pxg_kernels.metalpak next to PhysXGpu"
+		)
+	ENDIF()
+ENDIF()
+
 SET(pxg_spvpak_script "${PHYSX_ROOT_DIR}/../tools/build_pxg_spvpak.py")
-IF(NOT EMSCRIPTEN AND (PX_PHYSX_GPU_SLANG OR PXG_VULKAN_INCLUDE_DIR OR PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY) AND EXISTS "${pxg_spvpak_script}")
+IF(NOT EMSCRIPTEN AND NOT APPLE AND (PX_PHYSX_GPU_SLANG OR PXG_VULKAN_INCLUDE_DIR OR PX_GENERATE_GPU_PROJECTS OR PX_GENERATE_GPU_PROJECTS_ONLY) AND EXISTS "${pxg_spvpak_script}")
 	FIND_PROGRAM(PXG_PYTHON NAMES python3 python)
 	IF(PXG_PYTHON)
 		SET(pxg_spvpak_dir "${CMAKE_CURRENT_BINARY_DIR}/pxg_slang_spv")

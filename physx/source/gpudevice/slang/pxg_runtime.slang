@@ -628,6 +628,15 @@ uniform PxgGlobalDims gPxgDims;
 
 uint pxgGridDimX() { return gPxgDims.gridDimX; }
 uint pxgBlockDimX(uint fallback) { return gPxgDims.blockDimX; }
+#elif defined(PXG_TARGET_METAL)
+// Slang does not expose Metal's [[threadgroups_per_grid]] builtin yet, so we
+// thread a synthetic global uniform through KernelContext and rewrite it to
+// [[threadgroups_per_grid]] in tools/build_pxg_metalpak.py (works for both
+// direct and indirect compute dispatches, including nested helpers).
+uniform uint gPxgNumWorkgroupsX;
+
+uint pxgGridDimX() { return gPxgNumWorkgroupsX; }
+uint pxgBlockDimX(uint fallback) { return fallback; }
 #else
 __target_intrinsic(cuda, "gridDim.x")
 uint pxgGridDimX()
@@ -1032,7 +1041,15 @@ void pxgRedAddGlobal(float* addr, float val)
 
 void pxgAtomicOr64(uint64_t* address, uint64_t mask)
 {
+#if defined(PXG_TARGET_METAL)
+    uint* u32 = (uint*)uint64_t(address);
+    const uint lo = uint(mask & 0xffffffffull);
+    const uint hi = uint(mask >> 32u);
+    if (lo != 0u) InterlockedOr(u32[0], lo);
+    if (hi != 0u) InterlockedOr(u32[1], hi);
+#else
     InterlockedOr(*address, mask);
+#endif
 }
 
 #endif

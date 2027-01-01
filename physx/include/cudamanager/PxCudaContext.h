@@ -229,6 +229,18 @@ virtual PxCUresult moduleGetGlobal(CUdeviceptr *dptr, size_t *bytesize, CUmodule
 		// convert before copying when this is set.
 		virtual bool usesWgslLayout() const { return false; }
 
+		// True when the backend executes Slang-compiled Metal compute modules (.metalpak).
+		virtual bool usesMetalBackend() const { return false; }
+
+		// True when device and host share cache-coherent unified physical memory
+		// (e.g. Apple Silicon Metal MTLStorageModeShared). Callers may use
+		// getUnifiedHostPtr() for zero-copy CPU access after synchronization.
+		virtual bool supportsUnifiedMemory() const { return false; }
+
+		// Returns the direct CPU-accessible pointer backing a device or pinned
+		// CUdeviceptr on unified-memory backends (NULL when unsupported or invalid).
+		virtual void* getUnifiedHostPtr(CUdeviceptr /*dptr*/) const { return NULL; }
+
 		virtual bool usesCoherentPinnedEvent() const { return true; }
 
 		// True when the backend prefers deferring mid-frame BP/NP host readbacks

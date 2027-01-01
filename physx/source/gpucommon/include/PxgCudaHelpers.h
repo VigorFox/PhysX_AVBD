@@ -31,12 +31,12 @@
 
 #include "foundation/PxPreprocessor.h"
 
-#if PX_LINUX && PX_CLANG
+#if (PX_LINUX || PX_OSX) && PX_CLANG
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdocumentation"
 #endif
 #include "cudamanager/PxCudaDriverApi.h"
-#if PX_LINUX && PX_CLANG
+#if (PX_LINUX || PX_OSX) && PX_CLANG
 #pragma clang diagnostic pop
 #endif
 

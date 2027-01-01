@@ -44,13 +44,13 @@
 #endif
 #include "PxPhysXGpu.h"
 
-#if PX_LINUX && PX_CLANG
+#if (PX_LINUX || PX_OSX) && PX_CLANG
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdocumentation"
 #pragma clang diagnostic ignored "-Wdisabled-macro-expansion"
 #endif
 #include "cudamanager/PxCudaDriverApi.h"
-#if PX_LINUX && PX_CLANG
+#if (PX_LINUX || PX_OSX) && PX_CLANG
 #pragma clang diagnostic pop
 #endif
 
@@ -75,7 +75,7 @@ struct ID3D11Resource;
 
 #endif // PX_WINDOWS_FAMILY
 
-#if PX_LINUX
+#if PX_LINUX || PX_OSX
 #include <dlfcn.h>
 static void* GetProcAddress(void* handle, const char* name) { return dlsym(handle, name); }
 #endif
@@ -97,6 +97,7 @@ typedef unsigned int GLuint;
 #include "common/PxPhysXCommonConfig.h"
 #include "VulkanCudaContext.h"
 #include "WebGpuCudaContext.h"
+#include "MetalCudaContext.h"
 
 namespace physx
 {
@@ -693,6 +694,8 @@ bool CudaCtxMgr::safeDelayImport(PxErrorCallback& errorCallback)
 	HMODULE hCudaDriver = LoadLibrary("nvcuda.dll");
 #elif PX_LINUX
 	void*	hCudaDriver = dlopen("libcuda.so.1", RTLD_NOW);
+#else
+	void*	hCudaDriver = NULL;
 #endif
 	if (!hCudaDriver)
 	{
@@ -758,7 +761,9 @@ void addRef(PxCudaContextManager* cudaContextManager)
 		PxCudaContext* ctx = cudaContextManager->getCudaContext();
 		if (ctx && !ctx->isCudaBackend())
 		{
-			if (ctx->usesWgslLayout())
+			if (ctx->usesMetalBackend())
+				addMetalBackendRef(cudaContextManager);
+			else if (ctx->usesWgslLayout())
 				addWebGpuBackendRef(cudaContextManager);
 			else
 				addVulkanBackendRef(cudaContextManager);
@@ -1578,14 +1583,22 @@ static bool probeCudaDriverPresent()
 PxCudaContextManager* createCudaContextManager(const PxCudaContextManagerDesc& desc, PxErrorCallback& errorCallback, bool launchSynchronous)
 {
 	const char* backendEnv = getenv("PHYSX_GPU_BACKEND");
+	const bool wantMetal = backendEnv && (pxStrIeq(backendEnv, "metal") || pxStrIeq(backendEnv, "mtl"));
 	const bool wantVulkan = backendEnv && (pxStrIeq(backendEnv, "vulkan") || pxStrIeq(backendEnv, "vk"));
 	const bool wantWebGpu = backendEnv && (pxStrIeq(backendEnv, "webgpu") || pxStrIeq(backendEnv, "wgpu"));
 	const bool wantCuda = backendEnv && pxStrIeq(backendEnv, "cuda");
 
+	if (wantMetal)
+		return createMetalCudaContextManager(desc, errorCallback, launchSynchronous);
 	if (wantWebGpu)
 		return createWebGpuCudaContextManager(desc, errorCallback, launchSynchronous);
 	if (wantVulkan)
 		return createVulkanCudaContextManager(desc, errorCallback, launchSynchronous);
+
+#if PX_OSX
+	if (!wantVulkan && !wantWebGpu && !wantCuda && isMetalBackendAvailable())
+		return createMetalCudaContextManager(desc, errorCallback, launchSynchronous);
+#endif
 
 #if PX_EMSCRIPTEN
 	if (!wantVulkan && !wantCuda)

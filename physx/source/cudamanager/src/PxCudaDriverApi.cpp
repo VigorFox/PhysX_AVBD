@@ -100,7 +100,7 @@ void* openDriver()
 {
 #if PX_WINDOWS_FAMILY
 	return (void*)::LoadLibraryA("nvcuda.dll");
-#elif PX_EMSCRIPTEN
+#elif PX_EMSCRIPTEN || PX_OSX
 	return NULL;
 #else
 	void* handle = ::dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
