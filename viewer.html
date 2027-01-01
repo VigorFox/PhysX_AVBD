@@ -180,7 +180,7 @@ const isFileProto = location.protocol === 'file:';
 const rawAssetBase = (qs.get('cdn') || qs.get('assetBase') || globalThis.__PX_ASSET_BASE__ || '').trim();
 const assetBase = rawAssetBase ? (rawAssetBase.endsWith('/') ? rawAssetBase : rawAssetBase + '/') : '';
 const forceRawAssets = qs.get('mode') === 'raw' && !isFileProto;
-const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=1798782851');
+const bustUrl = (url) => isFileProto ? url : (url + (url.includes('?') ? '&' : '?') + 'v=1798789293');
 const autorunFrames = parseInt(qs.get('autorun') || '0', 10) || 0;
 const canPostTelemetry = autorunFrames > 0 && !isFileProto;
 const diagPanelEl = document.getElementById('diagPanel');
