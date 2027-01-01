@@ -714,12 +714,36 @@ bool avbdSurfAxisFast(PxgVec3 nIn, AvbdSurfSweepSide p, AvbdSurfSweepSide q, flo
     return false;
 }
 
-float avbdSurfComputeVertRadius(float baseRad, float dxEl, PxgVec3 start, PxgVec3 seed, bool onSupport, float invMass)
+float avbdSurfComputeVertRadius(
+    float baseRad, float dxEl, float prevRv,
+    uint prevPlanes, uint prevTotalFeat, uint featCap,
+    bool onSupport, float invMass)
 {
     if (!(invMass > 0.0f))
         return baseRad;
-    const float need = onSupport ? baseRad : max(baseRad, 2.0f * dxEl);
-    return clamp(need, baseRad, 3.0f * baseRad);
+    const float minRad = 0.20f * baseRad;
+    const float maxRad = 3.0f * baseRad;
+    const float curR = (prevRv >= minRad && prevRv <= maxRad) ? prevRv : baseRad;
+    const float elasticRad = onSupport ? baseRad : clamp(max(baseRad, 2.0f * dxEl), baseRad, maxRad);
+    const float load = (featCap > 0u) ? (float(prevTotalFeat) / float(featCap)) : 0.0f;
+    if (load <= 0.45f && prevPlanes <= 160u)
+    {
+        if (curR < baseRad)
+            return min(elasticRad, curR * 1.15f + 0.02f * baseRad);
+        return elasticRad;
+    }
+    const float pressure = clamp((load - 0.45f) / 0.35f, 0.0f, 1.0f);
+    const float targetPlanes = 160.0f + (48.0f - 160.0f) * pressure;
+    const float softFloor = (load < 0.75f)
+        ? clamp(max(minRad, 1.5f * dxEl), minRad, baseRad)
+        : minRad;
+    if (float(prevPlanes) > targetPlanes)
+        return clamp(curR * sqrt(targetPlanes / float(prevPlanes)), softFloor, elasticRad);
+    if (curR < baseRad)
+        return (float(prevPlanes) <= 0.80f * targetPlanes)
+            ? min(elasticRad, curR * 1.10f + 0.01f * baseRad)
+            : curR;
+    return elasticRad;
 }
 
 AvbdSurfSideBounds avbdSurfSideBoundsFast(
@@ -1060,7 +1084,7 @@ void avbdSurfElasticSeedSpv(AvbdSurfTableSpv t, float4* posArr, uint i)
     t.residual[i] = elastic;
     const float kEl = (uint64_t(t.vertStiff) != 0ull) ? t.vertStiff[i] : 0.0f;
     const float dxEl = (kEl > 1.0e-12f) ? (sqrt(pxgDot(elastic, elastic)) / kEl) : 0.0f;
-    t.planeRanges[i].w = asuint(dxEl);
+    t.snapshot[i] = pxgVec3(dxEl, 0.0f, 0.0f);
 }
 
 PxgVec3 avbdSurfDeltaByIdxSpv(AvbdSurfTableSpv t, uint rIdx, float4* posArr)
@@ -1094,27 +1118,25 @@ PxgVec3 avbdSurfDeltaSnapSpv(AvbdSurfTableSpv t, uint rIdx)
 
 bool avbdSurfRedundantVertexSpv(AvbdSurfTableSpv t, uint v, PxgVec3 n, PxgVec3 rigidPoint, PxgVec3 relTravel)
 {
-    const uint beg = t.offsets[v];
-    const uint end = t.offsets[v + 1u];
-    if (end - beg > 64u)
+    const uint triBeg = t.triOffsets[v];
+    const uint triEnd = t.triOffsets[v + 1u];
+    const uint hingeBeg = t.hingeOffsets[v];
+    const uint hingeEnd = t.hingeOffsets[v + 1u];
+    if ((triEnd - triBeg) + (hingeEnd - hingeBeg) > 64u)
         return false;
     const PxgVec3 x = t.state[v].start;
     uint faces = 0u;
-    uint sharedEdges = 0u;
     PxgVec3 axis = pxgVec3Zero();
-    for (uint j = beg; j < end; ++j)
+    for (uint j = triBeg; j < triEnd; ++j)
     {
-        const uint ref = t.refs[j];
-        const uint id = ref >> 2u;
+        const uint ref = t.triRefs[j];
+        const uint triId = ref >> 2u;
         const uint k = ref & 3u;
-        if (id >= t.faces)
-        {
-            if (k >= 2u) ++sharedEdges;
-            continue;
-        }
-        const AvbdSurfElementSpv tri = t.elements[id];
-        const PxgVec3 a = t.state[tri.node[(k + 1u) % 3u]].start - x;
-        const PxgVec3 b = t.state[tri.node[(k + 2u) % 3u]].start - x;
+        const uint4 tn = t.triNodes[triId];
+        const uint n1 = (k == 0u) ? tn.y : ((k == 1u) ? tn.z : tn.x);
+        const uint n2 = (k == 0u) ? tn.z : ((k == 1u) ? tn.x : tn.y);
+        const PxgVec3 a = t.state[n1].start - x;
+        const PxgVec3 b = t.state[n2].start - x;
         const PxgVec3 normal = pxgCross(a, b);
         const float area2 = pxgDot(normal, normal);
         if (!(area2 > 1.0e-8f * pxgDot(a, a) * pxgDot(b, b)))
@@ -1131,6 +1153,12 @@ bool avbdSurfRedundantVertexSpv(AvbdSurfTableSpv t, uint v, PxgVec3 n, PxgVec3 r
             return false;
         }
         ++faces;
+    }
+    uint sharedEdges = 0u;
+    for (uint j = hingeBeg; j < hingeEnd; ++j)
+    {
+        if ((t.hingeRefs[j] & 3u) >= 2u)
+            ++sharedEdges;
     }
     return (faces >= 3u) && (faces == sharedEdges);
 }
@@ -1385,7 +1413,8 @@ AvbdSurfSweepSide avbdSurfLdSideSpv(AvbdSurfTableSpv t, uint3 ids, PxgVec3 origi
 
 float avbdSurfVertRadSpv(AvbdSurfTableSpv t, uint v)
 {
-    return max(t.radius, asfloat(t.planeRanges[v].w));
+    const float rv = asfloat(t.planeRanges[v].w);
+    return (rv >= 0.20f * t.radius && rv <= 3.0f * t.radius) ? rv : t.radius;
 }
 
 void avbdSurfCertifyFastSpv(AvbdSurfTableSpv t, uint4 ia, uint4 ib, float dt)
@@ -1700,7 +1729,8 @@ PxgVec3 avbdSurfProjectOgcFastSpv<let seedOnly : bool, let hasShift : bool>(Avbd
     const float travelSq = pxgDot(travel, travel);
     const float guard = 4.0f * AVBD_SURF_EPS_F32 * (1.0f + avbdSurfVec3AbsMax(start));
     const uint4 range = t.planeRanges[id];
-    const float rv = max(t.radius, asfloat(range.w));
+    const float rvRaw = asfloat(range.w);
+    const float rv = (rvRaw >= 0.20f * t.radius && rvRaw <= 3.0f * t.radius) ? rvRaw : t.radius;
 
     PxgVec3 p = avbdSurfClipCapsule(start, travel, travelSq, rv, pIn);
     if (range.x >= range.y)
@@ -1954,12 +1984,14 @@ void avbdSurfBuildOgcSpv(AvbdSurfTableSpv t, AvbdSurfClothViewSpv fc, float dt, 
 {
     if (tid == 0u)
     {
+        t.featureCount[2] = t.featureCount[0];
         *t.featureCount = 0u;
         *t.forceFeatCount = 0u;
         t.pairCount[0] = 0u;
         t.pairCount[1] = 0u;
         *t.planeCount = 0u;
     }
+    pxgStorageGroupBarrier();
     if (*t.nrRows != 0u)
     {
         const uint nr = min(*t.nrRows, t.capacity);
@@ -1976,8 +2008,12 @@ void avbdSurfBuildOgcSpv(AvbdSurfTableSpv t, AvbdSurfClothViewSpv fc, float dt, 
             avbdSurfRestrictSlipSpv(t, i);
         pxgStorageGroupBarrier();
     }
+    const uint prevTotalFeat = t.featureCount[2];
     for (uint v = tid; v < t.count; v += stride)
     {
+        const uint prevSelf = t.selfCounts[v];
+        const uint4 prevRange = t.planeRanges[v];
+        const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
         t.selfHeads[v] = PXG_MAX_U32;
         t.selfCounts[v] = 0u;
         const PxgVec3 start = t.state[v].start;
@@ -1986,8 +2022,10 @@ void avbdSurfBuildOgcSpv(AvbdSurfTableSpv t, AvbdSurfClothViewSpv fc, float dt, 
             ? avbdSurfPredictOnSupportSpv(t, fc.positionInvMass, v)
             : start;
         t.seeds[v] = sd;
-        const float dxEl = asfloat(t.planeRanges[v].w);
-        t.planeRanges[v].w = asuint(avbdSurfComputeVertRadius(t.radius, dxEl, start, sd, t.heads[v] != PXG_MAX_U32, invM));
+        const float dxEl = t.snapshot[v].x;
+        t.planeRanges[v].w = asuint(avbdSurfComputeVertRadius(
+            t.radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, t.featureCapacity,
+            t.heads[v] != PXG_MAX_U32, invM));
     }
     pxgStorageGroupBarrier();
     for (uint f = tid; f < t.faces; f += stride)
@@ -4060,6 +4098,7 @@ void avbdGpuSurfacePrepBvhLaunch(
         {
             if (uint64_t(table.solvedStandalone) != 0ull)
                 *table.solvedStandalone = 0u;
+            table.featureCount[2] = table.featureCount[0];
             *table.featureCount = 0u;
             *table.forceFeatCount = 0u;
             table.pairCount[0] = 0u;
@@ -4094,8 +4133,12 @@ void avbdGpuSurfacePrepBvhLaunch(
     }
     else if (phase == 4u)
     {
+        const uint prevTotalFeat = table.featureCount[2];
         for (uint v = tid; v < table.count; v += stride)
         {
+            const uint prevSelf = table.selfCounts[v];
+            const uint4 prevRange = table.planeRanges[v];
+            const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
             table.selfHeads[v] = PXG_MAX_U32;
             table.selfCounts[v] = 0u;
             const float4 st4 = table.startInvMass[v];
@@ -4104,8 +4147,10 @@ void avbdGpuSurfacePrepBvhLaunch(
                 ? avbdSurfPredictOnSupportSpv(table, cloth.positionInvMass, v)
                 : start;
             table.seeds[v] = sd;
-            const float dxEl = asfloat(table.planeRanges[v].w);
-            table.planeRanges[v].w = asuint(avbdSurfComputeVertRadius(table.radius, dxEl, start, sd, table.heads[v] != PXG_MAX_U32, st4.w));
+            const float dxEl = table.snapshot[v].x;
+            table.planeRanges[v].w = asuint(avbdSurfComputeVertRadius(
+                table.radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, table.featureCapacity,
+                table.heads[v] != PXG_MAX_U32, st4.w));
         }
     }
     else if (phase == 5u)
@@ -4812,7 +4857,7 @@ void avbdSurfElasticSeedWgsl(AvbdSurfTableWgsl t, uint posArr, uint i)
     pxgArenaStVec3(t.residual + i * 12u, elastic);
     const float kEl = (t.vertStiff != 0u) ? pxgArenaF(t.vertStiff + i * 4u) : 0.0f;
     const float dxEl = (kEl > 1.0e-12f) ? (sqrt(pxgDot(elastic, elastic)) / kEl) : 0.0f;
-    pxgArenaSetU(t.planeRanges + i * 16u + 12u, asuint(dxEl));
+    pxgArenaStVec3(t.snapshot + i * 12u, pxgVec3(dxEl, 0.0f, 0.0f));
 }
 
 PxgVec3 avbdSurfDeltaWgsl(AvbdSurfTableWgsl t, uint rBase, uint posArr)
@@ -4845,27 +4890,23 @@ PxgVec3 avbdSurfDeltaSnapWgsl(AvbdSurfTableWgsl t, uint rBase)
 
 bool avbdSurfRedundantVertexWgsl(AvbdSurfTableWgsl t, uint v, PxgVec3 n, PxgVec3 rigidPoint, PxgVec3 relTravel)
 {
-    const uint beg = pxgArenaU(t.offsets + v * 4u);
-    const uint end = pxgArenaU(t.offsets + (v + 1u) * 4u);
-    if (end - beg > 64u)
+    const uint triBeg = pxgArenaU(t.triOffsets + v * 4u);
+    const uint triEnd = pxgArenaU(t.triOffsets + (v + 1u) * 4u);
+    const uint hingeBeg = pxgArenaU(t.hingeOffsets + v * 4u);
+    const uint hingeEnd = pxgArenaU(t.hingeOffsets + (v + 1u) * 4u);
+    if ((triEnd - triBeg) + (hingeEnd - hingeBeg) > 64u)
         return false;
     const PxgVec3 x = pxgArenaLdVec3(t.state + v * 40u);
     uint faces = 0u;
-    uint sharedEdges = 0u;
     PxgVec3 axis = pxgVec3Zero();
-    for (uint j = beg; j < end; ++j)
+    for (uint j = triBeg; j < triEnd; ++j)
     {
-        const uint ref = pxgArenaU(t.refs + j * 4u);
-        const uint id = ref >> 2u;
+        const uint ref = pxgArenaU(t.triRefs + j * 4u);
+        const uint triId = ref >> 2u;
         const uint k = ref & 3u;
-        if (id >= t.faces)
-        {
-            if (k >= 2u) ++sharedEdges;
-            continue;
-        }
-        const uint eBase = t.elements + id * 84u;
-        const uint n1 = pxgArenaU(eBase + 56u + ((k + 1u) % 3u) * 4u);
-        const uint n2 = pxgArenaU(eBase + 56u + ((k + 2u) % 3u) * 4u);
+        const uint4 tn = pxgArenaLdUint4(t.triNodes + triId * 16u);
+        const uint n1 = (k == 0u) ? tn.y : ((k == 1u) ? tn.z : tn.x);
+        const uint n2 = (k == 0u) ? tn.z : ((k == 1u) ? tn.x : tn.y);
         const PxgVec3 a = pxgArenaLdVec3(t.state + n1 * 40u) - x;
         const PxgVec3 b = pxgArenaLdVec3(t.state + n2 * 40u) - x;
         const PxgVec3 normal = pxgCross(a, b);
@@ -4884,6 +4925,12 @@ bool avbdSurfRedundantVertexWgsl(AvbdSurfTableWgsl t, uint v, PxgVec3 n, PxgVec3
             return false;
         }
         ++faces;
+    }
+    uint sharedEdges = 0u;
+    for (uint j = hingeBeg; j < hingeEnd; ++j)
+    {
+        if ((pxgArenaU(t.hingeRefs + j * 4u) & 3u) >= 2u)
+            ++sharedEdges;
     }
     return (faces >= 3u) && (faces == sharedEdges);
 }
@@ -5123,7 +5170,8 @@ AvbdSurfSweepSide avbdSurfLdSideWgsl(AvbdSurfTableWgsl t, uint3 ids, PxgVec3 ori
 
 float avbdSurfVertRadWgsl(AvbdSurfTableWgsl t, uint v)
 {
-    return max(t.radius, asfloat(pxgArenaU(t.planeRanges + v * 16u + 12u)));
+    const float rv = asfloat(pxgArenaU(t.planeRanges + v * 16u + 12u));
+    return (rv >= 0.20f * t.radius && rv <= 3.0f * t.radius) ? rv : t.radius;
 }
 
 void avbdSurfCertifyFastWgsl(AvbdSurfTableWgsl t, uint4 ia, uint4 ib, float dt)
@@ -5433,7 +5481,8 @@ PxgVec3 avbdSurfProjectOgcFastWgsl<let seedOnly : bool, let hasShift : bool>(Avb
     const float travelSq = pxgDot(travel, travel);
     const float guard = 4.0f * AVBD_SURF_EPS_F32 * (1.0f + avbdSurfVec3AbsMax(start));
     const uint4 range = pxgArenaLdUint4(t.planeRanges + id * 16u);
-    const float rv = max(t.radius, asfloat(range.w));
+    const float rvRaw = asfloat(range.w);
+    const float rv = (rvRaw >= 0.20f * t.radius && rvRaw <= 3.0f * t.radius) ? rvRaw : t.radius;
 
     PxgVec3 p = avbdSurfClipCapsule(start, travel, travelSq, rv, pIn);
     if (range.x >= range.y)
@@ -5689,12 +5738,14 @@ void avbdSurfBuildOgcWgsl(AvbdSurfTableWgsl t, AvbdSurfClothWgsl fc, float dt, u
 {
     if (tid == 0u)
     {
+        pxgArenaSetU(t.featureCount + 8u, pxgArenaU(t.featureCount));
         pxgArenaSetU(t.featureCount, 0u);
         pxgArenaSetU(t.forceFeatCount, 0u);
         pxgArenaSetU(t.pairCount, 0u);
         pxgArenaSetU(t.pairCount + 4u, 0u);
         pxgArenaSetU(t.planeCount, 0u);
     }
+    pxgStorageGroupBarrier();
     const bool hasRows = pxgWgUniformB(t.nrRows != 0u && pxgArenaU(t.nrRows) != 0u);
     if (hasRows)
     {
@@ -5714,8 +5765,12 @@ void avbdSurfBuildOgcWgsl(AvbdSurfTableWgsl t, AvbdSurfClothWgsl fc, float dt, u
             avbdSurfRestrictSlipWgsl(t, i);
         pxgStorageGroupBarrier();
     }
+    const uint prevTotalFeat = pxgArenaU(t.featureCount + 8u);
     for (uint v = tid; v < t.count; v += stride)
     {
+        const uint prevSelf = pxgArenaU(t.selfCounts + v * 4u);
+        const uint4 prevRange = pxgArenaLdUint4(t.planeRanges + v * 16u);
+        const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
         pxgArenaSetU(t.selfHeads + v * 4u, PXG_MAX_U32);
         pxgArenaSetU(t.selfCounts + v * 4u, 0u);
         const float4 st4 = pxgArenaLdFloat4(t.startInvMass + v * 16u);
@@ -5724,9 +5779,11 @@ void avbdSurfBuildOgcWgsl(AvbdSurfTableWgsl t, AvbdSurfClothWgsl fc, float dt, u
             ? avbdSurfPredictOnSupportWgsl(t, fc.positionInvMass, v)
             : start;
         pxgArenaStVec3(t.seeds + v * 12u, sd);
-        const float dxEl = asfloat(pxgArenaU(t.planeRanges + v * 16u + 12u));
+        const float dxEl = pxgArenaF(t.snapshot + v * 12u);
         const bool onSup = (pxgArenaU(t.heads + v * 4u) != PXG_MAX_U32);
-        pxgArenaSetU(t.planeRanges + v * 16u + 12u, asuint(avbdSurfComputeVertRadius(t.radius, dxEl, start, sd, onSup, st4.w)));
+        pxgArenaSetU(t.planeRanges + v * 16u + 12u, asuint(avbdSurfComputeVertRadius(
+            t.radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, t.featureCapacity,
+            onSup, st4.w)));
     }
     pxgStorageGroupBarrier();
     for (uint f = tid; f < t.faces; f += stride)
@@ -7935,6 +7992,7 @@ void avbdGpuSurfacePrepBvhLaunch(
         {
             if (table.solvedStandalone != 0u)
                 pxgArenaSetU(table.solvedStandalone, 0u);
+            pxgArenaSetU(table.featureCount + 8u, pxgArenaU(table.featureCount));
             pxgArenaSetU(table.featureCount, 0u);
             pxgArenaSetU(table.forceFeatCount, 0u);
             pxgArenaSetU(table.pairCount, 0u);
@@ -7970,8 +8028,12 @@ void avbdGpuSurfacePrepBvhLaunch(
     }
     else if (phase == 4u)
     {
+        const uint prevTotalFeat = pxgArenaU(table.featureCount + 8u);
         for (uint v = tid; v < table.count; v += stride)
         {
+            const uint prevSelf = pxgArenaU(table.selfCounts + v * 4u);
+            const uint4 prevRange = pxgArenaLdUint4(table.planeRanges + v * 16u);
+            const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
             pxgArenaSetU(table.selfHeads + v * 4u, PXG_MAX_U32);
             pxgArenaSetU(table.selfCounts + v * 4u, 0u);
             const float4 st4 = pxgArenaLdFloat4(table.startInvMass + v * 16u);
@@ -7980,9 +8042,11 @@ void avbdGpuSurfacePrepBvhLaunch(
                 ? avbdSurfPredictOnSupportWgsl(table, cloth.positionInvMass, v)
                 : start;
             pxgArenaStVec3(table.seeds + v * 12u, sd);
-            const float dxEl = asfloat(pxgArenaU(table.planeRanges + v * 16u + 12u));
+            const float dxEl = pxgArenaF(table.snapshot + v * 12u);
             const bool onSup = (pxgArenaU(table.heads + v * 4u) != PXG_MAX_U32);
-            pxgArenaSetU(table.planeRanges + v * 16u + 12u, asuint(avbdSurfComputeVertRadius(table.radius, dxEl, start, sd, onSup, st4.w)));
+            pxgArenaSetU(table.planeRanges + v * 16u + 12u, asuint(avbdSurfComputeVertRadius(
+                table.radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, table.featureCapacity,
+                onSup, st4.w)));
         }
     }
     else if (phase == 5u)

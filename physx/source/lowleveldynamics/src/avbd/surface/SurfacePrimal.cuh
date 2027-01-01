@@ -76,17 +76,50 @@ AVBD_SHEET_FN PxU32 surfaceFloatToBits(float v){ union { float f; PxU32 u; } b =
 AVBD_SHEET_FN float surfaceBitsToFloat(PxU32 u){ union { PxU32 u; float f; } b = { u }; return b.f; }
 AVBD_SHEET_FN float surfaceVertRadius(const SurfaceTable& t, PxU32 v)
 {
+    const float baseRad = t.radius;
+    const float minRad = 0.20f * baseRad;
+    const float maxRad = 3.f * baseRad;
     const float rv = surfaceBitsToFloat(t.planeRanges[v].w);
-    return rv > t.radius ? rv : t.radius;
+    return (rv >= minRad && rv <= maxRad) ? rv : baseRad;
 }
-AVBD_SHEET_FN void surfaceStoreVertRadius(const SurfaceTable& t, PxU32 v, const PxVec3& start, const PxVec3& seed)
+AVBD_SHEET_FN void surfaceStoreVertRadius(const SurfaceTable& t, PxU32 v, const PxVec3& start, const PxVec3& seed, PxU32 prevTotalFeat = 0u)
 {
     (void)start; (void)seed;
-    const float dxEl = surfaceBitsToFloat(t.planeRanges[v].w);
+    const float baseRad = t.radius;
+    const float minRad = 0.20f * baseRad;
+    const float maxRad = 3.f * baseRad;
+    const float dxEl = t.snapshot[v].x;
+    const SurfaceIndices prev = t.planeRanges[v];
+    const PxU32 prevPlanes = (prev.y > prev.x) ? (prev.y - prev.x) : 0u;
+    const float prevRv = surfaceBitsToFloat(prev.w);
+    const float curR = (prevRv >= minRad && prevRv <= maxRad) ? prevRv : baseRad;
     const bool onSupport = (t.heads[v] != PX_MAX_U32);
-    const float rv = (t.state[v].invMass > 0.f && !onSupport)
-        ? PxClamp(PxMax(t.radius, 2.f * dxEl), t.radius, 3.f * t.radius)
-        : t.radius;
+    const float elasticRad = (t.state[v].invMass > 0.f && !onSupport)
+        ? PxClamp(PxMax(baseRad, 2.f * dxEl), baseRad, maxRad)
+        : baseRad;
+    float rv = elasticRad;
+    if (t.state[v].invMass > 0.f)
+    {
+        const float load = (t.featureCapacity > 0u) ? (float(prevTotalFeat) / float(t.featureCapacity)) : 0.f;
+        if (load <= 0.45f && prevPlanes <= 160u)
+        {
+            rv = (curR < baseRad) ? PxMin(elasticRad, curR * 1.15f + 0.02f * baseRad) : elasticRad;
+        }
+        else
+        {
+            const float pressure = PxClamp((load - 0.45f) / 0.35f, 0.f, 1.f);
+            const float targetPlanes = 160.f + (48.f - 160.f) * pressure;
+            const float softFloor = (load < 0.75f)
+                ? PxClamp(PxMax(minRad, 1.5f * dxEl), minRad, baseRad)
+                : minRad;
+            if (float(prevPlanes) > targetPlanes)
+                rv = PxClamp(curR * PxSqrt(targetPlanes / float(prevPlanes)), softFloor, elasticRad);
+            else if (curR < baseRad)
+                rv = (float(prevPlanes) <= 0.80f * targetPlanes)
+                    ? PxMin(elasticRad, curR * 1.10f + 0.01f * baseRad)
+                    : curR;
+        }
+    }
     t.planeRanges[v].w = surfaceFloatToBits(rv);
 }
 
@@ -104,7 +137,7 @@ AVBD_SHEET_FN void surfaceElasticSeed(const SurfaceTable& t, const SurfaceView& 
         t.residual[i]=elastic;
         const float kEl = t.vertStiff ? t.vertStiff[i] : 0.f;
         const float dxEl = (kEl > 1.0e-12f) ? (elastic.magnitude() / kEl) : 0.f;
-        t.planeRanges[i].w = surfaceFloatToBits(dxEl);
+        t.snapshot[i] = PxVec3(dxEl, 0.f, 0.f);
 }
 
 #if defined(__CUDACC__)

@@ -40,7 +40,7 @@ AVBD_SHEET_FN void certifySurfacePair(const SurfaceTable& t,const PxU32* ids,flo
     const float eps=8*PX_EPS_F32*(1+origin.abs().maxElement());
     const float sep=t.ogcSep;
     PxVec3 x[6],y[6],ea[3],eb[3],centers[2]={PxVec3(0),PxVec3(0)};
-    float rv[6], rA=t.radius, rB=t.radius;
+    float rv[6], rA=0.f, rB=0.f;
     for(PxU32 k=0;k<size;++k)
     {
         x[k]=t.state[ids[k]].start-origin;y[k]=t.seeds[ids[k]]-origin;

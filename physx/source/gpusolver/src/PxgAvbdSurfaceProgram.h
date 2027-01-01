@@ -447,15 +447,19 @@ public:
 			SurfaceCook cook;
 			if (!cook.build(*mesh, material))
 				{ failReason = "surface_cook"; return false; }
+			const bool isCuda = solver.mCudaContext->isCudaBackend();
 			table = {};
 			table.elasticDamp = material.elasticityDamping;
 			table.bendDamp = material.bendingDamping;
 			table.failure = deviceClothFailure;
 			table.slot = slot;
 			table.count = mesh->getNbVertices();
-			table.elements = allocateInto(asset->allocations, cook.elements.size(), cook.elements.begin());
-			table.refs = allocateInto(asset->allocations, cook.refs.size(), cook.refs.begin());
-			table.offsets = allocateInto(asset->allocations, cook.offsets.size(), cook.offsets.begin());
+			if (isCuda)
+			{
+				table.elements = allocateInto(asset->allocations, cook.elements.size(), cook.elements.begin());
+				table.refs = allocateInto(asset->allocations, cook.refs.size(), cook.refs.begin());
+				table.offsets = allocateInto(asset->allocations, cook.offsets.size(), cook.offsets.begin());
+			}
 			table.order = allocateInto(asset->allocations, cook.order.size(), cook.order.begin());
 			table.colorEnds = allocateInto(asset->allocations, cook.colorEnds.size(), cook.colorEnds.begin());
 			table.colors = PxU32(cook.colorEnds.size() - 1);
@@ -471,7 +475,7 @@ public:
 			table.boxes = allocateInto<SurfaceBox>(asset->allocations, 2u * table.leaves);
 			table.faceBoxes = allocateInto<SurfaceBox>(asset->allocations, table.faces);
 			table.selfHeads = allocateInto<PxU32>(asset->allocations, table.count);
-			table.featureCount = allocateInto<PxU32>(asset->allocations, 2u);
+			table.featureCount = allocateInto<PxU32>(asset->allocations, 3u);
 			table.forceFeatCount = table.featureCount ? (table.featureCount + 1u) : NULL;
 			table.seeds = allocateInto<PxVec3>(asset->allocations, table.count);
 			table.snapshot = allocateInto<PxVec3>(asset->allocations, table.count);
@@ -499,8 +503,11 @@ public:
 				l.stiffness = allocateInto(asset->allocations, l.count, basis.stiffness.begin());
 				l.diagonal = allocateInto(asset->allocations, l.count, basis.diagonal.begin());
 				l.delta = allocateInto<PxVec3>(asset->allocations, l.count);
-				l.centers = allocateInto<PxVec3>(asset->allocations, l.count);
-				l.rotations = allocateInto<PxVec3>(asset->allocations, l.count);
+				if (isCuda)
+				{
+					l.centers = allocateInto<PxVec3>(asset->allocations, l.count);
+					l.rotations = allocateInto<PxVec3>(asset->allocations, l.count);
+				}
 				if (failed) { failReason = "level_alloc"; return false; }
 			}
 			asset->totals.allocate(8u * sizeof(PxU32), PX_FL);
@@ -578,11 +585,11 @@ public:
 
 			// Size OGC self-collision working buffers with awareness of remaining device/arena memory
 			// so bounded-arena backends (WebGPU desktop/mobile) never OOM while keeping full fail-closed checks.
-			const bool isCuda = solver.mCudaContext->isCudaBackend();
 			PxU32 featureCap = 32u * table.count;
 			if (featureCap > (PX_MAX_U32 >> 5u))
 				{ failReason = "feature_cap_overflow"; return false; }
-			PxU32 pairCap = 6u * featureCap;
+			const PxU32 pairMult = isCuda ? 6u : 5u;
+			PxU32 pairCap = pairMult * featureCap;
 			const size_t featStructBytes = isCuda
 				? sizeof(SurfaceFeature)
 				: (size_t(11u) * sizeof(SurfacePosition) + size_t(6u) * sizeof(PxU32));
@@ -592,15 +599,16 @@ public:
 			const size_t desiredOgcBytes = size_t(featureCap) * bytesPerFeature + size_t(pairCap) * bytesPerPair;
 			size_t freeMem = 0u, totalMem = 0u;
 			solver.mCudaContextManager->getDeviceMemoryInfo(freeMem, totalMem);
-			if (freeMem > 0u && desiredOgcBytes > (freeMem * 60u) / 100u)
+			// Keep 40% of freeMem (capped at 80 MB on large arenas) reserved for subsequent PhysX GPU
+			// runtime allocations: matches proven 256 MB mobile safety while giving 768 MB desktop ~920K+ featCap.
+			const size_t minReserve = PxMin<size_t>((freeMem * 40u) / 100u, size_t(80u) * 1024u * 1024u);
+			const size_t maxOgcBudget = (freeMem > minReserve) ? (freeMem - minReserve) : 0u;
+			if (freeMem > 0u && desiredOgcBytes > maxOgcBudget)
 			{
-				const size_t ogcBudget = (freeMem * 60u) / 100u;
-				const size_t pairBudget = (ogcBudget * 15u) / 100u;
-				const size_t featBudget = ogcBudget - pairBudget;
-				const PxU32 fitFeat = PxU32(PxMin<size_t>(featureCap, featBudget / bytesPerFeature));
-				const PxU32 fitPair = PxU32(PxMin<size_t>(pairCap, pairBudget / bytesPerPair));
+				const size_t bytesPerCombined = bytesPerFeature + size_t(pairMult) * bytesPerPair;
+				const PxU32 fitFeat = PxU32(PxMin<size_t>(featureCap, maxOgcBudget / bytesPerCombined));
 				featureCap = PxMax(1024u, fitFeat);
-				pairCap = PxMax(4096u, fitPair);
+				pairCap = PxMax(4096u, pairMult * featureCap);
 			}
 			table.featureCapacity = featureCap;
 			table.pairCapacity = pairCap;
@@ -632,14 +640,18 @@ public:
 			table.dynamicCount = fPtr + 0;
 			table.femAttachCount = fPtr + 1;
 			table.solvedStandalone = fPtr + 2;
-			if (!check(solver.mCudaContext->memsetD32Async(asset->totals.getDevicePtr(), 0u, 8u, solver.mStream), "reset counters"))
+			if (!check(solver.mCudaContext->memsetD32Async(asset->totals.getDevicePtr(), 0u, 8u, solver.mStream), "reset counters") ||
+				!check(solver.mCudaContext->memsetD32Async(CUdeviceptr(table.featureCount), 0u, 3u, solver.mStream), "reset feature counts") ||
+				!check(solver.mCudaContext->memsetD32Async(CUdeviceptr(table.planeRanges), 0u, table.count * 4u, solver.mStream), "reset plane ranges") ||
+				!check(solver.mCudaContext->memsetD32Async(CUdeviceptr(table.selfCounts), 0u, table.count, solver.mStream), "reset self counts"))
 				return false;
 			if (!configureCoopGrid(surfacePrepareCoop, table.count, asset->grid))
 				return false;
 			asset->bakedMesh = mesh;
 			if (std::getenv("PHYSX_AVBD_SURFACE_STATS"))
-				std::printf("[NATIVE_SURFACE_ASSET] slot=%u vertices=%u faces=%u materialRows=%u colors=%u blocks=%u featCap=%u pairCap=%u\n",
-					slot, table.count, mesh->getNbTriangles(), cook.elements.size(), table.colors, asset->grid, table.featureCapacity, table.pairCapacity);
+				std::printf("[NATIVE_SURFACE_ASSET] slot=%u vertices=%u faces=%u materialRows=%u colors=%u blocks=%u featCap=%u pairCap=%u freeMB=%u\n",
+					slot, table.count, mesh->getNbTriangles(), cook.elements.size(), table.colors, asset->grid, table.featureCapacity, table.pairCapacity,
+					PxU32(freeMem / (1024u * 1024u)));
 		}
 		return !failed && asset->grid > 0u;
 	}

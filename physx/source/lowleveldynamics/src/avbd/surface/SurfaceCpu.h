@@ -77,7 +77,7 @@ public:
     PxArray<Range> work;
     PxU32 diagnostics[8] = {};
     unsigned long long pairCount = 0;
-    PxU32 featureCount = 0, planeCount = 0, rowCount = 0;
+    PxU32 featureCount = 0, prevFeatureCount = 0, planeCount = 0, rowCount = 0;
     PxU32 next = 0, level = 0;
     Range active = {};
 
@@ -127,7 +127,7 @@ public:
         t.pairCapacity=6*t.featureCapacity;
         t.featureCount=&featureCount; t.planeCount=&planeCount;
         t.nrRows=&rowCount; t.pairCount=&pairCount; t.diagnostics=diagnostics;
-        return bind(states,t.state,t.count) && bind(heads,t.heads,t.count) &&
+        const bool ok = bind(states,t.state,t.count) && bind(heads,t.heads,t.count) &&
             bind(selfHeads,t.selfHeads,t.count) && bind(seeds,t.seeds,t.count) &&
             bind(snapshot,t.snapshot,t.count) && bind(residual,t.residual,t.count) &&
             bind(supportNormals,t.supportNormals,t.count) && bind(boxes,t.boxes,2*t.leaves) &&
@@ -135,6 +135,8 @@ public:
             bind(pairs,t.pairs,t.pairCapacity) && bind(shifts,t.planeShift,t.featureCapacity) &&
             bind(ranges,t.planeRanges,t.count) && bind(planes,t.planes,t.pairCapacity) &&
             bind(planeRows,t.planeRows,t.pairCapacity) && bind(forceRefs,t.forceRefs,t.pairCapacity);
+        if(ok) PxMemZero(t.planeRanges,sizeof(SurfaceIndices)*t.count);
+        return ok;
     }
 
     template<class T> static bool bind(PxArray<T>& buffer,T*& address,PxU32 size)
@@ -148,7 +150,7 @@ public:
     {
         particles=points;
         contacts.clear();
-        pairCount=0; featureCount=planeCount=0;
+        pairCount=0; prevFeatureCount=featureCount; featureCount=planeCount=0;
         PxMemZero(diagnostics,sizeof(diagnostics));
         for(PxU32 v=0;v<table.count;++v)
         {
@@ -264,7 +266,7 @@ public:
             for(PxU32 v=first;v<end;++v)
             {
                 seeds[v]=states[v].invMass>0 ? predictOnSupport(t,view,v) : states[v].start;
-                surfaceStoreVertRadius(t,v,states[v].start,seeds[v]);
+                surfaceStoreVertRadius(t,v,states[v].start,seeds[v],prevFeatureCount);
             }
             break;
         case Faces:
