@@ -327,10 +327,10 @@ bool AvbdDynamicsContext::dispatchSheetRanges()
                 if (op == AvbdSurfaceProgram::Recenter) size = sheet.featureCount;
                 if (op == AvbdSurfaceProgram::Dual) size = PxMax(sheet.featureCount, sheet.rowCount);
                 if (!size) continue;
-                const PxU32 workers = mStep.continuation ? PxClamp(mStep.workers, 1u, 64u) : 1u;
+                const PxU32 workers = mStep.continuation ? PxClamp(mStep.workers, 1u, PxU32(AvbdCpuBatch::TaskLimit)) : 1u;
                 mMaterialStep = op == AvbdSurfaceProgram::Restrict ? 16u : 128u;
                 const PxU32 lanes = PxMin(workers, 1 + (size - 1) / mMaterialStep);
-                PxU32 empty[64] = {};
+                PxU32 empty[AvbdCpuBatch::TaskLimit] = {};
                 mMaterialCursor = 0;
                 mMaterialEnd = size;
                 if (!submitLocalWave(SheetRangeStage, lanes, empty, empty))

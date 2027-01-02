@@ -35,6 +35,7 @@
 #include "foundation/PxMat33.h"
 #include "foundation/PxSimpleTypes.h"
 #include "foundation/PxVec3.h"
+#include "PxSceneDesc.h"
 #include "avbd/DyAvbdContactGeometry.h"
 #include "avbd/DyAvbdNpDomain.h"
 
@@ -181,7 +182,8 @@ struct KernelTable
 		return bound[id] != 0;
 	}
 
-    static KernelTable makeAvbdCpu();
+	static KernelTable makeAvbdCpu(PxAvbdCpuIsaMode::Enum isaMode, bool logMaterialStats = false);
+	static KernelTable makeAvbdCpu();
 	static KernelTable makeAvbdCpuScalar();
 };
 

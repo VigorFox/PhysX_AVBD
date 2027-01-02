@@ -1741,6 +1741,7 @@ void pxgDefClothVertexMeshCore(uint numWorkItems, PxgContactManagerInput* cmInpu
         positions = cloth.mPosition_InvMass;
     }
 
+    const uint globalWarpIdx = warpIdx + groupId.x * groupDim.y;
     const uint NbWarps = groupDim.y * gridBlocks;
     // Block-uniform trip count: `pxgDefBv32TreeTraversal` needs every warp in
     // the block to reach the same barriers, so warps with no particle in this
@@ -1749,7 +1750,7 @@ void pxgDefClothVertexMeshCore(uint numWorkItems, PxgContactManagerInput* cmInpu
 
     for (uint it = 0u; it < numIterations; ++it)
     {
-        const uint particleIndex = warpIdx + it * NbWarps;
+        const uint particleIndex = globalWarpIdx + it * NbWarps;
         const bool iterActive = active && (particleIndex < numVerts);
 
         const float4 pos = iterActive ? positions[particleIndex] : float4(0.f, 0.f, 0.f, 0.f);
@@ -1940,13 +1941,14 @@ void sb_clothVertMidphaseGeneratePairsLaunch(
         positions = cloth.mPosition_InvMass;
     }
 
+    const uint globalWarpIdx = warpIdx + groupId.x * groupDim.y;
     const uint NbWarps = groupDim.y * gridBlocks;
     // Block-uniform trip count; see pxgDefClothVertexMeshCore.
     const uint numIterations = (nbVerts + NbWarps - 1u) / NbWarps;
 
     for (uint it = 0u; it < numIterations; ++it)
     {
-        const uint i = warpIdx + it * NbWarps;
+        const uint i = globalWarpIdx + it * NbWarps;
         const bool iterActive = active && (i < nbVerts);
 
         const float4 tPos = iterActive ? positions[i] : float4(0.f, 0.f, 0.f, 0.f);
@@ -5162,12 +5164,13 @@ void pxgDefClothVertexMeshCoreWgsl(uint numWorkItems, uint cmInputs, uint transf
         positions = cloth.mPosition_InvMass;
     }
 
+    const uint globalWarpIdx = warpIdx + groupId.x * groupDim.y;
     const uint NbWarps = groupDim.y * gridBlocks;
     const uint numIterations = (numVerts + NbWarps - 1u) / NbWarps;
 
     for (uint it = 0u; it < numIterations; ++it)
     {
-        const uint particleIndex = warpIdx + it * NbWarps;
+        const uint particleIndex = globalWarpIdx + it * NbWarps;
         const bool iterActive = active && (particleIndex < numVerts);
 
         const float4 pos = iterActive ? pxgArenaLdFloat4(positions + particleIndex * 16u)
@@ -5225,7 +5228,7 @@ void cloth_midphaseVertexMeshLaunch(
 // ---------------------------------------------------------------------------
 // softbodyMidPhase.cu: sb_clothVertMidphaseGeneratePairsLaunch, arena form.
 
-void sb_clothVertMidphaseGeneratePairsLaunch_WarpBodyWgsl(uint numWorkItems, float tolerenceLength, uint cmInputs, uint transformCache, uint bounds, uint contactDistance, uint gpuShapes, uint softbodies, uint clothes, uint stackSizeBytes, float nbCollisionPairUpdatesPerTimestep, uint stackPtr, uint midphasePairsNum, uint3 groupThreadId, uint3 groupId, uint3 groupDim, uint gridBlocks)
+void sb_clothVertMidphaseGeneratePairsLaunch_WarpBodyWgsl(float tolerenceLength, uint cmInputs, uint transformCache, uint bounds, uint contactDistance, uint gpuShapes, uint softbodies, uint clothes, uint stackSizeBytes, float nbCollisionPairUpdatesPerTimestep, uint stackPtr, uint midphasePairsNum, uint3 groupThreadId, uint3 groupId, uint3 groupDim, uint gridBlocks)
 {
     const uint cmIdx = groupId.y;
     const uint warpIdx = groupThreadId.y;
@@ -5281,12 +5284,13 @@ void sb_clothVertMidphaseGeneratePairsLaunch_WarpBodyWgsl(uint numWorkItems, flo
         positions = cloth.mPosition_InvMass;
     }
 
+    const uint globalWarpIdx = warpIdx + groupId.x * groupDim.y;
     const uint NbWarps = groupDim.y * gridBlocks;
     const uint numIterations = (nbVerts + NbWarps - 1u) / NbWarps;
 
     for (uint it = 0u; it < numIterations; ++it)
     {
-        const uint i = warpIdx + it * NbWarps;
+        const uint i = globalWarpIdx + it * NbWarps;
         const bool iterActive = active && (i < nbVerts);
 
         const float4 tPos = iterActive ? pxgArenaLdFloat4(positions + i * 16u)
@@ -5305,7 +5309,6 @@ void sb_clothVertMidphaseGeneratePairsLaunch_WarpBodyWgsl(uint numWorkItems, flo
 [shader("compute")]
 [numthreads(32, 1, 1)]
 void sb_clothVertMidphaseGeneratePairsLaunch(
-    uint numWorkItems,
     float tolerenceLength,
     uint cmInputs,
     uint transformCache,
@@ -5327,7 +5330,7 @@ void sb_clothVertMidphaseGeneratePairsLaunch(
     const uint3 effGroupDim = uint3(32u, effBlockDimY, 1u);
     for (uint warpY = 0u; warpY < effBlockDimY; ++warpY)
     {
-        sb_clothVertMidphaseGeneratePairsLaunch_WarpBodyWgsl(numWorkItems, tolerenceLength, cmInputs, transformCache, bounds, contactDistance, gpuShapes, softbodies, clothes, stackSizeBytes, nbCollisionPairUpdatesPerTimestep, stackPtr, midphasePairsNum, uint3(groupThreadId.x, warpY, 0u), groupId, effGroupDim, gridBlocks);
+        sb_clothVertMidphaseGeneratePairsLaunch_WarpBodyWgsl(tolerenceLength, cmInputs, transformCache, bounds, contactDistance, gpuShapes, softbodies, clothes, stackSizeBytes, nbCollisionPairUpdatesPerTimestep, stackPtr, midphasePairsNum, uint3(groupThreadId.x, warpY, 0u), groupId, effGroupDim, gridBlocks);
     }
 }
 #endif

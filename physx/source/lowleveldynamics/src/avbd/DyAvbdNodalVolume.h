@@ -30,10 +30,17 @@
 
 namespace physx { namespace Dy {
 
+// Compact 40-byte tetrahedron shape-gradient rest table (shape[0] = -(s1 + s2 + s3) is implicit).
+// Fits AvbdNodalVolumeElement (60 B) inside a single 64-byte cache line.
 template<class T> struct AvbdNodalVolumeRestT
 {
-    PxVec3T<T> shape[4];
+    PxVec3T<T> shape[3]; // shape gradients for corners 1, 2, 3 (corner 0 = -(shape[0]+shape[1]+shape[2]))
     T volume;
+
+    PX_CUDA_CALLABLE PX_FORCE_INLINE PxVec3T<T> cornerShape(PxU32 corner) const
+    {
+        return (corner == 0u) ? -(shape[0] + shape[1] + shape[2]) : shape[corner - 1u];
+    }
 };
 typedef AvbdNodalVolumeRestT<AvbdNodalReal> AvbdNodalVolumeRest;
 
@@ -47,7 +54,7 @@ template<class T> PX_CUDA_CALLABLE PX_FORCE_INLINE T avbdNodalVolumeLowerBound(T
 template<class T> PX_CUDA_CALLABLE inline bool avbdNodalVolumePath(const AvbdNodalVolumeRestT<T>& rest,
     const PxVec3T<T>* start,const PxVec3T<T>* end)
 {
-    const T inverseDet=rest.shape[1].dot(rest.shape[2].cross(rest.shape[3]));
+    const T inverseDet=rest.shape[0].dot(rest.shape[1].cross(rest.shape[2]));
     const PxVec3T<T> e00=start[1]-start[0], e01=start[2]-start[0], e02=start[3]-start[0];
     const PxVec3T<T> e10=end[1]-end[0],     e11=end[2]-end[0],     e12=end[3]-end[0];
     const auto l1=[](const PxVec3T<T>& v){return PxAbs(v.x)+PxAbs(v.y)+PxAbs(v.z);};
@@ -77,9 +84,9 @@ template<class T> PX_CUDA_CALLABLE inline PxMat33T<T> avbdVolumeGradient(
     const AvbdNodalVolumeRestT<T>& rest,const PxVec3T<T>* x)
 {
     const PxVec3T<T> a=x[1]-x[0],b=x[2]-x[0],c=x[3]-x[0];
-    return PxMat33T<T>(a*rest.shape[1].x+b*rest.shape[2].x+c*rest.shape[3].x,
-              a*rest.shape[1].y+b*rest.shape[2].y+c*rest.shape[3].y,
-              a*rest.shape[1].z+b*rest.shape[2].z+c*rest.shape[3].z);
+    return PxMat33T<T>(a*rest.shape[0].x+b*rest.shape[1].x+c*rest.shape[2].x,
+              a*rest.shape[0].y+b*rest.shape[1].y+c*rest.shape[2].y,
+              a*rest.shape[0].z+b*rest.shape[1].z+c*rest.shape[2].z);
 }
 template<class T> PX_CUDA_CALLABLE inline PxMat33T<T> avbdVolumeCofactor(const PxMat33T<T>& F)
 {
@@ -109,8 +116,8 @@ template<class T> PX_CUDA_CALLABLE inline AvbdNodalShellSampleT<T> avbdSampleNod
     out.energy=rest.volume*(T(.5)*mu*(norm-T(3))-mu*d+T(.5)*bulk*d*d);
     if(corner<4 || weights)
     {
-        V s(0);if(weights){for(PxU32 i=0;i<4;++i)s+=rest.shape[i]*weights[i];}
-        else s=rest.shape[corner];
+        V s(0);if(weights){for(PxU32 i=0;i<4;++i)s+=rest.cornerShape(i)*weights[i];}
+        else s=rest.cornerShape(corner);
         const V g=cof*s;
         out.gradient=(F*s*mu+g*(bulk*d-mu))*rest.volume;
         out.metric=M(PxIdentity)*(mu*s.magnitudeSquared()*rest.volume)+
@@ -127,7 +134,7 @@ template<class T> PX_CUDA_CALLABLE inline AvbdNodalShellSampleT<T> avbdSampleNod
             T(.5)*lambda*tr*tr);
         if(corner<4 || weights)
         {
-            V s(0);if(weights)for(PxU32 i=0;i<4;++i)s+=rest.shape[i]*weights[i];else s=rest.shape[corner];
+            V s(0);if(weights)for(PxU32 i=0;i<4;++i)s+=rest.cornerShape(i)*weights[i];else s=rest.cornerShape(corner);
             const V fs=F*s;const T ss=s.magnitudeSquared();
             out.gradient+=F*(stress*s)*scale;
             out.metric+=(F*F.getTranspose()*(mu*ss)+avbdNodalOuter(fs,fs)*(mu+lambda))*scale;
@@ -280,13 +287,13 @@ template<class T> PX_CUDA_CALLABLE inline bool avbdVolumeStressStep(
 {
     AvbdSym3T<T> At;
     for(PxU32 j=0;j<4;++j)
-        if(!(stickMask & (1u<<j))) At.addOuter(e.shape[j], weight[j]);
+        if(!(stickMask & (1u<<j))) At.addOuter(e.cornerShape(j), weight[j]);
     const PxU32 slideOnly=constrained & ~stickMask;
     AvbdSym3T<T> An;
     if(slideOnly)
     {
         for(PxU32 j=0;j<4;++j)
-            if(!(constrained & (1u<<j))) An.addOuter(e.shape[j], weight[j]);
+            if(!(constrained & (1u<<j))) An.addOuter(e.cornerShape(j), weight[j]);
     }
     return avbdVolumeStressStepMetrics(e, x, mu, lambda, previous, change, At, slideOnly!=0, An, normal);
 }

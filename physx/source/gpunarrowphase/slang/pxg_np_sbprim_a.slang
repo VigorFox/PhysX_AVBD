@@ -706,7 +706,7 @@ void pxgSbParticleCollision(float toleranceLength, PxgContactManagerInput* cmInp
     PxgShape softbodyShape;
     uint particleCacheRef;
     uint softbodyCacheRef;
-    pxgLoadShapePairWarp(PXG_GEOMETRY_PARTICLE_SYSTEM, PXG_GEOMETRY_TETRAHEDRONMESH, cmInputs, cmIdx,
+    pxgLoadShapePair(PXG_GEOMETRY_PARTICLE_SYSTEM, PXG_GEOMETRY_TETRAHEDRONMESH, cmInputs, cmIdx,
         gpuShapes, particleShape, particleCacheRef, softbodyShape, softbodyCacheRef);
 
     const float cDistance = contactDistance[particleCacheRef] + contactDistance[softbodyCacheRef];
@@ -858,7 +858,7 @@ void pxgSbClothVertCollision(float toleranceLength, PxgContactManagerInput* cmIn
     PxgShape clothShape;
     uint softbodyCacheRef;
     uint clothCacheRef;
-    pxgLoadShapePairWarp(PXG_GEOMETRY_TETRAHEDRONMESH, PXG_GEOMETRY_TRIANGLEMESH, cmInputs, cmIdx,
+    pxgLoadShapePair(PXG_GEOMETRY_TETRAHEDRONMESH, PXG_GEOMETRY_TRIANGLEMESH, cmInputs, cmIdx,
         gpuShapes, softbodyShape, softbodyCacheRef, clothShape, clothCacheRef);
 
     const float cDistance = contactDistance[softbodyCacheRef] + contactDistance[clothCacheRef];

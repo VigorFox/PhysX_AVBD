@@ -153,7 +153,7 @@ void AvbdDynamicsContext::buildPointContactProgram(const PxArray<PxU8>& jointPro
             continue;
         compHasContact[root] = 1;
         if (r >= mNpContactRowCount || !(h.flags & eAVBD_ROW_CONTACT) || h.supportCount ||
-            row.scalar().contactRadius > 0)
+            row.scalar().c.contactRadius > 0)
         {
             compDisqualified[root] = 1;
             continue;
@@ -266,14 +266,14 @@ void AvbdDynamicsContext::retirePointNetwork()
             row.scalar().n = axis;
             row.scalar().rA = state.pointLocalA;
             row.scalar().rB = state.pointLocalB;
-            row.scalar().jLinA = axis;
-            row.scalar().jLinB = -axis;
-            row.scalar().jAngA = src.bodyA < mBodies.size() ?
+            row.scalar().j.jLinA = axis;
+            row.scalar().j.jLinB = -axis;
+            row.scalar().j.jAngA = src.bodyA < mBodies.size() ?
                 mBodies[src.bodyA].q.rotate(state.pointLocalA).cross(axis) : PxVec3(0.0f);
-            row.scalar().jAngB = src.bodyB < mBodies.size() ?
+            row.scalar().j.jAngB = src.bodyB < mBodies.size() ?
                 mBodies[src.bodyB].q.rotate(state.pointLocalB).cross(-axis) : PxVec3(0.0f);
             row.scalar().C0 = axis.dot(anchorAWorld - anchorBWorld);
-            row.scalar().CLin = row.scalar().C0;
+            row.scalar().j.CLin = row.scalar().C0;
             row.scalar().lambda = state.lambda[r];
             row.scalar().minLambda = state.pointMinLambda[r];
             row.scalar().maxLambda = state.pointMaxLambda[r];
@@ -380,12 +380,12 @@ void AvbdDynamicsContext::conditionPointInterface(PxU32 index)
     if (row.header().flags & eAVBD_ROW_INACTIVE)
         return;
     auto& law = row.scalar();
-    const bool tangents = law.mu > 0.0f && law.positionTangent &&
+    const bool tangents = law.c.mu > 0.0f && law.positionTangent &&
         (law.lambda < 0.0f || law.C0 <= 0.0f);
     const PxU32 directions = tangents ? 3u : 1u;
-    const PxVec3 armsA[3] = {law.ogcRA, law.rA, law.rA};
-    const PxVec3 armsB[3] = {law.ogcRB, law.rB, law.rB};
-    const PxVec3 axes[3] = {law.n, law.t0, law.t1};
+    const PxVec3 armsA[3] = {law.c.ogcRA.vec(), law.rA, law.rA};
+    const PxVec3 armsB[3] = {law.c.ogcRB.vec(), law.rB, law.rB};
+    const PxVec3 axes[3] = {law.n, law.c.t0.vec(), law.tangent1()};
     bool coupled = false;
     PxReal a[3] = {}, b[3] = {};
     if (!pointEndpointCompliance(row.header().bodyA, armsA, axes, directions, a, coupled) ||
@@ -404,9 +404,9 @@ void AvbdDynamicsContext::conditionPointInterface(PxU32 index)
         if (tangents)
         {
             if (a[1] + b[1] > 0)
-                law.rhoT0 = PxMax(law.rhoT0, PxMin(AVBD_CONTACT_PENALTY_MAX, AVBD_CONTACT_CONDITIONING / (a[1] + b[1])));
+                law.c.rhoT0 = PxMax(law.c.rhoT0, PxMin(AVBD_CONTACT_PENALTY_MAX, AVBD_CONTACT_CONDITIONING / (a[1] + b[1])));
             if (a[2] + b[2] > 0)
-                law.rhoT1 = PxMax(law.rhoT1, PxMin(AVBD_CONTACT_PENALTY_MAX, AVBD_CONTACT_CONDITIONING / (a[2] + b[2])));
+                law.c.rhoT1 = PxMax(law.c.rhoT1, PxMin(AVBD_CONTACT_PENALTY_MAX, AVBD_CONTACT_CONDITIONING / (a[2] + b[2])));
         }
     }
 }

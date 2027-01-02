@@ -263,6 +263,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuSurfaceCompileAllLau
 			if (rIdx >= iter.softCouplingCapacity)
 			{
 				atomicOr(&iter.softCouplingCounters->overflow, 1u);
+				if (iter.overflowReport)
+					atomicOr(const_cast<PxU32*>(iter.overflowReport), 2u);
 				continue;
 			}
 
@@ -456,6 +458,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuSurfaceCompileAllLau
 			if (rIdx >= iter.softCouplingCapacity)
 			{
 				atomicOr(&iter.softCouplingCounters->overflow, 1u);
+				if (iter.overflowReport)
+					atomicOr(const_cast<PxU32*>(iter.overflowReport), 2u);
 				continue;
 			}
 
@@ -621,6 +625,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuCompileFemFemAttachL
 		if (fIdx >= iter.softFemAttachCapacity)
 		{
 			atomicOr(&iter.softCouplingCounters->overflow, 1u);
+			if (iter.overflowReport)
+				atomicOr(const_cast<PxU32*>(iter.overflowReport), 4u);
 			return;
 		}
 		AvbdGpuFemAttachRow row = {};
@@ -727,6 +733,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuCompileFemFemAttachL
 		if (fIdx >= iter.softFemAttachCapacity)
 		{
 			atomicOr(&iter.softCouplingCounters->overflow, 1u);
+			if (iter.overflowReport)
+				atomicOr(const_cast<PxU32*>(iter.overflowReport), 4u);
 			return;
 		}
 		AvbdGpuFemAttachRow row = {};

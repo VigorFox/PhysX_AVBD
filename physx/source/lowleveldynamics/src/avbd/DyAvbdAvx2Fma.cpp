@@ -1282,11 +1282,11 @@ PX_FORCE_INLINE void fmaSum4x8(__m256 a, __m256 b, __m256 c, __m256 d, __m256 bi
     _mm_storeu_ps(out, total);
     oa = out[0]; ob = out[1]; oc = out[2]; od = out[3];
 }
-PX_FORCE_INLINE __m256 fmaRsqrtNr(__m256 x)
+PX_FORCE_INLINE __m256 fmaRsqrtExact(__m256 x)
 {
-    const __m256 r = _mm256_rsqrt_ps(x);
-    const __m256 xr = _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), x), r);
-    return _mm256_mul_ps(r, _mm256_fnmadd_ps(xr, r, _mm256_set1_ps(1.5f)));
+    // Use IEEE-754 sqrt + div instead of _mm256_rsqrt_ps so Intel and AMD CPUs
+    // produce identical normals and hinge energies without vendor ROM drift.
+    return _mm256_div_ps(_mm256_set1_ps(1.0f), _mm256_sqrt_ps(x));
 }
 PX_FORCE_INLINE float fmaMin8(__m256 m)
 {
@@ -1437,7 +1437,7 @@ void avbdHingeBatch8FmaImpl(AvbdHingeBatch8Args& a, float)
         return;
     }
     out.areaRatio = PxSqrt(minRsq);
-    const __m256 invR0 = fmaRsqrtNr(r0sq), invR1 = fmaRsqrtNr(r1sq);
+    const __m256 invR0 = fmaRsqrtExact(r0sq), invR1 = fmaRsqrtExact(r1sq);
     const Fma8Vec3 n0 = fmaMul(raw0, invR0), n1 = fmaMul(raw1, invR1);
     const __m256 k = _mm256_loadu_ps(stiffness), rc = _mm256_loadu_ps(cosines), rs = _mm256_loadu_ps(sines);
     const __m256 one = _mm256_set1_ps(1.0f), zero = _mm256_setzero_ps();
@@ -1462,7 +1462,7 @@ void avbdHingeBatch8FmaImpl(AvbdHingeBatch8Args& a, float)
         out.valid = false;
         return;
     }
-    const __m256 invLen = fmaRsqrtNr(hSq);
+    const __m256 invLen = fmaRsqrtExact(hSq);
     const __m256 length = _mm256_mul_ps(hSq, invLen);
     const Fma8Vec3 axis = fmaMul(h, invLen);
     const __m256 cosine = fmaDot(n0, n1), sine = fmaDot(axis, fmaCross(n0, n1));
@@ -1530,10 +1530,10 @@ void avbdVolumeBatch8FmaImpl(AvbdVolumeBatch8Args& a, float)
     {
         const PxU32 i = lane < a.count ? lane : 0u;
         const auto& r = *a.rest[i];
-        sh[0][lane] = float(r.shape[1].x); sh[1][lane] = float(r.shape[2].x); sh[2][lane] = float(r.shape[3].x);
-        sh[3][lane] = float(r.shape[1].y); sh[4][lane] = float(r.shape[2].y); sh[5][lane] = float(r.shape[3].y);
-        sh[6][lane] = float(r.shape[1].z); sh[7][lane] = float(r.shape[2].z); sh[8][lane] = float(r.shape[3].z);
-        const auto sc = r.shape[a.corner[i]];
+        sh[0][lane] = float(r.shape[0].x); sh[1][lane] = float(r.shape[1].x); sh[2][lane] = float(r.shape[2].x);
+        sh[3][lane] = float(r.shape[0].y); sh[4][lane] = float(r.shape[1].y); sh[5][lane] = float(r.shape[2].y);
+        sh[6][lane] = float(r.shape[0].z); sh[7][lane] = float(r.shape[1].z); sh[8][lane] = float(r.shape[2].z);
+        const auto sc = r.cornerShape(a.corner[i]);
         sh[9][lane]  = float(sc.x); sh[10][lane] = float(sc.y); sh[11][lane] = float(sc.z);
         sh[12][lane] = float(r.volume);
         sh[13][lane] = float(a.mu[i]);

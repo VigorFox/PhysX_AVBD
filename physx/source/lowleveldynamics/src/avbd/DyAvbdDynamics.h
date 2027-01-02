@@ -46,6 +46,7 @@
 #include "avbd/DyAvbdContactGeometry.h"
 #include "avbd/DyAvbdVbd.h"
 #include "avbd/DyKernelTable.h"
+#include "avbd/DyAvbdCpuBatch.h"
 #include "DyAvbdCpuSoftAccess.h"
 #include "foundation/PxVec3.h"
 #include "foundation/PxQuat.h"
@@ -107,13 +108,76 @@ struct AvbdAxialMotion
 	}
 };
 
+struct AvbdSym6
+{
+	PxReal v[21];
+
+	PX_CUDA_CALLABLE PX_FORCE_INLINE static PxU32 index(PxU32 r, PxU32 c)
+	{
+		const PxU32 lo = r <= c ? r : c;
+		const PxU32 hi = r <= c ? c : r;
+		return ((lo * (11u - lo)) >> 1) + hi;
+	}
+	PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal operator()(PxU32 r, PxU32 c) const
+	{
+		return v[index(r, c)];
+	}
+	PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal& at(PxU32 r, PxU32 c)
+	{
+		return v[index(r, c)];
+	}
+	PX_CUDA_CALLABLE PX_FORCE_INLINE void setZero()
+	{
+		for(PxU32 i = 0; i < 21; ++i)
+			v[i] = 0.0f;
+	}
+};
+
+// Out-of-line embedded Featherstone ADMM / Block-GS proxy state.
+// Allocated only for movable reduced-coordinate articulation links so ordinary
+// rigid bodies pay zero memory or cache overhead.
+struct AvbdArticProxy
+{
+	AvbdSym6 baseEffMass;
+	AvbdSym6 movEffMass;
+	AvbdSym6 effMassInvH2;
+	PxReal forceBias[6];
+	PxVec3 fsPos;
+	PxReal effScale;
+	PxQuat fsRot;
+	PxVec3 impLin;
+	PxReal baseInvMass;
+	PxVec3 impAng;
+	PxVec3 baseInvInertia;
+};
+
+// Hot-first cache-line layout:
+//   Cache line 0 (64 B): live pose (p, q), inertial targets (pHat, qHat), invMass, massInvH2
+//   Cache line 1 (64 B): inertiaWorldInvH2, invInertia, articProxy pointer, compact flags
+//   Cold tail (~196 B):  start/lin poses, velocities, host pointers, axial projector
 struct AvbdSolverBody
 {
-	AvbdAxialMotion motion;
+	// --- Cache line 0 (64 B) ---
 	PxVec3 p;
+	PxReal invMass;
 	PxQuat q;
 	PxVec3 pHat;
+	PxReal massInvH2;
 	PxQuat qHat;
+
+	// --- Cache line 1 (64 B) ---
+	PxMat33 inertiaWorldInvH2;
+	PxVec3 invInertia;
+	AvbdArticProxy* articProxy;
+	PxU8 hasArticEffMass;
+	PxU8 isKinematic;
+	PxU8 disableGravity;
+	PxU8 hasStaticTouch;
+	PxU8 hasContact;
+	bool hasVelocityProjection;
+	PxU8 padFlags[2];
+
+	// --- Cold body state (read only in prepare / dual-start / velocity / publish) ---
 	PxVec3 pStart;
 	PxQuat qStart;
 	PxVec3 pLin;
@@ -124,38 +188,13 @@ struct AvbdSolverBody
 	// heterogeneous material row has closed. Host state is published once.
 	PxVec3 outputLinVel;
 	PxVec3 outputAngVel;
-	PxReal invMass;
-	PxVec3 invInertia;
-	// Frozen BDF1 metric, compiled once from qStart and dt.  The nonlinear
-	// primal reuses it on every GS sweep.
-	PxReal massInvH2;
-	PxMat33 inertiaWorldInvH2;
 	PxMat33 invInertiaWorld;
-	PxU8 disableGravity;
-	PxU8 isKinematic;
-	PxU8 hasStaticTouch;
-	PxU8 hasContact;
+	AvbdAxialMotion motion;
 	PxReal maxContactImpulse;
+	PxU32 linkIndex;
 	PxsBodyCore* core;
 	PxsRigidBody* rigid;
 	FeatherstoneArticulation* artic;
-	PxU32 linkIndex;
-	// Embedded Featherstone ADMM / Block-GS proxy coupling state.
-	PxU8 hasArticEffMass;
-	bool hasVelocityProjection;
-	PxReal articEffScale;
-	PxReal articBaseInvMass;
-	PxVec3 articBaseInvInertia;
-	PxReal articRespExact[6][6];
-	PxReal articRespReg[6][6];
-	PxReal articBaseEffMass[6][6];
-	PxReal articMovEffMass[6][6];
-	PxReal articEffMassInvH2[6][6];
-	PxVec3 articFsPos;
-	PxQuat articFsRot;
-	PxVec3 articImpLin;
-	PxVec3 articImpAng;
-	PxReal articForceBias[6];
 };
 
 // A candidate owns only a pose. All reference epochs and certificates are
@@ -315,7 +354,6 @@ struct AvbdContactWarm
 	PxVec3 rA;
 	PxVec3 rB;
 	PxVec3 t0;
-	PxVec3 t1;
 	PxReal lambda;
 	PxReal lambdaT0;
 	PxReal lambdaT1;
@@ -324,6 +362,7 @@ struct AvbdContactWarm
 	PxReal rhoT1;
 	PxReal contactOffset;
 	PxU8 stick;
+	PX_FORCE_INLINE PxVec3 tangent1() const { return n.cross(t0); }
 };
 
 // Per-step velocity complementarity program.  Quantities derived from the
@@ -521,15 +560,11 @@ public:
 	{
 		return PxSolverType::eAVBD;
 	}
-	static bool isFeatherstoneCouplingEnabled()
-	{
-		const char* env = std::getenv("PHYSX_AVBD_EXPERIMENTAL_FEATHERSTONE");
-		return !(env && env[0] == '0' && env[1] == '\0');
-	}
 	virtual bool supportsReducedCoordinateArticulations() const PX_OVERRIDE
 	{
-		return isFeatherstoneCouplingEnabled();
+		return mAvbdConfig.flags.isSet(PxAvbdConfigFlag::eENABLE_FEATHERSTONE_COUPLING);
 	}
+	virtual void onAvbdConfigUpdated() PX_OVERRIDE;
     virtual void invalidateConstraint(const Constraint* constraint) PX_OVERRIDE;
 	virtual bool usesInertialDcdContactQuery() const PX_OVERRIDE { return true; }
 
@@ -893,7 +928,7 @@ private:
     struct LoopJob {PxU32 root,pivot;};
     PxArray<LoopJob> mLoopJobs;
     PxArray<PxU32> mLoopOwners;
-    struct LoopWave {PxU32 count,start[64],end[64],beginOwner,endOwner,forks;};
+    struct LoopWave {PxU32 count,start[AvbdCpuBatch::TaskLimit],end[AvbdCpuBatch::TaskLimit],beginOwner,endOwner,forks;};
     PxArray<AvbdReadyTask*> mReadyTasks;
     bool dispatchReadyWave(const LoopWave& w);
     void runReadySeed(unsigned first,unsigned end,bool parallel);
@@ -1058,6 +1093,7 @@ private:
 		volatile PxI32 stepAnyScaleBoosted = 0;
 	};
 	AvbdFeatherstoneCouplingScratch mFeatherstoneScratch;
+	PxArray<AvbdArticProxy> mArticProxies;
 	PxArray<AvbdContactWarm> mContactWarm, mPreviousContactWarm;
 	AvbdContactWarmIndex mContactWarmIndex;
     PxArray<NpImpulseOutput> mNpImpulseOutputs;
@@ -1287,12 +1323,12 @@ private:
             PxMemZero(localWaveTaskThreads, sizeof(localWaveTaskThreads));
             PxMemZero(localTrace, sizeof(localTrace));
         }
-        PxU64 localWaveTaskTicks[128] = {};
-        StepState::HotItem hotItems[128] = {};
-        PxU64 localWaveTaskStarts[128] = {};
-        PxU64 localWaveTaskReady[128] = {};
-        PxU64 localWaveTaskThreads[128] = {};
-        PxU64 localTrace[128][4] = {};
+        PxU64 localWaveTaskTicks[1024] = {};
+        StepState::HotItem hotItems[1024] = {};
+        PxU64 localWaveTaskStarts[1024] = {};
+        PxU64 localWaveTaskReady[1024] = {};
+        PxU64 localWaveTaskThreads[1024] = {};
+        PxU64 localTrace[1024][4] = {};
     };
     AvbdStepProfileScratch* mProfileScratch=NULL;
     AvbdLocalWork* mLocalWork=NULL;
@@ -1305,6 +1341,10 @@ private:
 	PxArray<PxU32> mPrimalIdleIteration,mPrimalChangedIteration,mPrimalIdleSkips;
 	PxArray<AvbdLocalTetScratch> mLocalTetScratch;
 	volatile PxI32 mActivePrimalTasks=0,mPeakPrimalTasks=0;
+	bool mEnvCommonStepRequested=false;
+	bool mEnvCommonStepInvalid=false;
+	bool mEnvLocalBudgetRequested=false;
+	bool mEnvLocalBudgetInvalid=false;
     struct TreePhaseProfile
     {
         PxU64 span, work, longest, boundaryWait, waves, retryWaves;

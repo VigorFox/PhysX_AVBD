@@ -34,6 +34,8 @@
 AVBD_SHEET_FN void recenterSurfaceEndPlanes(const SurfaceTable& t,
     const SurfaceView& cloth, PxU32 tid, PxU32 stride, PxU32 end = PX_MAX_U32)
 {
+    if (t.disableSelfCollision || !t.featureCount || !t.features || t.featureCapacity == 0u)
+        return;
     const PxU32 count = PxMin(*t.featureCount, t.featureCapacity);
     for (PxU32 j = tid; j < count && j < end; j += stride)
     {

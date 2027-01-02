@@ -122,8 +122,9 @@ PxgVec3 avbdParticleEvalRigidDispSpv(
         return pxgVec3Zero();
     }
     const AvbdGpuLivePose lp = iter.livePoses[row.bodyId];
+    const PxgTransform t0 = iter.bodiesCold[row.bodyId].startPose;
     outRArm = pxgQuatRotate(lp.q, row.localAnchor);
-    return (lp.p + outRArm) - row.startAnchor;
+    return (lp.p + outRArm) - (t0.p + pxgQuatRotate(t0.q, row.localAnchor));
 }
 
 void avbdParticleZeroContactRow(out AvbdGpuParticleContactRow row)
@@ -132,18 +133,17 @@ void avbdParticleZeroContactRow(out AvbdGpuParticleContactRow row)
     row.gap = 0.0f;
     row.localAnchor = pxgVec3Zero();
     row.rho = 0.0f;
-    row.startAnchor = pxgVec3Zero();
-    row.rhoT = 0.0f;
     row.dual = pxgVec3Zero();
     row.friction = 0.0f;
-    row.adhesion = 0.0f;
-    row.adhesionRadius = 0.0f;
-    row.invMassP = 0.0f;
-    row.pad0 = 0.0f;
     row.bodyId = 0u;
-    row.particleSysId = 0u;
     row.particleIdx = 0u;
-    row.flags = 0u;
+    row.sysAndFlags = 0u;
+    row.invMassP = 0.0f;
+}
+
+float avbdPfemWeightSpv(AvbdGpuParticleFemContactRow row, uint k)
+{
+    return (k < 3u) ? row.weights[k] : (1.0f - row.weights[0] - row.weights[1] - row.weights[2]);
 }
 
 [shader("compute")]
@@ -261,8 +261,6 @@ void avbdGpuParticlePrepareContactsLaunch(
         const uint mi = uint(phaseToMat[group]);
         uint8_t* matPtr = psMaterials + uint64_t(mi) * uint64_t(matStride);
         const float matFriction = avbdSpvLdF32(matPtr, 0u);
-        const float matAdhesion = avbdSpvLdF32(matPtr, 8u);
-        const float matAdhesionRadiusScale = avbdSpvLdF32(matPtr, 16u);
 
         const PxgVec3 pOrig = pxgVec3(origPos4.x, origPos4.y, origPos4.z);
         const PxgVec3 pSurf = pOrig - nUnit * g0;
@@ -277,24 +275,21 @@ void avbdGpuParticlePrepareContactsLaunch(
         }
 
         const float massP = 1.0f / invMassP;
-        const float rho = isDyn ? (outerItersF * massP * invH2) : (200.0f * massP * invH2);
-        const float rhoT = rho / AVBD_CONTACT_CONDITIONING;
+        const float boundaryScale = (iter.particleBoundaryStiffnessScale > 0.0f)
+            ? iter.particleBoundaryStiffnessScale : 200.0f;
+        const float rho = isDyn ? (outerItersF * massP * invH2) : (boundaryScale * massP * invH2);
 
         row.normal = nUnit;
         row.gap = g0;
         row.localAnchor = localAnchor;
         row.rho = rho;
-        row.startAnchor = pSurf;
-        row.rhoT = rhoT;
         row.dual = pxgVec3Zero();
         row.friction = max(0.0f, matFriction);
-        row.adhesion = max(0.0f, matAdhesion);
-        row.adhesionRadius = (matAdhesionRadiusScale > 1.0f) ? (restOffset * (matAdhesionRadiusScale - 1.0f)) : 0.0f;
-        row.invMassP = invMassP;
         row.bodyId = bodyId;
-        row.particleSysId = particleSysId;
         row.particleIdx = particleIdx;
-        row.flags = AVBD_PARTICLE_CONTACT_ACTIVE | (isDyn ? AVBD_PARTICLE_CONTACT_DYNAMIC_RIGID : 0u);
+        const uint rowFlags = AVBD_PARTICLE_CONTACT_ACTIVE | (isDyn ? AVBD_PARTICLE_CONTACT_DYNAMIC_RIGID : 0u);
+        row.sysAndFlags = (particleSysId << 4u) | (rowFlags & 0xFu);
+        row.invMassP = invMassP;
 
         if (isDyn)
         {
@@ -380,10 +375,12 @@ void avbdGpuParticleAccumRigidWrenchLaunch(
         if (i < numContacts)
         {
             const AvbdGpuParticleContactRow row = iter.particleContactRows[i];
+            const uint rFlags = row.sysAndFlags & 0xFu;
             const uint want = AVBD_PARTICLE_CONTACT_ACTIVE | AVBD_PARTICLE_CONTACT_DYNAMIC_RIGID;
-            if ((row.flags & want) == want && row.bodyId > 0u && row.bodyId < iter.totalBodies)
+            if ((rFlags & want) == want && row.bodyId > 0u && row.bodyId < iter.totalBodies)
             {
-                uint8_t* psPtr = particleSystems + uint64_t(row.particleSysId) * uint64_t(AVBD_PARTICLE_SYSTEM_STRIDE);
+                const uint pSysId = row.sysAndFlags >> 4u;
+                uint8_t* psPtr = particleSystems + uint64_t(pSysId) * uint64_t(AVBD_PARTICLE_SYSTEM_STRIDE);
                 float4* sortedDp = *((float4**)(psPtr + 160u));
                 const float4 dp4 = sortedDp[row.particleIdx];
                 const PxgVec3 dp = pxgVec3(dp4.x, dp4.y, dp4.z);
@@ -392,8 +389,9 @@ void avbdGpuParticleAccumRigidWrenchLaunch(
                 const PxgVec3 rigidDisp = avbdParticleEvalRigidDispSpv(iter, row, rArm);
                 const PxgVec3 delta = dp - rigidDisp * timeAlpha;
 
+                const float rhoT = row.rho * (1.0f / AVBD_CONTACT_CONDITIONING);
                 const AvbdSoftContactEval ev = avbdSoftEvalContactLaw(
-                    row.normal, row.gap, row.rho, row.rhoT, row.friction, row.dual, delta);
+                    row.normal, row.gap, row.rho, rhoT, row.friction, row.dual, delta);
 
                 if (ev.sn > 0.0f || pxgDot(ev.force, ev.force) > 0.0f)
                 {
@@ -519,10 +517,12 @@ void avbdGpuParticleProjectContactsLaunch(
     for (uint i = tid; i < numContacts; i += stride)
     {
         AvbdGpuParticleContactRow row = iter.particleContactRows[i];
-        if ((row.flags & AVBD_PARTICLE_CONTACT_ACTIVE) == 0u)
+        const uint rFlags = row.sysAndFlags & 0xFu;
+        if ((rFlags & AVBD_PARTICLE_CONTACT_ACTIVE) == 0u)
             continue;
 
-        uint8_t* psPtr = particleSystems + uint64_t(row.particleSysId) * uint64_t(AVBD_PARTICLE_SYSTEM_STRIDE);
+        const uint pSysId = row.sysAndFlags >> 4u;
+        uint8_t* psPtr = particleSystems + uint64_t(pSysId) * uint64_t(AVBD_PARTICLE_SYSTEM_STRIDE);
         const uint pIdx = row.particleIdx;
         float4* sortedDp = *((float4**)(psPtr + 160u));
         float4* sortedVel = *((float4**)(psPtr + 32u));
@@ -537,10 +537,11 @@ void avbdGpuParticleProjectContactsLaunch(
 
         const float massP = (row.invMassP > 0.0f) ? (1.0f / row.invMassP) : 0.0f;
         const float physRho = massP * invH2;
-        if ((row.flags & AVBD_PARTICLE_CONTACT_DYNAMIC_RIGID) != 0u)
+        if ((rFlags & AVBD_PARTICLE_CONTACT_DYNAMIC_RIGID) != 0u)
         {
+            const float rhoT = row.rho * (1.0f / AVBD_CONTACT_CONDITIONING);
             const AvbdSoftContactEval evDual = avbdSoftEvalContactLaw(
-                row.normal, row.gap, row.rho, row.rhoT, row.friction, row.dual, delta);
+                row.normal, row.gap, row.rho, rhoT, row.friction, row.dual, delta);
             iter.particleContactRows[i].dual = evDual.force;
         }
 
@@ -549,7 +550,9 @@ void avbdGpuParticleProjectContactsLaunch(
         const PxgVec3 subSlip = subRel - row.normal * pxgDot(subRel, row.normal);
         const PxgVec3 deltaProj = row.normal * pxgDot(delta, row.normal) + subSlip;
 
-        const float projRho = 200.0f * physRho;
+        const float boundaryScale = (iter.particleBoundaryStiffnessScale > 0.0f)
+            ? iter.particleBoundaryStiffnessScale : 200.0f;
+        const float projRho = boundaryScale * physRho;
         const float projFric = (projRho > 0.0f) ? (row.friction * (physRho / projRho)) : 0.0f;
 
         const AvbdSoftContactEval ev = avbdSoftEvalContactLaw(
@@ -579,7 +582,9 @@ void avbdGpuParticleProjectContactsLaunch(
             pxgAtomicAdd(hessAccum + fOff + 2u, diagH.z);
             if (timeAlpha <= invOuterIters * 1.5f)
             {
-                const float excessPen = -row.gap - 0.20f * restOffset;
+                const float splitFrac = (iter.particleSplitImpulseThreshold >= 0.0f)
+                    ? iter.particleSplitImpulseThreshold : 0.20f;
+                const float excessPen = -row.gap - splitFrac * restOffset;
                 if (excessPen > 0.0f)
                     pxgAtomicAdd(hessAccum + fOff + 3u, excessPen);
             }
@@ -793,18 +798,14 @@ void avbdGpuParticleFemPrepareLaunch(
             row.gap = g0;
             row.dual = pxgVec3Zero();
             row.rho = rho;
-            for (uint k = 0u; k < 4u; ++k)
-            {
+            for (uint k = 0u; k < 3u; ++k)
                 row.weights[k] = wts[k];
+            for (uint k = 0u; k < 4u; ++k)
                 row.nodes[k] = nodes[k];
-            }
-            row.particleSysId = pSysId;
             row.particleIdx = pIdx;
-            row.actorSlot = cSlot;
             row.femVertBase = desc.activeClothVertOffsets[actCloth];
+            row.sysAndSlot = (pSysId << 16u) | (cSlot & 0xFFFFu);
             row.friction = 0.5f * (max(0.0f, psFric) + max(0.0f, clothFric));
-            row.invMassP = pNp4.w;
-            row.rhoT = rho / AVBD_CONTACT_CONDITIONING;
             row.arityAndFlags = (arity & 7u) | (AVBD_PFEM_ACTIVE << 4u);
             desc.rows[rIdx] = row;
 
@@ -926,18 +927,14 @@ void avbdGpuParticleFemPrepareLaunch(
             row.gap = g0;
             row.dual = pxgVec3Zero();
             row.rho = rho;
-            for (uint k = 0u; k < 4u; ++k)
-            {
+            for (uint k = 0u; k < 3u; ++k)
                 row.weights[k] = wts[k];
+            for (uint k = 0u; k < 4u; ++k)
                 row.nodes[k] = nodes[k];
-            }
-            row.particleSysId = pSysId;
             row.particleIdx = pIdx;
-            row.actorSlot = actVol;
             row.femVertBase = desc.totalClothVerts;
+            row.sysAndSlot = (pSysId << 16u) | (actVol & 0xFFFFu);
             row.friction = 0.5f * (max(0.0f, psFric) + max(0.0f, volFric));
-            row.invMassP = pNp4.w;
-            row.rhoT = rho / AVBD_CONTACT_CONDITIONING;
             row.arityAndFlags = (arity & 7u) | ((AVBD_PFEM_ACTIVE | AVBD_PFEM_IS_VOLUME) << 4u);
             desc.rows[rIdx] = row;
         }
@@ -1023,7 +1020,9 @@ void avbdGpuParticleFemAccumLoadsLaunch(
             continue;
         const uint arity = row.arityAndFlags & 7u;
 
-        uint8_t* psPtr = desc.particleSystems + uint64_t(row.particleSysId) * uint64_t(AVBD_PARTICLE_SYSTEM_STRIDE);
+        const uint pSysId = row.sysAndSlot >> 16u;
+        const uint aSlot = row.sysAndSlot & 0xFFFFu;
+        uint8_t* psPtr = desc.particleSystems + uint64_t(pSysId) * uint64_t(AVBD_PARTICLE_SYSTEM_STRIDE);
         const uint pIdx = row.particleIdx;
         float4* sortedPos = *((float4**)(psPtr + 24u));
         float4* sortedOrigPos = *((float4**)(psPtr + 392u));
@@ -1043,26 +1042,27 @@ void avbdGpuParticleFemAccumLoadsLaunch(
             {
                 const uint v = row.nodes[k];
                 invMassV[k] = vp.invMass[v];
-                qDisp = qDisp + (vp.posCurr[v] - vp.posStart[v]) * row.weights[k];
+                qDisp = qDisp + (vp.posCurr[v] - vp.posStart[v]) * avbdPfemWeightSpv(row, k);
             }
         }
         else
         {
-            const AvbdSurfClothViewSpv cl = avbdSurfLdClothSpv(desc.cloths, row.actorSlot);
-            const uint actCloth = desc.clothSlotToActive[row.actorSlot];
+            const AvbdSurfClothViewSpv cl = avbdSurfLdClothSpv(desc.cloths, aSlot);
+            const uint actCloth = desc.clothSlotToActive[aSlot];
             const AvbdSurfTableSpv tab = desc.clothTables[actCloth];
             for (uint k = 0u; k < arity; ++k)
             {
                 const uint v = row.nodes[k];
                 const float4 v4 = cl.positionInvMass[v];
                 invMassV[k] = v4.w;
-                qDisp = qDisp + (pxgVec3(v4.x, v4.y, v4.z) - tab.state[v].start) * row.weights[k];
+                qDisp = qDisp + (pxgVec3(v4.x, v4.y, v4.z) - tab.state[v].start) * avbdPfemWeightSpv(row, k);
             }
         }
 
         const PxgVec3 delta = dpP - qDisp * timeAlpha;
+        const float rhoT = row.rho * (1.0f / AVBD_CONTACT_CONDITIONING);
         const AvbdSoftContactEval ev = avbdSoftEvalContactLaw(
-            row.normal, row.gap, row.rho, row.rhoT, row.friction, row.dual, delta);
+            row.normal, row.gap, row.rho, rhoT, row.friction, row.dual, delta);
         if (ev.sn == 0.0f && pxgDot(ev.force, ev.force) == 0.0f)
             continue;
 
@@ -1077,7 +1077,7 @@ void avbdGpuParticleFemAccumLoadsLaunch(
             const uint gv = row.femVertBase + row.nodes[k];
             if (gv >= desc.totalFemVerts)
                 continue;
-            const float b = row.weights[k];
+            const float b = avbdPfemWeightSpv(row, k);
             const float ab2 = timeAlpha * b * b;
             AvbdGpuParticleFemVertLoad* dst = &desc.vertLoads[gv];
             pxgAtomicAdd(&dst->gx, -b * ev.force.x);
@@ -1103,6 +1103,7 @@ void avbdGpuParticleFemProjectLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
+    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
     const AvbdGpuParticleFemDescSpv desc = *descPtr;
     if (uint64_t(desc.rows) == 0ull || uint64_t(desc.rowCount) == 0ull || uint64_t(desc.particleSystems) == 0ull)
         return;
@@ -1125,7 +1126,9 @@ void avbdGpuParticleFemProjectLaunch(
             continue;
         const uint arity = row.arityAndFlags & 7u;
 
-        uint8_t* psPtr = desc.particleSystems + uint64_t(row.particleSysId) * uint64_t(AVBD_PARTICLE_SYSTEM_STRIDE);
+        const uint pSysId = row.sysAndSlot >> 16u;
+        const uint aSlot = row.sysAndSlot & 0xFFFFu;
+        uint8_t* psPtr = desc.particleSystems + uint64_t(pSysId) * uint64_t(AVBD_PARTICLE_SYSTEM_STRIDE);
         const uint pIdx = row.particleIdx;
         float4* sortedPos = *((float4**)(psPtr + 24u));
         float4* sortedOrigPos = *((float4**)(psPtr + 392u));
@@ -1146,26 +1149,27 @@ void avbdGpuParticleFemProjectLaunch(
             for (uint k = 0u; k < arity; ++k)
             {
                 const uint v = row.nodes[k];
-                qDisp = qDisp + (vp.posCurr[v] - vp.posStart[v]) * row.weights[k];
+                qDisp = qDisp + (vp.posCurr[v] - vp.posStart[v]) * avbdPfemWeightSpv(row, k);
             }
         }
         else
         {
-            const AvbdSurfClothViewSpv cl = avbdSurfLdClothSpv(desc.cloths, row.actorSlot);
-            const uint actCloth = desc.clothSlotToActive[row.actorSlot];
+            const AvbdSurfClothViewSpv cl = avbdSurfLdClothSpv(desc.cloths, aSlot);
+            const uint actCloth = desc.clothSlotToActive[aSlot];
             const AvbdSurfTableSpv tab = desc.clothTables[actCloth];
             for (uint k = 0u; k < arity; ++k)
             {
                 const uint v = row.nodes[k];
                 const float4 v4 = cl.positionInvMass[v];
-                qDisp = qDisp + (pxgVec3(v4.x, v4.y, v4.z) - tab.state[v].start) * row.weights[k];
+                qDisp = qDisp + (pxgVec3(v4.x, v4.y, v4.z) - tab.state[v].start) * avbdPfemWeightSpv(row, k);
             }
         }
 
         const PxgVec3 delta = dpP - qDisp * timeAlpha;
 
+        const float rhoT = row.rho * (1.0f / AVBD_CONTACT_CONDITIONING);
         const AvbdSoftContactEval evDual = avbdSoftEvalContactLaw(
-            row.normal, row.gap, row.rho, row.rhoT, row.friction, row.dual, delta);
+            row.normal, row.gap, row.rho, rhoT, row.friction, row.dual, delta);
         desc.rows[i].dual = evDual.force;
 
         const float4 v4 = sortedVel[pIdx];
@@ -1173,9 +1177,11 @@ void avbdGpuParticleFemProjectLaunch(
         const PxgVec3 subSlip = subRel - row.normal * pxgDot(subRel, row.normal);
         const PxgVec3 deltaProj = row.normal * pxgDot(delta, row.normal) + subSlip;
 
-        const float massP = (row.invMassP > 0.0f) ? (1.0f / row.invMassP) : 0.0f;
+        const float massP = (p04.w > 0.0f) ? (1.0f / p04.w) : 0.0f;
         const float physRho = massP * invH2;
-        const float projRho = 200.0f * physRho;
+        const float boundaryScale = (iter.particleBoundaryStiffnessScale > 0.0f)
+            ? iter.particleBoundaryStiffnessScale : 200.0f;
+        const float projRho = boundaryScale * physRho;
         const float projFric = (projRho > 0.0f) ? (row.friction * (physRho / projRho)) : 0.0f;
         const AvbdSoftContactEval ev = avbdSoftEvalContactLaw(
             row.normal, row.gap, projRho, projRho, projFric, pxgVec3Zero(), deltaProj);
@@ -1204,7 +1210,9 @@ void avbdGpuParticleFemProjectLaunch(
             pxgAtomicAdd(hessAccum + fOff + 2u, diagH.z);
             if (timeAlpha <= invOuterIters * 1.5f)
             {
-                const float excessPen = -row.gap - 0.20f * restOffset;
+                const float splitFrac = (iter.particleSplitImpulseThreshold >= 0.0f)
+                    ? iter.particleSplitImpulseThreshold : 0.20f;
+                const float excessPen = -row.gap - splitFrac * restOffset;
                 if (excessPen > 0.0f)
                     pxgAtomicAdd(hessAccum + fOff + 3u, excessPen);
             }
@@ -1291,8 +1299,8 @@ AvbdGpuParticleFemDescWgsl avbdPartLdFemDescWgsl(uint b)
 }
 
 PxgVec3 avbdParticleEvalRigidDispWgsl(
-    uint livePoses, uint totalBodies, uint bodyId,
-    PxgVec3 localAnchor, PxgVec3 startAnchor,
+    uint livePoses, uint bodiesCold, uint totalBodies, uint bodyId,
+    PxgVec3 localAnchor,
     out PxgVec3 outRArm)
 {
     if (bodyId == 0u || bodyId >= totalBodies)
@@ -1303,13 +1311,14 @@ PxgVec3 avbdParticleEvalRigidDispWgsl(
     const uint lpBase = livePoses + bodyId * 32u;
     const PxgVec3 lpP = pxgArenaLdVec3(lpBase + 0u);
     const PxgQuat lpQ = pxgArenaLdQuat(lpBase + 16u);
+    const PxgTransform t0 = pxgArenaLdTransform(bodiesCold + bodyId * 112u + 0u);
     outRArm = pxgQuatRotate(lpQ, localAnchor);
-    return (lpP + outRArm) - startAnchor;
+    return (lpP + outRArm) - (t0.p + pxgQuatRotate(t0.q, localAnchor));
 }
 
 void avbdParticleZeroContactRowWgsl(uint rowAddr)
 {
-    for (uint k = 0u; k < 24u; ++k)
+    for (uint k = 0u; k < 16u; ++k)
         pxgArenaSetU(rowAddr + k * 4u, 0u);
 }
 
@@ -1342,7 +1351,7 @@ void avbdGpuParticlePrepareContactsLaunch(
 
     for (uint i = tid; i < numContacts; i += stride)
     {
-        const uint rowAddr = iter.particleContactRows + i * 96u;
+        const uint rowAddr = iter.particleContactRows + i * 64u;
         const uint cAddr = rawContacts + i * 32u;
         const float4 nPen = pxgArenaLdFloat4(cAddr + 0u);
         const PxgNodeIndexWgsl rigidId = pxgArenaLdNodeIndexWgsl(cAddr + 16u);
@@ -1427,8 +1436,6 @@ void avbdGpuParticlePrepareContactsLaunch(
         const uint mi = pxgArenaLdU16(phaseToMat + group * 2u);
         const uint matAddr = psMaterials + mi * matStride;
         const float matFriction = pxgArenaF(matAddr + 0u);
-        const float matAdhesion = pxgArenaF(matAddr + 8u);
-        const float matAdhesionRadiusScale = pxgArenaF(matAddr + 16u);
 
         const PxgVec3 pOrig = pxgVec3(origPos4.x, origPos4.y, origPos4.z);
         const PxgVec3 pSurf = pOrig - nUnit * g0;
@@ -1443,25 +1450,21 @@ void avbdGpuParticlePrepareContactsLaunch(
         }
 
         const float massP = 1.0f / invMassP;
-        const float rho = isDyn ? (outerItersF * massP * invH2) : (200.0f * massP * invH2);
-        const float rhoT = rho / AVBD_CONTACT_CONDITIONING;
+        const float boundaryScale = (iter.particleBoundaryStiffnessScale > 0.0f)
+            ? iter.particleBoundaryStiffnessScale : 200.0f;
+        const float rho = isDyn ? (outerItersF * massP * invH2) : (boundaryScale * massP * invH2);
 
         pxgArenaStVec3(rowAddr + 0u, nUnit);
         pxgArenaSetF(rowAddr + 12u, g0);
         pxgArenaStVec3(rowAddr + 16u, localAnchor);
         pxgArenaSetF(rowAddr + 28u, rho);
-        pxgArenaStVec3(rowAddr + 32u, pSurf);
-        pxgArenaSetF(rowAddr + 44u, rhoT);
-        pxgArenaStVec3(rowAddr + 48u, pxgVec3Zero());
-        pxgArenaSetF(rowAddr + 60u, max(0.0f, matFriction));
-        pxgArenaSetF(rowAddr + 64u, max(0.0f, matAdhesion));
-        pxgArenaSetF(rowAddr + 68u, (matAdhesionRadiusScale > 1.0f) ? (restOffset * (matAdhesionRadiusScale - 1.0f)) : 0.0f);
-        pxgArenaSetF(rowAddr + 72u, invMassP);
-        pxgArenaSetF(rowAddr + 76u, 0.0f);
-        pxgArenaSetU(rowAddr + 80u, bodyId);
-        pxgArenaSetU(rowAddr + 84u, particleSysId);
-        pxgArenaSetU(rowAddr + 88u, particleIdx);
-        pxgArenaSetU(rowAddr + 92u, AVBD_PARTICLE_CONTACT_ACTIVE | (isDyn ? AVBD_PARTICLE_CONTACT_DYNAMIC_RIGID : 0u));
+        pxgArenaStVec3(rowAddr + 32u, pxgVec3Zero());
+        pxgArenaSetF(rowAddr + 44u, max(0.0f, matFriction));
+        pxgArenaSetU(rowAddr + 48u, bodyId);
+        pxgArenaSetU(rowAddr + 52u, particleIdx);
+        const uint rowFlags = AVBD_PARTICLE_CONTACT_ACTIVE | (isDyn ? AVBD_PARTICLE_CONTACT_DYNAMIC_RIGID : 0u);
+        pxgArenaSetU(rowAddr + 56u, (particleSysId << 4u) | (rowFlags & 0xFu));
+        pxgArenaSetF(rowAddr + 60u, invMassP);
 
         if (isDyn)
         {
@@ -1544,14 +1547,15 @@ void avbdGpuParticleAccumRigidWrenchLaunch(
 
         if (i < numContacts)
         {
-            const uint rowAddr = iter.particleContactRows + i * 96u;
-            const uint flags = pxgArenaU(rowAddr + 92u);
-            const uint rBody = pxgArenaU(rowAddr + 80u);
+            const uint rowAddr = iter.particleContactRows + i * 64u;
+            const uint sysAndFlags = pxgArenaU(rowAddr + 56u);
+            const uint flags = sysAndFlags & 0xFu;
+            const uint rBody = pxgArenaU(rowAddr + 48u);
             const uint want = AVBD_PARTICLE_CONTACT_ACTIVE | AVBD_PARTICLE_CONTACT_DYNAMIC_RIGID;
             if ((flags & want) == want && rBody > 0u && rBody < iter.totalBodies)
             {
-                const uint pSysId = pxgArenaU(rowAddr + 84u);
-                const uint pIdx = pxgArenaU(rowAddr + 88u);
+                const uint pSysId = sysAndFlags >> 4u;
+                const uint pIdx = pxgArenaU(rowAddr + 52u);
                 const uint psBase = particleSystems + pSysId * AVBD_PARTICLE_SYSTEM_STRIDE;
                 const uint sortedDp = pxgArenaU(psBase + 160u);
                 const float4 dp4 = pxgArenaLdFloat4(sortedDp + pIdx * 16u);
@@ -1561,14 +1565,13 @@ void avbdGpuParticleAccumRigidWrenchLaunch(
                 const float gap = pxgArenaF(rowAddr + 12u);
                 const PxgVec3 localAnchor = pxgArenaLdVec3(rowAddr + 16u);
                 const float rho = pxgArenaF(rowAddr + 28u);
-                const PxgVec3 startAnchor = pxgArenaLdVec3(rowAddr + 32u);
-                const float rhoT = pxgArenaF(rowAddr + 44u);
-                const PxgVec3 dual = pxgArenaLdVec3(rowAddr + 48u);
-                const float friction = pxgArenaF(rowAddr + 60u);
+                const PxgVec3 dual = pxgArenaLdVec3(rowAddr + 32u);
+                const float friction = pxgArenaF(rowAddr + 44u);
+                const float rhoT = rho * (1.0f / AVBD_CONTACT_CONDITIONING);
 
                 PxgVec3 rArm;
                 const PxgVec3 rigidDisp = avbdParticleEvalRigidDispWgsl(
-                    iter.livePoses, iter.totalBodies, rBody, localAnchor, startAnchor, rArm);
+                    iter.livePoses, iter.bodiesCold, iter.totalBodies, rBody, localAnchor, rArm);
                 const PxgVec3 delta = dp - rigidDisp * timeAlpha;
 
                 const AvbdSoftContactEval ev = avbdSoftEvalContactLaw(
@@ -1695,13 +1698,14 @@ void avbdGpuParticleProjectContactsLaunch(
 
     for (uint i = tid; i < numContacts; i += stride)
     {
-        const uint rowAddr = iter.particleContactRows + i * 96u;
-        const uint flags = pxgArenaU(rowAddr + 92u);
+        const uint rowAddr = iter.particleContactRows + i * 64u;
+        const uint sysAndFlags = pxgArenaU(rowAddr + 56u);
+        const uint flags = sysAndFlags & 0xFu;
         if ((flags & AVBD_PARTICLE_CONTACT_ACTIVE) == 0u)
             continue;
 
-        const uint pSysId = pxgArenaU(rowAddr + 84u);
-        const uint pIdx = pxgArenaU(rowAddr + 88u);
+        const uint pSysId = sysAndFlags >> 4u;
+        const uint pIdx = pxgArenaU(rowAddr + 52u);
         const uint psBase = particleSystems + pSysId * AVBD_PARTICLE_SYSTEM_STRIDE;
         const uint sortedDp = pxgArenaU(psBase + 160u);
         const uint sortedVel = pxgArenaU(psBase + 32u);
@@ -1714,25 +1718,24 @@ void avbdGpuParticleProjectContactsLaunch(
         const float gap = pxgArenaF(rowAddr + 12u);
         const PxgVec3 localAnchor = pxgArenaLdVec3(rowAddr + 16u);
         const float rho = pxgArenaF(rowAddr + 28u);
-        const PxgVec3 startAnchor = pxgArenaLdVec3(rowAddr + 32u);
-        const float rhoT = pxgArenaF(rowAddr + 44u);
-        const PxgVec3 dual = pxgArenaLdVec3(rowAddr + 48u);
-        const float friction = pxgArenaF(rowAddr + 60u);
-        const float invMassP = pxgArenaF(rowAddr + 72u);
-        const uint bodyId = pxgArenaU(rowAddr + 80u);
+        const PxgVec3 dual = pxgArenaLdVec3(rowAddr + 32u);
+        const float friction = pxgArenaF(rowAddr + 44u);
+        const uint bodyId = pxgArenaU(rowAddr + 48u);
+        const float invMassP = pxgArenaF(rowAddr + 60u);
 
         PxgVec3 rArm;
         const PxgVec3 rigidDisp = avbdParticleEvalRigidDispWgsl(
-            iter.livePoses, iter.totalBodies, bodyId, localAnchor, startAnchor, rArm);
+            iter.livePoses, iter.bodiesCold, iter.totalBodies, bodyId, localAnchor, rArm);
         const PxgVec3 delta = dp - rigidDisp * timeAlpha;
 
         const float massP = (invMassP > 0.0f) ? (1.0f / invMassP) : 0.0f;
         const float physRho = massP * invH2;
         if ((flags & AVBD_PARTICLE_CONTACT_DYNAMIC_RIGID) != 0u)
         {
+            const float rhoT = rho * (1.0f / AVBD_CONTACT_CONDITIONING);
             const AvbdSoftContactEval evDual = avbdSoftEvalContactLaw(
                 normal, gap, rho, rhoT, friction, dual, delta);
-            pxgArenaStVec3(rowAddr + 48u, evDual.force);
+            pxgArenaStVec3(rowAddr + 32u, evDual.force);
         }
 
         const float4 v4 = pxgArenaLdFloat4(sortedVel + pIdx * 16u);
@@ -1740,7 +1743,9 @@ void avbdGpuParticleProjectContactsLaunch(
         const PxgVec3 subSlip = subRel - normal * pxgDot(subRel, normal);
         const PxgVec3 deltaProj = normal * pxgDot(delta, normal) + subSlip;
 
-        const float projRho = 200.0f * physRho;
+        const float boundaryScale = (iter.particleBoundaryStiffnessScale > 0.0f)
+            ? iter.particleBoundaryStiffnessScale : 200.0f;
+        const float projRho = boundaryScale * physRho;
         const float projFric = (projRho > 0.0f) ? (friction * (physRho / projRho)) : 0.0f;
 
         const AvbdSoftContactEval ev = avbdSoftEvalContactLaw(
@@ -1769,7 +1774,9 @@ void avbdGpuParticleProjectContactsLaunch(
             pxgArenaAtomicAddF(hAddr + 8u, diagH.z);
             if (timeAlpha <= invOuterIters * 1.5f)
             {
-                const float excessPen = -gap - 0.20f * restOffset;
+                const float splitFrac = (iter.particleSplitImpulseThreshold >= 0.0f)
+                    ? iter.particleSplitImpulseThreshold : 0.20f;
+                const float excessPen = -gap - splitFrac * restOffset;
                 if (excessPen > 0.0f)
                     pxgArenaAtomicAddF(hAddr + 12u, excessPen);
             }
@@ -1973,26 +1980,22 @@ void avbdGpuParticleFemPrepareLaunch(
 
             const float massP = 1.0f / pNp4.w;
             const float rho = outerItersF * massP * invH2;
-            const uint rAddr = desc.rows + rIdx * 96u;
+            const uint rAddr = desc.rows + rIdx * 80u;
             pxgArenaStVec3(rAddr + 0u, nOut);
             pxgArenaSetF(rAddr + 12u, g0);
             pxgArenaStVec3(rAddr + 16u, pxgVec3Zero());
             pxgArenaSetF(rAddr + 28u, rho);
-            for (uint k = 0u; k < 4u; ++k)
-            {
+            for (uint k = 0u; k < 3u; ++k)
                 pxgArenaSetF(rAddr + 32u + k * 4u, wts[k]);
+            pxgArenaSetF(rAddr + 44u, 0.5f * (max(0.0f, psFric) + max(0.0f, clothFric)));
+            for (uint k = 0u; k < 4u; ++k)
                 pxgArenaSetU(rAddr + 48u + k * 4u, nodes[k]);
-            }
-            pxgArenaSetU(rAddr + 64u, pSysId);
-            pxgArenaSetU(rAddr + 68u, pIdx);
-            pxgArenaSetU(rAddr + 72u, cSlot);
-            pxgArenaSetU(rAddr + 76u, pxgArenaU(desc.activeClothVertOffsets + actCloth * 4u));
-            pxgArenaSetF(rAddr + 80u, 0.5f * (max(0.0f, psFric) + max(0.0f, clothFric)));
-            pxgArenaSetF(rAddr + 84u, pNp4.w);
-            pxgArenaSetF(rAddr + 88u, rho / AVBD_CONTACT_CONDITIONING);
-            pxgArenaSetU(rAddr + 92u, (arity & 7u) | (AVBD_PFEM_ACTIVE << 4u));
+            pxgArenaSetU(rAddr + 64u, pIdx);
+            pxgArenaSetU(rAddr + 68u, pxgArenaU(desc.activeClothVertOffsets + actCloth * 4u));
+            pxgArenaSetU(rAddr + 72u, (pSysId << 16u) | (cSlot & 0xFFFFu));
+            pxgArenaSetU(rAddr + 76u, (arity & 7u) | (AVBD_PFEM_ACTIVE << 4u));
 
-            const uint femAttCntPtr = pxgArenaU(desc.clothTables + actCloth * AVBD_SURF_TABLE_STRIDE + 544u);
+            const uint femAttCntPtr = pxgArenaU(desc.clothTables + actCloth * AVBD_SURF_TABLE_STRIDE + 704u);
             if (femAttCntPtr != 0u)
                 pxgArenaAtomicAddU(femAttCntPtr, 1u);
         }
@@ -2036,10 +2039,10 @@ void avbdGpuParticleFemPrepareLaunch(
                 if (simTetIdx >= act.tetCount)
                     continue;
 
-                const uint elemAddr = vp.elements + (act.tetBase + simTetIdx) * 72u;
+                const uint elemAddr = vp.elements + (act.tetBase + simTetIdx) * 60u;
                 const uint elemNodes[4] = {
-                    pxgArenaU(elemAddr + 52u), pxgArenaU(elemAddr + 56u),
-                    pxgArenaU(elemAddr + 60u), pxgArenaU(elemAddr + 64u)
+                    pxgArenaU(elemAddr + 40u), pxgArenaU(elemAddr + 44u),
+                    pxgArenaU(elemAddr + 48u), pxgArenaU(elemAddr + 52u)
                 };
                 const uint sbBase = desc.softBodies + sbSlot * 432u;
                 const uint sbSimPos = pxgArenaU(sbBase + 96u);
@@ -2106,24 +2109,20 @@ void avbdGpuParticleFemPrepareLaunch(
 
                 const float massP = 1.0f / pNp4.w;
                 const float rho = outerItersF * massP * invH2;
-                const uint rAddr = desc.rows + rIdx * 96u;
+                const uint rAddr = desc.rows + rIdx * 80u;
                 pxgArenaStVec3(rAddr + 0u, nOut);
                 pxgArenaSetF(rAddr + 12u, g0);
                 pxgArenaStVec3(rAddr + 16u, pxgVec3Zero());
                 pxgArenaSetF(rAddr + 28u, rho);
-                for (uint k = 0u; k < 4u; ++k)
-                {
+                for (uint k = 0u; k < 3u; ++k)
                     pxgArenaSetF(rAddr + 32u + k * 4u, wts[k]);
+                pxgArenaSetF(rAddr + 44u, 0.5f * (max(0.0f, psFric) + max(0.0f, volFric)));
+                for (uint k = 0u; k < 4u; ++k)
                     pxgArenaSetU(rAddr + 48u + k * 4u, nodes[k]);
-                }
-                pxgArenaSetU(rAddr + 64u, pSysId);
-                pxgArenaSetU(rAddr + 68u, pIdx);
-                pxgArenaSetU(rAddr + 72u, actVol);
-                pxgArenaSetU(rAddr + 76u, desc.totalClothVerts);
-                pxgArenaSetF(rAddr + 80u, 0.5f * (max(0.0f, psFric) + max(0.0f, volFric)));
-                pxgArenaSetF(rAddr + 84u, pNp4.w);
-                pxgArenaSetF(rAddr + 88u, rho / AVBD_CONTACT_CONDITIONING);
-                pxgArenaSetU(rAddr + 92u, (arity & 7u) | ((AVBD_PFEM_ACTIVE | AVBD_PFEM_IS_VOLUME) << 4u));
+                pxgArenaSetU(rAddr + 64u, pIdx);
+                pxgArenaSetU(rAddr + 68u, desc.totalClothVerts);
+                pxgArenaSetU(rAddr + 72u, (pSysId << 16u) | (actVol & 0xFFFFu));
+                pxgArenaSetU(rAddr + 76u, (arity & 7u) | ((AVBD_PFEM_ACTIVE | AVBD_PFEM_IS_VOLUME) << 4u));
             }
         }
     }
@@ -2203,29 +2202,31 @@ void avbdGpuParticleFemAccumLoadsLaunch(
 
     for (uint i = tid; i < numRows; i += stride)
     {
-        const uint rAddr = desc.rows + i * 96u;
-        const uint arityAndFlags = pxgArenaU(rAddr + 92u);
+        const uint rAddr = desc.rows + i * 80u;
+        const uint arityAndFlags = pxgArenaU(rAddr + 76u);
         const uint flags = arityAndFlags >> 4u;
         if ((flags & AVBD_PFEM_ACTIVE) == 0u)
             continue;
         const uint arity = arityAndFlags & 7u;
 
-        const uint pSysId = pxgArenaU(rAddr + 64u);
-        const uint pIdx = pxgArenaU(rAddr + 68u);
+        const uint sysAndSlot = pxgArenaU(rAddr + 72u);
+        const uint pSysId = sysAndSlot >> 16u;
+        const uint actorSlot = sysAndSlot & 0xFFFFu;
+        const uint pIdx = pxgArenaU(rAddr + 64u);
         const uint psBase = desc.particleSystems + pSysId * AVBD_PARTICLE_SYSTEM_STRIDE;
         const float4 p4 = pxgArenaLdFloat4(pxgArenaU(psBase + 24u) + pIdx * 16u);
         const float4 p04 = pxgArenaLdFloat4(pxgArenaU(psBase + 392u) + pIdx * 16u);
         const PxgVec3 dpP = pxgVec3(p4.x - p04.x, p4.y - p04.y, p4.z - p04.z);
 
-        const uint actorSlot = pxgArenaU(rAddr + 72u);
-        const uint femVertBase = pxgArenaU(rAddr + 76u);
+        const uint femVertBase = pxgArenaU(rAddr + 68u);
         uint nodes[4];
         float weights[4];
+        weights[0] = pxgArenaF(rAddr + 32u);
+        weights[1] = pxgArenaF(rAddr + 36u);
+        weights[2] = pxgArenaF(rAddr + 40u);
+        weights[3] = 1.0f - weights[0] - weights[1] - weights[2];
         for (uint k = 0u; k < 4u; ++k)
-        {
-            weights[k] = pxgArenaF(rAddr + 32u + k * 4u);
             nodes[k] = pxgArenaU(rAddr + 48u + k * 4u);
-        }
 
         const bool isVol = (flags & AVBD_PFEM_IS_VOLUME) != 0u;
         PxgVec3 qDisp = pxgVec3Zero();
@@ -2262,8 +2263,8 @@ void avbdGpuParticleFemAccumLoadsLaunch(
         const float gap = pxgArenaF(rAddr + 12u);
         const PxgVec3 dual = pxgArenaLdVec3(rAddr + 16u);
         const float rho = pxgArenaF(rAddr + 28u);
-        const float friction = pxgArenaF(rAddr + 80u);
-        const float rhoT = pxgArenaF(rAddr + 88u);
+        const float friction = pxgArenaF(rAddr + 44u);
+        const float rhoT = rho * (1.0f / AVBD_CONTACT_CONDITIONING);
 
         const PxgVec3 delta = dpP - qDisp * timeAlpha;
         const AvbdSoftContactEval ev = avbdSoftEvalContactLaw(
@@ -2308,6 +2309,7 @@ void avbdGpuParticleFemProjectLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
+    const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
     const AvbdGpuParticleFemDescWgsl desc = avbdPartLdFemDescWgsl(descPtr);
     if (desc.rows == 0u || desc.rowCount == 0u || desc.particleSystems == 0u)
         return;
@@ -2316,7 +2318,7 @@ void avbdGpuParticleFemProjectLaunch(
     if (numRows == 0u)
         return;
 
-    const float dt = pxgArenaF(sharedDesc + 76u);
+    const float dt = iter.dt;
     const float invH2 = (dt > 0.0f) ? (1.0f / (dt * dt)) : 0.0f;
     const float subDt = dt * invOuterIters;
     const uint tid = gid.x * 256u + gtid.x;
@@ -2324,15 +2326,17 @@ void avbdGpuParticleFemProjectLaunch(
 
     for (uint i = tid; i < numRows; i += stride)
     {
-        const uint rAddr = desc.rows + i * 96u;
-        const uint arityAndFlags = pxgArenaU(rAddr + 92u);
+        const uint rAddr = desc.rows + i * 80u;
+        const uint arityAndFlags = pxgArenaU(rAddr + 76u);
         const uint flags = arityAndFlags >> 4u;
         if ((flags & AVBD_PFEM_ACTIVE) == 0u)
             continue;
         const uint arity = arityAndFlags & 7u;
 
-        const uint pSysId = pxgArenaU(rAddr + 64u);
-        const uint pIdx = pxgArenaU(rAddr + 68u);
+        const uint sysAndSlot = pxgArenaU(rAddr + 72u);
+        const uint pSysId = sysAndSlot >> 16u;
+        const uint actorSlot = sysAndSlot & 0xFFFFu;
+        const uint pIdx = pxgArenaU(rAddr + 64u);
         const uint psBase = desc.particleSystems + pSysId * AVBD_PARTICLE_SYSTEM_STRIDE;
         const float4 p4 = pxgArenaLdFloat4(pxgArenaU(psBase + 24u) + pIdx * 16u);
         const float4 p04 = pxgArenaLdFloat4(pxgArenaU(psBase + 392u) + pIdx * 16u);
@@ -2340,7 +2344,12 @@ void avbdGpuParticleFemProjectLaunch(
         const float restOffset = pxgArenaF(psBase + 268u);
         const PxgVec3 dpP = pxgVec3(p4.x - p04.x, p4.y - p04.y, p4.z - p04.z);
 
-        const uint actorSlot = pxgArenaU(rAddr + 72u);
+        float weights[4];
+        weights[0] = pxgArenaF(rAddr + 32u);
+        weights[1] = pxgArenaF(rAddr + 36u);
+        weights[2] = pxgArenaF(rAddr + 40u);
+        weights[3] = 1.0f - weights[0] - weights[1] - weights[2];
+
         const bool isVol = (flags & AVBD_PFEM_IS_VOLUME) != 0u;
         PxgVec3 qDisp = pxgVec3Zero();
         if (isVol)
@@ -2352,8 +2361,7 @@ void avbdGpuParticleFemProjectLaunch(
             for (uint k = 0u; k < arity; ++k)
             {
                 const uint v = pxgArenaU(rAddr + 48u + k * 4u);
-                const float wt = pxgArenaF(rAddr + 32u + k * 4u);
-                qDisp = qDisp + (pxgArenaLdVec3(vpPosCurr + v * 12u) - pxgArenaLdVec3(vpPosStart + v * 12u)) * wt;
+                qDisp = qDisp + (pxgArenaLdVec3(vpPosCurr + v * 12u) - pxgArenaLdVec3(vpPosStart + v * 12u)) * weights[k];
             }
         }
         else
@@ -2364,9 +2372,8 @@ void avbdGpuParticleFemProjectLaunch(
             for (uint k = 0u; k < arity; ++k)
             {
                 const uint v = pxgArenaU(rAddr + 48u + k * 4u);
-                const float wt = pxgArenaF(rAddr + 32u + k * 4u);
                 const float4 v4c = pxgArenaLdFloat4(posArr + v * 16u);
-                qDisp = qDisp + (pxgVec3(v4c.x, v4c.y, v4c.z) - pxgArenaLdVec3(tabState + v * 40u)) * wt;
+                qDisp = qDisp + (pxgVec3(v4c.x, v4c.y, v4c.z) - pxgArenaLdVec3(tabState + v * 40u)) * weights[k];
             }
         }
 
@@ -2374,9 +2381,8 @@ void avbdGpuParticleFemProjectLaunch(
         const float gap = pxgArenaF(rAddr + 12u);
         const PxgVec3 dual = pxgArenaLdVec3(rAddr + 16u);
         const float rho = pxgArenaF(rAddr + 28u);
-        const float friction = pxgArenaF(rAddr + 80u);
-        const float invMassP = pxgArenaF(rAddr + 84u);
-        const float rhoT = pxgArenaF(rAddr + 88u);
+        const float friction = pxgArenaF(rAddr + 44u);
+        const float rhoT = rho * (1.0f / AVBD_CONTACT_CONDITIONING);
 
         const PxgVec3 delta = dpP - qDisp * timeAlpha;
 
@@ -2388,9 +2394,11 @@ void avbdGpuParticleFemProjectLaunch(
         const PxgVec3 subSlip = subRel - normal * pxgDot(subRel, normal);
         const PxgVec3 deltaProj = normal * pxgDot(delta, normal) + subSlip;
 
-        const float massP = (invMassP > 0.0f) ? (1.0f / invMassP) : 0.0f;
+        const float massP = (p04.w > 0.0f) ? (1.0f / p04.w) : 0.0f;
         const float physRho = massP * invH2;
-        const float projRho = 200.0f * physRho;
+        const float boundaryScale = (iter.particleBoundaryStiffnessScale > 0.0f)
+            ? iter.particleBoundaryStiffnessScale : 200.0f;
+        const float projRho = boundaryScale * physRho;
         const float projFric = (projRho > 0.0f) ? (friction * (physRho / projRho)) : 0.0f;
         const AvbdSoftContactEval ev = avbdSoftEvalContactLaw(
             normal, gap, projRho, projRho, projFric, pxgVec3Zero(), deltaProj);
@@ -2418,7 +2426,9 @@ void avbdGpuParticleFemProjectLaunch(
             pxgArenaAtomicAddF(hAddr + 8u, diagH.z);
             if (timeAlpha <= invOuterIters * 1.5f)
             {
-                const float excessPen = -gap - 0.20f * restOffset;
+                const float splitFrac = (iter.particleSplitImpulseThreshold >= 0.0f)
+                    ? iter.particleSplitImpulseThreshold : 0.20f;
+                const float excessPen = -gap - splitFrac * restOffset;
                 if (excessPen > 0.0f)
                     pxgArenaAtomicAddF(hAddr + 12u, excessPen);
             }

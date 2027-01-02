@@ -277,6 +277,8 @@ namespace Sc
 
 	PX_FORCE_INLINE	PxSolverType::Enum 			getSolverType()							const	{ return mDynamicsContext->getSolverType();		}
 	PX_FORCE_INLINE	bool						supportsReducedCoordinateArticulations() const	{ return mDynamicsContext->supportsReducedCoordinateArticulations(); }
+	PX_FORCE_INLINE	void						setAvbdConfig(const PxAvbdConfig& config)		{ mDynamicsContext->setAvbdConfig(config); }
+	PX_FORCE_INLINE	const PxAvbdConfig&			getAvbdConfig()							const	{ return mDynamicsContext->getAvbdConfig(); }
 
 	PX_FORCE_INLINE	void						setSolverBatchSize(PxU32 solverBatchSize)		{ mDynamicsContext->setSolverBatchSize(solverBatchSize); }
 	PX_FORCE_INLINE	PxU32						getSolverBatchSize()					const	{ return mDynamicsContext->getSolverBatchSize();			}

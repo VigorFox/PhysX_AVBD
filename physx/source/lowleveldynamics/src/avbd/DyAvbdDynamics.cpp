@@ -230,7 +230,7 @@ AvbdDynamicsContext::AvbdDynamicsContext(PxcNpMemBlockPool* memBlockPool,
 	, mIterations(AVBD_ITERS_CONTACT)
 	, mLengthScale(lengthScale)
 	, mGravity(0.0f)
-	, mKernels(KernelTable::makeAvbdCpu())
+	, mKernels(KernelTable::makeAvbdCpu(PxAvbdCpuIsaMode::eAUTO, false))
 	, mLocalDomainFailed(0)
 {
 	PX_UNUSED(cudaManager);
@@ -473,7 +473,7 @@ PxVec4 AvbdDynamicsContext::sampleNodalLoad(PxU32 b,PxU32 first,PxU32 end,bool c
 void AvbdDynamicsContext::seedNodalImpact(PxU32 index)
 {
     const auto& law=mRows[mNativeMaterialEnd-mNodalContacts.size()+index].scalar();
-    const PxReal gap=avbdOGCLoadedGap(-law.lambda,law.contactRadius,law.contactStiffness);
+    const PxReal gap=avbdOGCLoadedGap(-law.lambda,law.c.contactRadius,law.c.contactStiffness);
     const auto& contact=mNodalContacts[index];
     const auto nominate=[&](PxU32 block,PxReal displacement)
     {
@@ -548,10 +548,10 @@ void AvbdDynamicsContext::conditionNodalLoad(PxU32 index)
     if(!(response>0))return;
     const PxReal stiffness=1.f/(mDt*mDt*response);
     row.scalar().lambda=-avbdOGCNormalResolvent(-row.scalar().lambda-stiffness*(gap+mDt*mDt*collective),stiffness,
-        row.scalar().contactRadius,row.scalar().contactStiffness);
-    if(row.scalar().contactRadius>0)
+        row.scalar().c.contactRadius,row.scalar().c.contactStiffness);
+    if(row.scalar().c.contactRadius>0)
         row.scalar().rho=avbdOGCLoadedNormalMetric(mDt*mDt*response,-row.scalar().lambda,
-            row.scalar().contactRadius,row.scalar().contactStiffness);
+            row.scalar().c.contactRadius,row.scalar().c.contactStiffness);
 }
 
 PxU32 AvbdDynamicsContext::nodalPartner(PxU32 block) const
@@ -1188,7 +1188,7 @@ bool AvbdDynamicsContext::dispatchCoarseMembrane()
         ++mStep.coarseColor;
         const PxU32 n=end-begin;
         if(!n)continue;
-        const PxU32 workers=mStep.continuation?PxMax(1u,PxMin(32u,mStep.workers)):1u;
+        const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,PxU32(AvbdCpuBatch::TaskLimit)):1u;
         const PxU32 count=mStep.continuation?PxMin(workers,n):1u;
         if(mStep.continuation && count>1u)
         {
@@ -1441,11 +1441,11 @@ void AvbdDynamicsContext::prepareIncidenceHistory(PxU32 block)
         if(sup.block>=mBlocks.size() || !mBlocks[sup.block].particle)continue;
         const auto& p=*mBlocks[sup.block].particle;
         if(!(p.invMass>0.f) || sup.weight==0.f){mIncidenceDisplacement[s]=PxVec3(0.f);continue;}
-        const PxVec3 dualForce=-(law.n*law.lambda+law.t0*law.lambdaT0+law.t1*law.lambdaT1);
+        const PxVec3 dualForce=-(law.n*law.lambda+law.c.t0*law.c.lambdaT0+law.tangent1()*law.c.lambdaT1);
         PxVec3 uSlot=dualForce*(mDt*mDt*sup.weight*p.invMass);
         const PxVec3 nOut=sup.weight>=0.f?law.n:-law.n;
         const PxReal predGap=law.C0+sup.weight*law.n.dot(p.pHat-p.pStart);
-        if(predGap<law.contactRadius)
+        if(predGap<law.c.contactRadius)
         {
             PxU32 contactDeg=0;
             for(PxU32 k=mRowProgram.blockOffsets[sup.block];k<mRowProgram.blockOffsets[sup.block+1];++k)
@@ -2308,11 +2308,11 @@ void AvbdDynamicsContext::solveIncidenceContact(PxU32 first)
             }
             if(!pCount)continue;
             const PxReal gap=avbdHeterogeneousRowC(row,mRowSupports,mBlocks,mBodies,contactGeometry())-law.n.dot(previous);
-            if(!anyPrev && gap>=law.contactRadius && law.lambda>=0.f)continue;
+            if(!anyPrev && gap>=law.c.contactRadius && law.lambda>=0.f)continue;
             const PxVec3 slip=avbdNodalContactSlip(row,mRowSupports,mBlocks,mBodies,contactGeometry())-previous;
             PxReal pressure[3],slope[3];
             avbdIncidenceTraction(law,soft,gap,slip,PxVec3(0.f),pressure,slope);
-            const PxVec3 force=law.n*pressure[0]+law.t0*pressure[1]+law.t1*pressure[2];
+            const PxVec3 force=law.n*pressure[0]+law.c.t0*pressure[1]+law.tangent1()*pressure[2];
             if(!force.isFinite()){PxAtomicExchange(&mLocalDomainFailed,1);return;}
             PxVec3 inc[16];PxReal maxInc2=0.f;
             for(PxU32 i=0;i<pCount;++i)
@@ -2423,7 +2423,7 @@ void AvbdDynamicsContext::solveIncidenceContact(PxU32 first)
         l.gap=avbdHeterogeneousRowC(row,mRowSupports,mBlocks,mBodies,contactGeometry())-law.n.dot(previous);
         l.slip=avbdNodalContactSlip(row,mRowSupports,mBlocks,mBodies,contactGeometry())-previous;
         if(!dynamic)continue;
-        const PxVec3 axes[]={law.n,law.t0,law.t1};PxReal pressure[3],slope[3];
+        const PxVec3 axes[]={law.n,law.c.t0.vec(),law.tangent1()};PxReal pressure[3],slope[3];
         traction(r,PxVec3(0),pressure,slope);
         const auto old=mBodies[rigid].qStart.rotateInv(l.oldAngle);
         for(PxU32 i=0;i<3;++i)
@@ -2449,7 +2449,7 @@ void AvbdDynamicsContext::solveIncidenceContact(PxU32 first)
         PxVec3 motion(0);
         for(PxU32 i=0;dynamic && i<3;++i)for(PxU32 j=0;j<6;++j)motion[i]+=l.J[i][j]*q[j];
         PxReal pressure[3],slope[3];traction(r,motion,pressure,slope);
-        const auto force=law.n*pressure[0]+law.t0*pressure[1]+law.t1*pressure[2];
+        const auto force=law.n*pressure[0]+law.c.t0*pressure[1]+law.tangent1()*pressure[2];
         if(!force.isFinite()){PxAtomicExchange(&mLocalDomainFailed,1);return;}
         for(PxU32 s=h.supportStart;s<h.supportStart+h.supportCount;++s)
         {
@@ -2836,7 +2836,7 @@ void AvbdDynamicsContext::compileBlockColors()
                 {
                     mRigidGroupSharedRows.pushBack(entry.row);
                     const AvbdRowConstRef& row=mRows[entry.row];
-                    const PxU32 rank=((row.header().flags&eAVBD_ROW_CONTACT) && row.scalar().positionTangent && row.scalar().mu>0)?3:1;
+                    const PxU32 rank=((row.header().flags&eAVBD_ROW_CONTACT) && row.scalar().positionTangent && row.scalar().c.mu>0)?3:1;
                     mRigidGroupFactorOffsets.pushBack(mRigidGroupFactorOffsets.back()+rank);
                 }
             }
@@ -3222,7 +3222,7 @@ void AvbdDynamicsContext::balanceLocalMomentum()
 					continue;
 				if(nc.first[s] == PX_MAX_U32)
 				{
-					if(nc.geometry->shapes[s].kind == PxsContactShapeGeometry::ePLANE && row.scalar().mu == 0.0f)
+					if(nc.geometry->shapes[s].kind == PxsContactShapeGeometry::ePLANE && row.scalar().c.mu == 0.0f)
 					{
 						PxVec3 n = row.scalar().n;
 						if(n.normalize() > 0.0f)
@@ -3721,7 +3721,7 @@ void AvbdDynamicsContext::finishLocalProfileWave()
     const PxU64 span=PxTime::getCurrentCounterValue()-mStep.localWaveStart;
     const PxU32 stage=mStep.localWaveStage;
     PxU64 work=0,longest=0,first=~PxU64(0),last=0;
-    PxU64 durations[LocalTaskLimit],loads[64]={};
+    PxU64 durations[LocalTaskLimit],loads[AvbdCpuBatch::TaskLimit]={};
     for(PxU32 i=0;i<mStep.localWaveTaskCount;++i)
     {
         durations[i]=mProfileScratch->localWaveTaskTicks[i];work+=durations[i];longest=PxMax(longest,durations[i]);
@@ -3839,7 +3839,7 @@ void AvbdDynamicsContext::bakeLocalColorTasks()
     {if(mColorTasks)mColorTasks->clear();return;}
     if(!mColorTasks)mColorTasks=PX_NEW(AvbdColorTasks)();
     auto& plan=*mColorTasks;
-    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,64u):1;
+    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,PxU32(AvbdCpuBatch::TaskLimit)):1;
     const bool incidence=mStep.incidencePrimal;
     const auto equal=[](const PxArray<PxU32>& a,const PxArray<PxU32>& b)
     {return a.size()==b.size() && (a.empty() || !std::memcmp(a.begin(),b.begin(),size_t(a.size())*sizeof(PxU32)));};
@@ -4063,14 +4063,14 @@ void AvbdDynamicsContext::runUnifiedPrimalLane(PxU32 slot)
 {
     using Flow=UnifiedPrimalFlow;
     auto& plan=*mColorTasks;auto& u=*plan.unified;auto& queue=u.flow;
-    const auto wake=[&](const PxU32 slots[32],PxU32 wakeCount)
+    const auto wake=[&](const PxU32* slots,PxU32 wakeCount)
     {
         for(PxU32 i=0;i<wakeCount;++i)
         {PxAtomicIncrement(reinterpret_cast<volatile PxI32*>(&mStep.submittedTasks));static_cast<AvbdUnifiedPrimalLane*>(u.lanes[slots[i]])->submit();}
     };
-    PxU32 slots[32],wakeCount=0;
+    PxU32 slots[AvbdCpuBatch::TaskLimit],wakeCount=0;
     Flow::Item item;
-    bool haveItem=queue.enterAndTake(item,slots,wakeCount);
+    bool haveItem=queue.enterAndTake(item,slots,PxU32(AvbdCpuBatch::TaskLimit),wakeCount);
     if(wakeCount)wake(slots,wakeCount);
     for(PxU32 count=0;count<32 && haveItem;++count)
     {
@@ -4100,7 +4100,7 @@ void AvbdDynamicsContext::runUnifiedPrimalLane(PxU32 slot)
         Flow::Item nextItem;
         bool nextHave=false;
         wakeCount=0;
-        const auto completion=queue.finishAndNext(item,done,mLocalDomainFailed!=0,count+1<32,nextItem,nextHave,slots,wakeCount);
+        const auto completion=queue.finishAndNext(item,done,mLocalDomainFailed!=0,count+1<32,nextItem,nextHave,slots,PxU32(AvbdCpuBatch::TaskLimit),wakeCount);
         if(!completion || completion.rejected)
         {
             PxAtomicExchange(&mLocalDomainFailed,1);
@@ -4134,7 +4134,7 @@ bool AvbdDynamicsContext::dispatchUnifiedPrimal()
         }
         return true;
     }
-    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,32u):1;
+    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,PxU32(AvbdCpuBatch::TaskLimit)):1;
     if(mStep.continuation)while(u.lanes.size()<workers)u.lanes.pushBack(PX_NEW(AvbdUnifiedPrimalLane)(*this,mContextID,u.lanes.size()));
     u.active=true;u.started=PxTime::getCurrentCounterValue();
     u.flow.begin(u.shape,mStep.reverseColors?u.reverse:u.forward,workers);
@@ -4146,7 +4146,7 @@ bool AvbdDynamicsContext::dispatchUnifiedPrimal()
 
 bool AvbdDynamicsContext::dispatchRowRanges(PxU32 stage,PxU32& cursor,PxU32 end,PxU32 perTask)
 {
-    const PxU32 workers=mStep.continuation ? PxClamp(mStep.workers,1u,64u) : 1u;
+    const PxU32 workers=mStep.continuation ? PxClamp(mStep.workers,1u,PxU32(AvbdCpuBatch::TaskLimit)) : 1u;
     const PxU32 limit=PxMin(PxU32(LocalTaskLimit),workers==1?1u:workers*LocalQueueDepth);
     PxU32 starts[LocalTaskLimit],stops[LocalTaskLimit],count=0;
     if(stage==NpContactPackStage)
@@ -4410,7 +4410,7 @@ bool AvbdDynamicsContext::dispatchLocalBatch(PxU32 stage)
     PxU32& cursor=stage==NodalImpactStage?mStep.impactCursor:stage==IncidenceHistoryStage?mStep.historyCursor:stage==NodalLoadStage?mStep.loadCursor:stage==NodalMatchStage?mStep.nominationCursor:stage==3?mLocalWork->cursor:stage==2?mStep.queryCursor:stage==1?mStep.dualCursor:mStep.localCursor;
     const PxU32 end=stage==NodalImpactStage?mNodalImpactRows.size():stage==IncidenceHistoryStage?incidenceHistoryEnd(cursor>=incidenceHistoryEnd(false)):stage==NodalLoadStage?mNodalContacts.size():stage==NodalMatchStage?nominationJobs():stage==3?mLocalWork->jobs():stage==2?mContactRowCount+mNodalContacts.size():stage==1?localDualRows():localColorStart(mStep.nextColor+1);
     if(stage==3)++mStep.tiledWaves;
-    const PxU32 workers=mStep.continuation?PxMax(1u,PxMin(32u,mStep.workers)):1u;
+    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,PxU32(AvbdCpuBatch::TaskLimit)):1u;
     // Every phase queues bounded independent jobs, with one fan-in before
     // changing the color, dual epoch or high-degree reduction level.
     const PxU32 taskLimit=workers>1?workers*LocalQueueDepth:1;
@@ -4542,7 +4542,7 @@ void AvbdDynamicsContext::runLocalWaveLane(PxU32 slot,PxU32 begin,PxU32 end,PxU3
 
 bool AvbdDynamicsContext::submitLocalWave(PxU32 stage,PxU32 count,const PxU32* starts,const PxU32* stops,PxU32 firstTile)
 {
-    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,64u):1u;
+    const PxU32 workers=mStep.continuation?PxClamp(mStep.workers,1u,PxU32(AvbdCpuBatch::TaskLimit)):1u;
     mStep.localQueuePeak=PxMax(mStep.localQueuePeak,count);
     if(mStep.profile)
     {mStep.localWaveStart=PxTime::getCurrentCounterValue();mStep.localWaveStage=stage;
@@ -4843,9 +4843,8 @@ void AvbdDynamicsContext::compileNodalVolumeRows()
             {
                 const PxMat33& inverse=auxiliary->mGridModelTetraRestPoses[t];
                 auto& rest=cache.nodalRest[t];
-                for(PxU32 j=0;j<3;++j)rest.shape[j+1]=AvbdNodalVec3(inverse[0][j],inverse[1][j],inverse[2][j]);
-                rest.shape[0]=-rest.shape[1]-rest.shape[2]-rest.shape[3];
-                const AvbdNodalReal det=rest.shape[1].dot(rest.shape[2].cross(rest.shape[3]));
+                for(PxU32 j=0;j<3;++j)rest.shape[j]=AvbdNodalVec3(inverse[0][j],inverse[1][j],inverse[2][j]);
+                const AvbdNodalReal det=rest.shape[0].dot(rest.shape[1].cross(rest.shape[2]));
                 if(!(det!=0 && PxIsFinite(det))){PxAtomicExchange(&mLocalDomainFailed,1);return;}
                 rest.inverseDet=det;
                 rest.volume=AvbdNodalReal(1)/(AvbdNodalReal(6)*PxAbs(det));
@@ -4876,8 +4875,8 @@ void AvbdDynamicsContext::compileNodalVolumeRows()
             if(core.cpuElasticityDamping>0)
             {
                 AvbdNodalMat33 F(PxZero);
-                for(PxU32 j=1;j<4;++j)
-                    F+=avbdNodalOuter(edges[j-1],shape[j]);
+                for(PxU32 j=0;j<3;++j)
+                    F+=avbdNodalOuter(edges[j],shape[j]);
                 material.metricIndex=mNodalVolumeStartMetrics.size();
                 material.viscosity=AvbdNodalReal(core.cpuElasticityDamping)/mDt;
                 mNodalVolumeStartMetrics.pushBack(F.getTranspose()*F);
@@ -4972,8 +4971,8 @@ static PX_NOINLINE PxReal avbdComputeTetOpenRadius(const AvbdRowConstRef& contac
     PxReal materialRadius=PX_MAX_REAL;
     if(law.rho>0.f)
     {
-        const AvbdNodalReal threshold=(law.contactRadius>0.f?AvbdNodalReal(law.contactRadius):AvbdNodalReal(0))-AvbdNodalReal(law.lambda)/AvbdNodalReal(law.rho);
-        const AvbdNodalReal scale=PxMax(AvbdNodalReal(1),PxAbs(AvbdNodalReal(initialGap))+PxAbs(AvbdNodalReal(law.contactRadius))+PxAbs(AvbdNodalReal(law.lambda)/AvbdNodalReal(law.rho)));
+        const AvbdNodalReal threshold=(law.c.contactRadius>0.f?AvbdNodalReal(law.c.contactRadius):AvbdNodalReal(0))-AvbdNodalReal(law.lambda)/AvbdNodalReal(law.rho);
+        const AvbdNodalReal scale=PxMax(AvbdNodalReal(1),PxAbs(AvbdNodalReal(initialGap))+PxAbs(AvbdNodalReal(law.c.contactRadius))+PxAbs(AvbdNodalReal(law.lambda)/AvbdNodalReal(law.rho)));
         const AvbdNodalReal guard=AvbdNodalReal(64)*AvbdNodalReal(std::numeric_limits<PxReal>::epsilon())*scale+AvbdNodalReal(64)*AvbdNodalReal(std::numeric_limits<PxReal>::min());
         const AvbdNodalReal slack=AvbdNodalReal(initialGap)-threshold-guard;
         if(slack>AvbdNodalReal(0))
@@ -5184,19 +5183,20 @@ AvbdNodalShellSampleT<AvbdNodalReal> AvbdDynamicsContext::sampleNodalRow(
         }
         if(rowOpenRadius && tetTrial && !carried && !candidate)
             *rowOpenRadius=avbdComputeTetOpenRadius(contact,initialGap,weight,tetTrial->geometryRadius);
-        if(candidate && contact.scalar().mu>0)
+        if(candidate && contact.scalar().c.mu>0)
         {
             // Freeze the normal load for this tangent trial. Integral of the
             // Coulomb disk projection: quadratic while sticking, linear on slip.
             const auto& law=contact.scalar();
-            const PxReal limit=-law.mu*avbdNpContactPotential(contact,initialGap).gradient;
-            if(limit>0 && law.rhoT0>0)
+            const PxReal limit=-law.c.mu*avbdNpContactPotential(contact,initialGap).gradient;
+            if(limit>0 && law.c.rhoT0>0)
             {
                 const PxVec3 slip=currentSlip();
-                const PxVec3 f(law.lambdaT0+law.rhoT0*(law.t0.dot(slip)+(1-AVBD_ALPHA)*law.tangentC0),
-                    law.lambdaT1+law.rhoT1*(law.t1.dot(slip)+(1-AVBD_ALPHA)*law.tangentC1),0);
-                const PxVec3 ds(toWorld(law.t0).dot(travel),toWorld(law.t1).dot(travel),0);
-                result.energy+=avbdTangentWork(f,ds,law.rhoT0,limit);
+                const PxVec3 t1=law.tangent1();
+                const PxVec3 f(law.c.lambdaT0+law.c.rhoT0*(law.c.t0.dot(slip)+(1-AVBD_ALPHA)*law.c.tangentC0),
+                    law.c.lambdaT1+law.c.rhoT1*(t1.dot(slip)+(1-AVBD_ALPHA)*law.c.tangentC1),0);
+                const PxVec3 ds(toWorld(law.c.t0).dot(travel),toWorld(t1).dot(travel),0);
+                result.energy+=avbdTangentWork(f,ds,law.c.rhoT0,limit);
             }
         }
         if(!candidate)
@@ -5204,26 +5204,27 @@ AvbdNodalShellSampleT<AvbdNodalReal> AvbdDynamicsContext::sampleNodalRow(
             const auto n=normal*weight;const AvbdNodalVec3 j(n.x,n.y,n.z);
             result.gradient=j*potential.gradient;
             result.metric=AvbdNodalMat33(j*j.x,j*j.y,j*j.z)*potential.curvature;
-            if(contact.scalar().mu>0 && potential.gradient<0)
+            if(contact.scalar().c.mu>0 && potential.gradient<0)
             {
                 const auto slip=currentSlip();
                 const auto& law=contact.scalar();
-                PxReal f0=law.lambdaT0+law.rhoT0*(law.t0.dot(slip)+(1-AVBD_ALPHA)*law.tangentC0);
-                PxReal f1=law.lambdaT1+law.rhoT1*(law.t1.dot(slip)+(1-AVBD_ALPHA)*law.tangentC1);
-                if(sheet){sheet->tangent=PxVec3(f0,f1,0);sheet->limit=-law.mu*potential.gradient;}
-                const PxReal scale=avbdProjectCoulomb(potential.gradient,contact.scalar().mu,f0,f1);
-                const auto t0=toWorld(contact.scalar().t0)*weight,t1=toWorld(contact.scalar().t1)*weight;
+                const PxVec3 lt1=law.tangent1();
+                PxReal f0=law.c.lambdaT0+law.c.rhoT0*(law.c.t0.dot(slip)+(1-AVBD_ALPHA)*law.c.tangentC0);
+                PxReal f1=law.c.lambdaT1+law.c.rhoT1*(lt1.dot(slip)+(1-AVBD_ALPHA)*law.c.tangentC1);
+                if(sheet){sheet->tangent=PxVec3(f0,f1,0);sheet->limit=-law.c.mu*potential.gradient;}
+                const PxReal scale=avbdProjectCoulomb(potential.gradient,law.c.mu,f0,f1);
+                const auto t0=toWorld(law.c.t0)*weight,t1=toWorld(lt1)*weight;
                 const AvbdNodalVec3 j0(t0.x,t0.y,t0.z),j1(t1.x,t1.y,t1.z);
                 result.gradient+=j0*f0+j1*f1;
                 if(mBlocks[block].particleKernel==eAVBD_PARTICLE_KERNEL_TET && scale<1.f && scale>0.f)
                 {
-                    const auto limit=AvbdNodalReal(-potential.gradient*contact.scalar().mu);
+                    const auto limit=AvbdNodalReal(-potential.gradient*law.c.mu);
                     result.metric+=avbdNodalSlidingMetric(j0,j1,AvbdNodalReal(f0),AvbdNodalReal(f1),
-                        limit,AvbdNodalReal(scale),AvbdNodalReal(contact.scalar().rhoT0));
+                        limit,AvbdNodalReal(scale),AvbdNodalReal(law.c.rhoT0));
                 }
                 else
-                    result.metric+=avbdNodalOuter(j0,j0)*(scale*contact.scalar().rhoT0)+
-                        avbdNodalOuter(j1,j1)*(scale*contact.scalar().rhoT1);
+                    result.metric+=avbdNodalOuter(j0,j0)*(scale*law.c.rhoT0)+
+                        avbdNodalOuter(j1,j1)*(scale*law.c.rhoT1);
             }
         }
         return result;
@@ -5511,10 +5512,10 @@ PxU32 AvbdDynamicsContext::firstInvalidNodalRow(PxU32 block,PxU32 begin,PxU32 en
             const PxVec3 travel=delta*saved.weight;
             const PxReal gap=saved.initialGap+law.n.dot(travel);
             AvbdNodalReal work=avbdNpContactPotential(contact,gap).energy-saved.energy;
-            if(saved.limit>0 && law.rhoT0>0)
+            if(saved.limit>0 && law.c.rhoT0>0)
             {
-                const PxVec3 ds(law.t0.dot(travel),law.t1.dot(travel),0);
-                work+=avbdTangentWork(saved.tangent,ds,law.rhoT0,saved.limit);
+                const PxVec3 ds(law.c.t0.dot(travel),law.tangent1().dot(travel),0);
+                work+=avbdTangentWork(saved.tangent,ds,law.c.rhoT0,saved.limit);
             }
             energy+=work;
         }
@@ -5804,8 +5805,8 @@ void AvbdDynamicsContext::finishNodalAssembly(PxU32 block,const AvbdNodalAssembl
                 PxVec3 nDir=wSum!=0.f ? (wSum>0.f?nW:-nW) : (side==0u?nW:-nW);
                 const bool softSoft=d.geometry->deformable[0] && d.geometry->deformable[1];
                 const bool stalled=mPrimalChangedIteration[block]<mStep.iteration;
-                const bool allowProj=(stalled || (softSoft ? (proof.excluded>=8u) :
-                    (d.rigidFrame!=PX_MAX_U32 || mBlocks[block].particleKernel==eAVBD_PARTICLE_KERNEL_TET)));
+                const bool allowProj=(stalled || proof.excluded>=8u ||
+                    (!softSoft && (d.rigidFrame!=PX_MAX_U32 || mBlocks[block].particleKernel==eAVBD_PARTICLE_KERNEL_TET)));
                 const PxReal nLen=allowProj ? nDir.magnitude() : 0.f;
                 if(nLen>1.e-6f)
                 {
@@ -6581,6 +6582,8 @@ void AvbdDynamicsContext::initSolverBody(AvbdSolverBody& b, PxsBodyCore& core,
 	b.isKinematic = core.isKinematic() ? 1 : 0;
 	b.hasStaticTouch = 0;
 	b.hasContact = 0;
+	b.hasArticEffMass = 0;
+	b.articProxy = NULL;
 	b.hasVelocityProjection = false;
 	b.artic = NULL;
 	b.linkIndex = 0;
@@ -6744,12 +6747,97 @@ AvbdDynamicsContext::AvbdStepProfileScratch& AvbdDynamicsContext::ensureStepProf
     return *mProfileScratch;
 }
 
+void AvbdDynamicsContext::onAvbdConfigUpdated()
+{
+    mEnvCommonStepRequested = false;
+    mEnvCommonStepInvalid = false;
+    mEnvLocalBudgetRequested = false;
+    mEnvLocalBudgetInvalid = false;
+
+    const bool allowEnv = mAvbdConfig.flags.isSet(PxAvbdConfigFlag::eALLOW_ENVIRONMENT_OVERRIDES)
+#if defined(PX_AVBD_TEST_FIXTURES)
+        || !mAvbdConfig.flags.isSet(PxAvbdConfigFlag::eIGNORE_ENVIRONMENT_OVERRIDES)
+#endif
+        ;
+    if(allowEnv)
+    {
+        if(const char* fsEnv = std::getenv("PHYSX_AVBD_EXPERIMENTAL_FEATHERSTONE"))
+        {
+            if(fsEnv[0] == '0' && fsEnv[1] == '\0')
+                mAvbdConfig.flags.clear(PxAvbdConfigFlag::eENABLE_FEATHERSTONE_COUPLING);
+            else if(fsEnv[0] == '1' && fsEnv[1] == '\0')
+                mAvbdConfig.flags.raise(PxAvbdConfigFlag::eENABLE_FEATHERSTONE_COUPLING);
+        }
+        if(const char* isaEnv = std::getenv("PHYSX_AVBD_CPU_ISA"))
+        {
+            if(std::strcmp(isaEnv, "scalar") == 0) mAvbdConfig.cpuIsaMode = PxAvbdCpuIsaMode::eSCALAR;
+            else if(std::strcmp(isaEnv, "sse2") == 0) mAvbdConfig.cpuIsaMode = PxAvbdCpuIsaMode::eSSE2;
+            else if(std::strcmp(isaEnv, "avx") == 0 || std::strcmp(isaEnv, "avx256") == 0) mAvbdConfig.cpuIsaMode = PxAvbdCpuIsaMode::eAVX256;
+            else if(std::strcmp(isaEnv, "avx2") == 0 || std::strcmp(isaEnv, "avx2_fma") == 0 || std::strcmp(isaEnv, "native") == 0) mAvbdConfig.cpuIsaMode = PxAvbdCpuIsaMode::eAVX2_FMA;
+        }
+        if(const char* program = std::getenv("PHYSX_AVBD_COMMON_STEP"))
+        {
+            mEnvCommonStepRequested = true;
+            if(std::strcmp(program, "budget") == 0)
+                mAvbdConfig.flags.raise(PxAvbdConfigFlag::eCOMMON_STEP_BUDGET_MODE);
+            else
+                mEnvCommonStepInvalid = true;
+        }
+        if(const char* localItersEnv = std::getenv("PHYSX_AVBD_LOCAL_ITERATIONS"))
+        {
+            mEnvLocalBudgetRequested = true;
+            char* end = NULL;
+            const unsigned long n = std::strtoul(localItersEnv, &end, 10);
+            if(localItersEnv[0] < '0' || localItersEnv[0] > '9' || end == localItersEnv || *end || !n || n > 128)
+                mEnvLocalBudgetInvalid = true;
+            else
+                mAvbdConfig.localIterationBudget = PxU32(n);
+        }
+#if defined(PX_AVBD_TEST_FIXTURES)
+        if(const char* strict = std::getenv("PHYSX_AVBD_STRICT_STEP"))
+        {
+            if(std::strcmp(strict, "1") == 0) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eSTRICT_STEP);
+            else if(std::strcmp(strict, "0") == 0) mAvbdConfig.flags.clear(PxAvbdConfigFlag::eSTRICT_STEP);
+        }
+#endif
+        if(std::getenv("PHYSX_AVBD_COMMON_STATS") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_COMMON_STATS);
+        if(std::getenv("PHYSX_AVBD_SURFACE_STATS") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_SURFACE_STATS);
+        if(std::getenv("PHYSX_AVBD_VOLUME_STATS") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_VOLUME_STATS);
+        if(std::getenv("PHYSX_AVBD_SCHEDULE_STATS") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_SCHEDULE_STATS);
+        if(std::getenv("PHYSX_AVBD_MATERIAL_STATS") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_MATERIAL_STATS);
+        if(std::getenv("PHYSX_AVBD_GRAPH_STATS") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_GRAPH_STATS);
+        if(std::getenv("PHYSX_AVBD_GROUP_TRACE") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_GROUP_TRACE);
+        if(std::getenv("AVBD_UNIFIED_PRIMAL_TRACE") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_UNIFIED_PRIMAL_TRACE);
+        if(std::getenv("PHYSX_AVBD_MOMENTUM_TRACE") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_MOMENTUM_TRACE);
+        if(std::getenv("PHYSX_AVBD_STEP_PROFILE") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_STEP_PROFILE);
+        if(std::getenv("PHYSX_AVBD_LOCAL_PROFILE") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_LOCAL_PROFILE);
+        if(std::getenv("PHYSX_AVBD_LOCAL_TIMELINE") != NULL) mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_LOCAL_TIMELINE);
+        if(const char* disableCacheEnv = std::getenv("PHYSX_AVBD_DISABLE_TOPOLOGY_CACHE"))
+        {
+            if(disableCacheEnv[0] == '1' && disableCacheEnv[1] == '\0')
+                mAvbdConfig.flags.clear(PxAvbdConfigFlag::eENABLE_TOPOLOGY_CACHE);
+        }
+        if(const char* npCertEnv = std::getenv("PHYSX_NP_GEOMETRY_CERTIFICATES"))
+        {
+            if(npCertEnv[0] == '2') mAvbdConfig.npGeometryCertificateMode = 2u;
+            else if(npCertEnv[0] == '1') mAvbdConfig.npGeometryCertificateMode = 1u;
+            else if(npCertEnv[0] == '0') mAvbdConfig.npGeometryCertificateMode = 0u;
+        }
+        if(const char* failedNp = std::getenv("PHYSX_AVBD_COMMON_FAILED_NP"))
+            mAvbdConfig.failedNpDumpPath = failedNp;
+    }
+
+    mKernels = KernelTable::makeAvbdCpu(
+        mAvbdConfig.cpuIsaMode,
+        mAvbdConfig.flags.isSet(PxAvbdConfigFlag::eLOG_MATERIAL_STATS));
+}
+
 bool AvbdDynamicsContext::parseStepConfig(bool nativeParticles)
 {
-    const char* program = std::getenv("PHYSX_AVBD_COMMON_STEP");
-    mStep.researchEnvRequested = (program != NULL);
-    const bool budgetMode = (program != NULL && std::strcmp(program, "budget") == 0);
-    if(!nativeParticles && program != NULL && !budgetMode)
+    const PxAvbdConfigFlags& flags = mAvbdConfig.flags;
+    const bool budgetMode = flags.isSet(PxAvbdConfigFlag::eCOMMON_STEP_BUDGET_MODE);
+    mStep.researchEnvRequested = mEnvCommonStepRequested || budgetMode;
+    if(!nativeParticles && mEnvCommonStepInvalid)
     {
         PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL,
             "PHYSX_AVBD_COMMON_STEP only supports 'budget'; legacy research executors have been retired.");
@@ -6758,42 +6846,32 @@ bool AvbdDynamicsContext::parseStepConfig(bool nativeParticles)
     mStep.stepContract = (nativeParticles || budgetMode)
         ? StepState::eCONTRACT_COMMON
         : StepState::eCONTRACT_RIGID;
-    const char* localItersEnv = std::getenv("PHYSX_AVBD_LOCAL_ITERATIONS");
-    mStep.config.hasLocalIterationOverride = (localItersEnv != NULL);
+    mStep.config.hasLocalIterationOverride = mEnvLocalBudgetRequested || (mAvbdConfig.localIterationBudget > 0u);
     if(nativeParticles || budgetMode)
     {
         mStep.localBudget = nativeParticles ? 4 : 32;
-        if(localItersEnv)
+        if(mEnvLocalBudgetInvalid || mAvbdConfig.localIterationBudget > 128u)
         {
-            char* end = NULL;
-            const unsigned long n = std::strtoul(localItersEnv, &end, 10);
-            if(localItersEnv[0] < '0' || localItersEnv[0] > '9' || end == localItersEnv || *end || !n || n > 128)
-            {
-                std::fprintf(stderr, "[AVBD_LOCAL_BUDGET] status=UNSUPPORTED reason=invalid_iteration_budget\n");
-                PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL,
-                    "AVBD local iteration budget must be an integer in [1,128].");
-                return false;
-            }
-            mStep.localBudget = PxU32(n);
+            std::fprintf(stderr, "[AVBD_LOCAL_BUDGET] status=UNSUPPORTED reason=invalid_iteration_budget\n");
+            PxGetFoundation().error(PxErrorCode::eINVALID_PARAMETER, PX_FL,
+                "AVBD local iteration budget must be an integer in [1,128].");
+            return false;
         }
+        if(mAvbdConfig.localIterationBudget > 0u)
+            mStep.localBudget = mAvbdConfig.localIterationBudget;
     }
-#if defined(PX_AVBD_TEST_FIXTURES)
-    const char* strict = std::getenv("PHYSX_AVBD_STRICT_STEP");
-    mStep.config.strictStep = strict && std::strcmp(strict, "1")==0;
-#endif
-    mStep.config.commonStats = (std::getenv("PHYSX_AVBD_COMMON_STATS") != NULL);
-    mStep.config.surfaceStats = (std::getenv("PHYSX_AVBD_SURFACE_STATS") != NULL);
-    mStep.config.scheduleStats = (std::getenv("PHYSX_AVBD_SCHEDULE_STATS") != NULL);
-    mStep.config.groupTrace = (std::getenv("PHYSX_AVBD_GROUP_TRACE") != NULL);
-    mStep.config.unifiedPrimalTrace = (std::getenv("AVBD_UNIFIED_PRIMAL_TRACE") != NULL);
-    const char* disableCacheEnv = std::getenv("PHYSX_AVBD_DISABLE_TOPOLOGY_CACHE");
-    mStep.config.disableTopologyCache = (disableCacheEnv != NULL && disableCacheEnv[0] == '1' && disableCacheEnv[1] == '\0');
-    const char* npCertEnv = std::getenv("PHYSX_NP_GEOMETRY_CERTIFICATES");
-    mStep.config.npGeometryCertActive = (npCertEnv != NULL && (npCertEnv[0] == '1' || npCertEnv[0] == '2'));
-    mStep.stepProfile = (std::getenv("PHYSX_AVBD_STEP_PROFILE") != NULL);
+    mStep.config.strictStep = flags.isSet(PxAvbdConfigFlag::eSTRICT_STEP);
+    mStep.config.commonStats = flags.isSet(PxAvbdConfigFlag::eLOG_COMMON_STATS);
+    mStep.config.surfaceStats = flags.isSet(PxAvbdConfigFlag::eLOG_SURFACE_STATS);
+    mStep.config.scheduleStats = flags.isSet(PxAvbdConfigFlag::eLOG_SCHEDULE_STATS);
+    mStep.config.groupTrace = flags.isSet(PxAvbdConfigFlag::eLOG_GROUP_TRACE);
+    mStep.config.unifiedPrimalTrace = flags.isSet(PxAvbdConfigFlag::eLOG_UNIFIED_PRIMAL_TRACE);
+    mStep.config.disableTopologyCache = !flags.isSet(PxAvbdConfigFlag::eENABLE_TOPOLOGY_CACHE);
+    mStep.config.npGeometryCertActive = (mAvbdConfig.npGeometryCertificateMode == 1u || mAvbdConfig.npGeometryCertificateMode == 2u);
+    mStep.stepProfile = flags.isSet(PxAvbdConfigFlag::eLOG_STEP_PROFILE);
     mStep.profile = mStep.stepProfile ||
-        (mStep.localBudget && std::getenv("PHYSX_AVBD_LOCAL_PROFILE") != NULL);
-    mStep.localTimeline = mStep.profile && (std::getenv("PHYSX_AVBD_LOCAL_TIMELINE") != NULL);
+        (mStep.localBudget && flags.isSet(PxAvbdConfigFlag::eLOG_LOCAL_PROFILE));
+    mStep.localTimeline = mStep.profile && flags.isSet(PxAvbdConfigFlag::eLOG_LOCAL_TIMELINE);
     mStep.countNodalSolves = mStep.profile || mStep.config.commonStats;
     return true;
 }
@@ -6810,6 +6888,7 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
     mFixedReactions.clear();
     mAxialLinks.clear();
     mReleasedRigidBodies.clear();
+    mArticProxies.clear();
     mAttachmentRows.clear();
     mNpManifolds.clear();
     mIndependentRigid.clear();
@@ -6829,7 +6908,9 @@ void AvbdDynamicsContext::update(Cm::FlushPool& /*flushPool*/,
     const IG::IslandSim& activeIsland = mIslandManager.getAccurateIslandSim();
     const bool nativeParticles = activeIsland.getNbActiveNodes(IG::Node::eDEFORMABLE_VOLUME_TYPE) ||
         activeIsland.getNbActiveNodes(IG::Node::eDEFORMABLE_SURFACE_TYPE);
-    mStep.workers=continuation ? continuation->getTaskManager()->getCpuDispatcher()->getWorkerCount() : 0;
+    const PxU32 rawWorkers=continuation ? continuation->getTaskManager()->getCpuDispatcher()->getWorkerCount() : 0;
+    const PxU32 cfgWorkers=mAvbdConfig.maxCpuWorkers;
+    mStep.workers=(cfgWorkers > 0u) ? PxMin(rawWorkers, cfgWorkers) : rawWorkers;
     if(!parseStepConfig(nativeParticles))
         return;
     if(mStep.profile)
@@ -7112,10 +7193,10 @@ bool AvbdDynamicsContext::finishPrimalPreparation()
         if(mStep.featherstoneCoupling)
         {
             for(PxU32 bi = 0; bi < mBodies.size(); ++bi)
-                if(mBodies[bi].hasArticEffMass)
+                if(mBodies[bi].hasArticEffMass && mBodies[bi].articProxy)
                 {
-                    mBodies[bi].p = mBodies[bi].articFsPos;
-                    mBodies[bi].q = mBodies[bi].articFsRot;
+                    mBodies[bi].p = mBodies[bi].articProxy->fsPos;
+                    mBodies[bi].q = mBodies[bi].articProxy->fsRot;
                 }
         }
         mWarmFailureMasks.clear();
@@ -7679,13 +7760,15 @@ AvbdDynamicsContext::StepStageStatus AvbdDynamicsContext::advancePostPrimalItera
 
     if (mStep.useJointChebyshev && !mStep.pointNetworkRetired && mStep.iteration >= 2)
     {
-        mStep.chebyOmega = avbdNextChebyshevOmega(mStep.iteration, mStep.chebyOmega);
+        const PxReal chebyRho = (mAvbdConfig.chebyshevRho > 0.0f) ? mAvbdConfig.chebyshevRho : AVBD_JOINT_CHEBYSHEV_RHO;
+        const bool adaptiveGuard = mAvbdConfig.flags.isSet(PxAvbdConfigFlag::eENABLE_ADAPTIVE_CHEBYSHEV);
+        mStep.chebyOmega = avbdNextChebyshevOmega(mStep.iteration, mStep.chebyOmega, chebyRho);
         for (PxU32 i = 0; i < mBodies.size(); ++i)
         {
             AvbdSolverBody &b = mBodies[i];
             if (b.invMass <= 0.0f || b.isKinematic || (mStep.hasPointNetwork && (i >= mPointBodyMask.size() || mPointBodyMask[i] != 2)))
                 continue;
-            avbdApplyChebyshevBodyStep(b, mChebyPrevPrevPosScratch[i], mChebyPrevPrevRotScratch[i], mStep.chebyOmega);
+            avbdApplyChebyshevBodyStep(b, mChebyPrevPrevPosScratch[i], mChebyPrevPrevRotScratch[i], mStep.chebyOmega, adaptiveGuard, &mChebyPrevPosScratch[i]);
         }
     }
     if (jointTopologyChanged && (mTopologyCache.valid = false, true))
@@ -8104,14 +8187,14 @@ void AvbdDynamicsContext::advancePrimal()
             for (PxU32 c = 0; c < nbColors; ++c)
                 maxColorWidth = PxMax(maxColorWidth, mColorOffsets[c + 1u] - mColorOffsets[c]);
             const PxU32 idealLanes = PxMax(maxColorWidth / 8u, mContactRowCount / 256u);
-            const PxU32 nbLanes = PxMin(mStep.workers, PxClamp(idealLanes, 1u, 64u));
+            const PxU32 nbLanes = PxMin(mStep.workers, PxClamp(idealLanes, 1u, PxU32(AvbdCpuBatch::TaskLimit)));
             if (nbLanes >= 2u)
             {
                 const PxU32 totalSlots = mStep.iterationLimit * (nbColors + 1u) + 4u;
                 mRigidSpinSlots.resizeUninitialized(totalSlots);
                 PxMemZero(mRigidSpinSlots.begin(), size_t(totalSlots) * sizeof(AvbdMaterialCoopSlot));
                 mStep.rigidSpinPending = true;
-                PxU32 starts[64], stops[64];
+                PxU32 starts[AvbdCpuBatch::TaskLimit], stops[AvbdCpuBatch::TaskLimit];
                 for (PxU32 l = 0; l < nbLanes; ++l) { starts[l] = l; stops[l] = l + 1u; }
                 if (!submitLocalWave(RigidColorSpinStage, nbLanes, starts, stops))
                     return;
@@ -8247,7 +8330,7 @@ void AvbdDynamicsContext::finishStep()
 			{
 				// Rejected backend iterates must not seed a later physical epoch.
 				mContactWarm.clear();mNodalFriction.clear();
-				for(auto row:mRows)if(row.hasScalar())row.scalar().lambda=row.scalar().lambdaT0=row.scalar().lambdaT1=0;
+				for(auto row:mRows)if(row.hasScalar()){row.scalar().lambda=0;if(row.header().flags&eAVBD_ROW_CONTACT)row.scalar().c.lambdaT0=row.scalar().c.lambdaT1=0;}
 				writeJointDualState();
 				if(mStep.config.commonStats)
 					std::fprintf(stderr,"[AVBD_COMMON_FRAME] status=REJECTED poseForcePublications=0 bdf=0\n");
@@ -8726,9 +8809,9 @@ void AvbdDynamicsContext::applyHeterogeneousContactMaterial()
 			if((row.header().flags & (eAVBD_ROW_CONTACT | eAVBD_ROW_SOFT_PAIR |
 				eAVBD_ROW_INACTIVE)) !=
 				(eAVBD_ROW_CONTACT | eAVBD_ROW_SOFT_PAIR) || !row.header().supportCount ||
-				row.scalar().mu <= 0.0f)
+				row.scalar().c.mu <= 0.0f)
 				continue;
-			PxVec3 tangent0=row.scalar().t0, tangent1=row.scalar().t1;
+			PxVec3 tangent0=row.scalar().c.t0.vec(), tangent1=row.scalar().tangent1();
 			if(row.header().kernelId==eAVBD_ROW_KERNEL_CONTACT_FRAME)
 				// Frame kernels consume local coordinate axes, including their
 				// frame derivatives, rather than world-axis witness impulses.
@@ -8761,7 +8844,7 @@ void AvbdDynamicsContext::applyHeterogeneousContactMaterial()
 				response00 * velocity1) / determinant;
 			// Coulomb capacity is the dual-published OGC load.  The offset
 			// shell is not converted into an extra vn=0 plane.
-			avbdProjectCoulomb(normalCapacity, row.scalar().mu, next0, next1);
+			avbdProjectCoulomb(normalCapacity, row.scalar().c.mu, next0, next1);
 			const PxReal delta0 = next0 - old0;
 			const PxReal delta1 = next1 - old1;
 			accumulated.y = next0;

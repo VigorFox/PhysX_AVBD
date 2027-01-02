@@ -95,6 +95,181 @@ struct PxSolverType
 };
 
 /**
+\brief Per-scene configuration flags for the AVBD solver.
+
+All flags are strictly scoped to the owning PxScene instance so multiple scenes
+can run concurrently in a single process with independent settings and zero
+global mutable state.
+*/
+struct PxAvbdConfigFlag
+{
+	enum Enum
+	{
+		/**
+		\brief Enable Featherstone reduced-coordinate articulation coupling in AVBD.
+		<b>Default:</b> True
+		*/
+		eENABLE_FEATHERSTONE_COUPLING		= (1 << 0),
+
+		/**
+		\brief Enable CPU AVBD inter-step topology/warmstart cache.
+		<b>Default:</b> True
+		*/
+		eENABLE_TOPOLOGY_CACHE				= (1 << 1),
+
+		/**
+		\brief Force the CPU AVBD unified fixed-budget common-step contract even for pure rigid scenes.
+		<b>Default:</b> False
+		*/
+		eCOMMON_STEP_BUDGET_MODE			= (1 << 2),
+
+		/**
+		\brief Strict step validation mode (reject step instead of applying recovery on invalid states).
+		<b>Default:</b> False
+		*/
+		eSTRICT_STEP						= (1 << 3),
+
+		/**
+		\brief Enable online residual-ratio adaptive safety damping for Chebyshev acceleration.
+		<b>Default:</b> True
+		*/
+		eENABLE_ADAPTIVE_CHEBYSHEV			= (1 << 4),
+
+		/**
+		\brief Explicitly opt in to reading legacy PHYSX_AVBD_* process environment variables once at scene configuration.
+		Keep disabled in production multi-scene servers to prevent cross-scene global state pollution.
+		<b>Default:</b> False
+		*/
+		eALLOW_ENVIRONMENT_OVERRIDES		= (1 << 5),
+
+		/**
+		\brief Forbid reading PHYSX_AVBD_* environment variables even in private fixture test builds.
+		<b>Default:</b> False
+		*/
+		eIGNORE_ENVIRONMENT_OVERRIDES		= (1 << 6),
+
+		/**
+		\brief Enable mass- and timestep-dimensionless inertial penalty scaling for hard joints and contacts.
+		<b>Default:</b> True
+		*/
+		eENABLE_DIMENSIONLESS_PENALTY		= (1 << 7),
+
+		/**
+		\brief Per-scene diagnostic logging switches (default all False).
+		*/
+		eLOG_COMMON_STATS					= (1 << 16),
+		eLOG_SURFACE_STATS					= (1 << 17),
+		eLOG_VOLUME_STATS					= (1 << 18),
+		eLOG_SCHEDULE_STATS					= (1 << 19),
+		eLOG_MATERIAL_STATS					= (1 << 20),
+		eLOG_GRAPH_STATS					= (1 << 21),
+		eLOG_GROUP_TRACE					= (1 << 22),
+		eLOG_UNIFIED_PRIMAL_TRACE			= (1 << 23),
+		eLOG_MOMENTUM_TRACE					= (1 << 24),
+		eLOG_STEP_PROFILE					= (1 << 25),
+		eLOG_LOCAL_PROFILE					= (1 << 26),
+		eLOG_LOCAL_TIMELINE					= (1 << 27)
+	};
+};
+
+typedef PxFlags<PxAvbdConfigFlag::Enum, PxU32> PxAvbdConfigFlags;
+PX_FLAGS_OPERATORS(PxAvbdConfigFlag::Enum, PxU32)
+
+/**
+\brief Per-scene CPU SIMD dispatch target for AVBD kernels.
+*/
+struct PxAvbdCpuIsaMode
+{
+	enum Enum
+	{
+		eAUTO		= 0,	//!< Automatically pick highest supported SIMD ISA on this CPU
+		eSCALAR		= 1,	//!< Portable scalar fallback
+		eSSE2		= 2,	//!< x64 SSE2 baseline
+		eAVX256		= 3,	//!< x64 AVX 256-bit
+		eAVX2_FMA	= 4		//!< x64 AVX2 + FMA
+	};
+};
+
+/**
+\brief Per-scene dynamic configuration for CPU and GPU AVBD solvers.
+
+Eliminates process-global environment dependencies and exposes dynamic capacity,
+iteration, scale, and fluid tuning controls on a per-PxScene basis.
+*/
+struct PxAvbdConfig
+{
+	PxAvbdConfigFlags		flags;							//!< Per-scene AVBD behavior & diagnostic flags
+	PxAvbdCpuIsaMode::Enum	cpuIsaMode;						//!< Per-scene CPU SIMD ISA selection
+	PxU32					maxCpuWorkers;					//!< 0 = auto (use all dispatcher worker threads)
+	PxU32					gpuMaxCoopBlocks;				//!< 0 = auto (derived from GPU SM count & kernel occupancy)
+	PxU32					localIterationBudget;			//!< 0 = auto (derived from actor solverIterationCounts)
+	PxU32					maxPositionIterationsCap;		//!< Upper bound for unified position iterations (0 = 32)
+	PxU32					maxVelocityIterationsCap;		//!< Upper bound for contact material velocity sweeps (0 = 32)
+	PxU32					npGeometryCertificateMode;		//!< 0 = off, 1 = active, 2 = verbose
+	PxReal					penaltyScale;					//!< Dimensionless multiplier on inertial penalty stiffness (default 1.0)
+	PxReal					betaScale;						//!< Multiplier on dual penalty growth rate beta (default 1.0)
+	PxReal					chebyshevRho;					//!< 0 = auto default (0.92 CPU / 0.90 GPU), else in (0, 0.99]
+	PxReal					particleBoundaryStiffnessScale;	//!< Particle-obstacle projection stiffness / physRho (default 200.0)
+	PxReal					particleSplitImpulseThreshold;	//!< Fraction of restOffset for deep overlap split-impulse (default 0.20)
+	PxReal					particleVelocityFilterRatio;	//!< Thermal spike filter trigger vSq > ratio * chordSq (default 2.0)
+	PxReal					particleVelocityFilterScale;	//!< Thermal spike filter blend weight in [0, 1] (default 0.85)
+	PxReal					particlePbfCoeffOverride;		//!< 0 = auto min(0.9, 2/sqrt(N)), else in (0, 1.0]
+	const char*				failedNpDumpPath;				//!< Optional per-scene diagnostic output path (default NULL)
+
+	PX_INLINE PxAvbdConfig()
+	{
+		setToDefault();
+	}
+
+	PX_INLINE void setToDefault()
+	{
+		flags = PxAvbdConfigFlag::eENABLE_FEATHERSTONE_COUPLING |
+			PxAvbdConfigFlag::eENABLE_TOPOLOGY_CACHE |
+			PxAvbdConfigFlag::eENABLE_ADAPTIVE_CHEBYSHEV |
+			PxAvbdConfigFlag::eENABLE_DIMENSIONLESS_PENALTY;
+		cpuIsaMode = PxAvbdCpuIsaMode::eAUTO;
+		maxCpuWorkers = 0u;
+		gpuMaxCoopBlocks = 0u;
+		localIterationBudget = 0u;
+		maxPositionIterationsCap = 32u;
+		maxVelocityIterationsCap = 32u;
+		npGeometryCertificateMode = 0u;
+		penaltyScale = 1.0f;
+		betaScale = 1.0f;
+		chebyshevRho = 0.0f;
+		particleBoundaryStiffnessScale = 200.0f;
+		particleSplitImpulseThreshold = 0.20f;
+		particleVelocityFilterRatio = 2.0f;
+		particleVelocityFilterScale = 0.85f;
+		particlePbfCoeffOverride = 0.0f;
+		failedNpDumpPath = NULL;
+	}
+
+	PX_INLINE bool isValid() const
+	{
+		if(localIterationBudget > 128u)
+			return false;
+		if(npGeometryCertificateMode > 2u)
+			return false;
+		if(!(penaltyScale > 0.0f) || !(betaScale > 0.0f))
+			return false;
+		if(chebyshevRho < 0.0f || chebyshevRho > 0.99f)
+			return false;
+		if(!(particleBoundaryStiffnessScale > 0.0f))
+			return false;
+		if(particleSplitImpulseThreshold < 0.0f)
+			return false;
+		if(!(particleVelocityFilterRatio > 0.0f))
+			return false;
+		if(particleVelocityFilterScale < 0.0f || particleVelocityFilterScale > 1.0f)
+			return false;
+		if(particlePbfCoeffOverride < 0.0f || particlePbfCoeffOverride > 1.0f)
+			return false;
+		return true;
+	}
+};
+
+/**
 \brief flags for configuring properties of the scene
 
 \see PxScene
@@ -991,6 +1166,12 @@ public:
 	PxGpuDynamicsMemoryConfig gpuDynamicsConfig;
 
 	/**
+	\brief Per-scene configuration for the AVBD solver (CPU & GPU).
+	\see PxAvbdConfig PxScene::setAvbdConfig() PxScene::getAvbdConfig()
+	*/
+	PxAvbdConfig avbdConfig;
+
+	/**
 	\brief Limitation for the partitions in the GPU dynamics pipeline.
 	This variable must be power of 2.
 	A value greater than 32 is currently not supported.
@@ -1212,6 +1393,9 @@ PX_INLINE bool PxSceneDesc::isValid() const
 #endif
 
 	if(contactPairSlabSize == 0)
+		return false;
+
+	if(!avbdConfig.isValid())
 		return false;
 
 	return true;

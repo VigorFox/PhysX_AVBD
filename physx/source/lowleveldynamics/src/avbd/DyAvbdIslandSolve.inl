@@ -540,20 +540,20 @@ void AvbdDynamicsContext::refreshSingleArticJointInPlace(PxU32 a)
         dst.header().bodyA = src.parentBody;
         dst.header().bodyB = src.childBody;
         dst.header().flags = flags;
-        dst.scalar().jLinA = jLinA;
-        dst.scalar().jAngA = jAngA;
-        dst.scalar().jLinB = jLinB;
-        dst.scalar().jAngB = jAngB;
+        dst.scalar().j.jLinA = jLinA;
+        dst.scalar().j.jAngA = jAngA;
+        dst.scalar().j.jLinB = jLinB;
+        dst.scalar().j.jAngB = jAngB;
         dst.scalar().C0 = C;
-        dst.scalar().CLin = C;
+        dst.scalar().j.CLin = C;
         dst.scalar().lambda = src.lambda[slot];
         dst.scalar().rho = rho;
         dst.scalar().minLambda = minL;
         dst.scalar().maxLambda = maxL;
-        dst.scalar().articJoint = jPtr;
+        dst.scalar().j.articJoint = jPtr;
         dst.scalar().articAxis = PxU8(axis);
         dst.scalar().articFlip = flip;
-        dst.scalar().articTarget = target;
+        dst.scalar().j.articTarget = target;
         dst.scalar().reactionOutput = NULL;
         avbdCacheJointRowMobility(dst.header(), dst.scalar(), mBodies.begin(), mBodies.size());
     };
@@ -601,7 +601,7 @@ void AvbdDynamicsContext::refreshSingleArticJointInPlace(PxU32 a)
         {
             const PxReal startC = src.startCoordinate[axis];
             compiled.scalar().C0 = compiled.scalar().articFlip ?
-                compiled.scalar().articTarget - startC : startC - compiled.scalar().articTarget;
+                compiled.scalar().j.articTarget - startC : startC - compiled.scalar().j.articTarget;
         }
     }
 
@@ -842,14 +842,16 @@ void AvbdDynamicsContext::solveSmallIsland(PxU32 islandIdx)
 
         if (isl.useChebyshev && isl.bodyCount <= 64u && iter >= 2u)
         {
-            chebyOmega = avbdNextChebyshevOmega(iter, chebyOmega);
+            const PxReal chebyRho = (mAvbdConfig.chebyshevRho > 0.0f) ? mAvbdConfig.chebyshevRho : AVBD_JOINT_CHEBYSHEV_RHO;
+            const bool adaptiveGuard = mAvbdConfig.flags.isSet(PxAvbdConfigFlag::eENABLE_ADAPTIVE_CHEBYSHEV);
+            chebyOmega = avbdNextChebyshevOmega(iter, chebyOmega, chebyRho);
             for (PxU32 k = 0; k < isl.bodyCount; ++k)
             {
                 const PxU32 bi = mIslandBodies[bStart + k];
                 AvbdSolverBody& b = mBodies[bi];
                 if (b.invMass <= 0.0f || b.isKinematic)
                     continue;
-                avbdApplyChebyshevBodyStep(b, chebyPrevPrevP[k], chebyPrevPrevQ[k], chebyOmega);
+                avbdApplyChebyshevBodyStep(b, chebyPrevPrevP[k], chebyPrevPrevQ[k], chebyOmega, adaptiveGuard, &chebyPrevP[k]);
             }
         }
 
@@ -949,7 +951,7 @@ static PX_FORCE_INLINE PxU64 avbdComputeRowTopologySig(const AvbdRowConstRef& ro
     const PxU64 fl = PxU64(h.flags & maskBits);
     const PxU64 kn = PxU64(h.kernelId & 0xfu);
     const PxU64 eq = (row.hasScalar() && row.scalar().minLambda <= -PX_MAX_F32 && row.scalar().maxLambda >= PX_MAX_F32) ? 1ull : 0ull;
-    const PxU64 rad = (row.hasScalar() && row.scalar().contactRadius > 0.0f) ? 1ull : 0ull;
+    const PxU64 rad = (row.hasScalar() && (h.flags & eAVBD_ROW_CONTACT) && row.scalar().c.contactRadius > 0.0f) ? 1ull : 0ull;
     return a | (b << 22) | (fl << 44) | (kn << 52) | (eq << 56) | (rad << 57);
 }
 

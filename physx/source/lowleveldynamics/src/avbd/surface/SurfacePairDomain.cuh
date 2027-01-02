@@ -117,7 +117,14 @@ AVBD_SHEET_FN void certifySurfacePair(const SurfaceTable& t,const PxU32* ids,flo
     for(PxU32 k=0;k<size;++k)
         if(lower[k]-floor[k]<=(k<split?limitA:limitB))planes|=1u<<k;
     const PxU32 row=surfaceAdd(t.featureCount,1u);
-    if(row>=t.featureCapacity){surfaceAdd(t.diagnostics+3,1u);return;}
+    if(row>=t.featureCapacity)
+    {
+        surfaceAdd(t.diagnostics+3,1u);
+#if defined(__CUDACC__)
+        if(t.failure) atomicOr(const_cast<PxU32*>(t.failure), 1u << 16);
+#endif
+        return;
+    }
     auto& r=t.features[row];
     t.planeShift[row]=0;
     r.n=best.n;r.split=split;r.size=size;r.gap=best.gap;r.dual=PxVec3(0);

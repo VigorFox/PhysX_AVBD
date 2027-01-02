@@ -1409,7 +1409,8 @@ void avbdVisitVelFullSpv(
             const float d1 = j1 - st.tangentImpulse1;
             if (trackDirty)
             {
-                if ((d0 * d0 + d1 * d1) * roT.invTangentStepSq > 1.0e-10f * max(1.0f, vt0 * vt0 + vt1 * vt1))
+                const float stepSq = roT.tangentStep * roT.tangentStep;
+                if ((d0 * d0 + d1 * d1) > 1.0e-10f * stepSq * max(1.0f, vt0 * vt0 + vt1 * vt1))
                     dirtyFlag = true;
             }
             if (abs(d0) >= 1.0e-12f)
@@ -2093,6 +2094,8 @@ void avbdGpuBuildContactsLaunch(
     {
         uint prev = 0u;
         InterlockedOr(iter.counters->words[AVBD_CTR_OVERFLOW], 1u, prev);
+        if (uint64_t(iter.overflowReport) != 0ull)
+            InterlockedOr(*iter.overflowReport, 1u, prev);
         iter.patchMeta[patchMetaSlot] = meta;
         return;
     }
@@ -2152,7 +2155,8 @@ void avbdGpuBuildContactsLaunch(
                 const AvbdGpuWarmEntry old = prevEntries[k];
                 if (old.nodeA != nodeA || old.nodeB != nodeB)
                     continue;
-                if (pxgDot(old.n, normal) < 0.9659258f)
+                const PxgVec3 oldN = avbdWarmUnpackN(old.packedAxes[0], old.packedAxes[1]);
+                if (pxgDot(oldN, normal) < 0.9659258f)
                     continue;
                 const PxgVec3 oldWorldA = (bodyA != AVBD_EMBED_MAX_U32) ? avbdTransformPoint(poseA, old.detectionRA) : old.detectionRA;
                 const PxgVec3 oldWorldB = (bodyB != AVBD_EMBED_MAX_U32) ? avbdTransformPoint(poseB, old.detectionRB) : old.detectionRB;
@@ -2172,13 +2176,17 @@ void avbdGpuBuildContactsLaunch(
                 if ((prevClaim & (1u << bestSlot)) == 0u)
                 {
                     const AvbdGpuWarmEntry old = prevEntries[bestSlot];
+                    const PxgVec3 oldN = avbdWarmUnpackN(old.packedAxes[0], old.packedAxes[1]);
+                    const PxgVec3 oldT0 = avbdWarmUnpackT0(old.packedAxes[1], old.packedAxes[2]);
+                    const PxgVec3 oldT1 = pxgCross(oldN, oldT0);
+                    const PxgVec3 oldDualForce = pxgVec3(old.dualForceX, old.dualForceY, old.dualForceZ);
                     if (old.stick != 0u && mu > 0.0f)
                     {
                         const PxgVec3 oldA = (bodyA != AVBD_EMBED_MAX_U32) ? avbdTransformPoint(poseA, old.rA) : old.rA;
                         const PxgVec3 oldB = (bodyB != AVBD_EMBED_MAX_U32) ? avbdTransformPoint(poseB, old.rB) : old.rB;
                         const PxgVec3 oldDelta = oldA - oldB;
                         const PxgVec3 tangentDrift = oldDelta - normal * pxgDot(oldDelta, normal);
-                        if (pxgDot(old.n, normal) >= 0.999f && pxgDot(tangentDrift, tangentDrift) <= corrSq)
+                        if (pxgDot(oldN, normal) >= 0.999f && pxgDot(tangentDrift, tangentDrift) <= corrSq)
                         {
                             if (sphereMask != 0u)
                             {
@@ -2193,7 +2201,7 @@ void avbdGpuBuildContactsLaunch(
                             }
                         }
                     }
-                    avbdRestoreContactDual(dualForce, dualPenalty, old.dualForce, old.dualPenalty, old.t0, old.t1, t0, t1, mu);
+                    avbdRestoreContactDual(dualForce, dualPenalty, oldDualForce, old.dualPenalty, oldT0, oldT1, t0, t1, mu);
                     persistentMatched = true;
                 }
             }
@@ -2684,8 +2692,10 @@ void avbdGpuPrimalDualCoopLaunch(
     const uint tid = gtid.x;
     const uint stride = 256u;
     AvbdGpuLivePose* poses = iter.livePoses;
+    const uint iterCap = (iter.maxPositionIterationsCap > 0u) ? iter.maxPositionIterationsCap : 32u;
+    const uint totalIters = clamp(iter.maxPositionIterations, 1u, iterCap);
 
-    for (uint it = 0u; it < AVBD_GPU_ITERATIONS; ++it)
+    for (uint it = 0u; it < totalIters; ++it)
     {
         for (uint c = 0u; c < numColors; ++c)
         {
@@ -2818,19 +2828,18 @@ void avbdGpuVelocityPrepareLaunch(
             if (slot < AVBD_GPU_MAX_WARM_PER_EDGE)
             {
                 AvbdGpuWarmEntry entry;
-                entry.n = rowP.n;
-                entry.t0 = rowP.t0;
-                entry.t1 = t1;
                 entry.detectionRA = rowC.detectionArm0;
-                entry.detectionRB = rowC.detectionArm1;
-                entry.rA = rA;
-                entry.rB = rB;
-                entry.dualForce = dual.force;
-                entry.dualPenalty = dual.penalty;
                 entry.nodeA = rowC.nodeIndexA;
+                entry.detectionRB = rowC.detectionArm1;
                 entry.nodeB = rowC.nodeIndexB;
+                entry.rA = rA;
+                entry.dualForceX = dual.force.x;
+                entry.rB = rB;
+                entry.dualForceY = dual.force.y;
+                entry.dualPenalty = dual.penalty;
+                entry.dualForceZ = dual.force.z;
+                avbdWarmPackAxes(rowP.n, rowP.t0, entry.packedAxes[0], entry.packedAxes[1], entry.packedAxes[2]);
                 entry.stick = dual.stick;
-                entry.pad = 0u;
                 iter.edgeWarmCurr[uint64_t(rowC.edgeIndex) * uint64_t(AVBD_GPU_MAX_WARM_PER_EDGE) + uint64_t(slot)] = entry;
             }
         }
@@ -2988,13 +2997,11 @@ void avbdGpuVelocityPrepareLaunch(
         roT.normalResponse = pxgVec3Zero();
         roT.tangentStep = 0.0f;
         roT.tangentInverse = pxgVec3Zero();
-        roT.invTangentStepSq = 0.0f;
+        roT.slidingFriction = rowP.slidingFriction;
         roT.spin1A = pxgVec3Zero();
         roT.spin2A = pxgVec3Zero();
         roT.spin1B = pxgVec3Zero();
         roT.spin2B = pxgVec3Zero();
-        roT.slidingFriction = rowP.slidingFriction;
-        roT.padT[0] = 0.0f; roT.padT[1] = 0.0f; roT.padT[2] = 0.0f;
 
         float diag[3] = { 0.0f, 0.0f, 0.0f };
         float cross = 0.0f;
@@ -3117,7 +3124,6 @@ void avbdGpuVelocityPrepareLaunch(
                     vFlags |= AVBD_VEL_SOLVE_TANGENT;
                     roT.tangentStep = tStep;
                     roT.tangentInverse = tInv;
-                    roT.invTangentStepSq = 1.0f / (tStep * tStep);
                 }
             }
             if (isoOk && ((vFlags & AVBD_VEL_ZERO_SPIN) != 0u))
@@ -3399,9 +3405,10 @@ void avbdGpuVelocitySolveCoopLaunch(
                         st, unused, dummyDirty, (uint*)0, 0u, 0u, false);
             }
 
+            const uint staticVelCap = (iter.maxVelocityIterationsCap > 0u) ? min(iter.maxVelocityIterationsCap, 64u) : AVBD_MATERIAL_MAX_ITERS;
             for (uint phase = 1u; phase <= 2u; ++phase)
             {
-                for (uint sweep = 1u; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+                for (uint sweep = 1u; sweep <= staticVelCap; ++sweep)
                 {
                     bool preDirty = false;
                     for (uint r = rBegin; r < rEnd; ++r)
@@ -3419,7 +3426,7 @@ void avbdGpuVelocitySolveCoopLaunch(
                                 st, unused, preDirty, (uint*)0, 0u, 1u, true);
                         iter.velPackedStateRW[r] = st;
                     }
-                    if (preDirty && sweep < AVBD_MATERIAL_MAX_ITERS)
+                    if (preDirty && sweep < staticVelCap)
                         continue;
                     AvbdMaterialResidual residual = avbdMaterialResidualInit();
                     for (uint r = rBegin; r < rEnd; ++r)
@@ -3483,14 +3490,22 @@ void avbdGpuVelocitySolveCoopLaunch(
         }
 
         // Phase 1 (Normal) & Phase 2 (Friction)
+        const bool denseVel = (totalActiveAllRows > 1024u && nbActiveParts >= 4u);
+        const uint posIters = max(1u, iter.maxPositionIterations);
+        const uint velIters = max(1u, iter.maxVelocityIterations);
+        const uint velCap = (iter.maxVelocityIterationsCap > 0u) ? min(iter.maxVelocityIterationsCap, 64u) : AVBD_MATERIAL_MAX_ITERS;
+        const uint effVelBudget = max(posIters, velIters * 2u);
+        const uint maxNormalSweeps = denseVel ? clamp(effVelBudget * 2u, min(8u, velCap), velCap) : velCap;
+        const uint maxFrictionSweeps = denseVel ? clamp(effVelBudget * 3u, min(12u, velCap), velCap) : velCap;
         uint checkEpoch = 0u;
         for (uint phase = 1u; phase <= 2u; ++phase)
         {
             const uint phaseBase = (phase == 1u) ? 1u : 64u;
-            for (uint sweep = 1u; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+            const uint maxSweeps = (phase == 1u) ? maxNormalSweeps : maxFrictionSweeps;
+            for (uint sweep = 1u; sweep <= maxSweeps; ++sweep)
             {
                 const uint sweepTag = phaseBase + sweep;
-                const uint dirtyEpoch = (sweep < AVBD_MATERIAL_MAX_ITERS) ? (++checkEpoch) : 0u;
+                const uint dirtyEpoch = (sweep < maxSweeps) ? (++checkEpoch) : 0u;
                 const bool trackDirty = (dirtyEpoch != 0u);
                 const bool useEpochSkip = (sweep >= 2u);
                 bool localDirty = false;
@@ -3529,7 +3544,7 @@ void avbdGpuVelocitySolveCoopLaunch(
                     pxgStorageGroupBarrier();
                 }
 
-                if (sweep >= AVBD_MATERIAL_MAX_ITERS)
+                if (sweep >= maxSweeps)
                     break;
 
                 gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
@@ -4681,9 +4696,10 @@ void avbdGpuVelStaticOnlySolveLaunch(
                     st, unused, dummyDirty, (uint*)0, 0u, 0u, false);
         }
 
+        const uint staticVelCap = (iter.maxVelocityIterationsCap > 0u) ? min(iter.maxVelocityIterationsCap, 64u) : AVBD_MATERIAL_MAX_ITERS;
         for (uint phase = 1u; phase <= 2u; ++phase)
         {
-            for (uint sweep = 1u; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+            for (uint sweep = 1u; sweep <= staticVelCap; ++sweep)
             {
                 bool preDirty = false;
                 for (uint r = rBegin; r < rEnd; ++r)
@@ -4701,7 +4717,7 @@ void avbdGpuVelStaticOnlySolveLaunch(
                             st, unused, preDirty, (uint*)0, 0u, 1u, true);
                     iter.velPackedStateRW[r] = st;
                 }
-                if (preDirty && sweep < AVBD_MATERIAL_MAX_ITERS)
+                if (preDirty && sweep < staticVelCap)
                     continue;
                 AvbdMaterialResidual residual = avbdMaterialResidualInit();
                 for (uint r = rBegin; r < rEnd; ++r)
@@ -5010,22 +5026,28 @@ void avbdGpuVelFinishPhaseLaunch(
     if ((iter.counters->words[AVBD_CTR_INVALID] & ~1u) != 0u)
         return;
     const uint nbActiveParts = iter.counters->words[AVBD_CTR_VEL_ACTIVE_PARTS];
-    if (nbActiveParts == 0u || startSweep > AVBD_MATERIAL_MAX_ITERS)
+    const uint velCap = (iter.maxVelocityIterationsCap > 0u) ? min(iter.maxVelocityIterationsCap, 64u) : AVBD_MATERIAL_MAX_ITERS;
+    const uint totalActiveAllRows =
+        iter.counters->words[AVBD_CTR_VEL_ACTIVE_DYN_ROWS] + iter.counters->words[AVBD_CTR_VEL_ACTIVE_STATIC_ROWS];
+    const bool denseVel = (totalActiveAllRows > 1024u && nbActiveParts >= 4u);
+    const uint effVelBudget = max(max(1u, iter.maxPositionIterations), max(1u, iter.maxVelocityIterations) * 2u);
+    const uint maxSweeps = denseVel
+        ? ((phase == 1u) ? clamp(effVelBudget * 2u, min(8u, velCap), velCap) : clamp(effVelBudget * 3u, min(12u, velCap), velCap))
+        : velCap;
+    if (nbActiveParts == 0u || startSweep > maxSweeps)
         return;
     const uint startBit = 1u << (startSweep - 1u);
     if ((iter.counters->words[AVBD_CTR_VEL_PENDING] & startBit) == 0u)
         return;
 
     const uint numStaticVelBodies = iter.counters->words[AVBD_CTR_VEL_STATIC_BODY_COUNT];
-    const uint totalActiveAllRows =
-        iter.counters->words[AVBD_CTR_VEL_ACTIVE_DYN_ROWS] + iter.counters->words[AVBD_CTR_VEL_ACTIVE_STATIC_ROWS];
     const uint tid = gtid.x;
     const uint phaseBase = (phase == 1u) ? 1u : 64u;
 
-    for (uint sweep = startSweep; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+    for (uint sweep = startSweep; sweep <= maxSweeps; ++sweep)
     {
         const uint sweepTag = phaseBase + sweep;
-        const bool trackDirty = (sweep < AVBD_MATERIAL_MAX_ITERS);
+        const bool trackDirty = (sweep < maxSweeps);
         const bool useEpochSkip = (sweep >= 2u);
         bool localDirty = false;
 
@@ -5063,7 +5085,7 @@ void avbdGpuVelFinishPhaseLaunch(
             pxgStorageGroupBarrier();
         }
 
-        if (sweep >= AVBD_MATERIAL_MAX_ITERS)
+        if (sweep >= maxSweeps)
             break;
 
         gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
@@ -5437,6 +5459,17 @@ struct AvbdFullIterWgsl
     uint particleContactCount;
     uint particleDynContactCounter;
     uint particleContactCapacity;
+    uint overflowReport;
+    uint maxVelocityIterations;
+    uint maxPositionIterationsCap;
+    uint maxVelocityIterationsCap;
+    uint configFlags;
+    float penaltyScale;
+    float chebyshevRho;
+    float particleBoundaryStiffnessScale;
+    float particleSplitImpulseThreshold;
+    float particleVelocityFilterRatio;
+    float particleVelocityFilterScale;
     float dt;
     float invDtF32;
 };
@@ -5539,6 +5572,17 @@ AvbdFullIterWgsl avbdLdFullIterWgsl(uint sharedDesc)
     d.particleContactCount = pxgArenaU(it + 640u);
     d.particleDynContactCounter = pxgArenaU(it + 648u);
     d.particleContactCapacity = pxgArenaU(it + 656u);
+    d.overflowReport = pxgArenaU(it + 664u);
+    d.maxVelocityIterations = pxgArenaU(it + 672u);
+    d.maxPositionIterationsCap = pxgArenaU(it + 676u);
+    d.maxVelocityIterationsCap = pxgArenaU(it + 680u);
+    d.configFlags = pxgArenaU(it + 684u);
+    d.penaltyScale = pxgArenaF(it + 688u);
+    d.chebyshevRho = pxgArenaF(it + 692u);
+    d.particleBoundaryStiffnessScale = pxgArenaF(it + 696u);
+    d.particleSplitImpulseThreshold = pxgArenaF(it + 700u);
+    d.particleVelocityFilterRatio = pxgArenaF(it + 704u);
+    d.particleVelocityFilterScale = pxgArenaF(it + 708u);
     return d;
 }
 
@@ -5737,12 +5781,11 @@ struct AvbdVelTangentVal
     PxgVec3 normalResponse;
     float tangentStep;
     PxgVec3 tangentInverse;
-    float invTangentStepSq;
+    float slidingFriction;
     PxgVec3 spin1A;
     PxgVec3 spin2A;
     PxgVec3 spin1B;
     PxgVec3 spin2B;
-    float slidingFriction;
 };
 
 AvbdVelTangentVal avbdLdVelTangentWgsl(uint base)
@@ -5753,12 +5796,11 @@ AvbdVelTangentVal avbdLdVelTangentWgsl(uint base)
     r.normalResponse = pxgArenaLdVec3(base + 16u);
     r.tangentStep = pxgArenaF(base + 28u);
     r.tangentInverse = pxgArenaLdVec3(base + 32u);
-    r.invTangentStepSq = pxgArenaF(base + 44u);
+    r.slidingFriction = pxgArenaF(base + 44u);
     r.spin1A = pxgArenaLdVec3(base + 48u);
     r.spin2A = pxgArenaLdVec3(base + 60u);
     r.spin1B = pxgArenaLdVec3(base + 72u);
     r.spin2B = pxgArenaLdVec3(base + 84u);
-    r.slidingFriction = pxgArenaF(base + 96u);
     return r;
 }
 
@@ -5769,15 +5811,11 @@ void avbdStVelTangentWgsl(uint base, AvbdVelTangentVal r)
     pxgArenaStVec3(base + 16u, r.normalResponse);
     pxgArenaSetF(base + 28u, r.tangentStep);
     pxgArenaStVec3(base + 32u, r.tangentInverse);
-    pxgArenaSetF(base + 44u, r.invTangentStepSq);
+    pxgArenaSetF(base + 44u, r.slidingFriction);
     pxgArenaStVec3(base + 48u, r.spin1A);
     pxgArenaStVec3(base + 60u, r.spin2A);
     pxgArenaStVec3(base + 72u, r.spin1B);
     pxgArenaStVec3(base + 84u, r.spin2B);
-    pxgArenaSetF(base + 96u, r.slidingFriction);
-    pxgArenaSetF(base + 100u, 0.0f);
-    pxgArenaSetF(base + 104u, 0.0f);
-    pxgArenaSetF(base + 108u, 0.0f);
 }
 
 struct AvbdVelStateVal
@@ -6431,7 +6469,8 @@ void avbdVisitVelFullWgsl(
             const float d1 = j1 - st.tangentImpulse1;
             if (trackDirty)
             {
-                if ((d0 * d0 + d1 * d1) * roT.invTangentStepSq > 1.0e-10f * max(1.0f, vt0 * vt0 + vt1 * vt1))
+                const float stepSq = roT.tangentStep * roT.tangentStep;
+                if ((d0 * d0 + d1 * d1) > 1.0e-10f * stepSq * max(1.0f, vt0 * vt0 + vt1 * vt1))
                     dirtyFlag = true;
             }
             if (abs(d0) >= 1.0e-12f)
@@ -6623,7 +6662,7 @@ void avbdVelVisitPackedRowWgsl(
         else
             avbdVisitVelFullWgsl(iter.velocities, roCore,
                 avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
-                avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 112u),
+                avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
                 st, unused, dirtyFlag, 0u, 0u, 0u, false);
     }
     else if (mode == 1u)
@@ -6640,7 +6679,7 @@ void avbdVelVisitPackedRowWgsl(
         else
             avbdVisitVelFullWgsl(iter.velocities, roCore,
                 avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
-                avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 112u),
+                avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
                 st, unused, dirtyFlag, iter.velBodyEpoch, sweepTag, 1u, trackDirty);
         avbdStVelStateWgsl(iter.velPackedStateRW + r * 16u, st);
     }
@@ -7167,6 +7206,8 @@ void avbdGpuBuildContactsLaunch(
     if (baseRow + validCount > iter.maxRows)
     {
         pxgArenaAtomicOr(iter.counters + AVBD_CTR_OVERFLOW * 4u, 1u);
+        if (iter.overflowReport != 0u)
+            pxgArenaAtomicOr(iter.overflowReport, 1u);
         return;
     }
 
@@ -7209,20 +7250,22 @@ void avbdGpuBuildContactsLaunch(
         {
             uint bestSlot = AVBD_EMBED_MAX_U32;
             float bestScore = PXG_MAX_F32;
-            const uint prevEntriesBase = iter.edgeWarmPrev + edgeIndex * AVBD_GPU_MAX_WARM_PER_EDGE * 124u;
+            const uint prevEntriesBase = iter.edgeWarmPrev + edgeIndex * AVBD_GPU_MAX_WARM_PER_EDGE * 96u;
             for (uint k = 0u; k < prevWarmCount; ++k)
             {
                 const uint claimed = pxgArenaU(iter.edgeWarmClaimed + edgeIndex * 4u);
                 if ((claimed & (1u << k)) != 0u)
                     continue;
-                const uint oldAddr = prevEntriesBase + k * 124u;
-                if (pxgArenaU(oldAddr + 108u) != nodeA || pxgArenaU(oldAddr + 112u) != nodeB)
+                const uint oldAddr = prevEntriesBase + k * 96u;
+                if (pxgArenaU(oldAddr + 12u) != nodeA || pxgArenaU(oldAddr + 28u) != nodeB)
                     continue;
-                const PxgVec3 oldN = pxgArenaLdVec3(oldAddr + 0u);
+                const uint p0 = pxgArenaU(oldAddr + 80u);
+                const uint p1 = pxgArenaU(oldAddr + 84u);
+                const PxgVec3 oldN = avbdWarmUnpackN(p0, p1);
                 if (pxgDot(oldN, normal) < 0.9659258f)
                     continue;
-                const PxgVec3 oldDetRA = pxgArenaLdVec3(oldAddr + 36u);
-                const PxgVec3 oldDetRB = pxgArenaLdVec3(oldAddr + 48u);
+                const PxgVec3 oldDetRA = pxgArenaLdVec3(oldAddr + 0u);
+                const PxgVec3 oldDetRB = pxgArenaLdVec3(oldAddr + 16u);
                 const PxgVec3 oldWorldA = (bodyA != AVBD_EMBED_MAX_U32) ? avbdTransformPoint(poseA, oldDetRA) : oldDetRA;
                 const PxgVec3 oldWorldB = (bodyB != AVBD_EMBED_MAX_U32) ? avbdTransformPoint(poseB, oldDetRB) : oldDetRB;
                 const PxgVec3 da = oldWorldA - point;
@@ -7239,15 +7282,18 @@ void avbdGpuBuildContactsLaunch(
                 const uint prevClaim = pxgArenaAtomicOr(iter.edgeWarmClaimed + edgeIndex * 4u, 1u << bestSlot);
                 if ((prevClaim & (1u << bestSlot)) == 0u)
                 {
-                    const uint oldAddr = prevEntriesBase + bestSlot * 124u;
-                    const PxgVec3 oldN = pxgArenaLdVec3(oldAddr + 0u);
-                    const PxgVec3 oldT0 = pxgArenaLdVec3(oldAddr + 12u);
-                    const PxgVec3 oldT1 = pxgArenaLdVec3(oldAddr + 24u);
-                    const PxgVec3 oldRA = pxgArenaLdVec3(oldAddr + 60u);
-                    const PxgVec3 oldRB = pxgArenaLdVec3(oldAddr + 72u);
-                    const PxgVec3 oldForce = pxgArenaLdVec3(oldAddr + 84u);
-                    const PxgVec3 oldPen = pxgArenaLdVec3(oldAddr + 96u);
-                    const uint oldStick = pxgArenaU(oldAddr + 116u);
+                    const uint oldAddr = prevEntriesBase + bestSlot * 96u;
+                    const uint p0 = pxgArenaU(oldAddr + 80u);
+                    const uint p1 = pxgArenaU(oldAddr + 84u);
+                    const uint p2 = pxgArenaU(oldAddr + 88u);
+                    const PxgVec3 oldN = avbdWarmUnpackN(p0, p1);
+                    const PxgVec3 oldT0 = avbdWarmUnpackT0(p1, p2);
+                    const PxgVec3 oldT1 = pxgCross(oldN, oldT0);
+                    const PxgVec3 oldRA = pxgArenaLdVec3(oldAddr + 32u);
+                    const PxgVec3 oldRB = pxgArenaLdVec3(oldAddr + 48u);
+                    const PxgVec3 oldForce = pxgVec3(pxgArenaF(oldAddr + 44u), pxgArenaF(oldAddr + 60u), pxgArenaF(oldAddr + 76u));
+                    const PxgVec3 oldPen = pxgArenaLdVec3(oldAddr + 64u);
+                    const uint oldStick = pxgArenaU(oldAddr + 92u);
                     if (oldStick != 0u && mu > 0.0f)
                     {
                         const PxgVec3 oldA = (bodyA != AVBD_EMBED_MAX_U32) ? avbdTransformPoint(poseA, oldRA) : oldRA;
@@ -7329,10 +7375,10 @@ void avbdGpuBuildContactsLaunch(
         {
             const bool aArtic = (bodyA != AVBD_EMBED_MAX_U32 && bodyA >= iter.numRigidBodies &&
                 (bodyA - iter.numRigidBodies) < iter.totalArtiLinks &&
-                pxgArenaU(iter.artiProxies + (bodyA - iter.numRigidBodies) * 784u + 620u) != 0u);
+                pxgArenaU(iter.artiProxies + (bodyA - iter.numRigidBodies) * 544u + 380u) != 0u);
             const bool bArtic = (bodyB != AVBD_EMBED_MAX_U32 && bodyB >= iter.numRigidBodies &&
                 (bodyB - iter.numRigidBodies) < iter.totalArtiLinks &&
-                pxgArenaU(iter.artiProxies + (bodyB - iter.numRigidBodies) * 784u + 620u) != 0u);
+                pxgArenaU(iter.artiProxies + (bodyB - iter.numRigidBodies) * 544u + 380u) != 0u);
             const bool staticOther = (bodyA == AVBD_EMBED_MAX_U32 || bodyB == AVBD_EMBED_MAX_U32);
             const bool persistentLoad = persistentMatched &&
                 ((aArtic && bodyB < iter.numRigidBodies && dynB) ||
@@ -7761,8 +7807,10 @@ void avbdGpuPrimalDualCoopLaunch(
     const uint stride = 256u;
     avbdWgFaultReset(tid);
     pxgStorageGroupBarrier();
+    const uint iterCap = (iter.maxPositionIterationsCap > 0u) ? iter.maxPositionIterationsCap : 32u;
+    const uint totalIters = pxgWgUniform(clamp(iter.maxPositionIterations, 1u, iterCap));
 
-    for (uint it = 0u; it < AVBD_GPU_ITERATIONS; ++it)
+    for (uint it = 0u; it < totalIters; ++it)
     {
         for (uint c = 0u; c < numColors; ++c)
         {
@@ -7816,8 +7864,8 @@ void avbdGpuVelocityPrepareLaunch(
             pxgArenaSetU(iter.edgeWarmCountCurr + e * 4u, count);
             for (uint k = 0u; k < count; ++k)
             {
-                const uint rOff = (e * AVBD_GPU_MAX_WARM_PER_EDGE + k) * 124u;
-                avbdCopyWordsWgsl(iter.edgeWarmCurr + rOff, iter.edgeWarmPrev + rOff, 31u);
+                const uint rOff = (e * AVBD_GPU_MAX_WARM_PER_EDGE + k) * 96u;
+                avbdCopyWordsWgsl(iter.edgeWarmCurr + rOff, iter.edgeWarmPrev + rOff, 24u);
             }
         }
         return;
@@ -7912,20 +7960,23 @@ void avbdGpuVelocityPrepareLaunch(
             const uint slot = pxgArenaAtomicAddU(iter.edgeWarmCountCurr + rcEdge * 4u, 1u);
             if (slot < AVBD_GPU_MAX_WARM_PER_EDGE)
             {
-                const uint wAddr = iter.edgeWarmCurr + (rcEdge * AVBD_GPU_MAX_WARM_PER_EDGE + slot) * 124u;
-                pxgArenaStVec3(wAddr + 0u, rowP.n);
-                pxgArenaStVec3(wAddr + 12u, rowP.t0);
-                pxgArenaStVec3(wAddr + 24u, t1);
-                pxgArenaStVec3(wAddr + 36u, detArm0);
-                pxgArenaStVec3(wAddr + 48u, detArm1);
-                pxgArenaStVec3(wAddr + 60u, rA);
-                pxgArenaStVec3(wAddr + 72u, rB);
-                pxgArenaStVec3(wAddr + 84u, dual.force);
-                pxgArenaStVec3(wAddr + 96u, dual.penalty);
-                pxgArenaSetU(wAddr + 108u, rcNodeA);
-                pxgArenaSetU(wAddr + 112u, rcNodeB);
-                pxgArenaSetU(wAddr + 116u, dual.stick);
-                pxgArenaSetU(wAddr + 120u, 0u);
+                const uint wAddr = iter.edgeWarmCurr + (rcEdge * AVBD_GPU_MAX_WARM_PER_EDGE + slot) * 96u;
+                uint p0 = 0u, p1 = 0u, p2 = 0u;
+                avbdWarmPackAxes(rowP.n, rowP.t0, p0, p1, p2);
+                pxgArenaStVec3(wAddr + 0u, detArm0);
+                pxgArenaSetU(wAddr + 12u, rcNodeA);
+                pxgArenaStVec3(wAddr + 16u, detArm1);
+                pxgArenaSetU(wAddr + 28u, rcNodeB);
+                pxgArenaStVec3(wAddr + 32u, rA);
+                pxgArenaSetF(wAddr + 44u, dual.force.x);
+                pxgArenaStVec3(wAddr + 48u, rB);
+                pxgArenaSetF(wAddr + 60u, dual.force.y);
+                pxgArenaStVec3(wAddr + 64u, dual.penalty);
+                pxgArenaSetF(wAddr + 76u, dual.force.z);
+                pxgArenaSetU(wAddr + 80u, p0);
+                pxgArenaSetU(wAddr + 84u, p1);
+                pxgArenaSetU(wAddr + 88u, p2);
+                pxgArenaSetU(wAddr + 92u, dual.stick);
             }
         }
 
@@ -8085,12 +8136,11 @@ void avbdGpuVelocityPrepareLaunch(
         roT.normalResponse = pxgVec3Zero();
         roT.tangentStep = 0.0f;
         roT.tangentInverse = pxgVec3Zero();
-        roT.invTangentStepSq = 0.0f;
+        roT.slidingFriction = rowP.slidingFriction;
         roT.spin1A = pxgVec3Zero();
         roT.spin2A = pxgVec3Zero();
         roT.spin1B = pxgVec3Zero();
         roT.spin2B = pxgVec3Zero();
-        roT.slidingFriction = rowP.slidingFriction;
 
         float diag[3] = { 0.0f, 0.0f, 0.0f };
         float cross = 0.0f;
@@ -8217,7 +8267,6 @@ void avbdGpuVelocityPrepareLaunch(
                     vFlags |= AVBD_VEL_SOLVE_TANGENT;
                     roT.tangentStep = tStep;
                     roT.tangentInverse = tInv;
-                    roT.invTangentStepSq = 1.0f / (tStep * tStep);
                 }
             }
             if (isoOk && ((vFlags & AVBD_VEL_ZERO_SPIN) != 0u))
@@ -8271,7 +8320,7 @@ void avbdGpuVelocityPrepareLaunch(
         else
         {
             avbdStVelAngWgsl(iter.velNormalAngRO + i * 48u, roAng);
-            avbdStVelTangentWgsl(iter.velTangentRO + i * 112u, roT);
+            avbdStVelTangentWgsl(iter.velTangentRO + i * 96u, roT);
         }
         avbdStVelStateWgsl(iter.velStateRW + i * 16u, st);
     }
@@ -8425,7 +8474,7 @@ void avbdGpuVelocitySolveCoopLaunch(
                         avbdCopyWordsWgsl(iter.velPackedNormalCoreRO + outR * 48u, iter.velNormalCoreRO + r * 48u, 12u);
                         avbdCopyWordsWgsl(iter.velPackedNormalAngRO + outR * 48u, iter.velNormalAngRO + r * 48u, 12u);
                         if ((rFlags & AVBD_VEL_ISO_SPHERE) == 0u)
-                            avbdCopyWordsWgsl(iter.velPackedTangentRO + outR * 112u, iter.velTangentRO + r * 112u, 28u);
+                            avbdCopyWordsWgsl(iter.velPackedTangentRO + outR * 96u, iter.velTangentRO + r * 96u, 24u);
                         avbdCopyWordsWgsl(iter.velPackedStateRW + outR * 16u, iter.velStateRW + r * 16u, 4u);
                         ++outR;
                     }
@@ -8466,7 +8515,7 @@ void avbdGpuVelocitySolveCoopLaunch(
                     avbdCopyWordsWgsl(iter.velPackedNormalCoreRO + outR * 48u, iter.velNormalCoreRO + r * 48u, 12u);
                     avbdCopyWordsWgsl(iter.velPackedNormalAngRO + outR * 48u, iter.velNormalAngRO + r * 48u, 12u);
                     if ((rFlags & AVBD_VEL_ISO_SPHERE) == 0u)
-                        avbdCopyWordsWgsl(iter.velPackedTangentRO + outR * 112u, iter.velTangentRO + r * 112u, 28u);
+                        avbdCopyWordsWgsl(iter.velPackedTangentRO + outR * 96u, iter.velTangentRO + r * 96u, 24u);
                     avbdCopyWordsWgsl(iter.velPackedStateRW + outR * 16u, iter.velStateRW + r * 16u, 4u);
                     ++outR;
                 }
@@ -8500,13 +8549,14 @@ void avbdGpuVelocitySolveCoopLaunch(
                 else
                     avbdVisitVelFullWgsl(iter.velocities, roCore,
                         avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
-                        avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 112u),
+                        avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
                         st, unused, dummyDirty, 0u, 0u, 0u, false);
             }
 
+            const uint staticVelCap = (iter.maxVelocityIterationsCap > 0u) ? min(iter.maxVelocityIterationsCap, 64u) : AVBD_MATERIAL_MAX_ITERS;
             for (uint phase = 1u; phase <= 2u; ++phase)
             {
-                for (uint sweep = 1u; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+                for (uint sweep = 1u; sweep <= staticVelCap; ++sweep)
                 {
                     bool preDirty = false;
                     for (uint r = rBegin; r < rEnd; ++r)
@@ -8522,11 +8572,11 @@ void avbdGpuVelocitySolveCoopLaunch(
                         else
                             avbdVisitVelFullWgsl(iter.velocities, roCore,
                                 avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
-                                avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 112u),
+                                avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
                                 st, unused, preDirty, 0u, 0u, 1u, true);
                         avbdStVelStateWgsl(iter.velPackedStateRW + r * 16u, st);
                     }
-                    if (preDirty && sweep < AVBD_MATERIAL_MAX_ITERS)
+                    if (preDirty && sweep < staticVelCap)
                         continue;
                     AvbdMaterialResidual residual = avbdMaterialResidualInit();
                     for (uint r = rBegin; r < rEnd; ++r)
@@ -8542,7 +8592,7 @@ void avbdGpuVelocitySolveCoopLaunch(
                         else
                             avbdVisitVelFullWgsl(iter.velocities, roCore,
                                 avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
-                                avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 112u),
+                                avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
                                 st, residual, dummyDirty, 0u, 0u, 2u, false);
                     }
                     if (avbdMaterialResidualConverged(residual))
@@ -8590,13 +8640,21 @@ void avbdGpuVelocitySolveCoopLaunch(
         }
 
         // Phase 1 (Normal) & Phase 2 (Friction)
+        const bool denseVel = (totalActiveAllRows > 1024u && nbActiveParts >= 4u);
+        const uint posIters = max(1u, iter.maxPositionIterations);
+        const uint velIters = max(1u, iter.maxVelocityIterations);
+        const uint velCap = (iter.maxVelocityIterationsCap > 0u) ? min(iter.maxVelocityIterationsCap, 64u) : AVBD_MATERIAL_MAX_ITERS;
+        const uint effVelBudget = max(posIters, velIters * 2u);
+        const uint maxNormalSweeps = pxgWgUniform(denseVel ? clamp(effVelBudget * 2u, min(8u, velCap), velCap) : velCap);
+        const uint maxFrictionSweeps = pxgWgUniform(denseVel ? clamp(effVelBudget * 3u, min(12u, velCap), velCap) : velCap);
         for (uint phase = 1u; phase <= 2u; ++phase)
         {
             const uint phaseBase = (phase == 1u) ? 1u : 64u;
-            for (uint sweep = 1u; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+            const uint maxSweeps = (phase == 1u) ? maxNormalSweeps : maxFrictionSweeps;
+            for (uint sweep = 1u; sweep <= maxSweeps; ++sweep)
             {
                 const uint sweepTag = phaseBase + sweep;
-                const bool trackDirty = (sweep < AVBD_MATERIAL_MAX_ITERS);
+                const bool trackDirty = (sweep < maxSweeps);
                 const bool useEpochSkip = (sweep >= 2u);
                 bool localDirty = false;
 
@@ -8632,7 +8690,7 @@ void avbdGpuVelocitySolveCoopLaunch(
                     pxgStorageGroupBarrier();
                 }
 
-                if (sweep >= AVBD_MATERIAL_MAX_ITERS)
+                if (sweep >= maxSweeps)
                     break;
 
                 gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
@@ -8662,7 +8720,7 @@ void avbdGpuVelocitySolveCoopLaunch(
                     else
                         avbdVisitVelFullWgsl(iter.velocities, roCore,
                             avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
-                            avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 112u),
+                            avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
                             st, res, dummyDirty, 0u, 0u, 2u, false);
                     if (!avbdMaterialResidualConverged(res))
                         localPending = true;
@@ -9720,7 +9778,7 @@ void avbdGpuVelCompactDynLaunch(
                 avbdCopyWordsWgsl(iter.velPackedNormalCoreRO + outR * 48u, iter.velNormalCoreRO + r * 48u, 12u);
                 avbdCopyWordsWgsl(iter.velPackedNormalAngRO + outR * 48u, iter.velNormalAngRO + r * 48u, 12u);
                 if ((rFlags & AVBD_VEL_ISO_SPHERE) == 0u)
-                    avbdCopyWordsWgsl(iter.velPackedTangentRO + outR * 112u, iter.velTangentRO + r * 112u, 28u);
+                    avbdCopyWordsWgsl(iter.velPackedTangentRO + outR * 96u, iter.velTangentRO + r * 96u, 24u);
                 avbdCopyWordsWgsl(iter.velPackedStateRW + outR * 16u, iter.velStateRW + r * 16u, 4u);
                 ++outR;
             }
@@ -9778,7 +9836,7 @@ void avbdGpuVelCompactStaticLaunch(
                 avbdCopyWordsWgsl(iter.velPackedNormalCoreRO + outR * 48u, iter.velNormalCoreRO + r * 48u, 12u);
                 avbdCopyWordsWgsl(iter.velPackedNormalAngRO + outR * 48u, iter.velNormalAngRO + r * 48u, 12u);
                 if ((rFlags & AVBD_VEL_ISO_SPHERE) == 0u)
-                    avbdCopyWordsWgsl(iter.velPackedTangentRO + outR * 112u, iter.velTangentRO + r * 112u, 28u);
+                    avbdCopyWordsWgsl(iter.velPackedTangentRO + outR * 96u, iter.velTangentRO + r * 96u, 24u);
                 avbdCopyWordsWgsl(iter.velPackedStateRW + outR * 16u, iter.velStateRW + r * 16u, 4u);
                 ++outR;
             }
@@ -9820,13 +9878,14 @@ void avbdGpuVelStaticOnlySolveLaunch(
             else
                 avbdVisitVelFullWgsl(iter.velocities, roCore,
                     avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
-                    avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 112u),
+                    avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
                     st, unused, dummyDirty, 0u, 0u, 0u, false);
         }
 
+        const uint staticVelCap = (iter.maxVelocityIterationsCap > 0u) ? min(iter.maxVelocityIterationsCap, 64u) : AVBD_MATERIAL_MAX_ITERS;
         for (uint phase = 1u; phase <= 2u; ++phase)
         {
-            for (uint sweep = 1u; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+            for (uint sweep = 1u; sweep <= staticVelCap; ++sweep)
             {
                 bool preDirty = false;
                 for (uint r = rBegin; r < rEnd; ++r)
@@ -9842,11 +9901,11 @@ void avbdGpuVelStaticOnlySolveLaunch(
                     else
                         avbdVisitVelFullWgsl(iter.velocities, roCore,
                             avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
-                            avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 112u),
+                            avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
                             st, unused, preDirty, 0u, 0u, 1u, true);
                     avbdStVelStateWgsl(iter.velPackedStateRW + r * 16u, st);
                 }
-                if (preDirty && sweep < AVBD_MATERIAL_MAX_ITERS)
+                if (preDirty && sweep < staticVelCap)
                     continue;
                 AvbdMaterialResidual residual = avbdMaterialResidualInit();
                 for (uint r = rBegin; r < rEnd; ++r)
@@ -9862,7 +9921,7 @@ void avbdGpuVelStaticOnlySolveLaunch(
                     else
                         avbdVisitVelFullWgsl(iter.velocities, roCore,
                             avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
-                            avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 112u),
+                            avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
                             st, residual, dummyDirty, 0u, 0u, 2u, false);
                 }
                 if (avbdMaterialResidualConverged(residual))
@@ -10099,7 +10158,7 @@ void avbdGpuVelCheckConvLaunch(
         else
             avbdVisitVelFullWgsl(iter.velocities, roCore,
                 avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
-                avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 112u),
+                avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
                 st, res, dummyDirty, 0u, 0u, 2u, false);
         if (!avbdMaterialResidualConverged(res))
             localPending = true;
@@ -10156,7 +10215,16 @@ void avbdGpuVelFinishPhaseLaunch(
     const AvbdFullIterWgsl iter = avbdLdFullIterWgsl(sharedDesc);
     const uint invalidWord = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_INVALID * 4u));
     const uint nbActiveParts = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_PARTS * 4u));
-    if ((invalidWord & ~1u) != 0u || nbActiveParts == 0u || startSweep > AVBD_MATERIAL_MAX_ITERS)
+    const uint totalActiveAllRows = pxgWgUniform(
+        pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_DYN_ROWS * 4u) +
+        pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_STATIC_ROWS * 4u));
+    const uint velCap = (iter.maxVelocityIterationsCap > 0u) ? min(iter.maxVelocityIterationsCap, 64u) : AVBD_MATERIAL_MAX_ITERS;
+    const bool denseVel = (totalActiveAllRows > 1024u && nbActiveParts >= 4u);
+    const uint effVelBudget = max(max(1u, iter.maxPositionIterations), max(1u, iter.maxVelocityIterations) * 2u);
+    const uint maxSweeps = pxgWgUniform(denseVel
+        ? ((phase == 1u) ? clamp(effVelBudget * 2u, min(8u, velCap), velCap) : clamp(effVelBudget * 3u, min(12u, velCap), velCap))
+        : velCap);
+    if ((invalidWord & ~1u) != 0u || nbActiveParts == 0u || startSweep > maxSweeps)
         return;
 
     const uint startBit = 1u << (startSweep - 1u);
@@ -10164,16 +10232,13 @@ void avbdGpuVelFinishPhaseLaunch(
         return;
 
     const uint numStaticVelBodies = pxgWgUniform(pxgArenaU(iter.counters + AVBD_CTR_VEL_STATIC_BODY_COUNT * 4u));
-    const uint totalActiveAllRows = pxgWgUniform(
-        pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_DYN_ROWS * 4u) +
-        pxgArenaU(iter.counters + AVBD_CTR_VEL_ACTIVE_STATIC_ROWS * 4u));
     const uint tid = gtid.x;
     const uint phaseBase = (phase == 1u) ? 1u : 64u;
 
-    for (uint sweep = startSweep; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+    for (uint sweep = startSweep; sweep <= maxSweeps; ++sweep)
     {
         const uint sweepTag = phaseBase + sweep;
-        const bool trackDirty = (sweep < AVBD_MATERIAL_MAX_ITERS);
+        const bool trackDirty = (sweep < maxSweeps);
         const bool useEpochSkip = (sweep >= 2u);
         bool localDirty = false;
 
@@ -10215,7 +10280,7 @@ void avbdGpuVelFinishPhaseLaunch(
             pxgStorageGroupBarrier();
         }
 
-        if (sweep >= AVBD_MATERIAL_MAX_ITERS)
+        if (sweep >= maxSweeps)
             break;
 
         gAvbdRigidShRow[tid] = localDirty ? 1u : 0u;
@@ -10245,7 +10310,7 @@ void avbdGpuVelFinishPhaseLaunch(
             else
                 avbdVisitVelFullWgsl(iter.velocities, roCore,
                     avbdLdVelAngWgsl(iter.velPackedNormalAngRO + r * 48u),
-                    avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 112u),
+                    avbdLdVelTangentWgsl(iter.velPackedTangentRO + r * 96u),
                     st, res, dummyDirty, 0u, 0u, 2u, false);
             if (!avbdMaterialResidualConverged(res))
                 localPending = true;

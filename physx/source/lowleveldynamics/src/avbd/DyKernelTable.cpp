@@ -41,6 +41,7 @@
 #include "avbd/DyAvbdVolumeBatch.h"
 #include "foundation/PxMemory.h"
 #include "foundation/PxMath.h"
+#include <cstdio>
 #include <cstring>
 
 #if defined(PX_AVBD_AVX256)
@@ -67,11 +68,8 @@ PX_COMPILE_TIME_ASSERT(DEVICE_SCALAR == 0);
 namespace
 {
 #if defined(PX_AVBD_AVX256)
-bool avbdUseAvx256()
+bool avbdHardwareSupportsAvx256()
 {
-    // The cap lets Checked headless exercise the baseline ISA on a newer CPU.
-    const char* cap=std::getenv("PHYSX_AVBD_CPU_ISA");
-    if(cap && std::strcmp(cap,"sse2")==0) return false;
 #if defined(_MSC_VER)
     int cpu[4];
     __cpuidex(cpu,1,0);
@@ -82,11 +80,8 @@ bool avbdUseAvx256()
 #endif
 }
 #if defined(PX_AVBD_AVX2_FMA)
-bool avbdUseAvx2Fma()
+bool avbdHardwareSupportsAvx2Fma()
 {
-    const char* cap=std::getenv("PHYSX_AVBD_CPU_ISA");
-    if(cap && (std::strcmp(cap,"sse2")==0 || std::strcmp(cap,"avx")==0 || std::strcmp(cap,"avx256")==0))
-        return false;
 #if defined(_MSC_VER)
     int cpu0[4];
     __cpuidex(cpu0,0,0);
@@ -262,21 +257,29 @@ KernelTable KernelTable::makeAvbdCpuScalar()
 	return t;
 }
 
-KernelTable KernelTable::makeAvbdCpu()
+KernelTable KernelTable::makeAvbdCpu(PxAvbdCpuIsaMode::Enum isaMode, bool logMaterialStats)
 {
     KernelTable t=makeAvbdCpuScalar();
+    if(isaMode==PxAvbdCpuIsaMode::eSCALAR)
+    {
+        if(logMaterialStats)
+            std::fprintf(stderr,"[AVBD_CPU_KERNELS] rigidRankOne=scalar contactMaterial=scalar\n");
+        return t;
+    }
 #if PX_X64
     t.device=DEVICE_SSE2;
     t.bound[AVBD_CONTACT_MATERIAL_BATCH]=&avbdContactMaterialBatch;
     t.bound[AVBD_RIGID_RANK_ONE]=&launchRigidRankOne;
 #if defined(PX_AVBD_AVX256)
+    const bool allowAvx256 = (isaMode == PxAvbdCpuIsaMode::eAUTO || isaMode == PxAvbdCpuIsaMode::eAVX256 || isaMode == PxAvbdCpuIsaMode::eAVX2_FMA);
+    const bool allowAvx2Fma = (isaMode == PxAvbdCpuIsaMode::eAUTO || isaMode == PxAvbdCpuIsaMode::eAVX2_FMA);
 #if defined(PX_AVBD_AVX2_FMA)
-    const bool avx2Fma=avbdUseAvx2Fma();
+    const bool avx2Fma = allowAvx2Fma && avbdHardwareSupportsAvx2Fma();
 #else
-    const bool avx2Fma=false;
+    const bool avx2Fma = false;
 #endif
-    const bool wide=avx2Fma || avbdUseAvx256();
-    if(std::getenv("PHYSX_AVBD_MATERIAL_STATS"))
+    const bool wide = avx2Fma || (allowAvx256 && avbdHardwareSupportsAvx256());
+    if(logMaterialStats)
     {
         const char* isa = avx2Fma ? "avx2_fma" : (wide ? "avx256" : "sse2");
         std::fprintf(stderr,"[AVBD_CPU_KERNELS] rigidRankOne=%s contactMaterial=%s\n",isa,isa);
@@ -303,9 +306,8 @@ KernelTable KernelTable::makeAvbdCpu()
     }
 #endif
 #elif PX_A64 && PX_NEON
-    const char* cap=std::getenv("PHYSX_AVBD_CPU_ISA");
-    const bool useNeon=!(cap && std::strcmp(cap,"scalar")==0);
-    if(std::getenv("PHYSX_AVBD_MATERIAL_STATS"))
+    const bool useNeon = (isaMode != PxAvbdCpuIsaMode::eSCALAR);
+    if(logMaterialStats)
         std::fprintf(stderr,"[AVBD_CPU_KERNELS] rigidRankOne=%s contactMaterial=%s\n",
             useNeon?"neon":"scalar",useNeon?"neon":"scalar");
     if(useNeon)
@@ -318,10 +320,27 @@ KernelTable KernelTable::makeAvbdCpu()
     return t;
 }
 
+KernelTable KernelTable::makeAvbdCpu()
+{
+    PxAvbdCpuIsaMode::Enum mode = PxAvbdCpuIsaMode::eAUTO;
+    bool logStats = false;
+#if defined(PX_AVBD_TEST_FIXTURES)
+    if(const char* cap = std::getenv("PHYSX_AVBD_CPU_ISA"))
+    {
+        if(std::strcmp(cap,"scalar")==0) mode = PxAvbdCpuIsaMode::eSCALAR;
+        else if(std::strcmp(cap,"sse2")==0) mode = PxAvbdCpuIsaMode::eSSE2;
+        else if(std::strcmp(cap,"avx")==0 || std::strcmp(cap,"avx256")==0) mode = PxAvbdCpuIsaMode::eAVX256;
+        else if(std::strcmp(cap,"avx2")==0 || std::strcmp(cap,"avx2_fma")==0 || std::strcmp(cap,"native")==0) mode = PxAvbdCpuIsaMode::eAVX2_FMA;
+    }
+    logStats = (std::getenv("PHYSX_AVBD_MATERIAL_STATS") != NULL);
+#endif
+    return makeAvbdCpu(mode, logStats);
+}
+
 bool Dy::avbdCpuSupportsAvx2Fma()
 {
 #if defined(PX_AVBD_AVX256) && defined(PX_AVBD_AVX2_FMA)
-    static const bool supported = avbdUseAvx2Fma();
+    static const bool supported = avbdHardwareSupportsAvx2Fma();
     return supported;
 #else
     return false;

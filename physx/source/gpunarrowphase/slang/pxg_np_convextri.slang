@@ -278,10 +278,11 @@ bool pxgSatConvexFaceNormals<T : IPxgCvxScratch>(inout T s, inout uint feature,
         const PxgVec3 convexScale = s.getConvexScale();
         const PxgQuat convexScaleRot = s.getConvexScaleRot();
 
-        const PxgVec3 shapeSpacePlaneNormal =
+        const PxgVec3 rawPlaneNormal =
             pxgVertex2ShapeNormalVector(vertexSpacePlaneNormal, convexScale, convexScaleRot);
 
-        const float invMagnitude = 1.0f / pxgMagnitude(shapeSpacePlaneNormal);
+        const float invMagnitude = 1.0f / pxgMagnitude(rawPlaneNormal);
+        const PxgVec3 shapeSpacePlaneNormal = rawPlaneNormal * invMagnitude;
 
         const float min0 = pxgDot(shapeSpacePlaneNormal, minVertConv);
         const float max0 = -planeDist * invMagnitude;
@@ -1209,9 +1210,10 @@ bool pxgSatConvexFaceNormalsWgsl(inout uint feature, inout PxgVec3 faceNormal, i
 
         const float planeDist = polygonf4.w;
         const PxgVec3 vertexSpacePlaneNormal = pxgVec3(polygonf4.x, polygonf4.y, polygonf4.z);
-        const PxgVec3 shapeSpacePlaneNormal =
+        const PxgVec3 rawPlaneNormal =
             pxgVertex2ShapeNormalVector(vertexSpacePlaneNormal, convexScale, convexScaleRot);
-        const float invMagnitude = 1.0f / pxgMagnitude(shapeSpacePlaneNormal);
+        const float invMagnitude = 1.0f / pxgMagnitude(rawPlaneNormal);
+        const PxgVec3 shapeSpacePlaneNormal = rawPlaneNormal * invMagnitude;
 
         const float min0 = pxgDot(shapeSpacePlaneNormal, minVertConv);
         const float max0 = -planeDist * invMagnitude;

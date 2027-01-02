@@ -167,18 +167,16 @@ __device__ __forceinline__ void refreshProxyMetric(
 	PxReal invDt2)
 {
 	const PxReal scaleInvH2 = proxy.effScale * invDt2;
-	for (PxU32 r = 0u; r < 6u; ++r)
-	{
-		for (PxU32 c = 0u; c < 6u; ++c)
-			proxy.effMassInvH2[r][c] = proxy.baseEffMass[r][c] * scaleInvH2;
-	}
-	bp.massInvH2 = (proxy.effMassInvH2[0][0] + proxy.effMassInvH2[1][1] + proxy.effMassInvH2[2][2]) * (1.0f / 3.0f);
-	bp.i00 = proxy.effMassInvH2[3][3];
-	bp.i11 = proxy.effMassInvH2[4][4];
-	bp.i22 = proxy.effMassInvH2[5][5];
-	bp.i01 = proxy.effMassInvH2[3][4];
-	bp.i02 = proxy.effMassInvH2[3][5];
-	bp.i12 = proxy.effMassInvH2[4][5];
+	#pragma unroll
+	for (PxU32 k = 0u; k < 21u; ++k)
+		proxy.effMassInvH2.v[k] = proxy.baseEffMass.v[k] * scaleInvH2;
+	bp.massInvH2 = (proxy.effMassInvH2(0u, 0u) + proxy.effMassInvH2(1u, 1u) + proxy.effMassInvH2(2u, 2u)) * (1.0f / 3.0f);
+	bp.i00 = proxy.effMassInvH2(3u, 3u);
+	bp.i11 = proxy.effMassInvH2(4u, 4u);
+	bp.i22 = proxy.effMassInvH2(5u, 5u);
+	bp.i01 = proxy.effMassInvH2(3u, 4u);
+	bp.i02 = proxy.effMassInvH2(3u, 5u);
+	bp.i12 = proxy.effMassInvH2(4u, 5u);
 
 	const PxReal invScale = 1.0f / PxMax(proxy.effScale, 1.0e-3f);
 	bc.invMass = proxy.baseInvMass * invScale;
@@ -338,7 +336,7 @@ __device__ __forceinline__ PxReal pointMobility(const AvbdGpuArtiProxy& p, const
 		PxReal v = 0.f;
 		#pragma unroll
 		for (int k = 0; k < 6; ++k)
-			v += p.respExact[i][k] * j[k];
+			v += p.respExact(PxU32(i), PxU32(k)) * j[k];
 		w += j[i] * v;
 	}
 	return PxMax(0.f, w);
@@ -636,8 +634,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstonePrepareL
 		}
 	}
 	for (PxU32 r = 0u; r < 6u; ++r)
-		for (PxU32 c = 0u; c < 6u; ++c)
-			proxy.respExact[r][c] = W[r][c];
+		for (PxU32 c = r; c < 6u; ++c)
+			proxy.respExact.at(r, c) = W[r][c];
 
 	const PxReal dt = sharedDesc->dt;
 	const PxReal invDt = sharedDesc->invDtF32;
@@ -649,15 +647,19 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstonePrepareL
 	proxy.fsRot = (avbdGpuExpWorldQuat(angVel * dt) * startPose.q).getNormalized();
 
 	PxReal Wreg[6][6];
+	PxReal baseEffFull[6][6];
 	PxReal lockedEps = fmaxf(maxDiag * 1.0e-3f, 1.0e-8f);
-	if (avbdFs::invertSpd6x6Float(W, maxDiag, proxy.baseEffMass))
+	if (avbdFs::invertSpd6x6Float(W, maxDiag, baseEffFull))
 	{
 		for (PxU32 r = 0u; r < 6u; ++r)
 		{
 			for (PxU32 c = 0u; c < 6u; ++c)
-			{
-				proxy.movEffMass[r][c] = proxy.baseEffMass[r][c];
 				Wreg[r][c] = W[r][c];
+			for (PxU32 c = r; c < 6u; ++c)
+			{
+				const PxReal symVal = 0.5f * (baseEffFull[r][c] + baseEffFull[c][r]);
+				proxy.baseEffMass.at(r, c) = symVal;
+				proxy.movEffMass.at(r, c) = symVal;
 			}
 		}
 	}
@@ -712,13 +714,12 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstonePrepareL
 		lockedEps = fmaxf(maxEval * 1.0e-3f, 1.0e-8f);
 
 		for (PxU32 r = 0u; r < 6u; ++r)
-		{
 			for (PxU32 c = 0u; c < 6u; ++c)
-			{
 				Wreg[r][c] = 0.0f;
-				proxy.baseEffMass[r][c] = 0.0f;
-				proxy.movEffMass[r][c] = 0.0f;
-			}
+		for (PxU32 k = 0u; k < 21u; ++k)
+		{
+			proxy.baseEffMass.v[k] = 0.0f;
+			proxy.movEffMass.v[k] = 0.0f;
 		}
 		for (PxU32 k = 0u; k < 6u; ++k)
 		{
@@ -732,8 +733,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstonePrepareL
 				{
 					const PxReal qrk = Q[r][k] * Q[c][k];
 					Wreg[r][c] += lamReg * qrk;
-					proxy.baseEffMass[r][c] += invLam0 * qrk;
-					proxy.movEffMass[r][c] += invLamMov * qrk;
+					if (c >= r)
+					{
+						proxy.baseEffMass.at(r, c) += invLam0 * qrk;
+						proxy.movEffMass.at(r, c) += invLamMov * qrk;
+					}
 				}
 			}
 		}
@@ -2130,7 +2134,7 @@ __device__ __noinline__ void runStaticArtiLineSearch(
 				PxReal rs = 0.0f;
 				#pragma unroll
 				for (int cc = 0; cc < 6; ++cc)
-					rs += proxy.effMassInvH2[rr][cc] * xc[cc];
+					rs += proxy.effMassInvH2(PxU32(rr), PxU32(cc)) * xc[cc];
 				trialEnergy += 0.5f * xc[rr] * rs + xc[rr] * proxy.forceBias[rr];
 			}
 			for (PxU32 slot = cBegin; slot < cEnd; ++slot)
@@ -2185,7 +2189,7 @@ __device__ __forceinline__ bool solveStaticArtiContactPrimal(
 		{
 			#pragma unroll
 			for (int cc = rr; cc < 6; ++cc)
-				h[symIdx(rr, cc)] = proxy.effMassInvH2[rr][cc];
+				h[symIdx(rr, cc)] = proxy.effMassInvH2(PxU32(rr), PxU32(cc));
 			rhs[rr] = -proxy.forceBias[rr];
 		}
 	}
@@ -2201,7 +2205,7 @@ __device__ __forceinline__ bool solveStaticArtiContactPrimal(
 			#pragma unroll
 			for (int cc = 0; cc < 6; ++cc)
 			{
-				const PxReal mrc = proxy.effMassInvH2[rr][cc];
+				const PxReal mrc = proxy.effMassInvH2(PxU32(rr), PxU32(cc));
 				rowSum += mrc * x0[cc];
 				if (cc >= rr)
 					h[symIdx(rr, cc)] = mrc;
@@ -2456,7 +2460,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuFeatherstoneStaticSt
 		PxReal sum = 0.0f;
 		#pragma unroll
 		for (PxU32 c = 0u; c < 6u; ++c)
-			sum += proxy.movEffMass[r][c] * dx[c];
+			sum += proxy.movEffMass(r, c) * dx[c];
 		dJ[r] = sum * coeff;
 	}
 

@@ -113,6 +113,16 @@ public:
 	PX_FORCE_INLINE PxU32					getSolverArticBatchSize()			const	{ return mSolverArticBatchSize; }
 	PX_FORCE_INLINE void					setSolverArticBatchSize(PxU32 f)			{ mSolverArticBatchSize = f;	}
 
+	PX_FORCE_INLINE PxReal					getWakeCounterResetValue()			const	{ return mWakeCounterResetValue; }
+	PX_FORCE_INLINE void					setWakeCounterResetValue(PxReal v)			{ mWakeCounterResetValue = v;	}
+
+	PX_FORCE_INLINE const PxAvbdConfig&		getAvbdConfig()						const	{ return mAvbdConfig; }
+	PX_FORCE_INLINE void					setAvbdConfig(const PxAvbdConfig& config)
+	{
+		mAvbdConfig = config;
+		onAvbdConfigUpdated();
+	}
+
 	PX_FORCE_INLINE PxReal					getDt()								const	{ return mDt;		}
 	PX_FORCE_INLINE void					setDt(const PxReal dt)						{ mDt = dt;			}
 	// PT: TODO: we have a setDt function but it doesn't set the inverse dt, what's the story here?
@@ -212,6 +222,7 @@ public:
 
 	// Only used for Direct GPU API pipeline at the moment.
 	virtual void setActiveBreakableConstraintCount(PxU32 activeBreakableConstraintCount) { PX_UNUSED(activeBreakableConstraintCount); }
+	virtual void onAvbdConfigUpdated() {}
 
 protected:
 
@@ -229,6 +240,7 @@ protected:
 		mBounceThreshold			(-2.0f),
 		mLengthScale				(lengthScale),
 		mSolverBatchSize			(32),
+		mWakeCounterResetValue		(20.0f * 0.02f),
 		mConstraintWriteBackPool	(allocator),
 		mSimStats					(simStats),
 		mContextID					(contextID),
@@ -299,6 +311,8 @@ protected:
 	\brief The minimum number of articulations required to generate a solver task chain.
 	*/
 	PxU32						mSolverArticBatchSize;
+	PxReal						mWakeCounterResetValue;
+	PxAvbdConfig				mAvbdConfig;
 
 	/**
 	\brief Structure to encapsulate contact stream allocations. Used by GPU solver to reference pre-allocated pinned host memory

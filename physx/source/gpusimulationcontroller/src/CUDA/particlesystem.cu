@@ -4610,7 +4610,9 @@ extern "C" __global__ __launch_bounds__(PxgParticleSystemKernelBlockDim::PS_SOLV
 extern "C" __global__ __launch_bounds__(PxgParticleSystemKernelBlockDim::PS_SOLVE, 4) void ps_avbdFinalizeVelocityLaunch(
 	PxgParticleSystem* particleSystems,
 	const PxU32* activeParticleSystems,
-	const PxgSolverSharedDescBase* sharedDesc)
+	const PxgSolverSharedDescBase* sharedDesc,
+	const PxReal velFilterRatio,
+	const PxReal velFilterScale)
 {
 	__shared__ __align__(16) PxU8 particleSystemMemory[sizeof(PxgParticleSystem)];
 	PxgParticleSystem& shParticleSystem = *(reinterpret_cast<PxgParticleSystem*>(particleSystemMemory));
@@ -4643,11 +4645,12 @@ extern "C" __global__ __launch_bounds__(PxgParticleSystemKernelBlockDim::PS_SOLV
 			const PxVec3 chordVel(dp4.x * invDt, dp4.y * invDt, dp4.z * invDt);
 			const PxReal vSq = v.magnitudeSquared();
 			const PxReal chordSq = chordVel.magnitudeSquared();
-			// Only damp genuine oscillatory/thermal spikes (|v| > sqrt(2) * |chordVel|),
+			const PxReal ratio = (velFilterRatio > 0.0f) ? velFilterRatio : 2.0f;
+			// Only damp genuine oscillatory/thermal spikes (|v| > sqrt(ratio) * |chordVel|),
 			// leaving smooth waves and curved flow trajectories completely undamped.
-			if (vSq > 2.0f * chordSq)
+			if (vSq > ratio * chordSq)
 			{
-				const PxReal kVelScale = 0.85f;
+				const PxReal kVelScale = PxClamp(velFilterScale, 0.0f, 1.0f);
 				v = v * kVelScale + chordVel * (1.0f - kVelScale);
 			}
 			const PxReal maxVel = shParticleSystem.mData.mMaxVelocity;

@@ -185,11 +185,11 @@ static bool checkFrictionEpoch()
     for(unsigned observations : {0u,1u,16u,48u})
     {
         AvbdScalarRowPayload law={};
-        law.t0=PxVec3(1,0,0); law.t1=PxVec3(0,1,0);
+        law.n=PxVec3(0,0,1); law.c.t0=PxVec3(1,0,0);
         for(unsigned i=0;i<observations;++i)
             if(!avbdReadNodalFriction(old,next,true,law)) return false;
-        if(!avbdReadNodalFriction(old,next,true,law) || law.lambdaT0!=2 || law.lambdaT1!=-3 ||
-           law.tangentC0!=.25f || law.tangentC1!=.5f) return false;
+        if(!avbdReadNodalFriction(old,next,true,law) || law.c.lambdaT0!=2 || law.c.lambdaT1!=-3 ||
+           law.c.tangentC0!=.25f || law.c.tangentC1!=.5f) return false;
     }
     for(unsigned scenario=0;scenario<7;++scenario)
     {
@@ -202,7 +202,7 @@ static bool checkFrictionEpoch()
         if(scenario==5) changed.vertexMask=2;
         if(scenario==6) changed.normal=-old.normal;
         AvbdScalarRowPayload law={};
-        if(avbdReadNodalFriction(old,changed,true,law) || law.lambdaT0 || law.lambdaT1) return false;
+        if(avbdReadNodalFriction(old,changed,true,law) || law.c.lambdaT0 || law.c.lambdaT1) return false;
     }
     return true;
 }

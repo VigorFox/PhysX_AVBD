@@ -313,7 +313,7 @@ void AvbdDynamicsContext::bakeLoopWaves()
     mLoopColors.clear();
     if (mStep.localBudget && !(mStep.featherstoneCoupling && mNpDomainMode == 0))
         return;
-    const unsigned workers = mStep.continuation ? PxClamp(mStep.workers, 1u, 64u) : 1u;
+    const unsigned workers = mStep.continuation ? PxClamp(mStep.workers, 1u, PxU32(AvbdCpuBatch::TaskLimit)) : 1u;
     struct Item
     {
         LoopJob job;

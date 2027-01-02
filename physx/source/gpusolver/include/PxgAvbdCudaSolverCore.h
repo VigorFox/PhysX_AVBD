@@ -52,6 +52,12 @@ namespace physx
 		PxU32 mTotalManagers;
 		PxU32 mTotalContactBatches;
 		PxU32 mMaxPositionIterations;
+		PxU32 mMaxVelocityIterations;
+		PxU32 mSmCount;
+		PxU32 mMaxCoopBlocks;
+		PxU32 mAvbdRowsHighWater;
+		PxU32 mSoftCouplingHighWater;
+		PxU32 mSoftFemAttachHighWater;
 		PxU32 mNumRigidBodies;
 		PxU32 mTotalBodies;
 		PxU32 mNbActiveArticulations;
@@ -70,6 +76,8 @@ namespace physx
 		PxU32 mFsInitResidentBlocks;
 		PxU32 mFsStepResidentBlocks;
 		PxU32 mVelMaxDynamicSharedBytes;
+		PxU32 mVelMaxSharedBodies;
+		PxAvbdConfig mAvbdConfig;
 		bool mUnsupportedFeaturesErrorReported;
 		bool mArtiPreIntegrated;
 		bool mUseFeatherstoneCoupling;
@@ -108,17 +116,15 @@ namespace physx
 		PxgTypedCudaBuffer<AvbdGpuLivePose> mAvbdLivePoses;
 		PxgTypedCudaBuffer<AvbdGpuBodyPrimal> mAvbdBodiesPrimal;
 		PxgTypedCudaBuffer<AvbdGpuBodyCold> mAvbdBodiesCold;
-		PxgTypedCudaBuffer<AvbdGpuRowPrimal> mAvbdRowsPrimal;
+		// Shared lifetime-aliased row arena: holds (rowsPrimal + duals) through VelocityPrepare,
+		// then aliases (velPackedNormalCoreRO + velPackedNormalAngRO + velPackedTangentRO + velPackedStateRW)
+		// inside VelocitySolve, eliminating 176 B/row of redundant VRAM.
+		PxgTypedCudaBuffer<PxU8> mAvbdRowPrimalVelArena;
 		PxgTypedCudaBuffer<AvbdGpuRowCold> mAvbdRowsCold;
-		PxgTypedCudaBuffer<AvbdGpuDual> mAvbdDuals;
 		PxgTypedCudaBuffer<AvbdGpuVelNormalCoreRO> mAvbdVelNormalCoreRO;
 		PxgTypedCudaBuffer<AvbdGpuVelNormalAngRO> mAvbdVelNormalAngRO;
 		PxgTypedCudaBuffer<AvbdGpuVelTangentRO> mAvbdVelTangentRO;
 		PxgTypedCudaBuffer<AvbdGpuVelStateRW> mAvbdVelStateRW;
-		PxgTypedCudaBuffer<AvbdGpuVelNormalCoreRO> mAvbdVelPackedNormalCoreRO;
-		PxgTypedCudaBuffer<AvbdGpuVelNormalAngRO> mAvbdVelPackedNormalAngRO;
-		PxgTypedCudaBuffer<AvbdGpuVelTangentRO> mAvbdVelPackedTangentRO;
-		PxgTypedCudaBuffer<AvbdGpuVelStateRW> mAvbdVelPackedStateRW;
 		PxgTypedCudaBuffer<Dy::AvbdVelocityPair> mAvbdVelocities;
 		PxgTypedCudaBuffer<AvbdGpuPatchMeta> mAvbdPatchMeta;
 		PxgTypedCudaBuffer<PxU32> mAvbdBodyRowCounts;
@@ -317,6 +323,7 @@ namespace physx
 			PxU32 jointCount;
 			PxU32 nbActiveArticulations;
 			PxU32 maxPositionIterations;
+			PxU32 maxVelocityIterations;
 			bool hasDenseJointInput;
 			bool hasUnsupportedConstraints;
 			bool hasSelfArtiJoints;
@@ -326,6 +333,7 @@ namespace physx
 
 		void radixSort(const PxU32 nbPasses);
 		void ensureEdgeWarmCapacity(PxU32 totalEdges);
+		PxU32 scaleSmBlocks(PxU32 smMult, PxU32 scanMax = AVBD_GPU_MAX_COOP_BLOCKS) const;
 		void preIntegrateArticulationsIfNeeded();
 		void releaseFsLoopGraph();
 		CUdeviceptr uploadPairProgramAsync(const nativeJoint::Program& prog);
@@ -368,6 +376,9 @@ namespace physx
 			PxgGpuContext* dynamicContext, PxgAllocatorDesc& allocDesc, const PxGpuDynamicsMemoryConfig& init,
 			bool isEmbedded = false);
 		~PxgAvbdCudaSolverCore();
+
+		void applyAvbdConfig(const PxAvbdConfig& config);
+		const PxAvbdConfig& getAvbdConfig() const { return mAvbdConfig; }
 
 		virtual CUdeviceptr getIslandIdsDevicePtr() const PX_OVERRIDE { return mIslandIds.getDevicePtr(); }
 		virtual CUdeviceptr getIslandStaticTouchCountDevicePtr() const PX_OVERRIDE { return mIslandStaticTouchCount.getDevicePtr(); }

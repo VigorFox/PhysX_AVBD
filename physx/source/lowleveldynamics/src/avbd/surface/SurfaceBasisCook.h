@@ -50,7 +50,7 @@ struct SurfaceBasisCook
         PxArray<PxU32> adjOffsets(n + 1u, 0u);
         for (const auto& e : cook.elements)
         {
-            if (e.rest.kind != Dy::AvbdNodalShellRest::Membrane)
+            if (!e.isMembrane())
                 continue;
             for (PxU32 k = 0u; k < 3u; ++k)
                 adjOffsets[e.node[k] + 1u] += 2u;
@@ -61,7 +61,7 @@ struct SurfaceBasisCook
         PxArray<PxU32> adjCursor = adjOffsets;
         for (const auto& e : cook.elements)
         {
-            if (e.rest.kind != Dy::AvbdNodalShellRest::Membrane)
+            if (!e.isMembrane())
                 continue;
             for (PxU32 k = 0u; k < 3u; ++k)
             {
@@ -261,20 +261,23 @@ struct SurfaceBasisCook
         }
         for(const auto& e:cook.elements)
         {
-            if(e.rest.kind!=Dy::AvbdNodalShellRest::Membrane)continue;
+            if(!e.isMembrane())continue;
             PxU32 ids[12],size=0;
             PxVec3 gradients[12];
             for(PxU32 v=0;v<3;++v)
             {
+                float sx, sy;
+                e.memShape(v, sx, sy);
+                const PxVec3 shV(sx, sy, 0.f);
                 const auto& p=interpolation[e.node[v]];
                 for(PxU32 k=0;k<4;++k)if(p.w[k]>0)
                 {
                     PxU32 s=0;while(s<size && ids[s]!=p.id[k])++s;
                     if(s==size){ids[size]=p.id[k];gradients[size++]=PxVec3(0);}
-                    gradients[s]+=e.rest.shape[v]*p.w[k];
+                    gradients[s]+=shV*p.w[k];
                 }
             }
-            const float coeff=e.rest.area*(2*e.mu+e.lambda);
+            const float coeff=e.mem.area*(2*cook.mu+cook.lambda);
             for(PxU32 i=0;i<size;++i)
             {
                 diagonal[ids[i]]+=coeff*gradients[i].magnitudeSquared();

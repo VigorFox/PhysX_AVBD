@@ -38,14 +38,15 @@ template<class Law> PX_CUDA_CALLABLE PX_FORCE_INLINE void avbdIncidenceTraction(
     PxReal (&pressure)[3],PxReal (&slope)[3])
 {
     const PxReal series=1/(1+law.rho*soft),rho=law.rho*series;
-    const auto normal=avbdBoundedNormalEnvelope(gap+motion.x,law.lambda*series,rho,law.contactRadius,law.contactStiffness,-law.minLambda);
+    const auto normal=avbdBoundedNormalEnvelope(gap+motion.x,law.lambda*series,rho,law.c.contactRadius,law.c.contactStiffness,-law.minLambda);
     pressure[0]=normal.force;slope[0]=normal.hessian;
     pressure[1]=pressure[2]=slope[1]=slope[2]=0;
-    if(law.mu<=0 || pressure[0]<=0 || law.rhoT0<=0)return;
-    slope[1]=law.rhoT0/(1+law.rhoT0*soft);slope[2]=law.rhoT1/(1+law.rhoT1*soft);
-    pressure[1]=-slope[1]*(law.lambdaT0/law.rhoT0+law.t0.dot(slip)+motion.y);
-    pressure[2]=-slope[2]*(law.lambdaT1/law.rhoT1+law.t1.dot(slip)+motion.z);
-    const PxReal scale=avbdProjectCoulomb(-pressure[0],law.mu,pressure[1],pressure[2]);
+    if(law.c.mu<=0 || pressure[0]<=0 || law.c.rhoT0<=0)return;
+    const PxVec3 t1=law.tangent1();
+    slope[1]=law.c.rhoT0/(1+law.c.rhoT0*soft);slope[2]=law.c.rhoT1/(1+law.c.rhoT1*soft);
+    pressure[1]=-slope[1]*(law.c.lambdaT0/law.c.rhoT0+law.c.t0.dot(slip)+motion.y);
+    pressure[2]=-slope[2]*(law.c.lambdaT1/law.c.rhoT1+t1.dot(slip)+motion.z);
+    const PxReal scale=avbdProjectCoulomb(-pressure[0],law.c.mu,pressure[1],pressure[2]);
     slope[1]*=scale;slope[2]*=scale;
 }
 

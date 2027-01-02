@@ -48,12 +48,33 @@ struct SurfaceView
     const SurfaceIndices* mTriangleVertexIndices;
 };
 #endif
+// Compact 32-byte rest element (half a CPU cache line, 16-byte aligned).
+// Membrane uses node[3] == PX_MAX_U32 and stores Gram-Schmidt shape coefficients
+// (s2x is identically 0 by construction) + rest area; material mu/lambda live once on SurfaceTable.
+// Hinge uses node[3] < vertexCount and stores rest edge length, restCos, restSin, and per-edge bend.
+PX_ALIGN_PREFIX(16)
 struct SurfaceElement
 {
-    Dy::AvbdNodalShellRest rest;
+    struct MemData { float s1x, s1y, s2y, area; };
+    struct HingeData { float length, restCos, restSin, bend; };
     PxU32 node[4];
-    float mu, lambda, bend;
-};
+    union
+    {
+        MemData mem;
+        HingeData hinge;
+    };
+
+    PX_CUDA_CALLABLE PX_FORCE_INLINE bool isMembrane() const { return node[3] == PX_MAX_U32; }
+    PX_CUDA_CALLABLE PX_FORCE_INLINE PxU32 arity() const { return isMembrane() ? 3u : 4u; }
+    PX_CUDA_CALLABLE PX_FORCE_INLINE void memShape(PxU32 k, float& sx, float& sy) const
+    {
+        if (k == 1u) { sx = mem.s1x; sy = mem.s1y; }
+        else if (k == 2u) { sx = 0.0f; sy = mem.s2y; }
+        else { sx = -mem.s1x; sy = -(mem.s1y + mem.s2y); }
+    }
+}
+PX_ALIGN_SUFFIX(16);
+PX_COMPILE_TIME_ASSERT(sizeof(SurfaceElement) == 32u);
 struct SurfaceState
 {
     PxVec3 start, hat, frameStart;
@@ -91,6 +112,7 @@ struct SurfaceTable
     PxU32* diagnostics; volatile PxU32* failure;
     PxU32 count, colors, slot, capacity;
     float radius, ogcSep;
+    float mu, lambda;
     PxU32 faces, leaves, featureCapacity, epoch;
     PxU32 *selfHeads, *featureCount;
     SurfaceBox *boxes, *faceBoxes;
@@ -104,7 +126,10 @@ struct SurfaceTable
     SurfacePair* pairs;
     unsigned long long* pairCount;
     PxU32 pairCapacity;
-    SurfaceLevel levels[3];
+    static constexpr PxU32 kMaxSurfaceLevels = 5u;
+    SurfaceLevel levels[kMaxSurfaceLevels];
+    PxU32 numLevels;
+    PxU32 disableSelfCollision;
     PxVec3 *residual, *supportNormals;
     AvbdGpuCouplingRow* couplingRows;
     PxU32* coupleHeads;

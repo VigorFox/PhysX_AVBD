@@ -187,7 +187,7 @@ float avbdFsPointMobilitySpv(AvbdGpuArtiProxy* p, PxgVec3 dir, PxgVec3 arm)
     {
         float v = 0.0f;
         for (uint k = 0u; k < 6u; ++k)
-            v += p->respExact[i * 6u + k] * j[k];
+            v += p->respExact[avbdSym6Idx(i, k)] * j[k];
         w += j[i] * v;
     }
     return max(0.0f, w);
@@ -686,16 +686,16 @@ void avbdFsRefreshProxyMetricSpv(
     AvbdGpuArtiProxy* proxy, inout AvbdGpuBodyPrimal bp, inout AvbdGpuBodyCold bc, float invDt2)
 {
     const float scaleInvH2 = proxy->effScale * invDt2;
-    for (uint i = 0u; i < 36u; ++i)
+    for (uint i = 0u; i < 21u; ++i)
         proxy->effMassInvH2[i] = proxy->baseEffMass[i] * scaleInvH2;
 
-    bp.massInvH2 = (proxy->effMassInvH2[0] + proxy->effMassInvH2[7] + proxy->effMassInvH2[14]) * (1.0f / 3.0f);
-    bp.i00 = proxy->effMassInvH2[21];
-    bp.i11 = proxy->effMassInvH2[28];
-    bp.i22 = proxy->effMassInvH2[35];
-    bp.i01 = proxy->effMassInvH2[22];
-    bp.i02 = proxy->effMassInvH2[23];
-    bp.i12 = proxy->effMassInvH2[29];
+    bp.massInvH2 = (proxy->effMassInvH2[0] + proxy->effMassInvH2[6] + proxy->effMassInvH2[11]) * (1.0f / 3.0f);
+    bp.i00 = proxy->effMassInvH2[15];
+    bp.i11 = proxy->effMassInvH2[18];
+    bp.i22 = proxy->effMassInvH2[20];
+    bp.i01 = proxy->effMassInvH2[16];
+    bp.i02 = proxy->effMassInvH2[17];
+    bp.i12 = proxy->effMassInvH2[19];
 
     const float invScale = 1.0f / max(proxy->effScale, 1.0e-3f);
     bc.invMass = proxy->baseInvMass * invScale;
@@ -765,7 +765,7 @@ void avbdGpuFeatherstonePrepareLaunch(
     const bool isFixedRoot = (l == 0u) && fixBase;
 
     AvbdGpuArtiProxy* proxy = &iter.artiProxies[linkSlot];
-    for (uint i = 0u; i < 36u; ++i)
+    for (uint i = 0u; i < 21u; ++i)
     {
         proxy->respExact[i] = 0.0f;
         proxy->baseEffMass[i] = 0.0f;
@@ -836,8 +836,9 @@ void avbdGpuFeatherstonePrepareLaunch(
             D[c * 6u + r] = sym;
         }
     }
-    for (uint i = 0u; i < 36u; ++i)
-        proxy->respExact[i] = avbdDf64ToFloat(D[i]);
+    for (uint r = 0u; r < 6u; ++r)
+        for (uint c = r; c < 6u; ++c)
+            proxy->respExact[avbdSym6Idx(r, c)] = avbdDf64ToFloat(D[r * 6u + c]);
 
     AvbdDf64 Q[36];
     avbdFsJacobiEigen6x6InPlace(D, Q);
@@ -886,8 +887,12 @@ void avbdGpuFeatherstonePrepareLaunch(
                 }
                 const uint idx = r * 6u + c;
                 D[idx] = wreg;
-                proxy->baseEffMass[idx] = avbdDf64ToFloat(m0);
-                proxy->movEffMass[idx] = avbdDf64ToFloat(mmov);
+                if (c >= r)
+                {
+                    const uint symIdx = avbdSym6Idx(r, c);
+                    proxy->baseEffMass[symIdx] = avbdDf64ToFloat(m0);
+                    proxy->movEffMass[symIdx] = avbdDf64ToFloat(mmov);
+                }
             }
         }
         avbdFsComputeBaseInvInertia(D, startPose.q, lockedEps, baseInvM, baseInvI);
@@ -905,7 +910,7 @@ void avbdGpuFeatherstonePrepareLaunch(
 
     if (!isMovable)
     {
-        for (uint i = 0u; i < 36u; ++i)
+        for (uint i = 0u; i < 21u; ++i)
         {
             proxy->respExact[i] = 0.0f;
             proxy->baseEffMass[i] = 0.0f;
@@ -1209,7 +1214,7 @@ void avbdGpuFeatherstoneHarvestLaunch(
         {
             float sum = 0.0f;
             for (uint c = 0u; c < 6u; ++c)
-                sum += proxy->movEffMass[r * 6u + c] * dx[c];
+                sum += proxy->movEffMass[avbdSym6Idx(r, c)] * dx[c];
             dJ[r] = sum * coeff;
         }
         const PxgVec3 dJLin = pxgVec3(dJ[0], dJ[1], dJ[2]);
@@ -1788,7 +1793,7 @@ void avbdFsRunStaticArtiLineSearchSpv(
             {
                 float rs = 0.0f;
                 for (uint cc = 0u; cc < 6u; ++cc)
-                    rs += proxy->effMassInvH2[rr * 6u + cc] * xc[cc];
+                    rs += proxy->effMassInvH2[avbdSym6Idx(rr, cc)] * xc[cc];
                 trialEnergy += 0.5f * xc[rr] * rs + xc[rr] * proxy->forceBias[rr];
             }
             for (uint slot = cBegin; slot < cEnd; ++slot)
@@ -1842,7 +1847,7 @@ bool avbdFsSolveStaticArtiContactPrimalSpv(
         for (uint rr = 0u; rr < 6u; ++rr)
         {
             for (uint cc = rr; cc < 6u; ++cc)
-                h[avbdSymIdx(rr, cc)] = proxy->effMassInvH2[rr * 6u + cc];
+                h[avbdSymIdx(rr, cc)] = proxy->effMassInvH2[avbdSym6Idx(rr, cc)];
             rhs[rr] = -proxy->forceBias[rr];
         }
     }
@@ -1856,7 +1861,7 @@ bool avbdFsSolveStaticArtiContactPrimalSpv(
             float rowSum = 0.0f;
             for (uint cc = 0u; cc < 6u; ++cc)
             {
-                const float mrc = proxy->effMassInvH2[rr * 6u + cc];
+                const float mrc = proxy->effMassInvH2[avbdSym6Idx(rr, cc)];
                 rowSum += mrc * x0[cc];
                 if (cc >= rr)
                     h[avbdSymIdx(rr, cc)] = mrc;
@@ -2113,7 +2118,7 @@ void avbdGpuFeatherstoneStaticStepHarvestLaunch(
     {
         float sum = 0.0f;
         for (uint c = 0u; c < 6u; ++c)
-            sum += proxy->movEffMass[r * 6u + c] * dx[c];
+            sum += proxy->movEffMass[avbdSym6Idx(r, c)] * dx[c];
         dJ[r] = sum * coeff;
     }
 
@@ -2327,7 +2332,7 @@ void avbdFsReadLinkVelWgsl(uint linkBlockBase, uint lane, out PxgVec3 linVel, ou
 
 float avbdFsPointMobilityWgsl(uint pBase, PxgVec3 dir, PxgVec3 arm)
 {
-    if (pxgArenaU(pBase + 620u) == 0u)
+    if (pxgArenaU(pBase + 380u) == 0u)
         return 0.0f;
     const PxgVec3 t = pxgCross(arm, dir);
     const float j[6] = { dir.x, dir.y, dir.z, t.x, t.y, t.z };
@@ -2336,7 +2341,7 @@ float avbdFsPointMobilityWgsl(uint pBase, PxgVec3 dir, PxgVec3 arm)
     {
         float v = 0.0f;
         for (uint k = 0u; k < 6u; ++k)
-            v += pxgArenaF(pBase + (i * 6u + k) * 4u) * j[k];
+            v += pxgArenaF(pBase + avbdSym6Idx(i, k) * 4u) * j[k];
         w += j[i] * v;
     }
     return max(0.0f, w);
@@ -2347,10 +2352,10 @@ void avbdFsPrepareSelfContactWgsl(AvbdFullIterWgsl iter, uint r)
     const uint rBase = iter.rowsPrimal + r * 128u;
     const AvbdRowPrimalVal row = avbdLdRowPrimalWgsl(rBase);
     pxgArenaSetU(rBase + 72u, row.flags | AVBD_GPU_ROW_FS_SELF);
-    const uint pABase = iter.artiProxies + (row.bodyA - iter.numRigidBodies) * 784u;
-    const uint pBBase = iter.artiProxies + (row.bodyB - iter.numRigidBodies) * 784u;
-    pxgArenaAtomicAddU(pABase + 780u, 1u);
-    pxgArenaAtomicAddU(pBBase + 780u, 1u);
+    const uint pABase = iter.artiProxies + (row.bodyA - iter.numRigidBodies) * 544u;
+    const uint pBBase = iter.artiProxies + (row.bodyB - iter.numRigidBodies) * 544u;
+    pxgArenaAtomicAddU(pABase + 540u, 1u);
+    pxgArenaAtomicAddU(pBBase + 540u, 1u);
     const uint dBase = iter.duals + r * 32u;
     const float c0 = pxgArenaF(iter.rowsCold + r * 80u + 28u);
     const float fx = pxgArenaF(dBase + 0u);
@@ -2398,8 +2403,8 @@ void avbdFsSolveSelfContactWgsl(AvbdFullIterWgsl iter, uint r, float dt, float i
     const PxgVec3 old = -pxgArenaLdVec3(dBase + 0u) * dt;
     const float dualPad = pxgArenaF(dBase + 28u);
     const PxgVec3 residual = pxgVec3(target - pxgDot(row.n, vn), -pxgDot(row.t0, vt), -pxgDot(pxgCross(row.n, row.t0), vt));
-    const uint degA = pxgArenaU(iter.artiProxies + (row.bodyA - iter.numRigidBodies) * 784u + 780u);
-    const uint degB = pxgArenaU(iter.artiProxies + (row.bodyB - iter.numRigidBodies) * 784u + 780u);
+    const uint degA = pxgArenaU(iter.artiProxies + (row.bodyA - iter.numRigidBodies) * 544u + 540u);
+    const uint degB = pxgArenaU(iter.artiProxies + (row.bodyB - iter.numRigidBodies) * 544u + 540u);
     const float relaxation = min(0.12f, 1.7f / float(max(1u, max(degA, degB))));
     PxgVec3 next = old + pxgVec3(fsSelfMass.x * residual.x, fsSelfMass.y * residual.y, fsSelfMass.z * residual.z) * relaxation;
     if (!avbdIsFiniteV3(next))
@@ -2705,7 +2710,7 @@ void avbdFsSelfLoopsRangeWgsl<let kPrepare : bool>(
             if (id != PXG_MAX_U32)
             {
                 hasLoop = true;
-                const uint lc = pxgArenaU(iter.artiProxies + (root - iter.numRigidBodies) * 784u + 764u);
+                const uint lc = pxgArenaU(iter.artiProxies + (root - iter.numRigidBodies) * 544u + 524u);
                 batches = (lc + locksPerBatch - 1u) / locksPerBatch;
             }
         }
@@ -2877,22 +2882,22 @@ void avbdFsAddSpatialImpulseWgsl(uint linkBlockBase, uint baseOff, uint lane, Px
 
 void avbdFsRefreshProxyMetricWgsl(uint pBase, inout AvbdBodyPrimalWgsl bp, uint bcBase, float invDt2)
 {
-    const float effScale = pxgArenaF(pBase + 600u);
+    const float effScale = pxgArenaF(pBase + 360u);
     const float scaleInvH2 = effScale * invDt2;
-    for (uint i = 0u; i < 36u; ++i)
-        pxgArenaSetF(pBase + 432u + i * 4u, pxgArenaF(pBase + 144u + i * 4u) * scaleInvH2);
+    for (uint i = 0u; i < 21u; ++i)
+        pxgArenaSetF(pBase + 252u + i * 4u, pxgArenaF(pBase + 84u + i * 4u) * scaleInvH2);
 
-    bp.massInvH2 = (pxgArenaF(pBase + 432u + 0u) + pxgArenaF(pBase + 432u + 28u) + pxgArenaF(pBase + 432u + 56u)) * (1.0f / 3.0f);
-    bp.i00 = pxgArenaF(pBase + 432u + 84u);
-    bp.i11 = pxgArenaF(pBase + 432u + 112u);
-    bp.i22 = pxgArenaF(pBase + 432u + 140u);
-    bp.i01 = pxgArenaF(pBase + 432u + 88u);
-    bp.i02 = pxgArenaF(pBase + 432u + 92u);
-    bp.i12 = pxgArenaF(pBase + 432u + 116u);
+    bp.massInvH2 = (pxgArenaF(pBase + 252u + 0u) + pxgArenaF(pBase + 252u + 24u) + pxgArenaF(pBase + 252u + 44u)) * (1.0f / 3.0f);
+    bp.i00 = pxgArenaF(pBase + 252u + 60u);
+    bp.i11 = pxgArenaF(pBase + 252u + 72u);
+    bp.i22 = pxgArenaF(pBase + 252u + 80u);
+    bp.i01 = pxgArenaF(pBase + 252u + 64u);
+    bp.i02 = pxgArenaF(pBase + 252u + 68u);
+    bp.i12 = pxgArenaF(pBase + 252u + 76u);
 
     const float invScale = 1.0f / max(effScale, 1.0e-3f);
-    pxgArenaSetF(bcBase + 40u, pxgArenaF(pBase + 604u) * invScale);
-    pxgArenaStVec3(bcBase + 60u, pxgArenaLdVec3(pBase + 608u) * invScale);
+    pxgArenaSetF(bcBase + 40u, pxgArenaF(pBase + 364u) * invScale);
+    pxgArenaStVec3(bcBase + 60u, pxgArenaLdVec3(pBase + 368u) * invScale);
 }
 
 [shader("compute")]
@@ -2959,16 +2964,16 @@ void avbdGpuFeatherstonePrepareLaunch(
     const float4 invI_invM = pxgArenaLdFloat4(linkBlockBase + 27648u + lane * 16u);
     const bool isFixedRoot = (l == 0u) && fixBase;
 
-    const uint pBase = iter.artiProxies + linkSlot * 784u;
-    for (uint w = 0u; w < 196u; ++w)
+    const uint pBase = iter.artiProxies + linkSlot * 544u;
+    for (uint w = 0u; w < 136u; ++w)
         pxgArenaSetU(pBase + w * 4u, 0u);
-    pxgArenaSetF(pBase + 600u, 1.0f);
-    pxgArenaStVec3(pBase + 624u, startPose.p);
-    pxgArenaStQuat(pBase + 640u, startPose.q);
-    pxgArenaSetU(pBase + 668u, a);
-    pxgArenaSetU(pBase + 684u, l);
-    pxgArenaSetF(pBase + 700u, 0.75f);
-    pxgArenaStQuat(pBase + 704u, pxgQuat(0.0f, 0.0f, 0.0f, 1.0f));
+    pxgArenaSetF(pBase + 360u, 1.0f);
+    pxgArenaStVec3(pBase + 384u, startPose.p);
+    pxgArenaStQuat(pBase + 400u, startPose.q);
+    pxgArenaSetU(pBase + 428u, a);
+    pxgArenaSetU(pBase + 444u, l);
+    pxgArenaSetF(pBase + 460u, 0.75f);
+    pxgArenaStQuat(pBase + 464u, pxgQuat(0.0f, 0.0f, 0.0f, 1.0f));
 
     const uint lpBase = iter.livePoses + b * 32u;
     const uint bpBase = iter.bodiesPrimal + b * 64u;
@@ -3018,8 +3023,9 @@ void avbdGpuFeatherstonePrepareLaunch(
             D[c * 6u + r] = sym;
         }
     }
-    for (uint i = 0u; i < 36u; ++i)
-        pxgArenaSetF(pBase + 0u + i * 4u, avbdDf64ToFloat(D[i]));
+    for (uint r = 0u; r < 6u; ++r)
+        for (uint c = r; c < 6u; ++c)
+            pxgArenaSetF(pBase + 0u + avbdSym6Idx(r, c) * 4u, avbdDf64ToFloat(D[r * 6u + c]));
 
     AvbdDf64 Q[36];
     avbdFsJacobiEigen6x6InPlace(D, Q);
@@ -3068,8 +3074,12 @@ void avbdGpuFeatherstonePrepareLaunch(
                 }
                 const uint idx = r * 6u + c;
                 D[idx] = wreg;
-                pxgArenaSetF(pBase + 144u + idx * 4u, avbdDf64ToFloat(m0));
-                pxgArenaSetF(pBase + 288u + idx * 4u, avbdDf64ToFloat(mmov));
+                if (c >= r)
+                {
+                    const uint symIdx = avbdSym6Idx(r, c);
+                    pxgArenaSetF(pBase + 84u + symIdx * 4u, avbdDf64ToFloat(m0));
+                    pxgArenaSetF(pBase + 168u + symIdx * 4u, avbdDf64ToFloat(mmov));
+                }
             }
         }
         avbdFsComputeBaseInvInertia(D, startPose.q, lockedEps, baseInvM, baseInvI);
@@ -3083,14 +3093,14 @@ void avbdGpuFeatherstonePrepareLaunch(
     avbdFsReadLinkVelWgsl(linkBlockBase, lane, linVel, angVel, iter.counters);
     const PxgVec3 fsPos = startPose.p + linVel * dt;
     const PxgQuat fsRot = avbdQuatNormalized(avbdGpuExpWorldQuat(angVel * dt) * startPose.q);
-    pxgArenaStVec3(pBase + 624u, fsPos);
-    pxgArenaStQuat(pBase + 640u, fsRot);
+    pxgArenaStVec3(pBase + 384u, fsPos);
+    pxgArenaStQuat(pBase + 400u, fsRot);
 
     if (!isMovable)
     {
-        for (uint i = 0u; i < 36u; ++i)
+        for (uint i = 0u; i < 21u; ++i)
             pxgArenaSetF(pBase + 0u + i * 4u, 0.0f);
-        pxgArenaSetU(pBase + 620u, 0u);
+        pxgArenaSetU(pBase + 380u, 0u);
         pxgArenaStVec3(lpBase + 0u, fsPos); pxgArenaSetU(lpBase + 12u, 0u); pxgArenaStQuat(lpBase + 16u, fsRot);
         AvbdBodyPrimalWgsl bp;
         bp.target = fsPos; bp.massInvH2 = 0.0f; bp.rotationTarget = fsRot;
@@ -3109,9 +3119,9 @@ void avbdGpuFeatherstonePrepareLaunch(
         return;
     }
 
-    pxgArenaSetF(pBase + 604u, baseInvM);
-    pxgArenaStVec3(pBase + 608u, baseInvI);
-    pxgArenaSetU(pBase + 620u, 1u);
+    pxgArenaSetF(pBase + 364u, baseInvM);
+    pxgArenaStVec3(pBase + 368u, baseInvI);
+    pxgArenaSetU(pBase + 380u, 1u);
 
     pxgArenaStVec3(lpBase + 0u, fsPos); pxgArenaSetU(lpBase + 12u, 1u); pxgArenaStQuat(lpBase + 16u, fsRot);
 
@@ -3239,10 +3249,10 @@ void avbdGpuFeatherstoneStepCoopLaunch(
             const uint bB = rowP.bodyB;
             const bool aArtic = (bA != PXG_MAX_U32 && bA >= iter.numRigidBodies &&
                 (bA - iter.numRigidBodies) < iter.totalArtiLinks &&
-                pxgArenaU(iter.artiProxies + (bA - iter.numRigidBodies) * 784u + 620u) != 0u);
+                pxgArenaU(iter.artiProxies + (bA - iter.numRigidBodies) * 544u + 380u) != 0u);
             const bool bArtic = (bB != PXG_MAX_U32 && bB >= iter.numRigidBodies &&
                 (bB - iter.numRigidBodies) < iter.totalArtiLinks &&
-                pxgArenaU(iter.artiProxies + (bB - iter.numRigidBodies) * 784u + 620u) != 0u);
+                pxgArenaU(iter.artiProxies + (bB - iter.numRigidBodies) * 544u + 380u) != 0u);
             if (!aArtic && !bArtic)
                 continue;
             AvbdDualVal dual = avbdLdDualWgsl(iter.duals + r * 32u);
@@ -3370,17 +3380,17 @@ void avbdGpuFeatherstoneHarvestLaunch(
         const uint linkBase = pxgArenaU(iter.artiActiveLinkOffsets + a * 4u);
         const uint bodyBase = iter.numRigidBodies + linkBase;
         const float invDt = iter.invDtF32;
-        const float omega = (numLinks > 0u) ? pxgArenaF(iter.artiProxies + linkBase * 784u + 700u) : 0.75f;
+        const float omega = (numLinks > 0u) ? pxgArenaF(iter.artiProxies + linkBase * 544u + 460u) : 0.75f;
 
         for (uint l = 0u; l < numLinks; ++l)
     {
-        const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
-        if (pxgArenaU(pBase + 620u) == 0u)
+        const uint pBase = iter.artiProxies + (linkBase + l) * 544u;
+        if (pxgArenaU(pBase + 380u) == 0u)
         {
-            pxgArenaSetU(pBase + 636u, 0u);
+            pxgArenaSetU(pBase + 396u, 0u);
             continue;
         }
-        if (pxgArenaU(pBase + 780u) != 0u)
+        if (pxgArenaU(pBase + 540u) != 0u)
         {
             const uint b = bodyBase + l;
             PxgVec3 zTop = pxgVec3Zero();
@@ -3415,18 +3425,18 @@ void avbdGpuFeatherstoneHarvestLaunch(
         const uint lpBase = iter.livePoses + (bodyBase + l) * 32u;
         const PxgVec3 lpP = pxgArenaLdVec3(lpBase + 0u);
         const PxgQuat lpQ = pxgArenaLdQuat(lpBase + 16u);
-        const PxgVec3 fsPos = pxgArenaLdVec3(pBase + 624u);
-        const PxgQuat fsRot = pxgArenaLdQuat(pBase + 640u);
+        const PxgVec3 fsPos = pxgArenaLdVec3(pBase + 384u);
+        const PxgQuat fsRot = pxgArenaLdQuat(pBase + 400u);
         const PxgVec3 dp = lpP - fsPos;
         const PxgVec3 dth = avbdGpuQuatLogWorld(fsRot, lpQ);
         const float dx[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
-        const float coeff = omega * pxgArenaF(pBase + 600u) * invDt;
+        const float coeff = omega * pxgArenaF(pBase + 360u) * invDt;
         float dJ[6];
         for (uint r = 0u; r < 6u; ++r)
         {
             float sum = 0.0f;
             for (uint c = 0u; c < 6u; ++c)
-                sum += pxgArenaF(pBase + 288u + (r * 6u + c) * 4u) * dx[c];
+                sum += pxgArenaF(pBase + 168u + avbdSym6Idx(r, c) * 4u) * dx[c];
             dJ[r] = sum * coeff;
         }
         const PxgVec3 dJLin = pxgVec3(dJ[0], dJ[1], dJ[2]);
@@ -3434,18 +3444,18 @@ void avbdGpuFeatherstoneHarvestLaunch(
         const bool nonZero = avbdIsFiniteV3(dJLin) && avbdIsFiniteV3(dJAng) &&
             (pxgDot(dJLin, dJLin) + pxgDot(dJAng, dJAng) > 1.0e-18f);
 
-        pxgArenaStVec3(pBase + 688u, fsPos);
-        pxgArenaStQuat(pBase + 704u, fsRot);
-        pxgArenaStVec3(pBase + 720u, dp);
-        pxgArenaStVec3(pBase + 736u, dth);
-        pxgArenaStVec3(pBase + 752u, nonZero ? dJLin : pxgVec3Zero());
-        pxgArenaStVec3(pBase + 768u, nonZero ? dJAng : pxgVec3Zero());
-        pxgArenaSetU(pBase + 636u, nonZero ? 1u : 0u);
+        pxgArenaStVec3(pBase + 448u, fsPos);
+        pxgArenaStQuat(pBase + 464u, fsRot);
+        pxgArenaStVec3(pBase + 480u, dp);
+        pxgArenaStVec3(pBase + 496u, dth);
+        pxgArenaStVec3(pBase + 512u, nonZero ? dJLin : pxgVec3Zero());
+        pxgArenaStVec3(pBase + 528u, nonZero ? dJAng : pxgVec3Zero());
+        pxgArenaSetU(pBase + 396u, nonZero ? 1u : 0u);
 
         if (nonZero)
         {
-            pxgArenaStVec3(pBase + 656u, pxgArenaLdVec3(pBase + 656u) + dJLin);
-            pxgArenaStVec3(pBase + 672u, pxgArenaLdVec3(pBase + 672u) + dJAng);
+            pxgArenaStVec3(pBase + 416u, pxgArenaLdVec3(pBase + 416u) + dJLin);
+            pxgArenaStVec3(pBase + 432u, pxgArenaLdVec3(pBase + 432u) + dJAng);
             const uint linkPtr = artiLinksBase + l * 29184u;
             avbdFsAddSpatialImpulseWgsl(linkPtr, 11776u, lane, -dJLin, -dJAng);
             avbdFsAddSpatialImpulseWgsl(linkPtr, 14080u, lane, -dJLin, -dJAng);
@@ -3485,8 +3495,8 @@ void avbdGpuFeatherstoneAdaptLaunch(
     const float dt = iter.dt;
     const float lenScaleSq = max(iter.lengthScale * iter.lengthScale, 1.0e-4f);
 
-    const uint rootProxyBase = iter.artiProxies + linkBase * 784u;
-    const float treeOmega = pxgArenaF(rootProxyBase + 700u);
+    const uint rootProxyBase = iter.artiProxies + linkBase * 544u;
+    const float treeOmega = pxgArenaF(rootProxyBase + 460u);
     uint activeCount = 0u;
     uint singleLinkIdx = 0u;
     float singleLinkRatio = -1.0f;
@@ -3498,21 +3508,21 @@ void avbdGpuFeatherstoneAdaptLaunch(
 
     for (uint l = 0u; l < numLinks; ++l)
     {
-        const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
-        if (pxgArenaU(pBase + 620u) == 0u || (pxgArenaU(pBase + 636u) & 1u) == 0u)
+        const uint pBase = iter.artiProxies + (linkBase + l) * 544u;
+        if (pxgArenaU(pBase + 380u) == 0u || (pxgArenaU(pBase + 396u) & 1u) == 0u)
             continue;
         const PxgTransform startPose = pxgArenaLdTransform(iter.bodiesCold + (bodyBase + l) * 112u);
         PxgVec3 vLin, vAng;
         avbdFsReadLinkVelWgsl(artiLinksBase + l * 29184u, lane, vLin, vAng, iter.counters);
         const PxgVec3 newFsPos = startPose.p + vLin * dt;
         const PxgQuat newFsRot = avbdQuatNormalized(avbdGpuExpWorldQuat(vAng * dt) * startPose.q);
-        const PxgVec3 actDp = newFsPos - pxgArenaLdVec3(pBase + 688u);
-        const PxgVec3 actDth = avbdGpuQuatLogWorld(pxgArenaLdQuat(pBase + 704u), newFsRot);
+        const PxgVec3 actDp = newFsPos - pxgArenaLdVec3(pBase + 448u);
+        const PxgVec3 actDth = avbdGpuQuatLogWorld(pxgArenaLdQuat(pBase + 464u), newFsRot);
 
-        const PxgVec3 dJL = pxgArenaLdVec3(pBase + 752u);
-        const PxgVec3 dJA = pxgArenaLdVec3(pBase + 768u);
-        const PxgVec3 rDp = pxgArenaLdVec3(pBase + 720u);
-        const PxgVec3 rDth = pxgArenaLdVec3(pBase + 736u);
+        const PxgVec3 dJL = pxgArenaLdVec3(pBase + 512u);
+        const PxgVec3 dJA = pxgArenaLdVec3(pBase + 528u);
+        const PxgVec3 rDp = pxgArenaLdVec3(pBase + 480u);
+        const PxgVec3 rDth = pxgArenaLdVec3(pBase + 496u);
 
         const float reqWork = treeOmega * (pxgDot(dJL, rDp) + pxgDot(dJA, rDth));
         const float actWork = pxgDot(dJL, actDp) + pxgDot(dJA, actDth);
@@ -3527,7 +3537,7 @@ void avbdGpuFeatherstoneAdaptLaunch(
             singleLinkGeom = (reqGeomSq > 1.0e-12f && actGeomSq > 2.25f * reqGeomSq)
                 ? sqrt(actGeomSq / reqGeomSq) : 0.0f;
         }
-        pxgArenaSetU(pBase + 732u, asuint(linkRatio));
+        pxgArenaSetU(pBase + 492u, asuint(linkRatio));
 
         ++activeCount;
         treeReqWork += reqWork;
@@ -3549,52 +3559,52 @@ void avbdGpuFeatherstoneAdaptLaunch(
             const float beta = 1.0f - keep;
             for (uint l = 0u; l < numLinks; ++l)
             {
-                const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
-                const uint curApp = pxgArenaU(pBase + 636u);
-                if (pxgArenaU(pBase + 620u) == 0u || (curApp & 1u) == 0u)
+                const uint pBase = iter.artiProxies + (linkBase + l) * 544u;
+                const uint curApp = pxgArenaU(pBase + 396u);
+                if (pxgArenaU(pBase + 380u) == 0u || (curApp & 1u) == 0u)
                     continue;
-                const PxgVec3 undoLin = -pxgArenaLdVec3(pBase + 752u) * beta;
-                const PxgVec3 undoAng = -pxgArenaLdVec3(pBase + 768u) * beta;
-                pxgArenaStVec3(pBase + 656u, pxgArenaLdVec3(pBase + 656u) + undoLin);
-                pxgArenaStVec3(pBase + 672u, pxgArenaLdVec3(pBase + 672u) + undoAng);
+                const PxgVec3 undoLin = -pxgArenaLdVec3(pBase + 512u) * beta;
+                const PxgVec3 undoAng = -pxgArenaLdVec3(pBase + 528u) * beta;
+                pxgArenaStVec3(pBase + 416u, pxgArenaLdVec3(pBase + 416u) + undoLin);
+                pxgArenaStVec3(pBase + 432u, pxgArenaLdVec3(pBase + 432u) + undoAng);
                 const uint linkPtr = artiLinksBase + l * 29184u;
                 avbdFsAddSpatialImpulseWgsl(linkPtr, 11776u, lane, -undoLin, -undoAng);
                 avbdFsAddSpatialImpulseWgsl(linkPtr, 14080u, lane, -undoLin, -undoAng);
-                const float curSc = pxgArenaF(pBase + 600u);
+                const float curSc = pxgArenaF(pBase + 360u);
                 if (curSc > 1.0f)
                 {
-                    pxgArenaSetF(pBase + 600u, max(1.0f, curSc * keep));
-                    pxgArenaSetU(pBase + 636u, curApp | 2u);
+                    pxgArenaSetF(pBase + 360u, max(1.0f, curSc * keep));
+                    pxgArenaSetU(pBase + 396u, curApp | 2u);
                 }
             }
-            pxgArenaSetF(rootProxyBase + 700u, clamp(pxgArenaF(rootProxyBase + 700u) * keep, 0.02f, 0.75f));
+            pxgArenaSetF(rootProxyBase + 460u, clamp(pxgArenaF(rootProxyBase + 460u) * keep, 0.02f, 0.75f));
             needPullback = true;
         }
         else
         {
             if (treeReqWork > 1.0e-12f && treeRatio > 0.0f && treeRatio < 0.75f)
-                pxgArenaSetF(rootProxyBase + 700u, min(0.75f, pxgArenaF(rootProxyBase + 700u) * 1.10f));
+                pxgArenaSetF(rootProxyBase + 460u, min(0.75f, pxgArenaF(rootProxyBase + 460u) * 1.10f));
             if (treeReqWork > 1.0e-12f && treeRatio > 0.0f && treeRatio < 0.45f)
             {
                 for (uint l = 0u; l < numLinks; ++l)
                 {
-                    const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
-                    const uint curApp = pxgArenaU(pBase + 636u);
-                    if (pxgArenaU(pBase + 620u) == 0u || (curApp & 1u) == 0u)
+                    const uint pBase = iter.artiProxies + (linkBase + l) * 544u;
+                    const uint curApp = pxgArenaU(pBase + 396u);
+                    if (pxgArenaU(pBase + 380u) == 0u || (curApp & 1u) == 0u)
                         continue;
-                    const float linkRatio = asfloat(pxgArenaU(pBase + 732u));
+                    const float linkRatio = asfloat(pxgArenaU(pBase + 492u));
                     if (linkRatio > 0.0f && linkRatio < 0.45f)
                     {
                         const float denom = max(max(linkRatio, treeRatio), 0.25f);
                         const float boost = clamp(1.0f / denom, 1.0f, 4.0f);
-                        const float curSc = pxgArenaF(pBase + 600u);
+                        const float curSc = pxgArenaF(pBase + 360u);
                         const float newScale = min(128.0f, curSc * boost);
                         if (newScale > curSc * 1.05f)
                             anyBoosted = true;
                         if (newScale != curSc)
                         {
-                            pxgArenaSetF(pBase + 600u, newScale);
-                            pxgArenaSetU(pBase + 636u, curApp | 2u);
+                            pxgArenaSetF(pBase + 360u, newScale);
+                            pxgArenaSetU(pBase + 396u, curApp | 2u);
                         }
                     }
                 }
@@ -3604,23 +3614,23 @@ void avbdGpuFeatherstoneAdaptLaunch(
     else if (activeCount == 1u)
     {
         const uint l = singleLinkIdx;
-        const uint pBase = iter.artiProxies + (linkBase + l) * 784u;
-        const uint curApp = pxgArenaU(pBase + 636u);
+        const uint pBase = iter.artiProxies + (linkBase + l) * 544u;
+        const uint curApp = pxgArenaU(pBase + 396u);
         const bool hasWork = (singleLinkRatio >= -0.5f);
         const bool geomOvershoot = (singleLinkGeom > 0.0f);
         if (hasWork || geomOvershoot)
         {
             const float ratio = hasWork ? singleLinkRatio : 0.0f;
-            const float curSc = pxgArenaF(pBase + 600u);
+            const float curSc = pxgArenaF(pBase + 360u);
             if (ratio > 1.25f || geomOvershoot)
             {
                 const float effectiveRatio = max(ratio, geomOvershoot ? singleLinkGeom : 1.0f);
                 const float keep = clamp(0.85f / max(effectiveRatio, 1.25f), 0.02f, 0.80f);
                 const float beta = 1.0f - keep;
-                const PxgVec3 undoLin = -pxgArenaLdVec3(pBase + 752u) * beta;
-                const PxgVec3 undoAng = -pxgArenaLdVec3(pBase + 768u) * beta;
-                pxgArenaStVec3(pBase + 656u, pxgArenaLdVec3(pBase + 656u) + undoLin);
-                pxgArenaStVec3(pBase + 672u, pxgArenaLdVec3(pBase + 672u) + undoAng);
+                const PxgVec3 undoLin = -pxgArenaLdVec3(pBase + 512u) * beta;
+                const PxgVec3 undoAng = -pxgArenaLdVec3(pBase + 528u) * beta;
+                pxgArenaStVec3(pBase + 416u, pxgArenaLdVec3(pBase + 416u) + undoLin);
+                pxgArenaStVec3(pBase + 432u, pxgArenaLdVec3(pBase + 432u) + undoAng);
                 const uint linkPtr = artiLinksBase + l * 29184u;
                 avbdFsAddSpatialImpulseWgsl(linkPtr, 11776u, lane, -undoLin, -undoAng);
                 avbdFsAddSpatialImpulseWgsl(linkPtr, 14080u, lane, -undoLin, -undoAng);
@@ -3628,8 +3638,8 @@ void avbdGpuFeatherstoneAdaptLaunch(
                 const float newScale = max(0.25f, curSc * keep);
                 if (newScale != curSc)
                 {
-                    pxgArenaSetF(pBase + 600u, newScale);
-                    pxgArenaSetU(pBase + 636u, curApp | 2u);
+                    pxgArenaSetF(pBase + 360u, newScale);
+                    pxgArenaSetU(pBase + 396u, curApp | 2u);
                 }
             }
             else if (ratio > 0.0f && ratio < 0.45f)
@@ -3641,8 +3651,8 @@ void avbdGpuFeatherstoneAdaptLaunch(
                     anyBoosted = true;
                 if (newScale != curSc)
                 {
-                    pxgArenaSetF(pBase + 600u, newScale);
-                    pxgArenaSetU(pBase + 636u, curApp | 2u);
+                    pxgArenaSetF(pBase + 360u, newScale);
+                    pxgArenaSetU(pBase + 396u, curApp | 2u);
                 }
             }
         }
@@ -3669,12 +3679,12 @@ void avbdGpuFeatherstoneSyncLaunch(
     if (linkSlot >= iter.totalArtiLinks)
         return;
 
-    const uint pBase = iter.artiProxies + linkSlot * 784u;
-    if (pxgArenaU(pBase + 620u) == 0u)
+    const uint pBase = iter.artiProxies + linkSlot * 544u;
+    if (pxgArenaU(pBase + 380u) == 0u)
         return;
 
-    const uint a = pxgArenaU(pBase + 668u);
-    const uint l = pxgArenaU(pBase + 684u);
+    const uint a = pxgArenaU(pBase + 428u);
+    const uint l = pxgArenaU(pBase + 444u);
     const uint artiDesc = iter.artiCoreDesc;
     const uint blockIdxArti = a >> 5u;
     const uint lane = a & 31u;
@@ -3690,9 +3700,9 @@ void avbdGpuFeatherstoneSyncLaunch(
     AvbdBodyPrimalWgsl bp = avbdLdBodyPrimalWgsl(bpBase);
     if (allowPoseSnap == 2u)
     {
-        pxgArenaSetF(pBase + 600u, 1.0f);
-        pxgArenaStVec3(pBase + 656u, pxgVec3Zero());
-        pxgArenaStVec3(pBase + 672u, pxgVec3Zero());
+        pxgArenaSetF(pBase + 360u, 1.0f);
+        pxgArenaStVec3(pBase + 416u, pxgVec3Zero());
+        pxgArenaStVec3(pBase + 432u, pxgVec3Zero());
     }
     avbdFsRefreshProxyMetricWgsl(pBase, bp, bcBase, invDt2);
 
@@ -3704,20 +3714,20 @@ void avbdGpuFeatherstoneSyncLaunch(
     const PxgTransform startPose = pxgArenaLdTransform(bcBase + 0u);
     const PxgVec3 fsPos = startPose.p + vLin * dt;
     const PxgQuat fsRot = avbdQuatNormalized(avbdGpuExpWorldQuat(vAng * dt) * startPose.q);
-    pxgArenaStVec3(pBase + 624u, fsPos);
-    pxgArenaStQuat(pBase + 640u, fsRot);
+    pxgArenaStVec3(pBase + 384u, fsPos);
+    pxgArenaStQuat(pBase + 400u, fsRot);
     bp.target = fsPos;
     bp.rotationTarget = fsRot;
     avbdStBodyPrimalWgsl(bpBase, bp);
 
-    const PxgVec3 impL = pxgArenaLdVec3(pBase + 656u);
-    const PxgVec3 impA = pxgArenaLdVec3(pBase + 672u);
-    pxgArenaSetF(pBase + 576u, impL.x * invDt);
-    pxgArenaSetF(pBase + 580u, impL.y * invDt);
-    pxgArenaSetF(pBase + 584u, impL.z * invDt);
-    pxgArenaSetF(pBase + 588u, impA.x * invDt);
-    pxgArenaSetF(pBase + 592u, impA.y * invDt);
-    pxgArenaSetF(pBase + 596u, impA.z * invDt);
+    const PxgVec3 impL = pxgArenaLdVec3(pBase + 416u);
+    const PxgVec3 impA = pxgArenaLdVec3(pBase + 432u);
+    pxgArenaSetF(pBase + 336u, impL.x * invDt);
+    pxgArenaSetF(pBase + 340u, impL.y * invDt);
+    pxgArenaSetF(pBase + 344u, impL.z * invDt);
+    pxgArenaSetF(pBase + 348u, impA.x * invDt);
+    pxgArenaSetF(pBase + 352u, impA.y * invDt);
+    pxgArenaSetF(pBase + 356u, impA.z * invDt);
 
     if (allowPoseSnap != 0u)
     {
@@ -3762,13 +3772,13 @@ void avbdGpuFeatherstoneCommitLaunch(
         else
         {
             const uint linkSlot = b - iter.numRigidBodies;
-            const uint pBase = iter.artiProxies + linkSlot * 784u;
+            const uint pBase = iter.artiProxies + linkSlot * 544u;
             const uint bcBase = iter.bodiesCold + b * 112u;
             const uint vBase = iter.velocities + b * 24u;
-            if (pxgArenaU(pBase + 620u) != 0u && artiDesc != 0u)
+            if (pxgArenaU(pBase + 380u) != 0u && artiDesc != 0u)
             {
-                const uint a = pxgArenaU(pBase + 668u);
-                const uint l = pxgArenaU(pBase + 684u);
+                const uint a = pxgArenaU(pBase + 428u);
+                const uint l = pxgArenaU(pBase + 444u);
                 const uint linkPtr = linkBlocksBase + ((a >> 5u) * maxLinks + l) * 29184u;
                 PxgVec3 vLin, vAng;
                 avbdFsReadLinkVelWgsl(linkPtr, a & 31u, vLin, vAng, iter.counters);
@@ -3818,10 +3828,10 @@ void avbdGpuFeatherstoneStepRefloorLaunch(
         const uint bB = rowP.bodyB;
         const bool aArtic = (bA != PXG_MAX_U32 && bA >= iter.numRigidBodies &&
             (bA - iter.numRigidBodies) < iter.totalArtiLinks &&
-            pxgArenaU(iter.artiProxies + (bA - iter.numRigidBodies) * 784u + 620u) != 0u);
+            pxgArenaU(iter.artiProxies + (bA - iter.numRigidBodies) * 544u + 380u) != 0u);
         const bool bArtic = (bB != PXG_MAX_U32 && bB >= iter.numRigidBodies &&
             (bB - iter.numRigidBodies) < iter.totalArtiLinks &&
-            pxgArenaU(iter.artiProxies + (bB - iter.numRigidBodies) * 784u + 620u) != 0u);
+            pxgArenaU(iter.artiProxies + (bB - iter.numRigidBodies) * 544u + 380u) != 0u);
         if (!aArtic && !bArtic)
             continue;
 
@@ -4014,8 +4024,8 @@ void avbdFsRunStaticArtiLineSearchWgsl(
             {
                 float rs = 0.0f;
                 for (uint cc = 0u; cc < 6u; ++cc)
-                    rs += pxgArenaF(pBase + 432u + (rr * 6u + cc) * 4u) * xc[cc];
-                trialEnergy += 0.5f * xc[rr] * rs + xc[rr] * pxgArenaF(pBase + 576u + rr * 4u);
+                    rs += pxgArenaF(pBase + 252u + avbdSym6Idx(rr, cc) * 4u) * xc[cc];
+                trialEnergy += 0.5f * xc[rr] * rs + xc[rr] * pxgArenaF(pBase + 336u + rr * 4u);
             }
             for (uint slot = cBegin; slot < cEnd; ++slot)
             {
@@ -4069,8 +4079,8 @@ bool avbdFsSolveStaticArtiContactPrimalWgsl(
         for (uint rr = 0u; rr < 6u; ++rr)
         {
             for (uint cc = rr; cc < 6u; ++cc)
-                h[avbdSymIdx(rr, cc)] = pxgArenaF(pBase + 432u + (rr * 6u + cc) * 4u);
-            rhs[rr] = -pxgArenaF(pBase + 576u + rr * 4u);
+                h[avbdSymIdx(rr, cc)] = pxgArenaF(pBase + 252u + avbdSym6Idx(rr, cc) * 4u);
+            rhs[rr] = -pxgArenaF(pBase + 336u + rr * 4u);
         }
     }
     else
@@ -4083,12 +4093,12 @@ bool avbdFsSolveStaticArtiContactPrimalWgsl(
             float rowSum = 0.0f;
             for (uint cc = 0u; cc < 6u; ++cc)
             {
-                const float mrc = pxgArenaF(pBase + 432u + (rr * 6u + cc) * 4u);
+                const float mrc = pxgArenaF(pBase + 252u + avbdSym6Idx(rr, cc) * 4u);
                 rowSum += mrc * x0[cc];
                 if (cc >= rr)
                     h[avbdSymIdx(rr, cc)] = mrc;
             }
-            const float fb = pxgArenaF(pBase + 576u + rr * 4u);
+            const float fb = pxgArenaF(pBase + 336u + rr * 4u);
             rhs[rr] = -(fb + rowSum);
             initialEnergy += 0.5f * x0[rr] * rowSum + x0[rr] * fb;
         }
@@ -4235,7 +4245,7 @@ void avbdGpuFeatherstoneStaticStepHarvestLaunch(
     const uint b = iter.numRigidBodies + linkSlot;
     const uint cBegin = pxgArenaU(iter.bodyOffsets + b * 4u);
     const uint cEnd = pxgArenaU(iter.bodyOffsets + (b + 1u) * 4u);
-    const uint pBase = iter.artiProxies + linkSlot * 784u;
+    const uint pBase = iter.artiProxies + linkSlot * 544u;
 
     if (doSyncFirst == 0u && cBegin < cEnd)
     {
@@ -4246,14 +4256,14 @@ void avbdGpuFeatherstoneStaticStepHarvestLaunch(
         }
     }
 
-    if (cBegin == cEnd || pxgArenaU(pBase + 620u) == 0u)
+    if (cBegin == cEnd || pxgArenaU(pBase + 380u) == 0u)
     {
-        pxgArenaSetU(pBase + 636u, 0u);
+        pxgArenaSetU(pBase + 396u, 0u);
         return;
     }
 
-    const uint a = pxgArenaU(pBase + 668u);
-    const uint l = pxgArenaU(pBase + 684u);
+    const uint a = pxgArenaU(pBase + 428u);
+    const uint l = pxgArenaU(pBase + 444u);
     const uint artiDesc = iter.artiCoreDesc;
     const uint blockIdxArti = a >> 5u;
     const uint lane = a & 31u;
@@ -4264,13 +4274,13 @@ void avbdGpuFeatherstoneStaticStepHarvestLaunch(
     const float dt = iter.dt;
     const float invDt = iter.invDtF32;
     const float invH2 = invDt * invDt;
-    const float omega = pxgArenaF(iter.artiProxies + linkBase * 784u + 700u);
+    const float omega = pxgArenaF(iter.artiProxies + linkBase * 544u + 460u);
 
     PxgVec3 targetP;
     PxgQuat targetQ;
     if (doSyncFirst != 0u)
     {
-        const bool scaleChanged = (pxgArenaU(pBase + 636u) & 2u) != 0u;
+        const bool scaleChanged = (pxgArenaU(pBase + 396u) & 2u) != 0u;
         const uint bcBase = iter.bodiesCold + b * 112u;
         const uint bpBase = iter.bodiesPrimal + b * 64u;
         PxgVec3 vLin, vAng;
@@ -4281,8 +4291,8 @@ void avbdGpuFeatherstoneStaticStepHarvestLaunch(
         const PxgTransform startPose = pxgArenaLdTransform(bcBase + 0u);
         targetP = startPose.p + vLin * dt;
         targetQ = avbdQuatNormalized(avbdGpuExpWorldQuat(vAng * dt) * startPose.q);
-        pxgArenaStVec3(pBase + 624u, targetP);
-        pxgArenaStQuat(pBase + 640u, targetQ);
+        pxgArenaStVec3(pBase + 384u, targetP);
+        pxgArenaStQuat(pBase + 400u, targetQ);
 
         if (scaleChanged)
         {
@@ -4298,14 +4308,14 @@ void avbdGpuFeatherstoneStaticStepHarvestLaunch(
             pxgArenaStQuat(bpBase + 16u, targetQ);
         }
 
-        const PxgVec3 impL = pxgArenaLdVec3(pBase + 656u);
-        const PxgVec3 impA = pxgArenaLdVec3(pBase + 672u);
-        pxgArenaSetF(pBase + 576u, impL.x * invDt);
-        pxgArenaSetF(pBase + 580u, impL.y * invDt);
-        pxgArenaSetF(pBase + 584u, impL.z * invDt);
-        pxgArenaSetF(pBase + 588u, impA.x * invDt);
-        pxgArenaSetF(pBase + 592u, impA.y * invDt);
-        pxgArenaSetF(pBase + 596u, impA.z * invDt);
+        const PxgVec3 impL = pxgArenaLdVec3(pBase + 416u);
+        const PxgVec3 impA = pxgArenaLdVec3(pBase + 432u);
+        pxgArenaSetF(pBase + 336u, impL.x * invDt);
+        pxgArenaSetF(pBase + 340u, impL.y * invDt);
+        pxgArenaSetF(pBase + 344u, impL.z * invDt);
+        pxgArenaSetF(pBase + 348u, impA.x * invDt);
+        pxgArenaSetF(pBase + 352u, impA.y * invDt);
+        pxgArenaSetF(pBase + 356u, impA.z * invDt);
 
         const uint lpBase = iter.livePoses + b * 32u;
         pxgArenaStVec3(lpBase + 0u, targetP);
@@ -4329,8 +4339,8 @@ void avbdGpuFeatherstoneStaticStepHarvestLaunch(
     }
     else
     {
-        targetP = pxgArenaLdVec3(pBase + 624u);
-        targetQ = pxgArenaLdQuat(pBase + 640u);
+        targetP = pxgArenaLdVec3(pBase + 384u);
+        targetQ = pxgArenaLdQuat(pBase + 400u);
     }
 
     if (!avbdFsSolveStaticArtiContactPrimalWgsl(b, pBase, targetP, targetQ, doSyncFirst != 0u, cBegin, cEnd, iter))
@@ -4344,18 +4354,18 @@ void avbdGpuFeatherstoneStaticStepHarvestLaunch(
     const uint lpBase = iter.livePoses + b * 32u;
     const PxgVec3 lpP = pxgArenaLdVec3(lpBase + 0u);
     const PxgQuat lpQ = pxgArenaLdQuat(lpBase + 16u);
-    const PxgVec3 fsPos = pxgArenaLdVec3(pBase + 624u);
-    const PxgQuat fsRot = pxgArenaLdQuat(pBase + 640u);
+    const PxgVec3 fsPos = pxgArenaLdVec3(pBase + 384u);
+    const PxgQuat fsRot = pxgArenaLdQuat(pBase + 400u);
     const PxgVec3 dp = lpP - fsPos;
     const PxgVec3 dth = avbdGpuQuatLogWorld(fsRot, lpQ);
     const float dx[6] = { dp.x, dp.y, dp.z, dth.x, dth.y, dth.z };
-    const float coeff = omega * pxgArenaF(pBase + 600u) * invDt;
+    const float coeff = omega * pxgArenaF(pBase + 360u) * invDt;
     float dJ[6];
     for (uint r = 0u; r < 6u; ++r)
     {
         float sum = 0.0f;
         for (uint c = 0u; c < 6u; ++c)
-            sum += pxgArenaF(pBase + 288u + (r * 6u + c) * 4u) * dx[c];
+            sum += pxgArenaF(pBase + 168u + avbdSym6Idx(r, c) * 4u) * dx[c];
         dJ[r] = sum * coeff;
     }
 
@@ -4364,18 +4374,18 @@ void avbdGpuFeatherstoneStaticStepHarvestLaunch(
     const bool nonZero = avbdIsFiniteV3(dJLin) && avbdIsFiniteV3(dJAng) &&
         (pxgDot(dJLin, dJLin) + pxgDot(dJAng, dJAng) > 1.0e-18f);
 
-    pxgArenaStVec3(pBase + 688u, fsPos);
-    pxgArenaStQuat(pBase + 704u, fsRot);
-    pxgArenaStVec3(pBase + 720u, dp);
-    pxgArenaStVec3(pBase + 736u, dth);
-    pxgArenaStVec3(pBase + 752u, nonZero ? dJLin : pxgVec3Zero());
-    pxgArenaStVec3(pBase + 768u, nonZero ? dJAng : pxgVec3Zero());
-    pxgArenaSetU(pBase + 636u, nonZero ? 1u : 0u);
+    pxgArenaStVec3(pBase + 448u, fsPos);
+    pxgArenaStQuat(pBase + 464u, fsRot);
+    pxgArenaStVec3(pBase + 480u, dp);
+    pxgArenaStVec3(pBase + 496u, dth);
+    pxgArenaStVec3(pBase + 512u, nonZero ? dJLin : pxgVec3Zero());
+    pxgArenaStVec3(pBase + 528u, nonZero ? dJAng : pxgVec3Zero());
+    pxgArenaSetU(pBase + 396u, nonZero ? 1u : 0u);
 
     if (nonZero)
     {
-        pxgArenaStVec3(pBase + 656u, pxgArenaLdVec3(pBase + 656u) + dJLin);
-        pxgArenaStVec3(pBase + 672u, pxgArenaLdVec3(pBase + 672u) + dJAng);
+        pxgArenaStVec3(pBase + 416u, pxgArenaLdVec3(pBase + 416u) + dJLin);
+        pxgArenaStVec3(pBase + 432u, pxgArenaLdVec3(pBase + 432u) + dJAng);
         avbdFsAddSpatialImpulseWgsl(linkPtr, 11776u, lane, -dJLin, -dJAng);
         avbdFsAddSpatialImpulseWgsl(linkPtr, 14080u, lane, -dJLin, -dJAng);
         pxgArenaAtomicOr(artiBlockBase + 7040u + (lane & ~3u), AVBD_ARTI_STATE_HAS_IMPULSES << ((lane & 3u) * 8u));
@@ -4490,10 +4500,10 @@ void avbdGpuFsScaleBoostLaunch(
     const uint bB = rowP.bodyB;
     const bool aArtic = (bA != PXG_MAX_U32 && bA >= iter.numRigidBodies &&
         (bA - iter.numRigidBodies) < iter.totalArtiLinks &&
-        pxgArenaU(iter.artiProxies + (bA - iter.numRigidBodies) * 784u + 620u) != 0u);
+        pxgArenaU(iter.artiProxies + (bA - iter.numRigidBodies) * 544u + 380u) != 0u);
     const bool bArtic = (bB != PXG_MAX_U32 && bB >= iter.numRigidBodies &&
         (bB - iter.numRigidBodies) < iter.totalArtiLinks &&
-        pxgArenaU(iter.artiProxies + (bB - iter.numRigidBodies) * 784u + 620u) != 0u);
+        pxgArenaU(iter.artiProxies + (bB - iter.numRigidBodies) * 544u + 380u) != 0u);
     if (!aArtic && !bArtic)
         return;
     AvbdDualVal dual = avbdLdDualWgsl(iter.duals + r * 32u);

@@ -4191,7 +4191,8 @@ void ps_avbdApplyDensityAndOneWayLaunch(uint3 dispatchThreadId : SV_DispatchThre
 [numthreads(256, 1, 1)]
 void ps_avbdFinalizeVelocityLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint blockDimX, uint gridDimX,
-    PxgParticleSystem* particleSystems, uint* activeParticleSystems, PxgSolverSharedDescBase* sharedDesc)
+    PxgParticleSystem* particleSystems, uint* activeParticleSystems, PxgSolverSharedDescBase* sharedDesc,
+    float velFilterRatio, float velFilterScale)
 {
     const uint particleId = activeParticleSystems[groupId.y];
     const PxgParticleSystem ps = particleSystems[particleId];
@@ -4215,9 +4216,10 @@ void ps_avbdFinalizeVelocityLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
             const PxgVec3 chordVel = pxgVec3(dp4.x * invDt, dp4.y * invDt, dp4.z * invDt);
             const float vSq = pxgMagnitudeSquared(v);
             const float chordSq = pxgMagnitudeSquared(chordVel);
-            if (vSq > 2.0f * chordSq)
+            const float ratio = (velFilterRatio > 0.0f) ? velFilterRatio : 2.0f;
+            if (vSq > ratio * chordSq)
             {
-                const float kVelScale = 0.85f;
+                const float kVelScale = clamp(velFilterScale, 0.0f, 1.0f);
                 v = v * kVelScale + chordVel * (1.0f - kVelScale);
             }
             const float maxVel = ps.mData.mMaxVelocity;
@@ -8641,7 +8643,8 @@ void ps_avbdApplyDensityAndOneWayLaunch(uint3 dispatchThreadId : SV_DispatchThre
 [numthreads(256, 1, 1)]
 void ps_avbdFinalizeVelocityLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint blockDimX, uint gridDimX,
-    uint particleSystems, uint activeParticleSystems, uint sharedDesc)
+    uint particleSystems, uint activeParticleSystems, uint sharedDesc,
+    float velFilterRatio, float velFilterScale)
 {
     const uint particleId = pxgArenaU(activeParticleSystems + groupId.y * 4u);
     const PxgParticleSystemWgsl ps = pxgArenaLdParticleSystemWgsl(particleSystems + particleId * PXG_SC_PARTICLE_SYSTEM_STRIDE);
@@ -8665,9 +8668,10 @@ void ps_avbdFinalizeVelocityLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
             const PxgVec3 chordVel = pxgVec3(dp4.x * invDt, dp4.y * invDt, dp4.z * invDt);
             const float vSq = pxgMagnitudeSquared(v);
             const float chordSq = pxgMagnitudeSquared(chordVel);
-            if (vSq > 2.0f * chordSq)
+            const float ratio = (velFilterRatio > 0.0f) ? velFilterRatio : 2.0f;
+            if (vSq > ratio * chordSq)
             {
-                const float kVelScale = 0.85f;
+                const float kVelScale = clamp(velFilterScale, 0.0f, 1.0f);
                 v = v * kVelScale + chordVel * (1.0f - kVelScale);
             }
             const float maxVel = ps.mData.mMaxVelocity;

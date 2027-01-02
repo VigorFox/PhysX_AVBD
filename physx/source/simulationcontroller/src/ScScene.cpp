@@ -1001,6 +1001,8 @@ Sc::Scene::Scene(const PxSceneDesc& desc, PxU64 contextID) :
 	mDynamicsContext->setFrictionOffsetThreshold(desc.frictionOffsetThreshold);
 	mDynamicsContext->setCCDSeparationThreshold(desc.ccdMaxSeparation);
 	mDynamicsContext->setCorrelationDistance(desc.frictionCorrelationDistance);
+	mDynamicsContext->setWakeCounterResetValue(desc.wakeCounterResetValue);
+	mDynamicsContext->setAvbdConfig(desc.avbdConfig);
 
 	const PxTolerancesScale& scale = Physics::getInstance().getTolerancesScale();
 	mLLContext->setMeshContactMargin(0.01f * scale.length);

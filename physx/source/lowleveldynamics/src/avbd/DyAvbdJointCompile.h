@@ -148,11 +148,11 @@ PX_FORCE_INLINE void avbdCacheJointRowMobility(
 		scl.cachedMobilityValid = 0u;
 		return;
 	}
-	if((hdr.flags & eAVBD_ROW_DRIVE) && !scl.accelerationDrive)
+	if((hdr.flags & eAVBD_ROW_DRIVE) && !scl.j.accelerationDrive)
 	{
-		scl.cachedInvMobility = 0.0f;
-		scl.cachedPointMinMass = 0.0f;
-		scl.cachedPointMaxMass = 0.0f;
+		scl.j.cachedInvMobility = 0.0f;
+		scl.j.cachedPointMinMass = 0.0f;
+		scl.j.cachedPointMaxMass = 0.0f;
 		scl.cachedMobilityValid = 1u;
 		return;
 	}
@@ -162,7 +162,7 @@ PX_FORCE_INLINE void avbdCacheJointRowMobility(
 	if(hdr.bodyA < bodyCount && avbdBodyResponds(bodies[hdr.bodyA]))
 	{
 		const AvbdSolverBody& bA = bodies[hdr.bodyA];
-		mobility += avbdEndpointRowMobility(bA.invMass, bA.invInertia, bA.qStart, scl.jLinA, scl.jAngA);
+		mobility += avbdEndpointRowMobility(bA.invMass, bA.invInertia, bA.qStart, scl.j.jLinA, scl.j.jAngA);
 		if(hdr.flags & eAVBD_ROW_POINT_LOCK)
 		{
 			const PxReal mA = 1.0f / bA.invMass;
@@ -173,7 +173,7 @@ PX_FORCE_INLINE void avbdCacheJointRowMobility(
 	if(hdr.bodyB < bodyCount && avbdBodyResponds(bodies[hdr.bodyB]))
 	{
 		const AvbdSolverBody& bB = bodies[hdr.bodyB];
-		mobility += avbdEndpointRowMobility(bB.invMass, bB.invInertia, bB.qStart, scl.jLinB, scl.jAngB);
+		mobility += avbdEndpointRowMobility(bB.invMass, bB.invInertia, bB.qStart, scl.j.jLinB, scl.j.jAngB);
 		if(hdr.flags & eAVBD_ROW_POINT_LOCK)
 		{
 			const PxReal mB = 1.0f / bB.invMass;
@@ -181,9 +181,9 @@ PX_FORCE_INLINE void avbdCacheJointRowMobility(
 			maxMass = PxMax(maxMass, mB);
 		}
 	}
-	scl.cachedInvMobility = (PxIsFinite(mobility) && mobility > 1.0e-12f) ? (1.0f / mobility) : 0.0f;
-	scl.cachedPointMinMass = (maxMass > 0.0f) ? minMass : 0.0f;
-	scl.cachedPointMaxMass = maxMass;
+	scl.j.cachedInvMobility = (PxIsFinite(mobility) && mobility > 1.0e-12f) ? (1.0f / mobility) : 0.0f;
+	scl.j.cachedPointMinMass = (maxMass > 0.0f) ? minMass : 0.0f;
+	scl.j.cachedPointMaxMass = maxMass;
 	scl.cachedMobilityValid = 1u;
 }
 
@@ -220,10 +220,18 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 	{
 		PxVec3 anchorAWorld = state.pointLocalA;
 		PxVec3 anchorBWorld = state.pointLocalB;
+		PxVec3 startAnchorA = state.pointLocalA;
+		PxVec3 startAnchorB = state.pointLocalB;
 		if(bodyA < bodyCount)
+		{
 			anchorAWorld = avbdWorldPoint(bodies[bodyA], state.pointLocalA);
+			startAnchorA = bodies[bodyA].pStart + bodies[bodyA].qStart.rotate(state.pointLocalA);
+		}
 		if(bodyB < bodyCount)
+		{
 			anchorBWorld = avbdWorldPoint(bodies[bodyB], state.pointLocalB);
+			startAnchorB = bodies[bodyB].pStart + bodies[bodyB].qStart.rotate(state.pointLocalB);
+		}
 		for(PxU32 r = 0; r < 3u; ++r)
 		{
 			const PxVec3 axis = r == 0u ? PxVec3(1.0f, 0.0f, 0.0f) :
@@ -238,14 +246,14 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 			scl->n = axis;
 			scl->rA = state.pointLocalA;
 			scl->rB = state.pointLocalB;
-			scl->jLinA = axis;
-			scl->jLinB = -axis;
-			scl->jAngA = bodyA < bodyCount ?
+			scl->j.jLinA = axis;
+			scl->j.jLinB = -axis;
+			scl->j.jAngA = bodyA < bodyCount ?
 				bodies[bodyA].q.rotate(state.pointLocalA).cross(axis) : PxVec3(0.0f);
-			scl->jAngB = bodyB < bodyCount ?
+			scl->j.jAngB = bodyB < bodyCount ?
 				bodies[bodyB].q.rotate(state.pointLocalB).cross(-axis) : PxVec3(0.0f);
-			scl->C0 = axis.dot(anchorAWorld - anchorBWorld);
-			scl->CLin = scl->C0;
+			scl->C0 = axis.dot(startAnchorA - startAnchorB);
+			scl->j.CLin = axis.dot(anchorAWorld - anchorBWorld);
 			scl->lambda = state.lambda[r];
 			scl->minLambda = state.pointMinLambda[r];
 			scl->maxLambda = state.pointMaxLambda[r];
@@ -343,6 +351,7 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 			rows[r].solveHint == PxConstraintSolveHint::eEQUALITY && rows[r].velocityTarget == 0 &&
 			rows[r].minImpulse == -PX_MAX_REAL && rows[r].maxImpulse == PX_MAX_REAL;
 	const bool hasPoint = pointLock || mixedPoint;
+	const bool hadPoint = state.pointInitialized != 0u && in.oldNbRows >= 3u;
 	if(hasPoint && !state.pointInitialized)
 	{
 		// The first compile occurs at the authored joint pose. Persist these
@@ -355,6 +364,41 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 		state.pointLocalB = bodyB < bodyCount ?
 			bodies[bodyB].q.rotateInv(anchorBWorld - bodies[bodyB].p) : anchorBWorld;
 	}
+	if(newNbRows != in.oldNbRows)
+	{
+		// Spherical limits prepend angular stop rows before the three point-lock
+		// equalities. When row count changes, keep the three tail point multipliers
+		// aligned to their world axes and clear shifted prefix rows so linear anchor
+		// forces never leak into angular limit torques (or vice versa).
+		if(hasPoint && hadPoint)
+		{
+			const PxU32 oldPointFirst = in.oldNbRows - 3u;
+			PxReal ptLam[3], ptRho[3];
+			for(PxU32 k = 0; k < 3u; ++k)
+			{
+				ptLam[k] = state.lambda[oldPointFirst + k];
+				ptRho[k] = state.rho[oldPointFirst + k];
+			}
+			for(PxU32 r = 0; r < pointFirst; ++r)
+			{
+				state.lambda[r] = 0.0f;
+				state.rho[r] = AVBD_RHO;
+			}
+			for(PxU32 k = 0; k < 3u; ++k)
+			{
+				state.lambda[pointFirst + k] = ptLam[k];
+				state.rho[pointFirst + k] = ptRho[k];
+			}
+		}
+		else
+		{
+			for(PxU32 r = in.oldNbRows; r < newNbRows; ++r)
+			{
+				state.lambda[r] = 0.0f;
+				state.rho[r] = AVBD_RHO;
+			}
+		}
+	}
 	state.pointLock = PxU8(pointLock);
 	state.pointInitialized = PxU8(hasPoint);
 
@@ -364,6 +408,13 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 		anchorAWorld = avbdWorldPoint(bodies[bodyA], state.pointLocalA);
 	if(hasPoint && bodyB < bodyCount)
 		anchorBWorld = avbdWorldPoint(bodies[bodyB], state.pointLocalB);
+
+	PxVec3 startAnchorA = state.pointLocalA;
+	PxVec3 startAnchorB = state.pointLocalB;
+	if(hasPoint && bodyA < bodyCount)
+		startAnchorA = bodies[bodyA].pStart + bodies[bodyA].qStart.rotate(state.pointLocalA);
+	if(hasPoint && bodyB < bodyCount)
+		startAnchorB = bodies[bodyB].pStart + bodies[bodyB].qStart.rotate(state.pointLocalB);
 
 	const PxReal dt = policy.dt;
 	PxReal pointPenalty = AVBD_POINT_LOCK_PENALTY;
@@ -401,23 +452,23 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 			scl->n = axis;
 			scl->rA = state.pointLocalA;
 			scl->rB = state.pointLocalB;
-			scl->jLinA = axis;
-			scl->jLinB = -axis;
-			scl->jAngA = bodyA < bodyCount ?
+			scl->j.jLinA = axis;
+			scl->j.jLinB = -axis;
+			scl->j.jAngA = bodyA < bodyCount ?
 				bodies[bodyA].q.rotate(state.pointLocalA).cross(axis) : PxVec3(0.0f);
-			scl->jAngB = bodyB < bodyCount ?
+			scl->j.jAngB = bodyB < bodyCount ?
 				bodies[bodyB].q.rotate(state.pointLocalB).cross(-axis) : PxVec3(0.0f);
-			scl->C0 = axis.dot(anchorAWorld - anchorBWorld);
-			scl->CLin = scl->C0;
+			scl->C0 = axis.dot(startAnchorA - startAnchorB);
+			scl->j.CLin = axis.dot(anchorAWorld - anchorBWorld);
 			hdr->flags = eAVBD_ROW_POINT_LOCK;
 		}
 		else
 		{
 			// PhysX J = {linear0, angular0, -linear1, -angular1}.
-			scl->jLinA = row1d.linear0;
-			scl->jAngA = row1d.angular0;
-			scl->jLinB = -row1d.linear1;
-			scl->jAngB = -row1d.angular1;
+			scl->j.jLinA = row1d.linear0;
+			scl->j.jAngA = row1d.angular0;
+			scl->j.jLinB = -row1d.linear1;
+			scl->j.jAngB = -row1d.angular1;
 			const bool angularOnly = row1d.linear0.magnitudeSquared() < 1.0e-12f &&
 				row1d.linear1.magnitudeSquared() < 1.0e-12f &&
 				(row1d.angular0.magnitudeSquared() +
@@ -460,9 +511,9 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 				{
 					PxReal speed = 0.0f;
 					if(bodyA < bodyCount)
-						speed += scl->jLinA.dot(bodies[bodyA].linVel) + scl->jAngA.dot(bodies[bodyA].angVel);
+						speed += scl->j.jLinA.dot(bodies[bodyA].linVel) + scl->j.jAngA.dot(bodies[bodyA].angVel);
 					if(bodyB < bodyCount)
-						speed += scl->jLinB.dot(bodies[bodyB].linVel) + scl->jAngB.dot(bodies[bodyB].angVel);
+						speed += scl->j.jLinB.dot(bodies[bodyB].linVel) + scl->j.jAngB.dot(bodies[bodyB].angVel);
 					bounce = computeBounceVelocity(row1d.flags, speed, row1d.mods.bounce.velocityThreshold,
 						row1d.mods.bounce.restitution, row1d.geometricError);
 				}
@@ -475,11 +526,10 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 			}
 			scl->integratedMotion = PxU8((integrated || restitution) && state.integratedInitialized[r] == 1u);
 			scl->C0 = scl->integratedMotion ? state.integratedC0[r] : row1d.geometricError;
-			scl->CLin = scl->C0;
+			scl->j.CLin = scl->C0;
 		}
 
 		scl->lambda = state.lambda[r];
-		scl->mu = 0.0f;
 		// A PhysX impulse acts along +J on body A; the AL coefficient is the
 		// energy gradient, so the physical force is -J*coeff and row bounds flip sign.
 		scl->minLambda = -row1d.maxImpulse;
@@ -507,17 +557,17 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 			hdr->flags |= eAVBD_ROW_DRIVE;
 			const PxReal k = PxMax(row1d.mods.spring.stiffness, 0.0f);
 			const PxReal d = PxMax(row1d.mods.spring.damping, 0.0f);
-			scl->driveStiffness = k;
-			scl->driveDampingOverDt = dt > 0.0f ? d / dt : 0.0f;
-			scl->driveVelocityTarget = row1d.velocityTarget * dt;
+			scl->j.driveStiffness = k;
+			scl->j.driveDampingOverDt = dt > 0.0f ? d / dt : 0.0f;
+			scl->j.driveVelocityTarget = row1d.velocityTarget * dt;
 			if(finiteSprings)
 			{
 				hdr->kernelId = eAVBD_ROW_KERNEL_FINITE_SPRING;
 				scl->C0 = state.integratedC0[r];
 			}
-			scl->accelerationDrive = PxU8(
+			scl->j.accelerationDrive = PxU8(
 				(row1d.flags & Px1DConstraintFlag::eACCELERATION_SPRING) != 0);
-			state.rho[r] = k + scl->driveDampingOverDt;
+			state.rho[r] = k + scl->j.driveDampingOverDt;
 			scl->lambda = 0.0f;
 			if(state.rho[r] <= 0.0f)
 				hdr->flags |= eAVBD_ROW_INACTIVE;
@@ -526,8 +576,8 @@ inline AvbdJointCompileResult avbdCompileStandardJointRows(
 		if(mixedPoint && !pointRow && (hdr->flags & eAVBD_ROW_UNILATERAL) &&
 			!(hdr->flags & eAVBD_ROW_DRIVE) && !policy.featherstoneCoupling)
 		{
-			const PxReal leverA = bodyA < bodyCount ? (anchorAWorld - bodies[bodyA].p).cross(scl->jAngA).magnitudeSquared() : 0;
-			const PxReal leverB = bodyB < bodyCount ? (anchorBWorld - bodies[bodyB].p).cross(scl->jAngB).magnitudeSquared() : 0;
+			const PxReal leverA = bodyA < bodyCount ? (anchorAWorld - bodies[bodyA].p).cross(scl->j.jAngA).magnitudeSquared() : 0;
+			const PxReal leverB = bodyB < bodyCount ? (anchorBWorld - bodies[bodyB].p).cross(scl->j.jAngB).magnitudeSquared() : 0;
 			// Convert force per length to torque per radian via the lever arm.
 			scl->rho = PxMax(scl->rho, PxMin(AVBD_RHO_MAX, pointPenalty * PxMax(leverA, leverB)));
 		}
@@ -592,10 +642,10 @@ inline AvbdJointWritebackResult avbdComputeAndApplyJointWriteback(
 					for(PxU32 r = 0; r < nbRows; ++r)
 					{
 						const auto& s = rows[rowStart+r].scalar();
-						const PxVec3& n = sideA ? s.jLinA : s.jLinB;
-						const PxVec3& t = sideA ? s.jAngA : s.jAngB;
+						const PxVec3 n = sideA ? s.j.jLinA.vec() : s.j.jLinB.vec();
+						const PxVec3 t = sideA ? s.j.jAngA.vec() : s.j.jAngB.vec();
 						const PxReal speed = n.dot(v) + t.dot(w);
-						const PxReal next = PxMax(0.f, impulses[r] - speed * s.cachedInvMobility);
+						const PxReal next = PxMax(0.f, impulses[r] - speed * s.j.cachedInvMobility);
 						const PxReal delta = next - impulses[r];
 						if(delta == 0) continue;
 						changed = PxMax(changed, PxAbs(speed));
@@ -628,15 +678,15 @@ inline AvbdJointWritebackResult avbdComputeAndApplyJointWriteback(
 				b.core && avbdBodyResponds(b) && !b.artic && !b.motion.kind && !b.core->lockFlags;
 		};
 		auto& s = rows[rowStart].scalar();
-		if(exclusive(src.bodyA) && exclusive(src.bodyB) && s.cachedInvMobility > 0.0f)
+		if(exclusive(src.bodyA) && exclusive(src.bodyB) && s.j.cachedInvMobility > 0.0f)
 		{
 			auto& a = bodies[src.bodyA];
 			auto& b = bodies[src.bodyB];
-			const PxReal speed = s.jLinA.dot(a.linVel) + s.jLinB.dot(b.linVel);
-			s.lambda = PxClamp(speed * s.cachedInvMobility / dt, s.minLambda, s.maxLambda);
+			const PxReal speed = s.j.jLinA.dot(a.linVel) + s.j.jLinB.dot(b.linVel);
+			s.lambda = PxClamp(speed * s.j.cachedInvMobility / dt, s.minLambda, s.maxLambda);
 			const PxReal impulse = -s.lambda * dt;
-			a.outputLinVel = a.linVel + s.jLinA * (impulse * a.invMass);
-			b.outputLinVel = b.linVel + s.jLinB * (impulse * b.invMass);
+			a.outputLinVel = a.linVel + s.j.jLinA * (impulse * a.invMass);
+			b.outputLinVel = b.linVel + s.j.jLinB * (impulse * b.invMass);
 			a.outputAngVel = a.angVel;
 			b.outputAngVel = b.angVel;
 			a.hasVelocityProjection = b.hasVelocityProjection = true;
@@ -652,20 +702,20 @@ inline AvbdJointWritebackResult avbdComputeAndApplyJointWriteback(
 			if(row.header().flags & eAVBD_ROW_DRIVE)
 			{
 				PxReal penalty = row.scalar().rho;
-				if(row.scalar().accelerationDrive)
+				if(row.scalar().j.accelerationDrive)
 				{
 					PxReal mobility = 0.0f;
 					if(row.header().bodyA < bodyCount)
 					{
 						const AvbdSolverBody& b = bodies[row.header().bodyA];
 						mobility += avbdEndpointRowMobility(b.invMass, b.invInertia, b.qStart,
-							row.scalar().jLinA, row.scalar().jAngA);
+							row.scalar().j.jLinA, row.scalar().j.jAngA);
 					}
 					if(row.header().bodyB < bodyCount)
 					{
 						const AvbdSolverBody& b = bodies[row.header().bodyB];
 						mobility += avbdEndpointRowMobility(b.invMass, b.invInertia, b.qStart,
-							row.scalar().jLinB, row.scalar().jAngB);
+							row.scalar().j.jLinB, row.scalar().j.jAngB);
 					}
 					if(mobility > 1.0e-12f && PxIsFinite(mobility))
 						penalty /= mobility;
@@ -676,8 +726,8 @@ inline AvbdJointWritebackResult avbdComputeAndApplyJointWriteback(
 			// PGS writeBack1D reports the impulse along +J; the AL coefficient
 			// is the gradient, so negate.
 			const PxReal impulse = -force * dt;
-			lin += row.scalar().jLinA * impulse;
-			ang += row.scalar().jAngA * impulse;
+			lin += row.scalar().j.jLinA * impulse;
+			ang += row.scalar().j.jAngA * impulse;
 		}
 	}
 

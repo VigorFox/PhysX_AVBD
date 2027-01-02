@@ -91,6 +91,8 @@ public:
         if(t.count>PX_MAX_U32/192 || t.faces>PX_MAX_U32/8)return false;
         t.radius=mat.thickness;
         t.ogcSep=0.5f*mat.thickness;
+        t.mu=cook.mu;
+        t.lambda=cook.lambda;
         t.vertStiff=cook.vertStiff.begin();
         t.elements=cook.elements.begin();
         t.offsets=cook.offsets.begin();
@@ -99,6 +101,8 @@ public:
         t.colorEnds=cook.colorEnds.begin();
         t.colors=cook.colorEnds.size()-1;
         t.nodeColor=cook.colors.begin();
+        t.numLevels=3u;
+        t.disableSelfCollision=0u;
         for(PxU32 k=0;k<3;++k)
         {
             BasisStorage& b=storage[k];
@@ -166,7 +170,8 @@ public:
         next=0; work.clear();
         const SurfaceTable& t=table;
         const bool finalIter=(iteration+1u>=iterations);
-        const PxU32 numLevels=(t.levels[2].count<16u)?2u:3u;
+        const PxU32 topLvl=(t.numLevels>0u)?(t.numLevels-1u):0u;
+        const PxU32 numLevels=(topLvl>1u && t.levels[topLvl].count<16u)?topLvl:(topLvl+1u);
         level=finalIter?0u:(iteration%numLevels);
         if(!iteration)
         {
@@ -177,7 +182,7 @@ public:
             work.pushBack({RigidRows,rowCount,0});
             if(rowCount)
             {
-                work.pushBack({ElasticBasis,t.levels[2].count,0});
+                work.pushBack({ElasticBasis,t.levels[topLvl].count,0});
                 work.pushBack({RowSlip,rowCount,0});
                 work.pushBack({Slip,t.count,0});
                 work.pushBack({SlipBasis,t.levels[0].count,0});

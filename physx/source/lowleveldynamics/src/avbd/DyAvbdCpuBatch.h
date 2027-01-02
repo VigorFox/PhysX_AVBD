@@ -34,7 +34,7 @@ namespace physx { namespace Dy {
 // Table still receives one bounded numerical tile per launch. No queue drain.
 struct AvbdCpuBatch
 {
-    enum { TileWidth=32, TilesPerTask=32, TaskLimit=32 };
+    enum { TileWidth=32, TilesPerTask=32, TaskLimit=256 };
     PxU32 width=0,tasks=0,items=0,tiles=0;
     AvbdCpuBatch(PxU32 remaining=0,PxU32 workers=0)
     {

@@ -44,6 +44,9 @@ AVBD_SHEET_FN void appendSurfaceLeafPairs(const SurfaceTable& t,
     if (first + count > t.pairCapacity)
     {
         surfaceAdd(t.diagnostics + 3, 1u);
+#if defined(__CUDACC__)
+        if (t.failure) atomicOr(const_cast<PxU32*>(t.failure), 1u << 16);
+#endif
         return;
     }
     PxU32 index = PxU32(first);

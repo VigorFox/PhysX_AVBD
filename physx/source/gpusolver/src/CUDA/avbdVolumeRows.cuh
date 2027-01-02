@@ -971,7 +971,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void avbdGpuVolumeBeginVertsLaun
 			{
 				const PxU32 ref = pool.vertexTetRefs[tIdx];
 				const Dy::AvbdNodalVolumeElement& e = pool.elements[ref >> 2];
-				kEl += e.volume * mod * e.shape[ref & 3u].magnitudeSquared();
+				kEl += e.volume * mod * e.cornerShape(ref & 3u).magnitudeSquared();
 			}
 			pool.vertStiff[v] = kEl;
 		}
@@ -1271,6 +1271,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuVolumeCompileContact
 		if (rIdx >= iter.softCouplingCapacity)
 		{
 			atomicOr(&iter.softCouplingCounters->overflow, 1u);
+			if (iter.overflowReport)
+				atomicOr(const_cast<PxU32*>(iter.overflowReport), 2u);
 			continue;
 		}
 
@@ -2652,10 +2654,12 @@ extern "C" __global__ __launch_bounds__(128, 2) void avbdGpuVolumeMacroBalanceLa
 				__syncthreads();
 				if (shFemCount > 0u && iter.softFemAttachRows)
 				{
-					const PxU32 fLim = PxMin(shFemCount, 128u);
+					const bool useFemListWrite = (shFemCount <= 128u);
+					const PxU32 fLim = useFemListWrite ? shFemCount : numFemRows;
 					for (PxU32 fi = tid; fi < fLim; fi += 128u)
 					{
-						AvbdGpuFemAttachRow& fRow = iter.softFemAttachRows[shFemRows[fi]];
+						const PxU32 fIdx = useFemListWrite ? shFemRows[fi] : fi;
+						AvbdGpuFemAttachRow& fRow = iter.softFemAttachRows[fIdx];
 						if (!(fRow.flags & eAVBD_FEM_ATT_ACTIVE))
 							continue;
 						if ((fRow.flags & eAVBD_FEM_ATT_VOL0) && fRow.actor0 == act.slot)
@@ -2823,6 +2827,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuVolumeCompileAttachL
 		if (rIdx >= iter.softCouplingCapacity)
 		{
 			atomicOr(&iter.softCouplingCounters->overflow, 1u);
+			if (iter.overflowReport)
+				atomicOr(const_cast<PxU32*>(iter.overflowReport), 2u);
 			continue;
 		}
 

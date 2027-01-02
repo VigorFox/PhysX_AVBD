@@ -137,9 +137,24 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
 			src.bodyB = candidateBodyB;
 			src.nbRows = 0;
             {
+                const PxReal invH2 = (mDt > 0.0f) ? (1.0f / (mDt * mDt)) : 3600.0f;
+                const PxReal penScale = (mAvbdConfig.penaltyScale > 0.0f) ? mAvbdConfig.penaltyScale : 1.0f;
+                const bool dimPen = mAvbdConfig.flags.isSet(PxAvbdConfigFlag::eENABLE_DIMENSIONLESS_PENALTY);
+                PxReal invMobLin = 0.0f;
+                if(dimPen)
+                {
+                    PxReal wLin = 0.0f;
+                    if(src.bodyA < mBodies.size() && avbdBodyResponds(mBodies[src.bodyA])) wLin += mBodies[src.bodyA].invMass;
+                    if(src.bodyB < mBodies.size() && avbdBodyResponds(mBodies[src.bodyB])) wLin += mBodies[src.bodyB].invMass;
+                    if(wLin > 1.0e-12f) invMobLin = 1.0f / wLin;
+                }
+                const PxReal kEff = invMobLin * invH2;
+                const PxReal rhoMin = penScale * (dimPen ? PxMax(AVBD_RHO, 2.5f * kEff) : AVBD_RHO);
+                const PxReal rhoMax = penScale * (dimPen ? PxClamp(PxMax(AVBD_RHO_MAX, 3.0e4f * kEff), AVBD_RHO_MAX, 1.0e12f) : AVBD_RHO_MAX);
+
                 AvbdJointState& state = *mJointStates.insert();
                 PxMemZero(&state,sizeof(state));
-                if(prevIdx == PX_MAX_U32) for(PxU32 r=0;r<AVBD_MAX_JOINT_ROWS;++r) state.rho[r]=AVBD_RHO;
+                if(prevIdx == PX_MAX_U32) for(PxU32 r=0;r<AVBD_MAX_JOINT_ROWS;++r) state.rho[r]=rhoMin;
                 const bool previous = (prevIdx != PX_MAX_U32);
                 if(previous)
                 {
@@ -148,7 +163,7 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
                     src.nbRows=old.nbRows;
                     state.pointLocalA=history.pointLocalA;state.pointLocalB=history.pointLocalB;
                     state.pointLock=history.pointLock;state.pointInitialized=history.pointInitialized;state.pointOutputForce=history.pointOutputForce;for(PxU32 k=0;k<3;++k){state.pointMinLambda[k]=history.pointMinLambda[k];state.pointMaxLambda[k]=history.pointMaxLambda[k];}
-                    for(PxU32 r=old.nbRows;r<AVBD_MAX_JOINT_ROWS;++r) state.rho[r]=AVBD_RHO;
+                    for(PxU32 r=old.nbRows;r<AVBD_MAX_JOINT_ROWS;++r) state.rho[r]=rhoMin;
                     // A rotating solverPrep basis carries unrelaxed error. As for
                     // Featherstone, damp the previous reaction to avoid feeding an
                     // under-resolved bending mode back into the next prediction.
@@ -158,7 +173,7 @@ void AvbdDynamicsContext::buildJointSources(PxU32 nbIslands,
                     for(PxU32 r=0;r<old.nbRows;++r)
                     {
                         state.lambda[r]=history.lambda[r]*lamWarm;
-                        state.rho[r]=PxClamp(history.rho[r]*AVBD_GAMMA,AVBD_RHO,AVBD_RHO_MAX);
+                        state.rho[r]=PxClamp(history.rho[r]*AVBD_GAMMA,rhoMin,rhoMax);
                     }
                 }
                 src.payloadIndex=mJointStates.size()-1;
@@ -206,11 +221,17 @@ void AvbdDynamicsContext::buildArticJointSources()
 		// Fixed floors of 1e5/1e6 (1000x the 20 g links' m/h^2) stalled block GS
 		// on the mechanism modes of a light loop chain: after 2048 sweeps body
 		// gradients of ~30 N remained and their sum pitched the scissor base.
+		const PxReal penScale = (mAvbdConfig.penaltyScale > 0.0f) ? mAvbdConfig.penaltyScale : 1.0f;
+		const bool dimPen = mAvbdConfig.flags.isSet(PxAvbdConfigFlag::eENABLE_DIMENSIONLESS_PENALTY);
+		const PxReal wLin = ((mBodies[parentBody].invMass > 0.0f) ? mBodies[parentBody].invMass : 0.0f)
+			+ ((child.invMass > 0.0f) ? child.invMass : 0.0f);
+		const PxReal kEff = (dimPen && wLin > 1.0e-12f) ? (invH2 / wLin) : 0.0f;
+		const PxReal articRhoMin = penScale * (dimPen ? PxMax(AVBD_RHO, 2.5f * kEff) : AVBD_RHO);
+		const PxReal articRhoMax = penScale * (dimPen ? PxClamp(PxMax(AVBD_RHO_MAX, 3.0e4f * kEff), AVBD_RHO_MAX, 1.0e12f) : AVBD_RHO_MAX);
 		PX_UNUSED(massA);
 		PX_UNUSED(massB);
-		PX_UNUSED(invH2);
 		for(PxU32 r = 0; r < PxArticulationAxis::eCOUNT; ++r)
-			src.rho[r] = AVBD_RHO;
+			src.rho[r] = articRhoMin;
 		// demo3d joint.cpp / WebPhysics: a finite-stiffness joint is a spring
 		// potential whose penalty is the authored stiffness, implicit in the
 		// 6x6.  Capping it (AVBD_2 S_vel=100/h) made the scissor drive 17x
@@ -224,7 +245,7 @@ void AvbdDynamicsContext::buildArticJointSources()
 				drive.stiffness > 0.0f)
 			{
 				src.rho[PxArticulationAxis::eCOUNT + axis] =
-					PxClamp(drive.stiffness, 1.0f, AVBD_RHO_MAX);
+					PxClamp(drive.stiffness, 1.0f, articRhoMax);
 			}
 			else
 				src.rho[PxArticulationAxis::eCOUNT + axis] = 1.0f;
@@ -240,7 +261,7 @@ void AvbdDynamicsContext::buildArticJointSources()
 				// decayed by gamma and floored; drive slots stay at stiffness.
 				for(PxU32 r = 0; r < PxArticulationAxis::eCOUNT; ++r)
 					src.rho[r] = PxClamp(prev[p].rho[r] * AVBD_GAMMA,
-						AVBD_RHO, AVBD_RHO_MAX);
+						articRhoMin, articRhoMax);
 				break;
 			}
 		}
@@ -272,21 +293,21 @@ static void avbdPushArticRow(AvbdRows& rows, const PxArray<AvbdSolverBody>& bodi
 	PxMemZero(&row, sizeof(row));
 	row.header().bodyA = parentBody;
 	row.header().bodyB = childBody;
-	row.scalar().jLinA = jLinA;
-	row.scalar().jAngA = jAngA;
-	row.scalar().jLinB = jLinB;
-	row.scalar().jAngB = jAngB;
+	row.scalar().j.jLinA = jLinA;
+	row.scalar().j.jAngA = jAngA;
+	row.scalar().j.jLinB = jLinB;
+	row.scalar().j.jAngB = jAngB;
 	row.scalar().C0 = C;
-	row.scalar().CLin = C;
+	row.scalar().j.CLin = C;
 	row.scalar().lambda = src.lambda[src.nbRows];
 	row.scalar().rho = rho;
 	row.scalar().minLambda = minL;
 	row.scalar().maxLambda = maxL;
 	row.header().flags = flags;
-	row.scalar().articJoint = joint;
+	row.scalar().j.articJoint = joint;
 	row.scalar().articAxis = PxU8(axis);
 	row.scalar().articFlip = flip;
-	row.scalar().articTarget = target;
+	row.scalar().j.articTarget = target;
 	row.scalar().reactionOutput = NULL;
 	avbdCacheJointRowMobility(row.header(), row.scalar(), bodies.begin(), bodies.size());
 	rows.pushBack(row);
@@ -357,7 +378,7 @@ void AvbdDynamicsContext::refreshArticJointRows()
             if (!(compiled.header().flags & eAVBD_ROW_INACTIVE) && (src.validStartAxes & (1u << axis)))
             {
                 const PxReal startC=src.startCoordinate[axis];
-                compiled.scalar().C0 = compiled.scalar().articFlip ? compiled.scalar().articTarget - startC : startC - compiled.scalar().articTarget;
+                compiled.scalar().C0 = compiled.scalar().articFlip ? compiled.scalar().j.articTarget - startC : startC - compiled.scalar().j.articTarget;
             }
 		}
 		for(PxU32 axis = 0; axis < PxArticulationAxis::eCOUNT; ++axis)
@@ -659,17 +680,17 @@ static bool axialJoint(const AvbdJointSrc& joint, const AvbdRows& rows, PxU32 be
 		const auto& s = row.scalar();
 		if(row.header().flags != eAVBD_ROW_OUTPUT_FORCE || s.minLambda != -PX_MAX_REAL ||
 			s.maxLambda != PX_MAX_REAL || s.integratedMotion ||
-			PxAbs(s.C0) > eps * (s.jLinA.isZero() ? 1 : 1 + body.pStart.abs().maxElement()))
+			PxAbs(s.C0) > eps * (s.j.jLinA.isZero() ? 1 : 1 + body.pStart.abs().maxElement()))
 			return false;
-		if(!s.jLinA.isZero())
+		if(!s.j.jLinA.isZero())
 		{
-			if(na || nl == 3 || !(s.jLinA + s.jLinB).isZero()) return false;
-			linear[nl++] = s.jLinA;
+			if(na || nl == 3 || !(s.j.jLinA.vec() + s.j.jLinB.vec()).isZero()) return false;
+			linear[nl++] = s.j.jLinA.vec();
 		}
 		else
 		{
-			if(na == 3 || !(s.jAngA + s.jAngB).isZero()) return false;
-			angular[na++] = s.jAngA;
+			if(na == 3 || !(s.j.jAngA.vec() + s.j.jAngB.vec()).isZero()) return false;
+			angular[na++] = s.j.jAngA.vec();
 		}
 	}
 	const bool twist = nl == 3;
@@ -684,8 +705,8 @@ static bool axialJoint(const AvbdJointSrc& joint, const AvbdRows& rows, PxU32 be
 		for(PxU32 r = 0; r < nl; ++r)
 		{
 			const auto& s = rows[begin + r].scalar();
-			if((joint.bodyA != PX_MAX_U32 && PxAbs(s.jAngA.dot(axis)) > eps) ||
-				(joint.bodyB != PX_MAX_U32 && PxAbs(s.jAngB.dot(axis)) > eps))
+			if((joint.bodyA != PX_MAX_U32 && PxAbs(s.j.jAngA.dot(axis)) > eps) ||
+				(joint.bodyB != PX_MAX_U32 && PxAbs(s.j.jAngB.dot(axis)) > eps))
 				return false;
 		}
 	}
@@ -693,12 +714,12 @@ static bool axialJoint(const AvbdJointSrc& joint, const AvbdRows& rows, PxU32 be
 	{
 		const auto row = rows[begin + r];
 		const auto& s = row.scalar();
-		const PxVec3 direction = twist ? s.jAngA : s.jLinA;
-		const PxVec3 opposite = twist ? s.jAngB : s.jLinB;
+		const PxVec3 direction = twist ? s.j.jAngA.vec() : s.j.jLinA.vec();
+		const PxVec3 opposite = twist ? s.j.jAngB.vec() : s.j.jLinB.vec();
 		if(!(row.header().flags & eAVBD_ROW_UNILATERAL) || (row.header().flags & eAVBD_ROW_DRIVE) ||
 			s.minLambda != -PX_MAX_REAL || s.maxLambda != 0 || !(direction + opposite).isZero() ||
 			PxAbs(PxAbs(direction.dot(axis)) - 1) > eps || direction.cross(axis).magnitudeSquared() > eps*eps ||
-			(twist && (!s.jLinA.isZero() || !s.jLinB.isZero())))
+			(twist && (!s.j.jLinA.isZero() || !s.j.jLinB.isZero())))
 			return false;
 	}
 	motion.kind = twist ? AvbdAxialMotion::Twist : AvbdAxialMotion::Slide;
@@ -844,7 +865,7 @@ void AvbdDynamicsContext::seedAnchoredJointReactions()
                 const auto& law = row.scalar();
                 const auto& detection = mContactWarm[edge/2];
                 const PxVec3 arm = law.sphereSupports ? (sideA ? detection.detectionRA : detection.detectionRB) :
-                    (sideA ? law.ogcRA : law.ogcRB);
+                    (sideA ? law.c.ogcRA.vec() : law.c.ogcRB.vec());
                 hits[hitCount++] = {edge/2, i, sign, sign*law.n, body.pStart + body.qStart.rotate(arm)};
                 axis += sign*row.scalar().n;
             }
@@ -861,13 +882,13 @@ void AvbdDynamicsContext::seedAnchoredJointReactions()
                 if(joint.bodyA<mBodies.size() && joint.bodyB<mBodies.size())
                 {
                     const PxVec3 distance=mBodies[joint.bodyB].pStart-mBodies[joint.bodyA].pStart;
-                    const PxVec3 torque=data.jAngA+data.jAngB+distance.cross(data.jLinB);
-                    if(!(data.jLinA+data.jLinB).isZero() || torque.magnitude()>16*PX_EPS_F32*
-                        (1+distance.magnitude()+data.jAngA.magnitude()+data.jAngB.magnitude()))
+                    const PxVec3 torque=data.j.jAngA.vec()+data.j.jAngB.vec()+distance.cross(data.j.jLinB);
+                    if(!(data.j.jLinA.vec()+data.j.jLinB.vec()).isZero() || torque.magnitude()>16*PX_EPS_F32*
+                        (1+distance.magnitude()+data.j.jAngA.vec().magnitude()+data.j.jAngB.vec().magnitude()))
                     { complete=false; break; }
                 }
-                const PxVec3 translation = sideA ? data.jLinA : data.jLinB;
-                const PxVec3 rotation = sideA ? data.jAngA : data.jAngB;
+                const PxVec3 translation = sideA ? data.j.jLinA.vec() : data.j.jLinB.vec();
+                const PxVec3 rotation = sideA ? data.j.jAngA.vec() : data.j.jAngB.vec();
                 if(r < 3) { linear[r] = translation; link.lever[r] = rotation; }
                 else { if(!translation.isZero()) complete = false; angular[r-3] = rotation; }
             }
@@ -929,7 +950,7 @@ void AvbdDynamicsContext::seedAnchoredJointReactions()
             PxReal projection = 1;
             for(PxU32 h=0; hitCount>1 && h<hitCount; ++h)
             {
-                const PxReal cosine = axis.dot(hits[h].normal), mu=mRows[hits[h].row].scalar().mu;
+                const PxReal cosine = axis.dot(hits[h].normal), mu=mRows[hits[h].row].scalar().c.mu;
                 projection = PxMin(projection,(cosine-mu*PxSqrt(PxMax(0.f,1-cosine*cosine)))/PxSqrt(1+mu*mu));
             }
             if(!(projection>0)) continue;

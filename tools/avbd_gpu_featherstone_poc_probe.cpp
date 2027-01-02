@@ -123,7 +123,8 @@ static bool checkArticFinite(PxArticulationReducedCoordinate& art, PxReal& maxSp
 }
 
 static PxScene* createGpuScene(PxPhysics& physics, PxCpuDispatcher* disp, PxCudaContextManager* cuda,
-	PxSolverType::Enum solver, bool directGpu = false, PxVec3 gravity = PxVec3(0.0f, -9.81f, 0.0f))
+	PxSolverType::Enum solver, bool directGpu = false, PxVec3 gravity = PxVec3(0.0f, -9.81f, 0.0f),
+	bool enableFeatherstone = true)
 {
 	PxSceneDesc desc(physics.getTolerancesScale());
 	desc.gravity = gravity;
@@ -133,6 +134,8 @@ static PxScene* createGpuScene(PxPhysics& physics, PxCpuDispatcher* disp, PxCuda
 	desc.cudaContextManager = cuda;
 	desc.broadPhaseType = PxBroadPhaseType::eGPU;
 	desc.flags |= PxSceneFlag::eENABLE_GPU_DYNAMICS | PxSceneFlag::eDISABLE_SLEEPING;
+	if (!enableFeatherstone)
+		desc.avbdConfig.flags.clear(PxAvbdConfigFlag::eENABLE_FEATHERSTONE_COUPLING);
 	if (directGpu)
 		desc.flags |= PxSceneFlag::eENABLE_DIRECT_GPU_API;
 	desc.gpuDynamicsConfig.maxRigidContactCount = 512 * 1024;
@@ -142,13 +145,12 @@ static PxScene* createGpuScene(PxPhysics& physics, PxCpuDispatcher* disp, PxCuda
 
 // -----------------------------------------------------------------------------
 // Probe 0: Verify GPU embedded Featherstone coupling is ENABLED by default
-//          (env unset), and explicit opt-out PHYSX_AVBD_EXPERIMENTAL_FEATHERSTONE=0
-//          still triggers the 2c87a012 rejection gate cleanly.
+//          and per-scene PxAvbdConfig opt-out triggers the rejection gate
+//          cleanly without affecting concurrent scenes in the same process.
 // -----------------------------------------------------------------------------
 static bool runProbe0DefaultGate(PxPhysics& physics, PxCpuDispatcher* disp, PxCudaContextManager* cuda, Errors& errors)
 {
-	setEnvFlag("PHYSX_AVBD_EXPERIMENTAL_FEATHERSTONE", "0");
-	PxScene* sceneOff = createGpuScene(physics, disp, cuda, PxSolverType::eAVBD);
+	PxScene* sceneOff = createGpuScene(physics, disp, cuda, PxSolverType::eAVBD, false, PxVec3(0.0f, -9.81f, 0.0f), false);
 	PxArticulationReducedCoordinate* artOff = physics.createArticulationReducedCoordinate();
 	PxMaterial* mat = physics.createMaterial(0.5f, 0.5f, 0.0f);
 	PxArticulationLink* rootOff = artOff->createLink(NULL, PxTransform(PxVec3(0.0f, 1.0f, 0.0f)));

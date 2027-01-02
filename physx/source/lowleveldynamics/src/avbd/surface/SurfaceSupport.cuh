@@ -72,7 +72,8 @@ AVBD_SHEET_FN PxVec3 admissibleRigid(const SurfaceTable& t,const SurfaceView& fc
 // yields an implicit normal load without explicit CFL spikes.
 AVBD_SHEET_FN void restrictSurfaceElastic(const SurfaceTable& t,float dt,PxU32 i)
 {
-    const auto& level=t.levels[2];
+    const PxU32 topLvl = (t.numLevels > 0u) ? (t.numLevels - 1u) : 0u;
+    const auto& level=t.levels[topLvl];
     PxVec3 g(0);
     float mass=0;
     for(PxU32 j=level.offsets[i];j<level.offsets[i+1];++j)
@@ -94,7 +95,8 @@ AVBD_SHEET_FN void seedSurfaceRowSlip(const SurfaceTable& t,SurfaceRigidRow& row
     if(!row.arity || row.slot!=t.slot)return;
     float w=row.rigidMobility;
     PxVec3 trial=-row.rigidTravel,elastic(0);
-    const auto& level=t.levels[2];
+    const PxU32 topLvl = (t.numLevels > 0u) ? (t.numLevels - 1u) : 0u;
+    const auto& level=t.levels[topLvl];
     for(PxU32 k=0;k<row.arity;++k)
     {
         const PxU32 v=row.vertices[k];

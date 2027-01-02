@@ -2523,6 +2523,20 @@ PxSolverType::Enum NpScene::getSolverType() const
 	return mScene.getSolverType();
 }
 
+void NpScene::setAvbdConfig(const PxAvbdConfig& config)
+{
+	NP_WRITE_CHECK(this);
+	PX_CHECK_AND_RETURN(config.isValid(), "PxScene::setAvbdConfig(): invalid PxAvbdConfig!");
+	PX_CHECK_SCENE_API_WRITE_FORBIDDEN(this, "PxScene::setAvbdConfig() not allowed while simulation is running. Call will be ignored.")
+	mScene.setAvbdConfig(config);
+}
+
+PxAvbdConfig NpScene::getAvbdConfig() const
+{
+	NP_READ_CHECK(this);
+	return mScene.getAvbdConfig();
+}
+
 //FrictionModel 
 
 PxFrictionType::Enum NpScene::getFrictionType() const

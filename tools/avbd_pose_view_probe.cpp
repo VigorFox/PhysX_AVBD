@@ -29,11 +29,7 @@ int main()
             b.linVel=b.angVel=b.outputLinVel=b.outputAngVel=PxVec3(0);
             b.invMass=b.massInvH2=1;b.invInertia=PxVec3(1);b.inertiaWorldInvH2=PxMat33(PxIdentity);
             b.disableGravity=b.isKinematic=b.hasStaticTouch=b.hasContact=0;
-            b.ogcRegion.anchorPosition=b.p;b.ogcRegion.anchorRotation=b.q;
-            b.ogcRegion.supportRadius=1;b.ogcRegion.bound=PX_MAX_F32;b.ogcRegion.planeCount=32;
-            b.ogcRegion.planes.resize(32); // Exercise a certificate exceeding inline capacity.
-            PxMemZero(b.ogcRegion.planes.begin(),32*sizeof(AvbdOgcHalfSpace));
-            b.ogcRegionValid=b.ogcExceeded=0;b.core=NULL;b.rigid=NULL;b.artic=NULL;b.linkIndex=0;
+            b.core=NULL;b.rigid=NULL;b.artic=NULL;b.linkIndex=0;
         }
         for(PxU32 sample=0;sample<128;++sample)
         {
@@ -53,17 +49,27 @@ int main()
                 {
                     AvbdRowBuilder row;PxMemZero(&row,sizeof(row));
                     row.header().bodyA=0;row.header().bodyB=2;row.scalar().n=PxVec3(1,2,-1).getNormalized();
-                    row.scalar().jLinA=row.scalar().n;row.scalar().jLinB=-row.scalar().n;
-                    row.scalar().jAngA=PxVec3(.4f,-.2f,.1f);row.scalar().jAngB=-row.scalar().jAngA;
-                    row.scalar().rA=row.scalar().ogcRA=PxVec3(.2f,.3f,.4f);
-                    row.scalar().rB=row.scalar().ogcRB=PxVec3(-.1f,.05f,-.02f);
-                    row.scalar().C0=-.02f;row.scalar().CLin=.03f;row.scalar().contactOffset=-.04f;
-                    row.scalar().driveStiffness=17;row.scalar().driveDampingOverDt=29;row.scalar().driveVelocityTarget=.08f;
-                    if(k==1) row.header().flags=eAVBD_ROW_CONTACT|eAVBD_ROW_UNILATERAL;
-                    if(k==2) row.header().flags=eAVBD_ROW_POINT_LOCK;
-                    if(k==3 || k==4) row.header().flags=eAVBD_ROW_DRIVE;
-                    if(k==4) row.header().kernelId=eAVBD_ROW_KERNEL_FINITE_SPRING;
-                    if(k==5) row.scalar().integratedAngular=1;
+                    row.scalar().rA=PxVec3(.2f,.3f,.4f);
+                    row.scalar().rB=PxVec3(-.1f,.05f,-.02f);
+                    row.scalar().C0=-.02f;
+                    if(k==1)
+                    {
+                        row.header().flags=eAVBD_ROW_CONTACT|eAVBD_ROW_UNILATERAL;
+                        row.scalar().c.ogcRA=row.scalar().rA;
+                        row.scalar().c.ogcRB=row.scalar().rB;
+                        row.scalar().c.contactOffset=-.04f;
+                    }
+                    else
+                    {
+                        row.scalar().j.jLinA=row.scalar().n;row.scalar().j.jLinB=-row.scalar().n;
+                        row.scalar().j.jAngA=PxVec3(.4f,-.2f,.1f);row.scalar().j.jAngB=-row.scalar().j.jAngA;
+                        row.scalar().j.CLin=.03f;
+                        row.scalar().j.driveStiffness=17;row.scalar().j.driveDampingOverDt=29;row.scalar().j.driveVelocityTarget=.08f;
+                        if(k==2) row.header().flags=eAVBD_ROW_POINT_LOCK;
+                        if(k==3 || k==4) row.header().flags=eAVBD_ROW_DRIVE;
+                        if(k==4) row.header().kernelId=eAVBD_ROW_KERNEL_FINITE_SPRING;
+                        if(k==5) row.scalar().integratedMotion=1;
+                    }
                     const PxReal expected=avbdPrimalC(row,copied,1),actual=avbdPrimalC(row,view,1);
                     const PxReal error=PxAbs(expected-actual);maximum=PxMax(maximum,error);
                     pass&=PxIsFinite(actual) && error<2.e-6f;
@@ -73,7 +79,6 @@ int main()
                     const AvbdBodyPose pose=view[i];
                     pass&=pose.p==copied[i].p && pose.q==copied[i].q;
                     pass&=&pose.pStart==&bodies[i].pStart && &pose.qHat==&bodies[i].qHat;
-                    pass&=pose.ogcRegion.planes.begin()==bodies[i].ogcRegion.planes.begin();
                     pass&=bodies[i].p==PxVec3(.2f*i,-.4f,.1f);
                 }
             }

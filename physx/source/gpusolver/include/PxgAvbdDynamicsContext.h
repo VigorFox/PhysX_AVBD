@@ -52,6 +52,7 @@ namespace physx
 
 		virtual PxSolverType::Enum	getSolverType() const PX_OVERRIDE { return PxSolverType::eAVBD; }
 		virtual bool				supportsReducedCoordinateArticulations() const PX_OVERRIDE;
+		virtual void				onAvbdConfigUpdated() PX_OVERRIDE;
 	};
 }
 

@@ -235,7 +235,8 @@ template<class Feature,class Alternative> PX_CUDA_CALLABLE PX_INLINE bool avbdFi
             };
             if(moving && dq.magnitudeSquared()>0 && separates(initial))return true;
             const PxU32 soft=1-obstacle;
-            if((f.meshArity(soft)==3 && !f.vertexMask() && !moving && shape.kind==PxsContactShapeGeometry::eBOX) ||
+            if((!moving && shape.kind==PxsContactShapeGeometry::eBOX &&
+                ((f.vertexMask()&(1u<<soft))!=0 || (f.meshArity(soft)==3 && !f.vertexMask()))) ||
                 (shape.kind==PxsContactShapeGeometry::eSPHERE && ((f.vertexMask()&(1u<<soft))!=0 || (f.meshArity(soft)==3 && !f.vertexMask()))))
                 return alternative();
             if(shape.kind==PxsContactShapeGeometry::eSPHERE)return false;

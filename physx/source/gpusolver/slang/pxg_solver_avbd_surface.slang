@@ -541,7 +541,7 @@ bool avbdSurfHingeSym3(
     return true;
 }
 
-static const uint AVBD_SURF_TABLE_STRIDE = 800u;
+static const uint AVBD_SURF_TABLE_STRIDE = 960u;
 
 bool avbdSurfMembraneCompactSym3(
     bool withMetric,
@@ -799,24 +799,14 @@ uint avbdSurfAtomicExchSpv(uint* p, uint v) { uint oldV = 0u; InterlockedExchang
 uint avbdSurfAtomicMaxSpv(uint* p, uint v) { uint oldV = 0u; InterlockedMax(*p, v, oldV); return oldV; }
 
 // Exact MSVC x64 ABI mirrors (verified via offsetof probe)
-struct AvbdSurfShellRestSpv
-{
-    uint kind;        // 0
-    PxgVec3 shape[3]; // 4..39
-    float area;       // 40
-    float length;     // 44
-    float restCos;    // 48
-    float restSin;    // 52
-}; // 56
-
 struct AvbdSurfElementSpv
 {
-    AvbdSurfShellRestSpv rest; // 0..55
-    uint node[4];              // 56..71
-    float mu;                  // 72
-    float lambda;              // 76
-    float bend;                // 80
-}; // 84
+    uint node[4]; // 0..15 (membrane: node[3] == PXG_MAX_U32; hinge: node[3] < vertexCount)
+    float d0;     // 16: mem.s1x / hinge.length
+    float d1;     // 20: mem.s1y / hinge.restCos
+    float d2;     // 24: mem.s2y / hinge.restSin
+    float d3;     // 28: mem.area / hinge.bend
+}; // 32
 
 struct AvbdSurfStateSpv
 {
@@ -928,73 +918,77 @@ struct AvbdSurfTableSpv
     uint capacity;                    // 108
     float radius;                     // 112
     float ogcSep;                     // 116
-    uint faces;                       // 120
-    uint leaves;                      // 124
-    uint featureCapacity;             // 128
-    uint epoch;                       // 132
-    uint* selfHeads;                  // 136
-    uint* featureCount;               // 144
-    AvbdSurfBox* boxes;               // 152
-    AvbdSurfBox* faceBoxes;           // 160
-    AvbdSurfFeatureSpv* features;     // 168
-    PxgVec3* seeds;                   // 176
-    PxgVec3* snapshot;                // 184
-    uint* nodeColor;                  // 192
-    uint4* planeRanges;               // 200
-    float4* planes;                   // 208
-    uint* planeRows;                  // 216
-    uint* forceRefs;                  // 224
-    uint* planeCount;                 // 232
-    float* planeShift;                // 240
-    uint2* pairs;                     // 248
-    uint* pairCount;                  // 256 (points to u64; low 32 at [0], high 32 at [1])
-    uint pairCapacity;                // 264
-    uint padPairCap;                  // 268
-    AvbdSurfLevelSpv levels[3];       // 272..487 (3 * 72 = 216)
-    PxgVec3* residual;                // 488
-    PxgVec3* supportNormals;          // 496
-    AvbdGpuCouplingRow* couplingRows; // 504
-    uint* coupleHeads;                // 512
-    AvbdGpuFemAttachRow* femAttachRows; // 520
-    uint* femAttachHeads;             // 528
-    uint* dynamicCount;               // 536
-    uint* femAttachCount;             // 544
-    uint* solvedStandalone;           // 552
-    uint numRigidBodies;              // 560
-    uint hasJoints;                   // 564
-    PxgVec3 gravity;                  // 568
-    float linearDamping;              // 580
-    float maxLinearVelocity;          // 584
-    float elasticDamp;                // 588
-    float bendDamp;                   // 592
-    uint padBendDamp;                 // 596
-    AvbdSurfAttachRowSpv* attachRows; // 600
-    uint* attachHeads;                // 608
-    uint attachCount;                 // 616
-    uint padEnd;                      // 620
-    uint* triOffsets;                 // 624
-    uint* triRefs;                    // 632
-    uint4* triNodes;                  // 640
-    float4* triShape;                 // 648
-    float4* triMat;                   // 656
-    uint* hingeOffsets;               // 664
-    uint* hingeRefs;                  // 672
-    uint4* hingeNodes;                // 680
-    float4* hingeRest;                // 688
-    float4* startInvMass;             // 696
-    float4* hatPos;                   // 704
-    float4* snapshot4;                // 712
-    uint* selfCounts;                 // 720
-    float4* featNrmGap;               // 728
-    uint4* featIdsA;                  // 736
-    uint4* featIdsB;                  // 744
-    float4* forceFeats;               // 752 (5 * float4 = 80B per force-active feature; cSum UNORM16 in id1.zw)
-    uint* forceFeatCount;             // 760
-    float4* featFlrA;                 // 768
-    float4* featFlrB;                 // 776
-    uint* featNext;                   // 784
-    AvbdGpuParticleFemVertLoad* particleFemLoads; // 792
-}; // 800
+    float mu;                         // 120
+    float lambda;                     // 124
+    uint faces;                       // 128
+    uint leaves;                      // 132
+    uint featureCapacity;             // 136
+    uint epoch;                       // 140
+    uint* selfHeads;                  // 144
+    uint* featureCount;               // 152
+    AvbdSurfBox* boxes;               // 160
+    AvbdSurfBox* faceBoxes;           // 168
+    AvbdSurfFeatureSpv* features;     // 176
+    PxgVec3* seeds;                   // 184
+    PxgVec3* snapshot;                // 192
+    uint* nodeColor;                  // 200
+    uint4* planeRanges;               // 208
+    float4* planes;                   // 216
+    uint* planeRows;                  // 224
+    uint* forceRefs;                  // 232
+    uint* planeCount;                 // 240
+    float* planeShift;                // 248
+    uint2* pairs;                     // 256
+    uint* pairCount;                  // 264 (points to u64; low 32 at [0], high 32 at [1])
+    uint pairCapacity;                // 272
+    uint padPairCap;                  // 276
+    AvbdSurfLevelSpv levels[5];       // 280..639 (5 * 72 = 360)
+    uint numLevels;                   // 640
+    uint disableSelfCollision;        // 644
+    PxgVec3* residual;                // 648
+    PxgVec3* supportNormals;          // 656
+    AvbdGpuCouplingRow* couplingRows; // 664
+    uint* coupleHeads;                // 672
+    AvbdGpuFemAttachRow* femAttachRows; // 680
+    uint* femAttachHeads;             // 688
+    uint* dynamicCount;               // 696
+    uint* femAttachCount;             // 704
+    uint* solvedStandalone;           // 712
+    uint numRigidBodies;              // 720
+    uint hasJoints;                   // 724
+    PxgVec3 gravity;                  // 728
+    float linearDamping;              // 740
+    float maxLinearVelocity;          // 744
+    float elasticDamp;                // 748
+    float bendDamp;                   // 752
+    uint padBendDamp;                 // 756
+    AvbdSurfAttachRowSpv* attachRows; // 760
+    uint* attachHeads;                // 768
+    uint attachCount;                 // 776
+    uint padEnd;                      // 780
+    uint* triOffsets;                 // 784
+    uint* triRefs;                    // 792
+    uint4* triNodes;                  // 800
+    float4* triShape;                 // 808
+    float4* triMat;                   // 816
+    uint* hingeOffsets;               // 824
+    uint* hingeRefs;                  // 832
+    uint4* hingeNodes;                // 840
+    float4* hingeRest;                // 848
+    float4* startInvMass;             // 856
+    float4* hatPos;                   // 864
+    float4* snapshot4;                // 872
+    uint* selfCounts;                 // 880
+    float4* featNrmGap;               // 888
+    uint4* featIdsA;                  // 896
+    uint4* featIdsB;                  // 904
+    float4* forceFeats;               // 912 (5 * float4 = 80B per force-active feature; cSum UNORM16 in id1.zw)
+    uint* forceFeatCount;             // 920
+    float4* featFlrA;                 // 928
+    float4* featFlrB;                 // 936
+    uint* featNext;                   // 944
+    AvbdGpuParticleFemVertLoad* particleFemLoads; // 952
+}; // 960
 
 struct AvbdFemFemContactInfoSpv
 {
@@ -1073,20 +1067,20 @@ AvbdSurfClothViewSpv avbdSurfLdClothSpv(uint8_t* cloths, uint slot)
     return c;
 }
 
-void avbdSurfElasticSeedSpv(AvbdSurfTableSpv t, float4* posArr, uint i)
+void avbdSurfElasticSeedSpv(AvbdSurfTableSpv* t, float4* posArr, uint i)
 {
     PxgVec3 elastic = pxgVec3Zero();
     AvbdSurfSym3 unused = avbdSurfSym3Zero();
-    const uint beg = t.triOffsets[i];
-    const uint end = t.triOffsets[i + 1u];
+    const uint beg = t->triOffsets[i];
+    const uint end = t->triOffsets[i + 1u];
     for (uint j = beg; j < end; ++j)
     {
-        const uint ref = t.triRefs[j];
+        const uint ref = t->triRefs[j];
         const uint triId = ref >> 2u;
         const uint k = ref & 3u;
-        const uint4 tn = t.triNodes[triId];
-        const float4 sh = t.triShape[triId];
-        const float4 tm = t.triMat[triId];
+        const uint4 tn = t->triNodes[triId];
+        const float4 sh = t->triShape[triId];
+        const float4 tm = t->triMat[triId];
         const float4 p0 = posArr[tn.x];
         const float4 p1 = posArr[tn.y];
         const float4 p2 = posArr[tn.z];
@@ -1095,64 +1089,64 @@ void avbdSurfElasticSeedSpv(AvbdSurfTableSpv t, float4* posArr, uint i)
         if (!avbdSurfMembraneCompactSym3(false, sh, tm.x, tm.y,
                 pxgVec3(p0.x, p0.y, p0.z), pxgVec3(p1.x, p1.y, p1.z), pxgVec3(p2.x, p2.y, p2.z),
                 skX, skY, elastic, unused))
-            pxgAtomicOr(t.diagnostics + 3u, 0x80u);
+            pxgAtomicOr(t->diagnostics + 3u, 0x80u);
     }
-    t.residual[i] = elastic;
-    const float kEl = (uint64_t(t.vertStiff) != 0ull) ? t.vertStiff[i] : 0.0f;
+    t->residual[i] = elastic;
+    const float kEl = (uint64_t(t->vertStiff) != 0ull) ? t->vertStiff[i] : 0.0f;
     const float dxEl = (kEl > 1.0e-12f) ? (sqrt(pxgDot(elastic, elastic)) / kEl) : 0.0f;
-    t.snapshot[i] = pxgVec3(dxEl, 0.0f, 0.0f);
+    t->snapshot[i] = pxgVec3(dxEl, 0.0f, 0.0f);
 }
 
-PxgVec3 avbdSurfDeltaByIdxSpv(AvbdSurfTableSpv t, uint rIdx, float4* posArr)
+PxgVec3 avbdSurfDeltaByIdxSpv(AvbdSurfTableSpv* t, uint rIdx, float4* posArr)
 {
-    PxgVec3 d = t.rows[rIdx].rigidTravel * -1.0f;
-    const uint arity = t.rows[rIdx].arity;
-    const PxgVec3 wts = t.rows[rIdx].weights;
+    PxgVec3 d = t->rows[rIdx].rigidTravel * -1.0f;
+    const uint arity = t->rows[rIdx].arity;
+    const PxgVec3 wts = t->rows[rIdx].weights;
     for (uint k = 0u; k < arity; ++k)
     {
-        const uint v = t.rows[rIdx].vertices[k];
+        const uint v = t->rows[rIdx].vertices[k];
         const float4 p = posArr[v];
-        const float4 s = t.startInvMass[v];
+        const float4 s = t->startInvMass[v];
         d = d + pxgVec3(p.x - s.x, p.y - s.y, p.z - s.z) * avbdSurfVec3Comp(wts, k);
     }
     return d;
 }
 
-PxgVec3 avbdSurfDeltaSnapSpv(AvbdSurfTableSpv t, uint rIdx)
+PxgVec3 avbdSurfDeltaSnapSpv(AvbdSurfTableSpv* t, uint rIdx)
 {
-    PxgVec3 d = t.rows[rIdx].rigidTravel * -1.0f;
-    const uint arity = t.rows[rIdx].arity;
-    const PxgVec3 wts = t.rows[rIdx].weights;
+    PxgVec3 d = t->rows[rIdx].rigidTravel * -1.0f;
+    const uint arity = t->rows[rIdx].arity;
+    const PxgVec3 wts = t->rows[rIdx].weights;
     for (uint k = 0u; k < arity; ++k)
     {
-        const uint v = t.rows[rIdx].vertices[k];
-        const float4 dp = t.snapshot4[v];
+        const uint v = t->rows[rIdx].vertices[k];
+        const float4 dp = t->snapshot4[v];
         d = d + pxgVec3(dp.x, dp.y, dp.z) * avbdSurfVec3Comp(wts, k);
     }
     return d;
 }
 
-bool avbdSurfRedundantVertexSpv(AvbdSurfTableSpv t, uint v, PxgVec3 n, PxgVec3 rigidPoint, PxgVec3 relTravel)
+bool avbdSurfRedundantVertexSpv(AvbdSurfTableSpv* t, uint v, PxgVec3 n, PxgVec3 rigidPoint, PxgVec3 relTravel)
 {
-    const uint triBeg = t.triOffsets[v];
-    const uint triEnd = t.triOffsets[v + 1u];
-    const uint hingeBeg = t.hingeOffsets[v];
-    const uint hingeEnd = t.hingeOffsets[v + 1u];
+    const uint triBeg = t->triOffsets[v];
+    const uint triEnd = t->triOffsets[v + 1u];
+    const uint hingeBeg = t->hingeOffsets[v];
+    const uint hingeEnd = t->hingeOffsets[v + 1u];
     if ((triEnd - triBeg) + (hingeEnd - hingeBeg) > 64u)
         return false;
-    const PxgVec3 x = t.state[v].start;
+    const PxgVec3 x = t->state[v].start;
     uint faces = 0u;
     PxgVec3 axis = pxgVec3Zero();
     for (uint j = triBeg; j < triEnd; ++j)
     {
-        const uint ref = t.triRefs[j];
+        const uint ref = t->triRefs[j];
         const uint triId = ref >> 2u;
         const uint k = ref & 3u;
-        const uint4 tn = t.triNodes[triId];
+        const uint4 tn = t->triNodes[triId];
         const uint n1 = (k == 0u) ? tn.y : ((k == 1u) ? tn.z : tn.x);
         const uint n2 = (k == 0u) ? tn.z : ((k == 1u) ? tn.x : tn.y);
-        const PxgVec3 a = t.state[n1].start - x;
-        const PxgVec3 b = t.state[n2].start - x;
+        const PxgVec3 a = t->state[n1].start - x;
+        const PxgVec3 b = t->state[n2].start - x;
         const PxgVec3 normal = pxgCross(a, b);
         const float area2 = pxgDot(normal, normal);
         if (!(area2 > 1.0e-8f * pxgDot(a, a) * pxgDot(b, b)))
@@ -1173,19 +1167,19 @@ bool avbdSurfRedundantVertexSpv(AvbdSurfTableSpv t, uint v, PxgVec3 n, PxgVec3 r
     uint sharedEdges = 0u;
     for (uint j = hingeBeg; j < hingeEnd; ++j)
     {
-        if ((t.hingeRefs[j] & 3u) >= 2u)
+        if ((t->hingeRefs[j] & 3u) >= 2u)
             ++sharedEdges;
     }
     return (faces >= 3u) && (faces == sharedEdges);
 }
 
-bool avbdSurfSeedRowSpv(AvbdSurfTableSpv t, inout AvbdSurfRigidRowSpv row, uint i, float dt)
+bool avbdSurfSeedRowSpv(AvbdSurfTableSpv* t, inout AvbdSurfRigidRowSpv row, uint i, float dt)
 {
     float w = row.rigidMobility;
     for (uint k = 0u; k < row.arity; ++k)
     {
         const float wk = avbdSurfVec3Comp(row.weights, k);
-        w += wk * wk * t.state[row.vertices[k]].invMass;
+        w += wk * wk * t->state[row.vertices[k]].invMass;
     }
     if (!(w > 0.0f))
         return false;
@@ -1194,7 +1188,7 @@ bool avbdSurfSeedRowSpv(AvbdSurfTableSpv t, inout AvbdSurfRigidRowSpv row, uint 
     PxgVec3 trial = row.rigidTravel * -1.0f;
     for (uint k = 0u; k < row.arity; ++k)
     {
-        const AvbdSurfStateSpv st = t.state[row.vertices[k]];
+        const AvbdSurfStateSpv st = t->state[row.vertices[k]];
         trial = trial + (st.hat - st.start) * avbdSurfVec3Comp(row.weights, k);
     }
     const float motion = pxgDot(trial, row.normal);
@@ -1203,24 +1197,24 @@ bool avbdSurfSeedRowSpv(AvbdSurfTableSpv t, inout AvbdSurfRigidRowSpv row, uint 
     row.seedImpulseDt = pxgVec3Zero();
     row.seedInverseMobility = 0.0f;
     for (uint k = 0u; k < row.arity; ++k)
-        row.next[k] = avbdSurfAtomicExchSpv(t.heads + row.vertices[k], i * 3u + k);
+        row.next[k] = avbdSurfAtomicExchSpv(t->heads + row.vertices[k], i * 3u + k);
     return true;
 }
 
-PxgVec3 avbdSurfAdmissibleRigidSpv(bool useHat, AvbdSurfTableSpv t, float4* posArr, uint id, PxgVec3 pIn)
+PxgVec3 avbdSurfAdmissibleRigidSpv(bool useHat, AvbdSurfTableSpv* t, float4* posArr, uint id, PxgVec3 pIn)
 {
     PxgVec3 p = pIn;
-    for (uint ref = t.heads[id]; ref != PXG_MAX_U32;)
+    for (uint ref = t->heads[id]; ref != PXG_MAX_U32;)
     {
         const uint rIdx = ref / 3u;
         const uint slot = ref % 3u;
-        if (t.rows[rIdx].isDynamic == 0u)
+        if (t->rows[rIdx].isDynamic == 0u)
         {
-            const uint arity = t.rows[rIdx].arity;
-            const PxgVec3 rn = t.rows[rIdx].normal;
-            const PxgVec3 rEnd = t.rows[rIdx].endPoint;
-            const float rRest = t.rows[rIdx].restOffset;
-            if (arity == 1u || t.rows[rIdx].isHalfSpace != 0u)
+            const uint arity = t->rows[rIdx].arity;
+            const PxgVec3 rn = t->rows[rIdx].normal;
+            const PxgVec3 rEnd = t->rows[rIdx].endPoint;
+            const float rRest = t->rows[rIdx].restOffset;
+            if (arity == 1u || t->rows[rIdx].isHalfSpace != 0u)
             {
                 const float gap = pxgDot(rn, p - rEnd) - rRest;
                 if (gap < 0.0f)
@@ -1228,7 +1222,7 @@ PxgVec3 avbdSurfAdmissibleRigidSpv(bool useHat, AvbdSurfTableSpv t, float4* posA
             }
             else if (arity == 3u)
             {
-                const PxgVec3 wts = t.rows[rIdx].weights;
+                const PxgVec3 wts = t->rows[rIdx].weights;
                 const float wk = avbdSurfVec3Comp(wts, slot);
                 if (wk > 0.0f)
                 {
@@ -1243,12 +1237,12 @@ PxgVec3 avbdSurfAdmissibleRigidSpv(bool useHat, AvbdSurfTableSpv t, float4* posA
                             xj = p;
                         else if (useHat)
                         {
-                            const float4 hf = t.hatPos[t.rows[rIdx].vertices[j]];
+                            const float4 hf = t->hatPos[t->rows[rIdx].vertices[j]];
                             xj = pxgVec3(hf.x, hf.y, hf.z);
                         }
                         else
                         {
-                            const float4 pf = posArr[t.rows[rIdx].vertices[j]];
+                            const float4 pf = posArr[t->rows[rIdx].vertices[j]];
                             xj = pxgVec3(pf.x, pf.y, pf.z);
                         }
                         cp = cp + xj * wj;
@@ -1259,52 +1253,54 @@ PxgVec3 avbdSurfAdmissibleRigidSpv(bool useHat, AvbdSurfTableSpv t, float4* posA
                 }
             }
         }
-        ref = t.rows[rIdx].next[slot];
+        ref = t->rows[rIdx].next[slot];
     }
     return p;
 }
 
-void avbdSurfRestrictElasticSpv(AvbdSurfTableSpv t, float dt, uint i)
+void avbdSurfRestrictElasticSpv(AvbdSurfTableSpv* t, float dt, uint i)
 {
-    const AvbdSurfLevelSpv level = t.levels[2];
+    const uint topLvl = (t->numLevels > 0u) ? min(t->numLevels - 1u, 4u) : 0u;
+    AvbdSurfLevelSpv* level = &t->levels[topLvl];
     PxgVec3 g = pxgVec3Zero();
     float mass = 0.0f;
-    const uint beg = level.offsets[i];
-    const uint end = level.offsets[i + 1u];
+    const uint beg = level->offsets[i];
+    const uint end = level->offsets[i + 1u];
     for (uint j = beg; j < end; ++j)
     {
-        const AvbdSurfBasisTermSpv term = level.terms[j];
-        const float inv = t.state[term.vertex].invMass;
+        const AvbdSurfBasisTermSpv term = level->terms[j];
+        const float inv = t->state[term.vertex].invMass;
         if (inv > 0.0f)
         {
-            g = g + t.residual[term.vertex] * term.weight;
+            g = g + t->residual[term.vertex] * term.weight;
             mass += term.weight / inv;
         }
     }
-    const float diag = level.diagonal[i] + mass / (dt * dt);
-    level.delta[i] = (diag > 0.0f) ? (g * (1.0f / diag)) : pxgVec3Zero();
+    const float diag = level->diagonal[i] + mass / (dt * dt);
+    level->delta[i] = (diag > 0.0f) ? (g * (1.0f / diag)) : pxgVec3Zero();
 }
 
-void avbdSurfSeedRowSlipSpv(AvbdSurfTableSpv t, uint rowIdx)
+void avbdSurfSeedRowSlipSpv(AvbdSurfTableSpv* t, uint rowIdx)
 {
-    AvbdSurfRigidRowSpv row = t.rows[rowIdx];
-    if (row.arity == 0u || row.slot != t.slot)
+    AvbdSurfRigidRowSpv row = t->rows[rowIdx];
+    if (row.arity == 0u || row.slot != t->slot)
         return;
     float w = row.rigidMobility;
     PxgVec3 trial = row.rigidTravel * -1.0f;
     PxgVec3 elastic = pxgVec3Zero();
-    const AvbdSurfLevelSpv level = t.levels[2];
+    const uint topLvl = (t->numLevels > 0u) ? min(t->numLevels - 1u, 4u) : 0u;
+    AvbdSurfLevelSpv* level = &t->levels[topLvl];
     for (uint k = 0u; k < row.arity; ++k)
     {
         const uint v = row.vertices[k];
-        const AvbdSurfStateSpv st = t.state[v];
+        const AvbdSurfStateSpv st = t->state[v];
         const float wk = avbdSurfVec3Comp(row.weights, k);
         w += wk * wk * st.invMass;
         trial = trial + (st.hat - st.start) * wk;
-        const AvbdSurfBasisNodeSpv b = level.interpolation[v];
+        const AvbdSurfBasisNodeSpv b = level->interpolation[v];
         PxgVec3 el = pxgVec3Zero();
         for (uint c = 0u; c < 4u; ++c)
-            el = el + level.delta[b.id[c]] * b.w[c];
+            el = el + level->delta[b.id[c]] * b.w[c];
         elastic = elastic + el * wk;
     }
     if (!(w > 0.0f))
@@ -1319,20 +1315,20 @@ void avbdSurfSeedRowSlipSpv(AvbdSurfTableSpv t, uint rowIdx)
         const float len = sqrt(pxgDot(slip, slip));
         if (len > 0.0f)
         {
-            t.rows[rowIdx].seedImpulseDt = slip * (-min(1.0f, row.friction * load / len) / w);
-            t.rows[rowIdx].seedInverseMobility = 1.0f / w;
+            t->rows[rowIdx].seedImpulseDt = slip * (-min(1.0f, row.friction * load / len) / w);
+            t->rows[rowIdx].seedInverseMobility = 1.0f / w;
         }
     }
 }
 
-PxgVec3 avbdSurfSlipSeedSpv(AvbdSurfTableSpv t, uint i)
+PxgVec3 avbdSurfSlipSeedSpv(AvbdSurfTableSpv* t, uint i)
 {
-    const AvbdSurfStateSpv st = t.state[i];
+    const AvbdSurfStateSpv st = t->state[i];
     PxgVec3 slide = pxgVec3Zero();
     float leverage = 0.0f;
-    for (uint ref = t.heads[i]; ref != PXG_MAX_U32;)
+    for (uint ref = t->heads[i]; ref != PXG_MAX_U32;)
     {
-        const AvbdSurfRigidRowSpv row = t.rows[ref / 3u];
+        const AvbdSurfRigidRowSpv row = t->rows[ref / 3u];
         const uint k = ref % 3u;
         const float wt = avbdSurfVec3Comp(row.weights, k);
         slide = slide + row.seedImpulseDt * (st.invMass * wt);
@@ -1342,46 +1338,46 @@ PxgVec3 avbdSurfSlipSeedSpv(AvbdSurfTableSpv t, uint i)
     return slide * (1.0f / max(1.0f, leverage));
 }
 
-void avbdSurfRestrictSlipSpv(AvbdSurfTableSpv t, uint i)
+void avbdSurfRestrictSlipSpv(AvbdSurfTableSpv* t, uint i)
 {
-    const AvbdSurfLevelSpv level = t.levels[0];
+    AvbdSurfLevelSpv* level = &t->levels[0];
     PxgVec3 sum = pxgVec3Zero();
     float mass = 0.0f;
-    const uint beg = level.offsets[i];
-    const uint end = level.offsets[i + 1u];
+    const uint beg = level->offsets[i];
+    const uint end = level->offsets[i + 1u];
     for (uint j = beg; j < end; ++j)
     {
-        const AvbdSurfBasisTermSpv term = level.terms[j];
-        const float inv = t.state[term.vertex].invMass;
+        const AvbdSurfBasisTermSpv term = level->terms[j];
+        const float inv = t->state[term.vertex].invMass;
         if (inv > 0.0f)
         {
             const float m = term.weight / inv;
-            sum = sum + t.residual[term.vertex] * m;
+            sum = sum + t->residual[term.vertex] * m;
             mass += m;
         }
     }
-    level.delta[i] = (mass > 0.0f) ? (sum * (1.0f / mass)) : pxgVec3Zero();
+    level->delta[i] = (mass > 0.0f) ? (sum * (1.0f / mass)) : pxgVec3Zero();
 }
 
-PxgVec3 avbdSurfPredictOnSupportSpv(AvbdSurfTableSpv t, float4* posArr, uint i)
+PxgVec3 avbdSurfPredictOnSupportSpv(AvbdSurfTableSpv* t, float4* posArr, uint i)
 {
-    if (*t.nrRows == 0u)
-        return t.state[i].hat;
-    const AvbdSurfLevelSpv level = t.levels[0];
-    const AvbdSurfBasisNodeSpv b = level.interpolation[i];
+    if (*t->nrRows == 0u)
+        return t->state[i].hat;
+    AvbdSurfLevelSpv* level = &t->levels[0];
+    const AvbdSurfBasisNodeSpv b = level->interpolation[i];
     PxgVec3 slip = pxgVec3Zero();
     for (uint k = 0u; k < 4u; ++k)
-        slip = slip + level.delta[b.id[k]] * b.w[k];
-    PxgVec3 seed = avbdSurfAdmissibleRigidSpv(true, t, posArr, i, t.state[i].hat + slip);
-    const float invM = t.state[i].invMass;
+        slip = slip + level->delta[b.id[k]] * b.w[k];
+    PxgVec3 seed = avbdSurfAdmissibleRigidSpv(true, t, posArr, i, t->state[i].hat + slip);
+    const float invM = t->state[i].invMass;
     if (invM > 0.0f)
     {
-        for (uint ref = t.heads[i]; ref != PXG_MAX_U32;)
+        for (uint ref = t->heads[i]; ref != PXG_MAX_U32;)
         {
-            const AvbdSurfRigidRowSpv row = t.rows[ref / 3u];
+            const AvbdSurfRigidRowSpv row = t->rows[ref / 3u];
             if (row.isDynamic != 0u)
             {
-                const float pen = row.gap + pxgDot(row.normal, (seed - t.state[i].start) - row.rigidTravel);
+                const float pen = row.gap + pxgDot(row.normal, (seed - t->state[i].start) - row.rigidTravel);
                 if (pen < 0.0f)
                 {
                     const float share = invM / (invM + row.rigidMobility);
@@ -1390,15 +1386,15 @@ PxgVec3 avbdSurfPredictOnSupportSpv(AvbdSurfTableSpv t, float4* posArr, uint i)
             }
             ref = row.next[ref % 3u];
         }
-        if (uint64_t(t.coupleHeads) != 0ull && uint64_t(t.couplingRows) != 0ull)
+        if (uint64_t(t->coupleHeads) != 0ull && uint64_t(t->couplingRows) != 0ull)
         {
-            for (uint ref = t.coupleHeads[i]; ref != PXG_MAX_U32;)
+            for (uint ref = t->coupleHeads[i]; ref != PXG_MAX_U32;)
             {
-                const AvbdGpuCouplingRow row = t.couplingRows[ref >> 2u];
+                const AvbdGpuCouplingRow row = t->couplingRows[ref >> 2u];
                 if ((row.flags & (AVBD_COUPLE_ACTIVE | AVBD_COUPLE_CONTACT)) ==
                     (AVBD_COUPLE_ACTIVE | AVBD_COUPLE_CONTACT))
                 {
-                    const float pen = row.gap + pxgDot(row.normal, seed - t.state[i].start);
+                    const float pen = row.gap + pxgDot(row.normal, seed - t->state[i].start);
                     if (pen < 0.0f)
                     {
                         const float share = invM / (invM + row.rigidMobility);
@@ -1412,34 +1408,36 @@ PxgVec3 avbdSurfPredictOnSupportSpv(AvbdSurfTableSpv t, float4* posArr, uint i)
     return seed;
 }
 
-AvbdSurfSweepSide avbdSurfLdSideSpv(AvbdSurfTableSpv t, uint3 ids, PxgVec3 origin)
+AvbdSurfSweepSide avbdSurfLdSideSpv(AvbdSurfTableSpv* t, uint3 ids, PxgVec3 origin)
 {
-    const float4 sa = t.startInvMass[ids.x];
-    const float4 sb = t.startInvMass[ids.y];
-    const float4 sc = t.startInvMass[ids.z];
+    const float4 sa = t->startInvMass[ids.x];
+    const float4 sb = t->startInvMass[ids.y];
+    const float4 sc = t->startInvMass[ids.z];
     AvbdSurfSweepSide s;
     s.x.a = pxgVec3(sa.x, sa.y, sa.z) - origin;
     s.x.b = pxgVec3(sb.x, sb.y, sb.z) - origin;
     s.x.c = pxgVec3(sc.x, sc.y, sc.z) - origin;
-    s.y.a = t.seeds[ids.x] - origin;
-    s.y.b = t.seeds[ids.y] - origin;
-    s.y.c = t.seeds[ids.z] - origin;
+    s.y.a = t->seeds[ids.x] - origin;
+    s.y.b = t->seeds[ids.y] - origin;
+    s.y.c = t->seeds[ids.z] - origin;
     return s;
 }
 
-float avbdSurfVertRadSpv(AvbdSurfTableSpv t, uint v)
+float avbdSurfVertRadSpv(AvbdSurfTableSpv* t, uint v)
 {
-    const float rv = asfloat(t.planeRanges[v].w);
-    return (rv >= 0.20f * t.radius && rv <= 3.0f * t.radius) ? rv : t.radius;
+    if (t->disableSelfCollision != 0u || uint64_t(t->planeRanges) == 0ull)
+        return t->radius;
+    const float rv = asfloat(t->planeRanges[v].w);
+    return (rv >= 0.20f * t->radius && rv <= 3.0f * t->radius) ? rv : t->radius;
 }
 
-void avbdSurfCertifyFastSpv(AvbdSurfTableSpv t, uint4 ia, uint4 ib, float dt)
+void avbdSurfCertifyFastSpv(AvbdSurfTableSpv* t, uint4 ia, uint4 ib, float dt)
 {
-    const float4 sOrigin = t.startInvMass[ia.x];
+    const float4 sOrigin = t->startInvMass[ia.x];
     const PxgVec3 origin = pxgVec3(sOrigin.x, sOrigin.y, sOrigin.z);
     const bool material = (ia.w == 3u);
     const float eps = 8.0f * AVBD_SURF_EPS_F32 * (1.0f + avbdSurfVec3AbsMax(origin));
-    const float sep = t.ogcSep;
+    const float sep = t->ogcSep;
     const float3 ra = float3(avbdSurfVertRadSpv(t, ia.x), avbdSurfVertRadSpv(t, ia.y), avbdSurfVertRadSpv(t, ia.z));
     const float3 rb = float3(avbdSurfVertRadSpv(t, ib.x), avbdSurfVertRadSpv(t, ib.y), avbdSurfVertRadSpv(t, ib.z));
     const float rA = max(ra.x, max(ra.y, ra.z));
@@ -1490,7 +1488,7 @@ void avbdSurfCertifyFastSpv(AvbdSurfTableSpv t, uint4 ia, uint4 ib, float dt)
 
     if (!(best.gap > 0.0f))
     {
-        pxgAtomicOr(t.diagnostics + 3u, 0x1u);
+        pxgAtomicOr(t->diagnostics + 3u, 0x1u);
         return;
     }
 
@@ -1502,16 +1500,17 @@ void avbdSurfCertifyFastSpv(AvbdSurfTableSpv t, uint4 ia, uint4 ib, float dt)
     if (!force && (avbdSurfF3Min(ba.slack) + avbdSurfF3Min(bb.slack) >= 0.0f))
         return;
 
-    const uint rowIdx = pxgAtomicAdd(t.featureCount, 1u);
-    if (rowIdx >= t.featureCapacity)
+    const uint rowIdx = pxgAtomicAdd(t->featureCount, 1u);
+    if (rowIdx >= t->featureCapacity)
     {
-        pxgAtomicOr(t.diagnostics + 3u, 0x2u);
+        pxgAtomicOr(t->diagnostics + 3u, 0x2u);
+        if (uint64_t(t->failure) != 0ull) pxgAtomicOr(t->failure, 1u << 16u);
         return;
     }
-    t.planeShift[rowIdx] = 0.0f;
-    t.featNrmGap[rowIdx] = float4(best.n.x, best.n.y, best.n.z, best.gap);
-    t.featIdsA[rowIdx] = ia;
-    t.featIdsB[rowIdx] = ib;
+    t->planeShift[rowIdx] = 0.0f;
+    t->featNrmGap[rowIdx] = float4(best.n.x, best.n.y, best.n.z, best.gap);
+    t->featIdsA[rowIdx] = ia;
+    t->featIdsB[rowIdx] = ib;
     const float3 wA = ba.weight;
     const float3 wB = float3(-bb.weight.x, -bb.weight.y, -bb.weight.z);
 
@@ -1519,12 +1518,12 @@ void avbdSurfCertifyFastSpv(AvbdSurfTableSpv t, uint4 ia, uint4 ib, float dt)
     float4 cSum = float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (force)
     {
-        if (wA.x != 0.0f) { mobility += wA.x * wA.x * t.startInvMass[ia.x].w; const uint c = t.nodeColor[ia.x]; if (c == 0u) cSum.x += abs(wA.x); else if (c == 1u) cSum.y += abs(wA.x); else if (c == 2u) cSum.z += abs(wA.x); else if (c == 3u) cSum.w += abs(wA.x); }
-        if (ia.w > 1u && wA.y != 0.0f) { mobility += wA.y * wA.y * t.startInvMass[ia.y].w; const uint c = t.nodeColor[ia.y]; if (c == 0u) cSum.x += abs(wA.y); else if (c == 1u) cSum.y += abs(wA.y); else if (c == 2u) cSum.z += abs(wA.y); else if (c == 3u) cSum.w += abs(wA.y); }
-        if (ia.w > 2u && wA.z != 0.0f) { mobility += wA.z * wA.z * t.startInvMass[ia.z].w; const uint c = t.nodeColor[ia.z]; if (c == 0u) cSum.x += abs(wA.z); else if (c == 1u) cSum.y += abs(wA.z); else if (c == 2u) cSum.z += abs(wA.z); else if (c == 3u) cSum.w += abs(wA.z); }
-        if (wB.x != 0.0f) { mobility += wB.x * wB.x * t.startInvMass[ib.x].w; const uint c = t.nodeColor[ib.x]; if (c == 0u) cSum.x += abs(wB.x); else if (c == 1u) cSum.y += abs(wB.x); else if (c == 2u) cSum.z += abs(wB.x); else if (c == 3u) cSum.w += abs(wB.x); }
-        if (ib.w > 1u && wB.y != 0.0f) { mobility += wB.y * wB.y * t.startInvMass[ib.y].w; const uint c = t.nodeColor[ib.y]; if (c == 0u) cSum.x += abs(wB.y); else if (c == 1u) cSum.y += abs(wB.y); else if (c == 2u) cSum.z += abs(wB.y); else if (c == 3u) cSum.w += abs(wB.y); }
-        if (ib.w > 2u && wB.z != 0.0f) { mobility += wB.z * wB.z * t.startInvMass[ib.z].w; const uint c = t.nodeColor[ib.z]; if (c == 0u) cSum.x += abs(wB.z); else if (c == 1u) cSum.y += abs(wB.z); else if (c == 2u) cSum.z += abs(wB.z); else if (c == 3u) cSum.w += abs(wB.z); }
+        if (wA.x != 0.0f) { mobility += wA.x * wA.x * t->startInvMass[ia.x].w; const uint c = t->nodeColor[ia.x]; if (c == 0u) cSum.x += abs(wA.x); else if (c == 1u) cSum.y += abs(wA.x); else if (c == 2u) cSum.z += abs(wA.x); else if (c == 3u) cSum.w += abs(wA.x); }
+        if (ia.w > 1u && wA.y != 0.0f) { mobility += wA.y * wA.y * t->startInvMass[ia.y].w; const uint c = t->nodeColor[ia.y]; if (c == 0u) cSum.x += abs(wA.y); else if (c == 1u) cSum.y += abs(wA.y); else if (c == 2u) cSum.z += abs(wA.y); else if (c == 3u) cSum.w += abs(wA.y); }
+        if (ia.w > 2u && wA.z != 0.0f) { mobility += wA.z * wA.z * t->startInvMass[ia.z].w; const uint c = t->nodeColor[ia.z]; if (c == 0u) cSum.x += abs(wA.z); else if (c == 1u) cSum.y += abs(wA.z); else if (c == 2u) cSum.z += abs(wA.z); else if (c == 3u) cSum.w += abs(wA.z); }
+        if (wB.x != 0.0f) { mobility += wB.x * wB.x * t->startInvMass[ib.x].w; const uint c = t->nodeColor[ib.x]; if (c == 0u) cSum.x += abs(wB.x); else if (c == 1u) cSum.y += abs(wB.x); else if (c == 2u) cSum.z += abs(wB.x); else if (c == 3u) cSum.w += abs(wB.x); }
+        if (ib.w > 1u && wB.y != 0.0f) { mobility += wB.y * wB.y * t->startInvMass[ib.y].w; const uint c = t->nodeColor[ib.y]; if (c == 0u) cSum.x += abs(wB.y); else if (c == 1u) cSum.y += abs(wB.y); else if (c == 2u) cSum.z += abs(wB.y); else if (c == 3u) cSum.w += abs(wB.y); }
+        if (ib.w > 2u && wB.z != 0.0f) { mobility += wB.z * wB.z * t->startInvMass[ib.z].w; const uint c = t->nodeColor[ib.z]; if (c == 0u) cSum.x += abs(wB.z); else if (c == 1u) cSum.y += abs(wB.z); else if (c == 2u) cSum.z += abs(wB.z); else if (c == 3u) cSum.w += abs(wB.z); }
     }
     const bool hasForce = force && (mobility > 0.0f);
     const float rhoVal = hasForce ? (AVBD_CONTACT_CONDITIONING / (mobility * dt * dt)) : 0.0f;
@@ -1534,71 +1533,72 @@ void avbdSurfCertifyFastSpv(AvbdSurfTableSpv t, uint4 ia, uint4 ib, float dt)
     uint fIdx = PXG_MAX_U32;
     if (hasForce)
     {
-        fIdx = pxgAtomicAdd(t.forceFeatCount, 1u);
-        if (fIdx < t.featureCapacity)
+        fIdx = pxgAtomicAdd(t->forceFeatCount, 1u);
+        if (fIdx < t->featureCapacity)
         {
             const uint fb = fIdx * 5u;
-            t.forceFeats[fb + 0u] = float4(best.n.x, best.n.y, best.n.z, best.gap);
-            t.forceFeats[fb + 1u] = float4(wA.x, wA.y, wA.z, rhoVal);
-            t.forceFeats[fb + 2u] = float4(wB.x, wB.y, wB.z, 0.0f);
-            ((uint4*)t.forceFeats)[fb + 3u] = uint4(ia.x, ia.y, ia.z, ib.x);
-            ((uint4*)t.forceFeats)[fb + 4u] = uint4(ib.y, ib.z, avbdSurfPackCSumPair(cSum.x, cSum.y), avbdSurfPackCSumPair(cSum.z, cSum.w));
+            t->forceFeats[fb + 0u] = float4(best.n.x, best.n.y, best.n.z, best.gap);
+            t->forceFeats[fb + 1u] = float4(wA.x, wA.y, wA.z, rhoVal);
+            t->forceFeats[fb + 2u] = float4(wB.x, wB.y, wB.z, 0.0f);
+            ((uint4*)t->forceFeats)[fb + 3u] = uint4(ia.x, ia.y, ia.z, ib.x);
+            ((uint4*)t->forceFeats)[fb + 4u] = uint4(ib.y, ib.z, avbdSurfPackCSumPair(cSum.x, cSum.y), avbdSurfPackCSumPair(cSum.z, cSum.w));
         }
         else
         {
-            pxgAtomicOr(t.diagnostics + 3u, 0x4u);
+            pxgAtomicOr(t->diagnostics + 3u, 0x4u);
+            if (uint64_t(t->failure) != 0ull) pxgAtomicOr(t->failure, 1u << 16u);
             return;
         }
     }
-    ((uint4*)t.featFlrA)[rowIdx] = uint4(asuint(ba.floorD.x), asuint(ba.floorD.y), asuint(ba.floorD.z), fIdx);
-    t.featFlrB[rowIdx] = float4(bb.floorD.x, bb.floorD.y, bb.floorD.z, seedPad);
+    ((uint4*)t->featFlrA)[rowIdx] = uint4(asuint(ba.floorD.x), asuint(ba.floorD.y), asuint(ba.floorD.z), fIdx);
+    t->featFlrB[rowIdx] = float4(bb.floorD.x, bb.floorD.y, bb.floorD.z, seedPad);
 
     const uint nextBase = rowIdx * 6u;
     const uint rowTag = (rowIdx << 5u) | ((seedPad > 0.0f) ? 16u : 0u);
     // ref = (rowIdx<<5) | (hasPad?16:0) | (isForce?8:0) | (second?4:0) | k
     {
         const uint vid = ia.x; const bool isF = hasForce && (wA.x != 0.0f);
-        if ((ba.slack.x <= ba.limit) || isF) { t.featNext[nextBase + 0u] = avbdSurfAtomicExchSpv(t.selfHeads + vid, rowTag | (isF ? 8u : 0u) | 0u); pxgAtomicAdd(t.selfCounts + vid, 1u); }
-        else t.featNext[nextBase + 0u] = PXG_MAX_U32;
+        if ((ba.slack.x <= ba.limit) || isF) { t->featNext[nextBase + 0u] = avbdSurfAtomicExchSpv(t->selfHeads + vid, rowTag | (isF ? 8u : 0u) | 0u); pxgAtomicAdd(t->selfCounts + vid, 1u); }
+        else t->featNext[nextBase + 0u] = PXG_MAX_U32;
     }
     if (ia.w > 1u)
     {
         const uint vid = ia.y; const bool isF = hasForce && (wA.y != 0.0f);
-        if ((ba.slack.y <= ba.limit) || isF) { t.featNext[nextBase + 1u] = avbdSurfAtomicExchSpv(t.selfHeads + vid, rowTag | (isF ? 8u : 0u) | 1u); pxgAtomicAdd(t.selfCounts + vid, 1u); }
-        else t.featNext[nextBase + 1u] = PXG_MAX_U32;
+        if ((ba.slack.y <= ba.limit) || isF) { t->featNext[nextBase + 1u] = avbdSurfAtomicExchSpv(t->selfHeads + vid, rowTag | (isF ? 8u : 0u) | 1u); pxgAtomicAdd(t->selfCounts + vid, 1u); }
+        else t->featNext[nextBase + 1u] = PXG_MAX_U32;
     }
-    else t.featNext[nextBase + 1u] = PXG_MAX_U32;
+    else t->featNext[nextBase + 1u] = PXG_MAX_U32;
     if (ia.w > 2u)
     {
         const uint vid = ia.z; const bool isF = hasForce && (wA.z != 0.0f);
-        if ((ba.slack.z <= ba.limit) || isF) { t.featNext[nextBase + 2u] = avbdSurfAtomicExchSpv(t.selfHeads + vid, rowTag | (isF ? 8u : 0u) | 2u); pxgAtomicAdd(t.selfCounts + vid, 1u); }
-        else t.featNext[nextBase + 2u] = PXG_MAX_U32;
+        if ((ba.slack.z <= ba.limit) || isF) { t->featNext[nextBase + 2u] = avbdSurfAtomicExchSpv(t->selfHeads + vid, rowTag | (isF ? 8u : 0u) | 2u); pxgAtomicAdd(t->selfCounts + vid, 1u); }
+        else t->featNext[nextBase + 2u] = PXG_MAX_U32;
     }
-    else t.featNext[nextBase + 2u] = PXG_MAX_U32;
+    else t->featNext[nextBase + 2u] = PXG_MAX_U32;
     {
         const uint vid = ib.x; const bool isF = hasForce && (wB.x != 0.0f);
-        if ((bb.slack.x <= bb.limit) || isF) { t.featNext[nextBase + 3u] = avbdSurfAtomicExchSpv(t.selfHeads + vid, rowTag | (isF ? 12u : 4u)); pxgAtomicAdd(t.selfCounts + vid, 1u); }
-        else t.featNext[nextBase + 3u] = PXG_MAX_U32;
+        if ((bb.slack.x <= bb.limit) || isF) { t->featNext[nextBase + 3u] = avbdSurfAtomicExchSpv(t->selfHeads + vid, rowTag | (isF ? 12u : 4u)); pxgAtomicAdd(t->selfCounts + vid, 1u); }
+        else t->featNext[nextBase + 3u] = PXG_MAX_U32;
     }
     if (ib.w > 1u)
     {
         const uint vid = ib.y; const bool isF = hasForce && (wB.y != 0.0f);
-        if ((bb.slack.y <= bb.limit) || isF) { t.featNext[nextBase + 4u] = avbdSurfAtomicExchSpv(t.selfHeads + vid, rowTag | (isF ? 13u : 5u)); pxgAtomicAdd(t.selfCounts + vid, 1u); }
-        else t.featNext[nextBase + 4u] = PXG_MAX_U32;
+        if ((bb.slack.y <= bb.limit) || isF) { t->featNext[nextBase + 4u] = avbdSurfAtomicExchSpv(t->selfHeads + vid, rowTag | (isF ? 13u : 5u)); pxgAtomicAdd(t->selfCounts + vid, 1u); }
+        else t->featNext[nextBase + 4u] = PXG_MAX_U32;
     }
-    else t.featNext[nextBase + 4u] = PXG_MAX_U32;
+    else t->featNext[nextBase + 4u] = PXG_MAX_U32;
     if (ib.w > 2u)
     {
         const uint vid = ib.z; const bool isF = hasForce && (wB.z != 0.0f);
-        if ((bb.slack.z <= bb.limit) || isF) { t.featNext[nextBase + 5u] = avbdSurfAtomicExchSpv(t.selfHeads + vid, rowTag | (isF ? 14u : 6u)); pxgAtomicAdd(t.selfCounts + vid, 1u); }
-        else t.featNext[nextBase + 5u] = PXG_MAX_U32;
+        if ((bb.slack.z <= bb.limit) || isF) { t->featNext[nextBase + 5u] = avbdSurfAtomicExchSpv(t->selfHeads + vid, rowTag | (isF ? 14u : 6u)); pxgAtomicAdd(t->selfCounts + vid, 1u); }
+        else t->featNext[nextBase + 5u] = PXG_MAX_U32;
     }
-    else t.featNext[nextBase + 5u] = PXG_MAX_U32;
+    else t->featNext[nextBase + 5u] = PXG_MAX_U32;
 
-    pxgAtomicAdd(t.diagnostics + (material ? 6u : 7u), 1u);
+    pxgAtomicAdd(t->diagnostics + (material ? 6u : 7u), 1u);
 }
 
-void avbdSurfQueryPairSpv(AvbdSurfTableSpv t, uint4* triIndices, uint a, uint b, float dt)
+void avbdSurfQueryPairSpv(AvbdSurfTableSpv* t, uint4* triIndices, uint a, uint b, float dt)
 {
     const uint3 p = triIndices[a].xyz;
     const uint3 q = triIndices[b].xyz;
@@ -1610,45 +1610,46 @@ void avbdSurfQueryPairSpv(AvbdSurfTableSpv t, uint4* triIndices, uint a, uint b,
         avbdSurfCertifyFastSpv(t, avbdSurfOpposite(q, p), uint4(p, 3u), dt);
 }
 
-void avbdSurfAppendLeafPairsSpv(AvbdSurfTableSpv t, uint face, uint begin, AvbdSurfBox box)
+void avbdSurfAppendLeafPairsSpv(AvbdSurfTableSpv* t, uint face, uint begin, AvbdSurfBox box)
 {
     uint mask = 0u;
-    const uint endOther = min(begin + 8u, t.faces);
+    const uint endOther = min(begin + 8u, t->faces);
     for (uint other = max(face + 1u, begin); other < endOther; ++other)
     {
-        if (avbdSurfBoxOverlaps(box, t.faceBoxes[other]))
+        if (avbdSurfBoxOverlaps(box, t->faceBoxes[other]))
             mask |= (1u << (other - begin));
     }
     if (mask == 0u)
         return;
     const uint cnt = countbits(mask);
-    const uint first = pxgAtomicAdd(t.pairCount, cnt);
-    if (first + cnt > t.pairCapacity)
+    const uint first = pxgAtomicAdd(t->pairCount, cnt);
+    if (first + cnt > t->pairCapacity)
     {
-        pxgAtomicOr(t.diagnostics + 3u, 0x8u);
+        pxgAtomicOr(t->diagnostics + 3u, 0x8u);
+        if (uint64_t(t->failure) != 0ull) pxgAtomicOr(t->failure, 1u << 16u);
         return;
     }
     uint index = first;
     while (mask != 0u)
     {
-        t.pairs[index++] = uint2(face, begin + firstbitlow(mask));
+        t->pairs[index++] = uint2(face, begin + firstbitlow(mask));
         mask &= (mask - 1u);
     }
 }
 
-void avbdSurfBoundFaceSpv(AvbdSurfTableSpv t, uint f, uint4* triIndices, float dt)
+void avbdSurfBoundFaceSpv(AvbdSurfTableSpv* t, uint f, uint4* triIndices, float dt)
 {
     const uint3 tri = triIndices[f].xyz;
-    const float4 st0 = t.startInvMass[tri.x];
-    const float4 st1 = t.startInvMass[tri.y];
-    const float4 st2 = t.startInvMass[tri.z];
-    const PxgVec3 s0 = pxgVec3(st0.x, st0.y, st0.z), d0 = t.seeds[tri.x];
-    const PxgVec3 s1 = pxgVec3(st1.x, st1.y, st1.z), d1 = t.seeds[tri.y];
-    const PxgVec3 s2 = pxgVec3(st2.x, st2.y, st2.z), d2 = t.seeds[tri.z];
+    const float4 st0 = t->startInvMass[tri.x];
+    const float4 st1 = t->startInvMass[tri.y];
+    const float4 st2 = t->startInvMass[tri.z];
+    const PxgVec3 s0 = pxgVec3(st0.x, st0.y, st0.z), d0 = t->seeds[tri.x];
+    const PxgVec3 s1 = pxgVec3(st1.x, st1.y, st1.z), d1 = t->seeds[tri.y];
+    const PxgVec3 s2 = pxgVec3(st2.x, st2.y, st2.z), d2 = t->seeds[tri.z];
     AvbdSurfBox b;
     b.lo = avbdSurfVec3Min(avbdSurfVec3Min(s0, d0), avbdSurfVec3Min(avbdSurfVec3Min(s1, d1), avbdSurfVec3Min(s2, d2)));
     b.hi = avbdSurfVec3Max(avbdSurfVec3Max(s0, d0), avbdSurfVec3Max(avbdSurfVec3Max(s1, d1), avbdSurfVec3Max(s2, d2)));
-    const float sep = t.ogcSep;
+    const float sep = t->ogcSep;
     const float rf = max(avbdSurfVertRadSpv(t, tri.x), max(avbdSurfVertRadSpv(t, tri.y), avbdSurfVertRadSpv(t, tri.z)));
     const float m = rf + 0.5f * sep +
         8.0f * AVBD_SURF_EPS_F32 * (1.0f + avbdSurfVec3AbsMax(avbdSurfVec3Max(avbdSurfVec3Abs(b.lo), avbdSurfVec3Abs(b.hi))));
@@ -1656,50 +1657,50 @@ void avbdSurfBoundFaceSpv(AvbdSurfTableSpv t, uint f, uint4* triIndices, float d
     AvbdSurfBox fb;
     fb.lo = b.lo - margin;
     fb.hi = b.hi + margin;
-    t.faceBoxes[f] = fb;
+    t->faceBoxes[f] = fb;
     avbdSurfCertifyFastSpv(t, uint4(tri.x, tri.x, tri.x, 1u), uint4(tri.y, tri.z, tri.y, 2u), dt);
     avbdSurfCertifyFastSpv(t, uint4(tri.y, tri.y, tri.y, 1u), uint4(tri.z, tri.x, tri.z, 2u), dt);
     avbdSurfCertifyFastSpv(t, uint4(tri.z, tri.z, tri.z, 1u), uint4(tri.x, tri.y, tri.x, 2u), dt);
 }
 
-void avbdSurfBoundLeafSpv(AvbdSurfTableSpv t, uint l)
+void avbdSurfBoundLeafSpv(AvbdSurfTableSpv* t, uint l)
 {
     AvbdSurfBox b = avbdSurfBoxEmpty();
-    const uint endF = min(8u * l + 8u, t.faces);
+    const uint endF = min(8u * l + 8u, t->faces);
     for (uint f = 8u * l; f < endF; ++f)
-        b = avbdSurfBoxMerge(b, t.faceBoxes[f]);
-    t.boxes[t.leaves + l] = b;
+        b = avbdSurfBoxMerge(b, t->faceBoxes[f]);
+    t->boxes[t->leaves + l] = b;
 }
 
-void avbdSurfCollectPairsSpv(AvbdSurfTableSpv t, uint a)
+void avbdSurfCollectPairsSpv(AvbdSurfTableSpv* t, uint a)
 {
-    const AvbdSurfBox box = t.faceBoxes[a];
-    uint node = t.leaves + (a >> 3u);
+    const AvbdSurfBox box = t->faceBoxes[a];
+    uint node = t->leaves + (a >> 3u);
     while (node > 0u)
     {
-        if (avbdSurfBoxOverlaps(box, t.boxes[node]))
+        if (avbdSurfBoxOverlaps(box, t->boxes[node]))
         {
-            if (node < t.leaves) { node <<= 1u; continue; }
-            avbdSurfAppendLeafPairsSpv(t, a, (node - t.leaves) << 3u, box);
+            if (node < t->leaves) { node <<= 1u; continue; }
+            avbdSurfAppendLeafPairsSpv(t, a, (node - t->leaves) << 3u, box);
         }
         while ((node & 1u) != 0u) node >>= 1u;
         if (node != 0u) ++node;
     }
 }
 
-void avbdSurfPackPlaneRangeSpv(AvbdSurfTableSpv t, uint v)
+void avbdSurfPackPlaneRangeSpv(AvbdSurfTableSpv* t, uint v)
 {
-    const uint cnt = t.selfCounts[v];
-    const uint rvBits = t.planeRanges[v].w;
+    const uint cnt = t->selfCounts[v];
+    const uint rvBits = t->planeRanges[v].w;
     if (cnt == 0u)
     {
-        t.planeRanges[v] = uint4(0u, 0u, 0u, rvBits);
+        t->planeRanges[v] = uint4(0u, 0u, 0u, rvBits);
         return;
     }
-    const uint first = pxgAtomicAdd(t.planeCount, cnt);
+    const uint first = pxgAtomicAdd(t->planeCount, cnt);
     uint entry = first;
     uint force = first;
-    for (uint ref = t.selfHeads[v]; ref != PXG_MAX_U32;)
+    for (uint ref = t->selfHeads[v]; ref != PXG_MAX_U32;)
     {
         const uint id = ref >> 5u;
         const bool hasPad = (ref & 16u) != 0u;
@@ -1707,45 +1708,47 @@ void avbdSurfPackPlaneRangeSpv(AvbdSurfTableSpv t, uint v)
         const bool second = (ref & 4u) != 0u;
         const uint k = ref & 3u;
         const uint nextSlot = (second ? 3u : 0u) + k;
-        const float4 ng = t.featNrmGap[id];
-        const float4 flr4 = second ? t.featFlrB[id] : t.featFlrA[id];
+        const float4 ng = t->featNrmGap[id];
+        const float4 flr4 = second ? t->featFlrB[id] : t->featFlrA[id];
         const float flr = (k == 0u) ? flr4.x : ((k == 1u) ? flr4.y : flr4.z);
         const PxgVec3 pn = second ? pxgVec3(-ng.x, -ng.y, -ng.z) : pxgVec3(ng.x, ng.y, ng.z);
-        t.planes[entry] = float4(pn.x, pn.y, pn.z, flr);
-        t.planeRows[entry++] = (id << 2u) | (hasPad ? 2u : 0u) | (second ? 1u : 0u);
+        t->planes[entry] = float4(pn.x, pn.y, pn.z, flr);
+        t->planeRows[entry++] = (id << 2u) | (hasPad ? 2u : 0u) | (second ? 1u : 0u);
         if (isF)
         {
-            const uint fIdx = ((uint*)t.featFlrA)[id * 4u + 3u];
-            t.forceRefs[force++] = (fIdx << 3u) | (second ? 4u : 0u) | k;
+            const uint fIdx = ((uint*)t->featFlrA)[id * 4u + 3u];
+            t->forceRefs[force++] = (fIdx << 3u) | (second ? 4u : 0u) | k;
         }
-        ref = t.featNext[id * 6u + nextSlot];
+        ref = t->featNext[id * 6u + nextSlot];
     }
-    t.planeRanges[v] = uint4(first, entry, force, rvBits);
+    t->planeRanges[v] = uint4(first, entry, force, rvBits);
 }
 
-float avbdSurfPlaneFloorSpv<let seedOnly : bool, let hasShift : bool>(AvbdSurfTableSpv t, uint entry, float original)
+float avbdSurfPlaneFloorSpv<let seedOnly : bool, let hasShift : bool>(AvbdSurfTableSpv* t, uint entry, float original)
 {
-    const uint code = t.planeRows[entry];
+    const uint code = t->planeRows[entry];
     const uint featIdx = code >> 2u;
     float base = original;
     if (seedOnly && ((code & 2u) != 0u))
-        base = min(0.0f, original + t.featFlrB[featIdx].w);
+        base = min(0.0f, original + t->featFlrB[featIdx].w);
     if (!hasShift)
         return base;
-    const float shift = t.planeShift[featIdx];
+    const float shift = t->planeShift[featIdx];
     return base + (((code & 1u) != 0u) ? (-shift) : shift);
 }
 
-PxgVec3 avbdSurfProjectOgcFastSpv<let seedOnly : bool, let hasShift : bool>(AvbdSurfTableSpv t, float4* posArr, uint id, PxgVec3 pIn, PxgVec3 accepted)
+PxgVec3 avbdSurfProjectOgcFastSpv<let seedOnly : bool, let hasShift : bool>(AvbdSurfTableSpv* t, float4* posArr, uint id, PxgVec3 pIn, PxgVec3 accepted)
 {
-    const float4 st4 = t.startInvMass[id];
+    if (t->disableSelfCollision != 0u || uint64_t(t->planeRanges) == 0ull)
+        return pIn;
+    const float4 st4 = t->startInvMass[id];
     const PxgVec3 start = pxgVec3(st4.x, st4.y, st4.z);
-    const PxgVec3 travel = t.seeds[id] - start;
+    const PxgVec3 travel = t->seeds[id] - start;
     const float travelSq = pxgDot(travel, travel);
     const float guard = 4.0f * AVBD_SURF_EPS_F32 * (1.0f + avbdSurfVec3AbsMax(start));
-    const uint4 range = t.planeRanges[id];
+    const uint4 range = t->planeRanges[id];
     const float rvRaw = asfloat(range.w);
-    const float rv = (rvRaw >= 0.20f * t.radius && rvRaw <= 3.0f * t.radius) ? rvRaw : t.radius;
+    const float rv = (rvRaw >= 0.20f * t->radius && rvRaw <= 3.0f * t->radius) ? rvRaw : t->radius;
 
     PxgVec3 p = avbdSurfClipCapsule(start, travel, travelSq, rv, pIn);
     if (range.x >= range.y)
@@ -1759,7 +1762,7 @@ PxgVec3 avbdSurfProjectOgcFastSpv<let seedOnly : bool, let hasShift : bool>(Avbd
     bool hitPlane = false;
     for (uint entry = range.x; entry < range.y; ++entry)
     {
-        const float4 plane = t.planes[entry];
+        const float4 plane = t->planes[entry];
         const PxgVec3 n = pxgVec3(plane.x, plane.y, plane.z);
         const float value = pxgDot(n, disp);
         if (value < 0.0f)
@@ -1799,7 +1802,7 @@ PxgVec3 avbdSurfProjectOgcFastSpv<let seedOnly : bool, let hasShift : bool>(Avbd
     bool hitSlidePlane = false;
     for (uint entry = range.x; entry < range.y; ++entry)
     {
-        const float4 plane = t.planes[entry];
+        const float4 plane = t->planes[entry];
         const PxgVec3 n = pxgVec3(plane.x, plane.y, plane.z);
         const float value = pxgDot(n, slideDisp);
         if (value < 0.0f)
@@ -1844,7 +1847,7 @@ PxgVec3 avbdSurfProjectOgcFastSpv<let seedOnly : bool, let hasShift : bool>(Avbd
     float ridgeFrac = 1.0f;
     for (uint entry = range.x; entry < range.y; ++entry)
     {
-        const float4 plane = t.planes[entry];
+        const float4 plane = t->planes[entry];
         const PxgVec3 n = pxgVec3(plane.x, plane.y, plane.z);
         const float value = pxgDot(n, ridgeDisp);
         if (value < 0.0f)
@@ -1861,7 +1864,7 @@ PxgVec3 avbdSurfProjectOgcFastSpv<let seedOnly : bool, let hasShift : bool>(Avbd
     return (pxgDot(errRidge, errRidge) < pxgDot(errSlide, errSlide)) ? ridgeP : slideP;
 }
 
-PxgVec3 avbdSurfProjectOgcSpv(bool seedOnly, AvbdSurfTableSpv t, float4* posArr, uint id, PxgVec3 pIn, PxgVec3 accepted)
+PxgVec3 avbdSurfProjectOgcSpv(bool seedOnly, AvbdSurfTableSpv* t, float4* posArr, uint id, PxgVec3 pIn, PxgVec3 accepted)
 {
     return seedOnly
         ? avbdSurfProjectOgcFastSpv<true, true>(t, posArr, id, pIn, accepted)
@@ -1869,50 +1872,50 @@ PxgVec3 avbdSurfProjectOgcSpv(bool seedOnly, AvbdSurfTableSpv t, float4* posArr,
 }
 
 float avbdSurfSelfMotionForceSpv(
-    AvbdSurfTableSpv t, uint4 id0, uint4 id1, uint dest, PxgVec3 selfDisp, PxgVec3 rn, float4 waR, float4 wbD)
+    AvbdSurfTableSpv* t, uint4 id0, uint4 id1, uint dest, PxgVec3 selfDisp, PxgVec3 rn, float4 waR, float4 wbD)
 {
     PxgVec3 disp = pxgVec3Zero();
     if (waR.x != 0.0f)
     {
         const uint i = id0.x;
-        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t.snapshot4[i].x, t.snapshot4[i].y, t.snapshot4[i].z);
+        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t->snapshot4[i].x, t->snapshot4[i].y, t->snapshot4[i].z);
         disp = disp + d * waR.x;
     }
     if (waR.y != 0.0f)
     {
         const uint i = id0.y;
-        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t.snapshot4[i].x, t.snapshot4[i].y, t.snapshot4[i].z);
+        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t->snapshot4[i].x, t->snapshot4[i].y, t->snapshot4[i].z);
         disp = disp + d * waR.y;
     }
     if (waR.z != 0.0f)
     {
         const uint i = id0.z;
-        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t.snapshot4[i].x, t.snapshot4[i].y, t.snapshot4[i].z);
+        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t->snapshot4[i].x, t->snapshot4[i].y, t->snapshot4[i].z);
         disp = disp + d * waR.z;
     }
     if (wbD.x != 0.0f)
     {
         const uint i = id0.w;
-        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t.snapshot4[i].x, t.snapshot4[i].y, t.snapshot4[i].z);
+        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t->snapshot4[i].x, t->snapshot4[i].y, t->snapshot4[i].z);
         disp = disp + d * wbD.x;
     }
     if (wbD.y != 0.0f)
     {
         const uint i = id1.x;
-        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t.snapshot4[i].x, t.snapshot4[i].y, t.snapshot4[i].z);
+        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t->snapshot4[i].x, t->snapshot4[i].y, t->snapshot4[i].z);
         disp = disp + d * wbD.y;
     }
     if (wbD.z != 0.0f)
     {
         const uint i = id1.y;
-        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t.snapshot4[i].x, t.snapshot4[i].y, t.snapshot4[i].z);
+        const PxgVec3 d = (i == dest) ? selfDisp : pxgVec3(t->snapshot4[i].x, t->snapshot4[i].y, t->snapshot4[i].z);
         disp = disp + d * wbD.z;
     }
     return pxgDot(rn, disp);
 }
 
 void avbdSurfSolveStaticContactSym3Spv<let residualOnly : bool>(
-    AvbdSurfTableSpv t, uint id,
+    AvbdSurfTableSpv* t, uint id,
     PxgVec3 stStart, PxgVec3 p, float inertia,
     PxgVec3 g, AvbdSurfSym3 H, AvbdSurfSym3 L, inout PxgVec3 dp,
     inout PxgVec3 staticNormal, inout PxgVec3 staticResidual,
@@ -1921,22 +1924,22 @@ void avbdSurfSolveStaticContactSym3Spv<let residualOnly : bool>(
     uint bestRow = PXG_MAX_U32;
     float bestPen = 0.0f;
     float bestGap = 0.0f;
-    for (uint ref = t.heads[id]; ref != PXG_MAX_U32;)
+    for (uint ref = t->heads[id]; ref != PXG_MAX_U32;)
     {
         const uint rIdx = ref / 3u;
         const uint slot = ref % 3u;
-        if (t.rows[rIdx].isDynamic == 0u && t.rows[rIdx].arity == 1u)
+        if (t->rows[rIdx].isDynamic == 0u && t->rows[rIdx].arity == 1u)
         {
-            const PxgVec3 rn = t.rows[rIdx].normal;
-            const float gap = pxgDot(rn, p - t.rows[rIdx].endPoint) - t.rows[rIdx].restOffset;
+            const PxgVec3 rn = t->rows[rIdx].normal;
+            const float gap = pxgDot(rn, p - t->rows[rIdx].endPoint) - t->rows[rIdx].restOffset;
             const float pen = gap + pxgDot(rn, dp);
             if (pen < bestPen) { bestPen = pen; bestGap = gap; bestRow = rIdx; }
         }
-        ref = t.rows[rIdx].next[slot];
+        ref = t->rows[rIdx].next[slot];
     }
     if (bestRow == PXG_MAX_U32)
         return;
-    staticNormal = t.rows[bestRow].normal;
+    staticNormal = t->rows[bestRow].normal;
     PxgVec3 u = pxgVec3Zero();
     if (!avbdSurfApplySym3(L, staticNormal * -1.0f, u))
         return;
@@ -1945,11 +1948,11 @@ void avbdSurfSolveStaticContactSym3Spv<let residualOnly : bool>(
         return;
     const float fn = bestPen / wn;
     const PxgVec3 dpNoFric = dp - u * fn;
-    const PxgVec3 toTarget = stStart + t.rows[bestRow].rigidTravel - p;
+    const PxgVec3 toTarget = stStart + t->rows[bestRow].rigidTravel - p;
     const PxgVec3 dpStick = toTarget - staticNormal * (pxgDot(staticNormal, toTarget) + bestGap);
     const PxgVec3 dsFree = dpNoFric - dpStick;
     const float dsLen = sqrt(pxgDot(dsFree, dsFree));
-    const float cap = t.rows[bestRow].friction * (-fn);
+    const float cap = t->rows[bestRow].friction * (-fn);
     float alpha = 1.0f;
     if (cap > 0.0f)
     {
@@ -1966,7 +1969,7 @@ void avbdSurfSolveStaticContactSym3Spv<let residualOnly : bool>(
     dp = dpStick + dsFree * alpha;
     if (residualOnly)
     {
-        const float rRho = t.rows[bestRow].rho;
+        const float rRho = t->rows[bestRow].rho;
         const PxgVec3 gT = g - staticNormal * pxgDot(staticNormal, g);
         const PxgVec3 slipVec = (toTarget * -1.0f) + staticNormal * pxgDot(staticNormal, toTarget);
         const float slipLen = sqrt(pxgDot(slipVec, slipVec));
@@ -1995,143 +1998,153 @@ void avbdSurfSolveStaticContactSym3Spv<let residualOnly : bool>(
 }
 
 [noinline]
-void avbdSurfBuildOgcSpv(AvbdSurfTableSpv t, AvbdSurfClothViewSpv fc, float dt, uint tid, uint stride)
+void avbdSurfBuildOgcSpv(AvbdSurfTableSpv* t, AvbdSurfClothViewSpv fc, float dt, uint tid, uint stride)
 {
+    const bool ogcEnabled = (t->disableSelfCollision == 0u) && (uint64_t(t->featureCount) != 0ull) && (t->featureCapacity > 0u);
     if (tid == 0u)
     {
-        t.featureCount[2] = t.featureCount[0];
-        *t.featureCount = 0u;
-        *t.forceFeatCount = 0u;
-        t.pairCount[0] = 0u;
-        t.pairCount[1] = 0u;
-        *t.planeCount = 0u;
+        if (uint64_t(t->featureCount) != 0ull)
+        {
+            t->featureCount[2] = t->featureCount[0];
+            *t->featureCount = 0u;
+        }
+        if (uint64_t(t->forceFeatCount) != 0ull) *t->forceFeatCount = 0u;
+        if (uint64_t(t->pairCount) != 0ull) { t->pairCount[0] = 0u; t->pairCount[1] = 0u; }
+        if (uint64_t(t->planeCount) != 0ull) *t->planeCount = 0u;
     }
     pxgStorageGroupBarrier();
-    if (*t.nrRows != 0u)
+    const uint topLvl = (t->numLevels > 0u) ? min(t->numLevels - 1u, 4u) : 0u;
+    if (*t->nrRows != 0u)
     {
-        const uint nr = min(*t.nrRows, t.capacity);
-        for (uint i = tid; i < t.levels[2].count; i += stride)
+        const uint nr = min(*t->nrRows, t->capacity);
+        const uint topCount = t->levels[topLvl].count;
+        for (uint i = tid; i < topCount; i += stride)
             avbdSurfRestrictElasticSpv(t, dt, i);
         pxgStorageGroupBarrier();
         for (uint i = tid; i < nr; i += stride)
             avbdSurfSeedRowSlipSpv(t, i);
         pxgStorageGroupBarrier();
-        for (uint v = tid; v < t.count; v += stride)
-            t.residual[v] = avbdSurfSlipSeedSpv(t, v);
+        for (uint v = tid; v < t->count; v += stride)
+            t->residual[v] = avbdSurfSlipSeedSpv(t, v);
         pxgStorageGroupBarrier();
-        for (uint i = tid; i < t.levels[0].count; i += stride)
+        for (uint i = tid; i < t->levels[0].count; i += stride)
             avbdSurfRestrictSlipSpv(t, i);
         pxgStorageGroupBarrier();
     }
-    const uint prevTotalFeat = t.featureCount[2];
-    for (uint v = tid; v < t.count; v += stride)
+    const uint prevTotalFeat = ogcEnabled ? t->featureCount[2] : 0u;
+    for (uint v = tid; v < t->count; v += stride)
     {
-        const uint prevSelf = t.selfCounts[v];
-        const uint4 prevRange = t.planeRanges[v];
-        const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
-        t.selfHeads[v] = PXG_MAX_U32;
-        t.selfCounts[v] = 0u;
-        const PxgVec3 start = t.state[v].start;
-        const float invM = t.state[v].invMass;
+        const PxgVec3 start = t->state[v].start;
+        const float invM = t->state[v].invMass;
         const PxgVec3 sd = (invM > 0.0f)
             ? avbdSurfPredictOnSupportSpv(t, fc.positionInvMass, v)
             : start;
-        t.seeds[v] = sd;
-        const float dxEl = t.snapshot[v].x;
-        t.planeRanges[v].w = asuint(avbdSurfComputeVertRadius(
-            t.radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, t.featureCapacity,
-            t.heads[v] != PXG_MAX_U32, invM));
+        t->seeds[v] = sd;
+        if (ogcEnabled)
+        {
+            const uint prevSelf = t->selfCounts[v];
+            const uint4 prevRange = t->planeRanges[v];
+            const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
+            t->selfHeads[v] = PXG_MAX_U32;
+            t->selfCounts[v] = 0u;
+            const float dxEl = t->snapshot[v].x;
+            t->planeRanges[v].w = asuint(avbdSurfComputeVertRadius(
+                t->radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, t->featureCapacity,
+                t->heads[v] != PXG_MAX_U32, invM));
+        }
     }
     pxgStorageGroupBarrier();
-    for (uint f = tid; f < t.faces; f += stride)
+    if (!ogcEnabled)
+        return;
+    for (uint f = tid; f < t->faces; f += stride)
         avbdSurfBoundFaceSpv(t, f, fc.triVertIndices, dt);
     pxgStorageGroupBarrier();
-    for (uint l = tid; l < t.leaves; l += stride)
+    for (uint l = tid; l < t->leaves; l += stride)
         avbdSurfBoundLeafSpv(t, l);
     pxgStorageGroupBarrier();
-    for (uint base = t.leaves >> 1u; base > 0u; base >>= 1u)
+    for (uint base = t->leaves >> 1u; base > 0u; base >>= 1u)
     {
         for (uint j = tid; j < base; j += stride)
         {
             const uint node = base + j;
-            t.boxes[node] = avbdSurfBoxMerge(t.boxes[2u * node], t.boxes[2u * node + 1u]);
+            t->boxes[node] = avbdSurfBoxMerge(t->boxes[2u * node], t->boxes[2u * node + 1u]);
         }
         pxgStorageGroupBarrier();
     }
-    for (uint a = tid; a < t.faces; a += stride)
+    for (uint a = tid; a < t->faces; a += stride)
         avbdSurfCollectPairsSpv(t, a);
     pxgStorageGroupBarrier();
-    const uint pCount = t.pairCount[0];
-    if (pCount > t.pairCapacity)
+    const uint pCount = t->pairCount[0];
+    if (pCount > t->pairCapacity)
         return;
     for (uint j = tid; j < pCount; j += stride)
     {
-        const uint2 pair = t.pairs[j];
+        const uint2 pair = t->pairs[j];
         avbdSurfQueryPairSpv(t, fc.triVertIndices, pair.x, pair.y, dt);
     }
     pxgStorageGroupBarrier();
-    if (t.diagnostics[3] != 0u)
+    if (pxgAtomicAdd(t->diagnostics + 3u, 0u) != 0u)
         return;
-    for (uint v = tid; v < t.count; v += stride)
+    for (uint v = tid; v < t->count; v += stride)
         avbdSurfPackPlaneRangeSpv(t, v);
     pxgStorageGroupBarrier();
     if (tid == 0u)
     {
-        const uint fcNow = *t.featureCount;
-        const uint ffNow = *t.forceFeatCount;
-        const uint plNow = *t.planeCount;
-        avbdSurfAtomicMaxSpv(t.diagnostics + 4u, fcNow);
+        const uint fcNow = *t->featureCount;
+        const uint ffNow = *t->forceFeatCount;
+        const uint plNow = *t->planeCount;
+        avbdSurfAtomicMaxSpv(t->diagnostics + 4u, fcNow);
         if (fcNow != 0u)
-            pxgAtomicAdd(t.diagnostics + 5u, 1u);
-        if (uint64_t(t.failure) != 0ull &&
-            (fcNow > (t.featureCapacity / 5u) * 3u ||
-             ffNow > (t.featureCapacity / 5u) * 3u ||
-             pCount > (t.pairCapacity / 5u) * 3u ||
-             plNow > ((6u * t.featureCapacity) / 5u) * 3u))
-            pxgAtomicOr(t.failure + 2u, 1u << (t.slot & 31u));
+            pxgAtomicAdd(t->diagnostics + 5u, 1u);
+        if (uint64_t(t->failure) != 0ull &&
+            (fcNow > (t->featureCapacity / 5u) * 3u ||
+             ffNow > (t->featureCapacity / 5u) * 3u ||
+             pCount > (t->pairCapacity / 5u) * 3u ||
+             plNow > ((6u * t->featureCapacity) / 5u) * 3u))
+            pxgAtomicOr(t->failure + 2u, 1u << (t->slot & 31u));
     }
 }
 
 void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
-    AvbdSurfTableSpv t, float4* posArr, uint id,
+    AvbdSurfTableSpv* t, float4* posArr, uint id,
     float dt, bool substepped, AvbdGpuLivePose* livePoses)
 {
-    const float4 stS = t.startInvMass[id];
+    const float4 stS = t->startInvMass[id];
     const float invMass = stS.w;
     if (invMass == 0.0f)
     {
         if (residualOnly)
         {
-            t.residual[id] = pxgVec3Zero();
-            t.supportNormals[id] = pxgVec3Zero();
-            t.snapshot[id] = pxgVec3Zero();
+            t->residual[id] = pxgVec3Zero();
+            t->supportNormals[id] = pxgVec3Zero();
+            t->snapshot[id] = pxgVec3Zero();
         }
         return;
     }
     const PxgVec3 stStart = pxgVec3(stS.x, stS.y, stS.z);
-    const float4 stH = t.hatPos[id];
+    const float4 stH = t->hatPos[id];
     const PxgVec3 stHat = pxgVec3(stH.x, stH.y, stH.z);
     const float4 pf = posArr[id];
     const PxgVec3 p = pxgVec3(pf.x, pf.y, pf.z);
     const float inertia = 1.0f / (dt * dt * invMass);
     (void)substepped;
     PxgVec3 g = (p - stHat) * inertia;
-    const uint headRef = t.heads[id];
+    const uint headRef = t->heads[id];
     const bool needMetric = (!residualOnly) || (headRef != PXG_MAX_U32);
     AvbdSurfSym3 H = avbdSurfSym3Diag(inertia);
     float extraStiff = 0.0f;
 
     // 1. Corotated membrane triangles (separate branch-free 16B SoA loop)
-    const uint tBeg = t.triOffsets[id];
-    const uint tEnd = t.triOffsets[id + 1u];
+    const uint tBeg = t->triOffsets[id];
+    const uint tEnd = t->triOffsets[id + 1u];
     for (uint j = tBeg; j < tEnd; ++j)
     {
-        const uint ref = t.triRefs[j];
+        const uint ref = t->triRefs[j];
         const uint triId = ref >> 2u;
         const uint k = ref & 3u;
-        const uint4 tn = t.triNodes[triId];
-        const float4 sh = t.triShape[triId];
-        const float4 tm = t.triMat[triId];
+        const uint4 tn = t->triNodes[triId];
+        const float4 sh = t->triShape[triId];
+        const float4 tm = t->triMat[triId];
         const PxgVec3 x0 = (k == 0u) ? p : pxgVec3(posArr[tn.x].x, posArr[tn.x].y, posArr[tn.x].z);
         const PxgVec3 x1 = (k == 1u) ? p : pxgVec3(posArr[tn.y].x, posArr[tn.y].y, posArr[tn.y].z);
         const PxgVec3 x2 = (k == 2u) ? p : pxgVec3(posArr[tn.z].x, posArr[tn.z].y, posArr[tn.z].z);
@@ -2139,17 +2152,17 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
         const float skY = (k == 0u) ? (-(sh.y + sh.w)) : ((k == 1u) ? sh.y : sh.w);
         if (!avbdSurfMembraneCompactSym3(needMetric, sh, tm.x, tm.y, x0, x1, x2, skX, skY, g, H))
         {
-            pxgAtomicOr(t.diagnostics + 3u, 0x10u);
+            pxgAtomicOr(t->diagnostics + 3u, 0x10u);
             return;
         }
-        if (!lean && t.elasticDamp > 0.0f)
+        if (!lean && t->elasticDamp > 0.0f)
         {
-            const float eta = t.elasticDamp / dt;
+            const float eta = t->elasticDamp / dt;
             const PxgVec3 a = (x1 - x0) * sh.x + (x2 - x0) * sh.z;
             const PxgVec3 b = (x1 - x0) * sh.y + (x2 - x0) * sh.w;
-            const float4 s0f = t.startInvMass[tn.x];
-            const float4 s1f = t.startInvMass[tn.y];
-            const float4 s2f = t.startInvMass[tn.z];
+            const float4 s0f = t->startInvMass[tn.x];
+            const float4 s1f = t->startInvMass[tn.y];
+            const float4 s2f = t->startInvMass[tn.z];
             const PxgVec3 s0 = pxgVec3(s0f.x, s0f.y, s0f.z);
             const PxgVec3 s1 = pxgVec3(s1f.x, s1f.y, s1f.z);
             const PxgVec3 s2 = pxgVec3(s2f.x, s2f.y, s2f.z);
@@ -2177,30 +2190,30 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
     }
 
     // 2. Dihedral bending hinges (separate branch-free 16B SoA loop)
-    const uint hBeg = t.hingeOffsets[id];
-    const uint hEnd = t.hingeOffsets[id + 1u];
+    const uint hBeg = t->hingeOffsets[id];
+    const uint hEnd = t->hingeOffsets[id + 1u];
     for (uint j = hBeg; j < hEnd; ++j)
     {
-        const uint ref = t.hingeRefs[j];
+        const uint ref = t->hingeRefs[j];
         const uint hId = ref >> 2u;
         const uint k = ref & 3u;
-        const uint4 hn = t.hingeNodes[hId];
-        const float4 hr = t.hingeRest[hId];
+        const uint4 hn = t->hingeNodes[hId];
+        const float4 hr = t->hingeRest[hId];
         const PxgVec3 x0 = (k == 0u) ? p : pxgVec3(posArr[hn.x].x, posArr[hn.x].y, posArr[hn.x].z);
         const PxgVec3 x1 = (k == 1u) ? p : pxgVec3(posArr[hn.y].x, posArr[hn.y].y, posArr[hn.y].z);
         const PxgVec3 x2 = (k == 2u) ? p : pxgVec3(posArr[hn.z].x, posArr[hn.z].y, posArr[hn.z].z);
         const PxgVec3 x3 = (k == 3u) ? p : pxgVec3(posArr[hn.w].x, posArr[hn.w].y, posArr[hn.w].z);
         if (!avbdSurfHingeCompactSym3(needMetric, x0, x1, x2, x3, hr, k, g, H))
         {
-            pxgAtomicOr(t.diagnostics + 3u, 0x20u);
+            pxgAtomicOr(t->diagnostics + 3u, 0x20u);
             return;
         }
-        if (!lean && t.bendDamp > 0.0f && hr.x > 0.0f)
+        if (!lean && t->bendDamp > 0.0f && hr.x > 0.0f)
         {
-            const float4 s0f = t.startInvMass[hn.x];
-            const float4 s1f = t.startInvMass[hn.y];
-            const float4 s2f = t.startInvMass[hn.z];
-            const float4 s3f = t.startInvMass[hn.w];
+            const float4 s0f = t->startInvMass[hn.x];
+            const float4 s1f = t->startInvMass[hn.y];
+            const float4 s2f = t->startInvMass[hn.z];
+            const float4 s3f = t->startInvMass[hn.w];
             const PxgVec3 s0 = pxgVec3(s0f.x, s0f.y, s0f.z);
             const PxgVec3 s1 = pxgVec3(s1f.x, s1f.y, s1f.z);
             const PxgVec3 s2 = pxgVec3(s2f.x, s2f.y, s2f.z);
@@ -2232,7 +2245,7 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
                 const PxgVec3 dTheta =
                     nc0 * ((edgeW * pxgDot(axC, ec) - (w0 - w2) * lc) / rc0) +
                     nc1 * ((edgeW * pxgDot(axC, fc0) - (w1 - w2) * lc) / rc1);
-                const float kd = hr.x * (t.bendDamp / dt);
+                const float kd = hr.x * (t->bendDamp / dt);
                 g = g + dTheta * (kd * dSin);
                 if (residualOnly) extraStiff += kd * pxgDot(dTheta, dTheta);
                 if (needMetric) avbdSurfSym3AddOuter(H, dTheta, kd);
@@ -2241,24 +2254,26 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
     }
 
     // 3. OGC self-contact forces (dense 80B forceFeats AoS + displacement snapshot4)
-    const uint4 range = t.planeRanges[id];
-    const uint myColor = (!residualOnly && range.x < range.z) ? t.nodeColor[id] : 0u;
+    if (t->disableSelfCollision == 0u && uint64_t(t->planeRanges) != 0ull && uint64_t(t->forceFeats) != 0ull)
+    {
+    const uint4 range = t->planeRanges[id];
+    const uint myColor = (!residualOnly && range.x < range.z) ? t->nodeColor[id] : 0u;
     const PxgVec3 selfDisp = p - stStart;
     for (uint j = range.x; j < range.z; ++j)
     {
-        const uint ref = t.forceRefs[j];
+        const uint ref = t->forceRefs[j];
         const uint fIdx = ref >> 3u;
         const bool second = (ref & 4u) != 0u;
         const uint k = ref & 3u;
         const uint fb = fIdx * 5u;
-        const float4 ng = t.forceFeats[fb + 0u];
-        const float4 waR = t.forceFeats[fb + 1u];
-        const float4 wbD = t.forceFeats[fb + 2u];
-        const uint4 id0 = ((uint4*)t.forceFeats)[fb + 3u];
-        const uint4 id1 = ((uint4*)t.forceFeats)[fb + 4u];
+        const float4 ng = t->forceFeats[fb + 0u];
+        const float4 waR = t->forceFeats[fb + 1u];
+        const float4 wbD = t->forceFeats[fb + 2u];
+        const uint4 id0 = ((uint4*)t->forceFeats)[fb + 3u];
+        const uint4 id1 = ((uint4*)t->forceFeats)[fb + 4u];
         const PxgVec3 rn = pxgVec3(ng.x, ng.y, ng.z);
         const float gap = ng.w + avbdSurfSelfMotionForceSpv(t, id0, id1, id, selfDisp, rn, waR, wbD);
-        const AvbdSurfOgcAct env = avbdSurfOgcNormalEnvelope(gap, wbD.w, waR.w, t.ogcSep, waR.w);
+        const AvbdSurfOgcAct env = avbdSurfOgcNormalEnvelope(gap, wbD.w, waR.w, t->ogcSep, waR.w);
         if (env.force > 0.0f)
         {
             const float4 w4 = second ? wbD : waR;
@@ -2281,16 +2296,17 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
                 else
                 {
                     sameWeight = 0.0f;
-                    if (waR.x != 0.0f && t.nodeColor[id0.x] == myColor) sameWeight += abs(waR.x);
-                    if (waR.y != 0.0f && t.nodeColor[id0.y] == myColor) sameWeight += abs(waR.y);
-                    if (waR.z != 0.0f && t.nodeColor[id0.z] == myColor) sameWeight += abs(waR.z);
-                    if (wbD.x != 0.0f && t.nodeColor[id0.w] == myColor) sameWeight += abs(wbD.x);
-                    if (wbD.y != 0.0f && t.nodeColor[id1.x] == myColor) sameWeight += abs(wbD.y);
-                    if (wbD.z != 0.0f && t.nodeColor[id1.y] == myColor) sameWeight += abs(wbD.z);
+                    if (waR.x != 0.0f && t->nodeColor[id0.x] == myColor) sameWeight += abs(waR.x);
+                    if (waR.y != 0.0f && t->nodeColor[id0.y] == myColor) sameWeight += abs(waR.y);
+                    if (waR.z != 0.0f && t->nodeColor[id0.z] == myColor) sameWeight += abs(waR.z);
+                    if (wbD.x != 0.0f && t->nodeColor[id0.w] == myColor) sameWeight += abs(wbD.x);
+                    if (wbD.y != 0.0f && t->nodeColor[id1.x] == myColor) sameWeight += abs(wbD.y);
+                    if (wbD.z != 0.0f && t->nodeColor[id1.y] == myColor) sameWeight += abs(wbD.z);
                 }
                 avbdSurfSym3AddOuter(H, rn, abs(w) * sameWeight * env.hessian);
             }
         }
+    }
     }
 
     const float guard = 8.0f * AVBD_SURF_EPS_F32 * (1.0f + avbdSurfVec3AbsMax(p));
@@ -2299,22 +2315,22 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
     {
         const uint rIdx = ref / 3u;
         const uint k = ref % 3u;
-        const uint isDyn = lean ? 0u : t.rows[rIdx].isDynamic;
-        const uint arity = t.rows[rIdx].arity;
+        const uint isDyn = lean ? 0u : t->rows[rIdx].isDynamic;
+        const uint arity = t->rows[rIdx].arity;
         if (isDyn == 0u && arity == 1u)
         {
             hasStaticPlane = true;
         }
         else
         {
-            const PxgVec3 wts = t.rows[rIdx].weights;
+            const PxgVec3 wts = t->rows[rIdx].weights;
             const float w = avbdSurfVec3Comp(wts, k);
             if (abs(w) > 1.0e-6f)
             {
-                const PxgVec3 rn = t.rows[rIdx].normal;
+                const PxgVec3 rn = t->rows[rIdx].normal;
                 PxgVec3 f;
                 float sn, stVal;
-                avbdSurfForce(rn, t.rows[rIdx].gap, t.rows[rIdx].rho, t.rows[rIdx].dual, t.rows[rIdx].friction,
+                avbdSurfForce(rn, t->rows[rIdx].gap, t->rows[rIdx].rho, t->rows[rIdx].dual, t->rows[rIdx].friction,
                     avbdSurfDeltaByIdxSpv(t, rIdx, posArr), f, sn, stVal);
                 g = g + f * w;
                 const float w2 = w * w;
@@ -2326,14 +2342,14 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
                 }
             }
         }
-        ref = t.rows[rIdx].next[k];
+        ref = t->rows[rIdx].next[k];
     }
 
-    if (!lean && uint64_t(t.attachHeads) != 0ull && uint64_t(t.attachRows) != 0ull)
+    if (!lean && uint64_t(t->attachHeads) != 0ull && uint64_t(t->attachRows) != 0ull)
     {
-        for (uint ref = t.attachHeads[id]; ref != PXG_MAX_U32;)
+        for (uint ref = t->attachHeads[id]; ref != PXG_MAX_U32;)
         {
-            const AvbdSurfAttachRowSpv aRow = t.attachRows[ref / 3u];
+            const AvbdSurfAttachRowSpv aRow = t->attachRows[ref / 3u];
             const uint k = ref % 3u;
             const float w = avbdSurfVec3Comp(aRow.weights, k);
             PxgVec3 xc = pxgVec3Zero();
@@ -2350,11 +2366,11 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
         }
     }
 
-    if (!lean && uint64_t(t.coupleHeads) != 0ull && uint64_t(t.couplingRows) != 0ull)
+    if (!lean && uint64_t(t->coupleHeads) != 0ull && uint64_t(t->couplingRows) != 0ull)
     {
-        for (uint ref = t.coupleHeads[id]; ref != PXG_MAX_U32;)
+        for (uint ref = t->coupleHeads[id]; ref != PXG_MAX_U32;)
         {
-            const AvbdGpuCouplingRow row = t.couplingRows[ref >> 2u];
+            const AvbdGpuCouplingRow row = t->couplingRows[ref >> 2u];
             const uint k = ref & 3u;
             if ((row.flags & AVBD_COUPLE_ACTIVE) != 0u && row.rho > 0.0f)
             {
@@ -2373,7 +2389,7 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
                     {
                         const uint mv = row.nodes[m];
                         const float4 pm = posArr[mv];
-                        const float4 sm = t.startInvMass[mv];
+                        const float4 sm = t->startInvMass[mv];
                         delta = delta + (pxgVec3(pm.x, pm.y, pm.z) - pxgVec3(sm.x, sm.y, sm.z)) * row.weights[m];
                     }
                     const AvbdSoftContactEval ev = avbdSoftEvalContactForceSpv(row, n, delta);
@@ -2405,11 +2421,11 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
         }
     }
 
-    if (!lean && uint64_t(t.femAttachHeads) != 0ull && uint64_t(t.femAttachRows) != 0ull)
+    if (!lean && uint64_t(t->femAttachHeads) != 0ull && uint64_t(t->femAttachRows) != 0ull)
     {
-        for (uint ref = t.femAttachHeads[id]; ref != PXG_MAX_U32;)
+        for (uint ref = t->femAttachHeads[id]; ref != PXG_MAX_U32;)
         {
-            const AvbdGpuFemAttachRow fRow = t.femAttachRows[ref >> 3u];
+            const AvbdGpuFemAttachRow fRow = t->femAttachRows[ref >> 3u];
             const uint side = (ref >> 2u) & 1u;
             const uint k = ref & 3u;
             if ((fRow.flags & AVBD_FEM_ATT_ACTIVE) != 0u && fRow.rho > 0.0f)
@@ -2451,9 +2467,9 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
         }
     }
 
-    if (!lean && uint64_t(t.particleFemLoads) != 0ull)
+    if (!lean && uint64_t(t->particleFemLoads) != 0ull)
     {
-        const AvbdGpuParticleFemVertLoad ld = t.particleFemLoads[id];
+        const AvbdGpuParticleFemVertLoad ld = t->particleFemLoads[id];
         const float hTrace = ld.h00 + ld.h11 + ld.h22;
         if (hTrace > 0.0f || ld.gx != 0.0f || ld.gy != 0.0f || ld.gz != 0.0f)
         {
@@ -2480,7 +2496,7 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
         AvbdSurfSym3 L;
         if (!avbdSurfFactorSym3(H, L, inertia) || !avbdSurfApplySym3(L, g, dp))
         {
-            pxgAtomicOr(t.diagnostics + 3u, 0x40u);
+            pxgAtomicOr(t->diagnostics + 3u, 0x40u);
             return;
         }
         if (hasStaticPlane)
@@ -2492,9 +2508,9 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
     {
         if (hasStaticResidual)
         {
-            t.supportNormals[id] = staticNormal;
-            t.residual[id] = staticResidual;
-            t.snapshot[id] = pxgVec3(extraStiff, 0.0f, 0.0f);
+            t->supportNormals[id] = staticNormal;
+            t->residual[id] = staticResidual;
+            t->snapshot[id] = pxgVec3(extraStiff, 0.0f, 0.0f);
             return;
         }
         PxgVec3 normal = pxgVec3Zero();
@@ -2502,21 +2518,21 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
         for (uint ref = headRef; ref != PXG_MAX_U32;)
         {
             const uint rIdx = ref / 3u;
-            const PxgVec3 rn = t.rows[rIdx].normal;
-            const uint isDyn = lean ? 0u : t.rows[rIdx].isDynamic;
-            const uint arity = t.rows[rIdx].arity;
+            const PxgVec3 rn = t->rows[rIdx].normal;
+            const uint isDyn = lean ? 0u : t->rows[rIdx].isDynamic;
+            const uint arity = t->rows[rIdx].arity;
             const float gap = (isDyn != 0u || arity != 1u)
-                ? (t.rows[rIdx].gap + pxgDot(avbdSurfDeltaSnapSpv(t, rIdx), rn))
-                : (pxgDot(rn, p - t.rows[rIdx].endPoint) - t.rows[rIdx].restOffset);
+                ? (t->rows[rIdx].gap + pxgDot(avbdSurfDeltaSnapSpv(t, rIdx), rn))
+                : (pxgDot(rn, p - t->rows[rIdx].endPoint) - t->rows[rIdx].restOffset);
             const float load = pxgDot(rn, g);
             if (gap <= guard && load > inward) { normal = rn; inward = load; }
-            ref = t.rows[rIdx].next[ref % 3u];
+            ref = t->rows[rIdx].next[ref % 3u];
         }
-        if (!lean && uint64_t(t.coupleHeads) != 0ull && uint64_t(t.couplingRows) != 0ull)
+        if (!lean && uint64_t(t->coupleHeads) != 0ull && uint64_t(t->couplingRows) != 0ull)
         {
-            for (uint ref = t.coupleHeads[id]; ref != PXG_MAX_U32;)
+            for (uint ref = t->coupleHeads[id]; ref != PXG_MAX_U32;)
             {
-                const AvbdGpuCouplingRow row = t.couplingRows[ref >> 2u];
+                const AvbdGpuCouplingRow row = t->couplingRows[ref >> 2u];
                 if ((row.flags & (AVBD_COUPLE_ACTIVE | AVBD_COUPLE_CONTACT)) ==
                     (AVBD_COUPLE_ACTIVE | AVBD_COUPLE_CONTACT))
                 {
@@ -2532,7 +2548,7 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
                     {
                         const uint mv = row.nodes[m];
                         const float4 pm = posArr[mv];
-                        const float4 sm = t.startInvMass[mv];
+                        const float4 sm = t->startInvMass[mv];
                         delta = delta + (pxgVec3(pm.x, pm.y, pm.z) - pxgVec3(sm.x, sm.y, sm.z)) * row.weights[m];
                     }
                     const float gap = row.gap + pxgDot(delta, n);
@@ -2542,9 +2558,9 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
                 ref = row.next[ref & 3u];
             }
         }
-        t.supportNormals[id] = normal;
-        t.residual[id] = g - normal * inward;
-        t.snapshot[id] = pxgVec3(extraStiff, 0.0f, 0.0f);
+        t->supportNormals[id] = normal;
+        t->residual[id] = g - normal * inward;
+        t->snapshot[id] = pxgVec3(extraStiff, 0.0f, 0.0f);
         return;
     }
 
@@ -2554,7 +2570,7 @@ void avbdSurfSolveNodeImplSpv<let residualOnly : bool, let lean : bool>(
 }
 
 void avbdSurfSolveNodeSpv(
-    bool residualOnly, AvbdSurfTableSpv t, float4* posArr, uint id,
+    bool residualOnly, AvbdSurfTableSpv* t, float4* posArr, uint id,
     float dt, bool substepped, AvbdGpuLivePose* livePoses)
 {
     if (residualOnly)
@@ -2563,143 +2579,149 @@ void avbdSurfSolveNodeSpv(
         avbdSurfSolveNodeImplSpv<false, false>(t, posArr, id, dt, substepped, livePoses);
 }
 
-void avbdSurfSeedSpv(AvbdSurfTableSpv t, float4* posArr, uint tid, uint stride)
+void avbdSurfSeedSpv(AvbdSurfTableSpv* t, float4* posArr, uint tid, uint stride)
 {
-    for (uint i = tid; i < t.count; i += stride)
+    for (uint i = tid; i < t->count; i += stride)
     {
-        const float4 st4 = t.startInvMass[i];
-        const float guard = t.hatPos[i].w;
+        const float4 st4 = t->startInvMass[i];
+        const float guard = t->hatPos[i].w;
         const PxgVec3 start = pxgVec3(st4.x, st4.y, st4.z);
         const PxgVec3 p = (st4.w > 0.0f)
-            ? avbdSurfProjectOgcFastSpv<true, false>(t, posArr, i, t.seeds[i], start)
+            ? avbdSurfProjectOgcFastSpv<true, false>(t, posArr, i, t->seeds[i], start)
             : start;
         posArr[i] = float4(p.x, p.y, p.z, st4.w);
-        t.snapshot4[i] = float4(p.x - start.x, p.y - start.y, p.z - start.z, guard);
+        t->snapshot4[i] = float4(p.x - start.x, p.y - start.y, p.z - start.z, guard);
     }
 }
 
-void avbdSurfRestrictBasisSpv(AvbdSurfTableSpv t, float4* posArr, float dt, AvbdSurfLevelSpv level, uint i)
+void avbdSurfRestrictBasisSpv(AvbdSurfTableSpv* t, float4* posArr, float dt, uint lvlIdx, uint i)
 {
     (void)posArr;
+    AvbdSurfLevelSpv* level = &t->levels[lvlIdx];
     PxgVec3 g = pxgVec3Zero();
-    const uint beg = level.offsets[i];
-    const uint end = level.offsets[i + 1u];
+    const uint beg = level->offsets[i];
+    const uint end = level->offsets[i + 1u];
     float mass = 0.0f;
     float extraStiff = 0.0f;
     for (uint j = beg; j < end; ++j)
     {
-        const AvbdSurfBasisTermSpv term = level.terms[j];
-        const float inv = t.state[term.vertex].invMass;
+        const AvbdSurfBasisTermSpv term = level->terms[j];
+        const float inv = t->state[term.vertex].invMass;
         if (inv > 0.0f)
         {
-            g = g + t.residual[term.vertex] * term.weight;
+            g = g + t->residual[term.vertex] * term.weight;
             mass += term.weight / inv;
-            extraStiff += t.snapshot[term.vertex].x * term.weight;
+            extraStiff += t->snapshot[term.vertex].x * term.weight;
         }
     }
-    const float dampFactor = 1.0f + max(0.0f, t.elasticDamp / dt);
-    const float diag = level.diagonal[i] * dampFactor + extraStiff + mass / (dt * dt);
-    level.delta[i] = (diag > 0.0f) ? (g * (-1.0f / diag)) : pxgVec3Zero();
+    const float dampFactor = 1.0f + max(0.0f, t->elasticDamp / dt);
+    const float diag = level->diagonal[i] * dampFactor + extraStiff + mass / (dt * dt);
+    level->delta[i] = (diag > 0.0f) ? (g * (-1.0f / diag)) : pxgVec3Zero();
 }
 
-PxgVec3 avbdSurfProlongBasisPosSpv(AvbdSurfTableSpv t, float4* posArr, AvbdSurfLevelSpv level, uint v)
+PxgVec3 avbdSurfProlongBasisPosSpv(AvbdSurfTableSpv* t, float4* posArr, uint lvlIdx, uint v)
 {
     const float4 xf = posArr[v];
     const PxgVec3 x = pxgVec3(xf.x, xf.y, xf.z);
     if (xf.w == 0.0f)
         return x;
-    const AvbdSurfBasisNodeSpv b = level.interpolation[v];
+    AvbdSurfLevelSpv* level = &t->levels[lvlIdx];
+    const AvbdSurfBasisNodeSpv b = level->interpolation[v];
     PxgVec3 delta = pxgVec3Zero();
     for (uint k = 0u; k < 4u; ++k)
-        delta = delta + level.delta[b.id[k]] * b.w[k];
-    const PxgVec3 normal = t.supportNormals[v];
+        delta = delta + level->delta[b.id[k]] * b.w[k];
+    const PxgVec3 normal = t->supportNormals[v];
     delta = delta - normal * pxgDot(normal, delta);
     const PxgVec3 cand = avbdSurfAdmissibleRigidSpv(false, t, posArr, v, x + delta);
     return avbdSurfProjectOgcFastSpv<false, true>(t, posArr, v, cand, x);
 }
 
-[noinline]
+// Keep inline inside [noinline] avbdSurfPrimalSpv: nested DontInline functions containing
+// workgroup barriers trigger NVIDIA Vulkan Lovelace INSTRUCTION_POINTER_INVALID faults.
 void avbdSurfBasisPrimalSpv(
-    AvbdSurfTableSpv t, float4* posArr, float dt,
-    uint tid, uint stride, AvbdSurfLevelSpv level, AvbdGpuLivePose* livePoses)
+    AvbdSurfTableSpv* t, float4* posArr, float dt,
+    uint tid, uint stride, uint lvlIdx, AvbdGpuLivePose* livePoses)
 {
-    for (uint v = tid; v < t.count; v += stride)
+    for (uint v = tid; v < t->count; v += stride)
         avbdSurfSolveNodeSpv(true, t, posArr, v, dt, false, livePoses);
     pxgStorageGroupBarrier();
-    for (uint i = tid; i < level.count; i += stride)
-        avbdSurfRestrictBasisSpv(t, posArr, dt, level, i);
+    const uint levelCount = t->levels[lvlIdx].count;
+    for (uint i = tid; i < levelCount; i += stride)
+        avbdSurfRestrictBasisSpv(t, posArr, dt, lvlIdx, i);
     pxgStorageGroupBarrier();
-    for (uint v = tid; v < t.count; v += stride)
-        t.residual[v] = avbdSurfProlongBasisPosSpv(t, posArr, level, v);
+    for (uint v = tid; v < t->count; v += stride)
+        t->residual[v] = avbdSurfProlongBasisPosSpv(t, posArr, lvlIdx, v);
     pxgStorageGroupBarrier();
-    for (uint v = tid; v < t.count; v += stride)
+    for (uint v = tid; v < t->count; v += stride)
     {
         const float4 xf = posArr[v];
-        const float4 st = t.startInvMass[v];
-        const float guard = t.hatPos[v].w;
+        const float4 st = t->startInvMass[v];
+        const float guard = t->hatPos[v].w;
         if (xf.w != 0.0f)
         {
-            const PxgVec3 r = t.residual[v];
+            const PxgVec3 r = t->residual[v];
             posArr[v] = float4(r.x, r.y, r.z, xf.w);
-            t.snapshot4[v] = float4(r.x - st.x, r.y - st.y, r.z - st.z, guard);
+            t->snapshot4[v] = float4(r.x - st.x, r.y - st.y, r.z - st.z, guard);
         }
         else
         {
-            t.snapshot4[v] = float4(0.0f, 0.0f, 0.0f, guard);
+            t->snapshot4[v] = float4(0.0f, 0.0f, 0.0f, guard);
         }
     }
     pxgStorageGroupBarrier();
 }
 
-void avbdSurfRecenterEndPlanesSpv(AvbdSurfTableSpv t, uint tid, uint stride)
+void avbdSurfRecenterEndPlanesSpv(AvbdSurfTableSpv* t, uint tid, uint stride)
 {
-    const uint cnt = min(*t.featureCount, t.featureCapacity);
+    if (t->disableSelfCollision != 0u || uint64_t(t->featureCount) == 0ull || t->featureCapacity == 0u)
+        return;
+    const uint cnt = min(*t->featureCount, t->featureCapacity);
     for (uint j = tid; j < cnt; j += stride)
     {
-        const float4 ng = t.featNrmGap[j];
+        const float4 ng = t->featNrmGap[j];
         const PxgVec3 rn = pxgVec3(ng.x, ng.y, ng.z);
-        const uint4 ia = t.featIdsA[j];
-        const uint4 ib = t.featIdsB[j];
-        const float4 fa = t.featFlrA[j];
-        const float4 fb = t.featFlrB[j];
-        const float previous = t.planeShift[j];
+        const uint4 ia = t->featIdsA[j];
+        const uint4 ib = t->featIdsB[j];
+        const float4 fa = t->featFlrA[j];
+        const float4 fb = t->featFlrB[j];
+        const float previous = t->planeShift[j];
         float minA = PXG_MAX_F32;
         float minB = PXG_MAX_F32;
         {
-            const float4 d = t.snapshot4[ia.x];
+            const float4 d = t->snapshot4[ia.x];
             minA = min(minA, pxgDot(rn, pxgVec3(d.x, d.y, d.z)) - fa.x - d.w);
         }
         if (ia.w > 1u)
         {
-            const float4 d = t.snapshot4[ia.y];
+            const float4 d = t->snapshot4[ia.y];
             minA = min(minA, pxgDot(rn, pxgVec3(d.x, d.y, d.z)) - fa.y - d.w);
         }
         if (ia.w > 2u)
         {
-            const float4 d = t.snapshot4[ia.z];
+            const float4 d = t->snapshot4[ia.z];
             minA = min(minA, pxgDot(rn, pxgVec3(d.x, d.y, d.z)) - fa.z - d.w);
         }
         {
-            const float4 d = t.snapshot4[ib.x];
+            const float4 d = t->snapshot4[ib.x];
             minB = min(minB, -pxgDot(rn, pxgVec3(d.x, d.y, d.z)) - fb.x - d.w);
         }
         if (ib.w > 1u)
         {
-            const float4 d = t.snapshot4[ib.y];
+            const float4 d = t->snapshot4[ib.y];
             minB = min(minB, -pxgDot(rn, pxgVec3(d.x, d.y, d.z)) - fb.y - d.w);
         }
         if (ib.w > 2u)
         {
-            const float4 d = t.snapshot4[ib.z];
+            const float4 d = t->snapshot4[ib.z];
             minB = min(minB, -pxgDot(rn, pxgVec3(d.x, d.y, d.z)) - fb.z - d.w);
         }
-        t.planeShift[j] = previous + 0.5f * (max(0.0f, minA - previous) - max(0.0f, minB + previous));
+        t->planeShift[j] = previous + 0.5f * (max(0.0f, minA - previous) - max(0.0f, minB + previous));
     }
 }
 
 [noinline]
 void avbdSurfPrimalSpv(
-    AvbdSurfTableSpv t, float4* posArr, float dt, uint tid, uint stride,
+    AvbdSurfTableSpv* t, float4* posArr, float dt, uint tid, uint stride,
     uint iteration, uint totalIterations, bool substepped, AvbdGpuLivePose* livePoses)
 {
     if (iteration == 0u)
@@ -2708,46 +2730,47 @@ void avbdSurfPrimalSpv(
         {
             avbdSurfRecenterEndPlanesSpv(t, tid, stride);
             pxgStorageGroupBarrier();
-            for (uint v = tid; v < t.count; v += stride)
+            for (uint v = tid; v < t->count; v += stride)
             {
                 const float4 accepted = posArr[v];
                 if (accepted.w > 0.0f)
                 {
-                    const float4 st = t.startInvMass[v];
-                    const PxgVec3 np = avbdSurfProjectOgcSpv(true, t, posArr, v, t.seeds[v],
+                    const float4 st = t->startInvMass[v];
+                    const PxgVec3 np = avbdSurfProjectOgcSpv(true, t, posArr, v, t->seeds[v],
                         pxgVec3(accepted.x, accepted.y, accepted.z));
                     posArr[v] = float4(np.x, np.y, np.z, accepted.w);
-                    t.snapshot4[v] = float4(np.x - st.x, np.y - st.y, np.z - st.z, t.hatPos[v].w);
+                    t->snapshot4[v] = float4(np.x - st.x, np.y - st.y, np.z - st.z, t->hatPos[v].w);
                 }
             }
             pxgStorageGroupBarrier();
         }
     }
     const bool finalIter = (iteration + 1u >= totalIterations);
-    const uint numLevels = (t.levels[2].count < 16u) ? 2u : 3u;
+    const uint topLvl = (t->numLevels > 0u) ? min(t->numLevels - 1u, 4u) : 0u;
+    const uint numLevels = (topLvl > 1u && t->levels[topLvl].count < 16u) ? topLvl : (topLvl + 1u);
     if (finalIter)
     {
         avbdSurfRecenterEndPlanesSpv(t, tid, stride);
         pxgStorageGroupBarrier();
-        avbdSurfBasisPrimalSpv(t, posArr, dt, tid, stride, t.levels[0], livePoses);
+        avbdSurfBasisPrimalSpv(t, posArr, dt, tid, stride, 0u, livePoses);
     }
     avbdSurfRecenterEndPlanesSpv(t, tid, stride);
     pxgStorageGroupBarrier();
     const bool revColors = (iteration & 1u) != 0u;
-    for (uint ci = 0u; ci < t.colors; ++ci)
+    for (uint ci = 0u; ci < t->colors; ++ci)
     {
-        const uint c = revColors ? (t.colors - 1u - ci) : ci;
-        const uint cBeg = t.colorEnds[c];
-        const uint cEnd = t.colorEnds[c + 1u];
+        const uint c = revColors ? (t->colors - 1u - ci) : ci;
+        const uint cBeg = t->colorEnds[c];
+        const uint cEnd = t->colorEnds[c + 1u];
         for (uint j = cBeg + tid; j < cEnd; j += stride)
-            avbdSurfSolveNodeSpv(false, t, posArr, t.order[j], dt, substepped, livePoses);
+            avbdSurfSolveNodeSpv(false, t, posArr, t->order[j], dt, substepped, livePoses);
         pxgStorageGroupBarrier();
         for (uint j = cBeg + tid; j < cEnd; j += stride)
         {
-            const uint id = t.order[j];
+            const uint id = t->order[j];
             const float4 pf = posArr[id];
-            const float4 st = t.startInvMass[id];
-            t.snapshot4[id] = float4(pf.x - st.x, pf.y - st.y, pf.z - st.z, t.hatPos[id].w);
+            const float4 st = t->startInvMass[id];
+            t->snapshot4[id] = float4(pf.x - st.x, pf.y - st.y, pf.z - st.z, t->hatPos[id].w);
         }
         pxgStorageGroupBarrier();
     }
@@ -2756,60 +2779,59 @@ void avbdSurfPrimalSpv(
     {
         pxgStorageGroupBarrier();
         const uint lvlIdx = iteration % numLevels;
-        const AvbdSurfLevelSpv lvl = (lvlIdx == 0u) ? t.levels[0] : ((lvlIdx == 1u) ? t.levels[1] : t.levels[2]);
-        avbdSurfBasisPrimalSpv(t, posArr, dt, tid, stride, lvl, livePoses);
+        avbdSurfBasisPrimalSpv(t, posArr, dt, tid, stride, lvlIdx, livePoses);
         avbdSurfRecenterEndPlanesSpv(t, tid, stride);
     }
 }
 
-void avbdSurfDualExSpv(AvbdSurfTableSpv t, float4* posArr, uint tid, uint stride, float dynGrow, uint flags)
+void avbdSurfDualExSpv(AvbdSurfTableSpv* t, float4* posArr, uint tid, uint stride, float dynGrow, uint flags)
 {
     const bool doOgcDual = (flags & 1u) != 0u;
     const bool doRecenter = (flags & 2u) != 0u;
-    if (doOgcDual)
+    if (doOgcDual && t->disableSelfCollision == 0u && uint64_t(t->forceFeatCount) != 0ull && t->featureCapacity > 0u)
     {
-        const uint ffCount = min(*t.forceFeatCount, t.featureCapacity);
+        const uint ffCount = min(*t->forceFeatCount, t->featureCapacity);
         for (uint i = tid; i < ffCount; i += stride)
         {
             const uint fb = i * 5u;
-            const float4 ng = t.forceFeats[fb + 0u];
-            const float4 waR = t.forceFeats[fb + 1u];
-            const float4 wbD = t.forceFeats[fb + 2u];
-            const uint4 id0 = ((uint4*)t.forceFeats)[fb + 3u];
-            const uint4 id1 = ((uint4*)t.forceFeats)[fb + 4u];
+            const float4 ng = t->forceFeats[fb + 0u];
+            const float4 waR = t->forceFeats[fb + 1u];
+            const float4 wbD = t->forceFeats[fb + 2u];
+            const uint4 id0 = ((uint4*)t->forceFeats)[fb + 3u];
+            const uint4 id1 = ((uint4*)t->forceFeats)[fb + 4u];
             const PxgVec3 rn = pxgVec3(ng.x, ng.y, ng.z);
             PxgVec3 disp = pxgVec3Zero();
-            if (waR.x != 0.0f) { const float4 d = t.snapshot4[id0.x]; disp = disp + pxgVec3(d.x, d.y, d.z) * waR.x; }
-            if (waR.y != 0.0f) { const float4 d = t.snapshot4[id0.y]; disp = disp + pxgVec3(d.x, d.y, d.z) * waR.y; }
-            if (waR.z != 0.0f) { const float4 d = t.snapshot4[id0.z]; disp = disp + pxgVec3(d.x, d.y, d.z) * waR.z; }
-            if (wbD.x != 0.0f) { const float4 d = t.snapshot4[id0.w]; disp = disp + pxgVec3(d.x, d.y, d.z) * wbD.x; }
-            if (wbD.y != 0.0f) { const float4 d = t.snapshot4[id1.x]; disp = disp + pxgVec3(d.x, d.y, d.z) * wbD.y; }
-            if (wbD.z != 0.0f) { const float4 d = t.snapshot4[id1.y]; disp = disp + pxgVec3(d.x, d.y, d.z) * wbD.z; }
+            if (waR.x != 0.0f) { const float4 d = t->snapshot4[id0.x]; disp = disp + pxgVec3(d.x, d.y, d.z) * waR.x; }
+            if (waR.y != 0.0f) { const float4 d = t->snapshot4[id0.y]; disp = disp + pxgVec3(d.x, d.y, d.z) * waR.y; }
+            if (waR.z != 0.0f) { const float4 d = t->snapshot4[id0.z]; disp = disp + pxgVec3(d.x, d.y, d.z) * waR.z; }
+            if (wbD.x != 0.0f) { const float4 d = t->snapshot4[id0.w]; disp = disp + pxgVec3(d.x, d.y, d.z) * wbD.x; }
+            if (wbD.y != 0.0f) { const float4 d = t->snapshot4[id1.x]; disp = disp + pxgVec3(d.x, d.y, d.z) * wbD.y; }
+            if (wbD.z != 0.0f) { const float4 d = t->snapshot4[id1.y]; disp = disp + pxgVec3(d.x, d.y, d.z) * wbD.z; }
             const float gap = ng.w + pxgDot(rn, disp);
-            t.forceFeats[fb + 2u].w = -avbdSurfOgcNormalResolvent(-wbD.w - waR.w * gap, waR.w, t.ogcSep, waR.w);
+            t->forceFeats[fb + 2u].w = -avbdSurfOgcNormalResolvent(-wbD.w - waR.w * gap, waR.w, t->ogcSep, waR.w);
         }
     }
     if (doRecenter)
         avbdSurfRecenterEndPlanesSpv(t, tid, stride);
-    const uint rCount = min(*t.nrRows, t.capacity);
+    const uint rCount = min(*t->nrRows, t->capacity);
     for (uint i = tid; i < rCount; i += stride)
     {
-        const uint arity = t.rows[i].arity;
-        if (arity == 0u || t.rows[i].slot != t.slot) continue;
-        const PxgVec3 rn = t.rows[i].normal;
-        const float rRho = t.rows[i].rho;
+        const uint arity = t->rows[i].arity;
+        if (arity == 0u || t->rows[i].slot != t->slot) continue;
+        const PxgVec3 rn = t->rows[i].normal;
+        const float rRho = t->rows[i].rho;
         PxgVec3 force;
         float sn, stVal;
-        avbdSurfForce(rn, t.rows[i].gap, rRho, t.rows[i].dual, t.rows[i].friction, avbdSurfDeltaSnapSpv(t, i), force, sn, stVal);
-        t.rows[i].dual = force;
-        if (t.rows[i].isDynamic != 0u && sn > 0.0f)
-            t.rows[i].rho = min(rRho * dynGrow, AVBD_CONTACT_PENALTY_MAX);
+        avbdSurfForce(rn, t->rows[i].gap, rRho, t->rows[i].dual, t->rows[i].friction, avbdSurfDeltaSnapSpv(t, i), force, sn, stVal);
+        t->rows[i].dual = force;
+        if (t->rows[i].isDynamic != 0u && sn > 0.0f)
+            t->rows[i].rho = min(rRho * dynGrow, AVBD_CONTACT_PENALTY_MAX);
     }
-    if (uint64_t(t.attachRows) != 0ull && t.attachCount > 0u)
+    if (uint64_t(t->attachRows) != 0ull && t->attachCount > 0u)
     {
-        for (uint i = tid; i < t.attachCount; i += stride)
+        for (uint i = tid; i < t->attachCount; i += stride)
         {
-            const AvbdSurfAttachRowSpv r = t.attachRows[i];
+            const AvbdSurfAttachRowSpv r = t->attachRows[i];
             if (r.arity == 0u || !(r.rho > 0.0f)) continue;
             PxgVec3 xc = pxgVec3Zero();
             for (uint m = 0u; m < r.arity; ++m)
@@ -2817,26 +2839,26 @@ void avbdSurfDualExSpv(AvbdSurfTableSpv t, float4* posArr, uint tid, uint stride
                 const float4 pm = posArr[r.vertices[m]];
                 xc = xc + pxgVec3(pm.x, pm.y, pm.z) * avbdSurfVec3Comp(r.weights, m);
             }
-            t.attachRows[i].dual = r.dual + (xc - r.targetWorld) * r.rho;
-            t.attachRows[i].rho = min(r.rho * 2.0f, AVBD_CONTACT_PENALTY_MAX);
+            t->attachRows[i].dual = r.dual + (xc - r.targetWorld) * r.rho;
+            t->attachRows[i].rho = min(r.rho * 2.0f, AVBD_CONTACT_PENALTY_MAX);
         }
     }
 }
 
-void avbdSurfDualSpv(AvbdSurfTableSpv t, float4* posArr, uint tid, uint stride, float dynGrow)
+void avbdSurfDualSpv(AvbdSurfTableSpv* t, float4* posArr, uint tid, uint stride, float dynGrow)
 {
     avbdSurfDualExSpv(t, posArr, tid, stride, dynGrow, 1u);
 }
 
 [noinline]
-void avbdSurfPublishSpv(AvbdSurfTableSpv t, AvbdSurfClothViewSpv fc, float dt, uint tid, uint stride, float fullDt)
+void avbdSurfPublishSpv(AvbdSurfTableSpv* t, AvbdSurfClothViewSpv fc, float dt, uint tid, uint stride, float fullDt)
 {
-    const bool failed = (t.diagnostics[3] != 0u);
-    for (uint i = tid; i < t.count; i += stride)
+    const bool failed = (t->diagnostics[3] != 0u);
+    for (uint i = tid; i < t->count; i += stride)
     {
         if (failed)
         {
-            const AvbdSurfStateSpv st = t.state[i];
+            const AvbdSurfStateSpv st = t->state[i];
             const float4 fs = float4(st.frameStart.x, st.frameStart.y, st.frameStart.z, st.invMass);
             fc.positionInvMass[i] = fs;
             fc.velocityInvMass[i] = float4(0.0f, 0.0f, 0.0f, st.invMass);
@@ -2846,18 +2868,18 @@ void avbdSurfPublishSpv(AvbdSurfTableSpv t, AvbdSurfClothViewSpv fc, float dt, u
         }
         const float4 x = fc.positionInvMass[i];
         const PxgVec3 xv = pxgVec3(x.x, x.y, x.z);
-        const PxgVec3 dSub = xv - t.state[i].start;
-        const PxgVec3 dFrame = xv - t.state[i].frameStart;
+        const PxgVec3 dSub = xv - t->state[i].start;
+        const PxgVec3 dFrame = xv - t->state[i].frameStart;
         PxgVec3 vel = dSub * (1.0f / dt);
         if (fullDt > dt)
         {
             const PxgVec3 frameVel = dFrame * (1.0f / fullDt);
             PxgVec3 avgVel = frameVel;
-            const float gSq = pxgDot(t.gravity, t.gravity);
+            const float gSq = pxgDot(t->gravity, t->gravity);
             if (gSq > 0.0f)
             {
                 const float gMag = sqrt(gSq);
-                const PxgVec3 gDir = t.gravity * (1.0f / gMag);
+                const PxgVec3 gDir = t->gravity * (1.0f / gMag);
                 const float vFall = pxgDot(frameVel, gDir);
                 if (vFall > 0.0f)
                 {
@@ -2874,12 +2896,12 @@ void avbdSurfPublishSpv(AvbdSurfTableSpv t, AvbdSurfClothViewSpv fc, float dt, u
             if (settleTol > 0.0f && pxgDot(dFrame, dFrame) < settleTol * settleTol)
                 vel = vel * (1.0f - min(1.0f, fc.settlingDamping * fullDt));
         }
-        if (x.w > 0.0f && t.maxLinearVelocity > 0.0f && t.maxLinearVelocity < PXG_MAX_F32)
+        if (x.w > 0.0f && t->maxLinearVelocity > 0.0f && t->maxLinearVelocity < PXG_MAX_F32)
         {
             const float vSq = pxgDot(vel, vel);
-            const float limSq = t.maxLinearVelocity * t.maxLinearVelocity;
+            const float limSq = t->maxLinearVelocity * t->maxLinearVelocity;
             if (vSq > limSq && vSq > 1.0e-12f)
-                vel = vel * (t.maxLinearVelocity * rsqrt(vSq));
+                vel = vel * (t->maxLinearVelocity * rsqrt(vSq));
         }
         fc.velocityInvMass[i] = float4(vel.x, vel.y, vel.z, x.w);
         fc.accumDeltaPos[i] = float4(dFrame.x, dFrame.y, dFrame.z, x.w);
@@ -2889,47 +2911,47 @@ void avbdSurfPublishSpv(AvbdSurfTableSpv t, AvbdSurfClothViewSpv fc, float dt, u
 
 [noinline]
 void avbdSurfBeginSubstepStandaloneSpv(
-    AvbdSurfTableSpv t, AvbdSurfClothViewSpv fc,
+    AvbdSurfTableSpv* t, AvbdSurfClothViewSpv fc,
     uint s, uint substeps, float dt, float h, uint tid, uint stride)
 {
-    const float dampFull = 1.0f - min(1.0f, t.linearDamping * dt);
-    const float dampSub = 1.0f - min(1.0f, t.linearDamping * h);
-    for (uint i = tid; i < t.count; i += stride)
+    const float dampFull = 1.0f - min(1.0f, t->linearDamping * dt);
+    const float dampSub = 1.0f - min(1.0f, t->linearDamping * h);
+    for (uint i = tid; i < t->count; i += stride)
     {
-        const float invM = t.state[i].invMass;
+        const float invM = t->state[i].invMass;
         PxgVec3 start;
         PxgVec3 hat;
         if (s == 0u)
         {
-            start = t.state[i].frameStart;
+            start = t->state[i].frameStart;
             const float4 vf = fc.velocityInvMass[i];
             const PxgVec3 vIn = pxgVec3(vf.x, vf.y, vf.z);
-            const PxgVec3 v0 = (dampFull > 1.0e-6f) ? (vIn * (1.0f / dampFull) - t.gravity * dt) : pxgVec3Zero();
-            hat = (invM > 0.0f) ? (start + (v0 + t.gravity * h) * (dampSub * h)) : start;
+            const PxgVec3 v0 = (dampFull > 1.0e-6f) ? (vIn * (1.0f / dampFull) - t->gravity * dt) : pxgVec3Zero();
+            hat = (invM > 0.0f) ? (start + (v0 + t->gravity * h) * (dampSub * h)) : start;
         }
         else
         {
             const float4 pf = fc.positionInvMass[i];
             start = pxgVec3(pf.x, pf.y, pf.z);
-            const PxgVec3 vSub = (start - t.state[i].start) * (1.0f / h);
-            hat = (invM > 0.0f) ? (start + (vSub + t.gravity * h) * (dampSub * h)) : start;
+            const PxgVec3 vSub = (start - t->state[i].start) * (1.0f / h);
+            hat = (invM > 0.0f) ? (start + (vSub + t->gravity * h) * (dampSub * h)) : start;
         }
         const float guard = 8.0f * AVBD_SURF_EPS_F32 * (1.0f + avbdSurfVec3AbsMax(start));
-        t.state[i].start = start;
-        t.state[i].hat = hat;
-        t.startInvMass[i] = float4(start.x, start.y, start.z, invM);
-        t.hatPos[i] = float4(hat.x, hat.y, hat.z, guard);
-        t.snapshot4[i] = float4(0.0f, 0.0f, 0.0f, guard);
+        t->state[i].start = start;
+        t->state[i].hat = hat;
+        t->startInvMass[i] = float4(start.x, start.y, start.z, invM);
+        t->hatPos[i] = float4(hat.x, hat.y, hat.z, guard);
+        t->snapshot4[i] = float4(0.0f, 0.0f, 0.0f, guard);
         avbdSurfElasticSeedSpv(t, fc.positionInvMass, i);
     }
     pxgStorageGroupBarrier();
 
-    const uint n = min(*t.nrRows, t.capacity);
+    const uint n = min(*t->nrRows, t->capacity);
     const float invSub = 1.0f / float(substeps);
     for (uint i = tid; i < n; i += stride)
     {
-        AvbdSurfRigidRowSpv row = t.rows[i];
-        if (row.arity == 0u || row.slot != t.slot) continue;
+        AvbdSurfRigidRowSpv row = t->rows[i];
+        if (row.arity == 0u || row.slot != t->slot) continue;
         if (row.body != 0u)
         {
             if (s == 0u)
@@ -2943,7 +2965,7 @@ void avbdSurfBeginSubstepStandaloneSpv(
         PxgVec3 trial = row.rigidTravel * -1.0f;
         for (uint k = 0u; k < row.arity; ++k)
         {
-            const AvbdSurfStateSpv st = t.state[row.vertices[k]];
+            const AvbdSurfStateSpv st = t->state[row.vertices[k]];
             const float wk = avbdSurfVec3Comp(row.weights, k);
             w += wk * wk * st.invMass;
             trial = trial + (st.hat - st.start) * wk;
@@ -2957,18 +2979,18 @@ void avbdSurfBeginSubstepStandaloneSpv(
         }
         row.seedImpulseDt = pxgVec3Zero();
         row.seedInverseMobility = 0.0f;
-        t.rows[i] = row;
+        t->rows[i] = row;
     }
     pxgStorageGroupBarrier();
 }
 
-void avbdSurfEndSubstepStandaloneSpv(AvbdSurfTableSpv t, float4* posArr, uint tid, uint stride)
+void avbdSurfEndSubstepStandaloneSpv(AvbdSurfTableSpv* t, float4* posArr, uint tid, uint stride)
 {
-    const uint n = min(*t.nrRows, t.capacity);
+    const uint n = min(*t->nrRows, t->capacity);
     for (uint i = tid; i < n; i += stride)
     {
-        if (t.rows[i].arity == 0u || t.rows[i].slot != t.slot) continue;
-        t.rows[i].gap = t.rows[i].gap + pxgDot(avbdSurfDeltaByIdxSpv(t, i, posArr), t.rows[i].normal);
+        if (t->rows[i].arity == 0u || t->rows[i].slot != t->slot) continue;
+        t->rows[i].gap = t->rows[i].gap + pxgDot(avbdSurfDeltaByIdxSpv(t, i, posArr), t->rows[i].normal);
     }
     pxgStorageGroupBarrier();
 }
@@ -2989,30 +3011,30 @@ void avbdGpuSurfaceBeginAllLaunch(
 {
     const uint a = gid.y;
     if (a >= nbTables) return;
-    const AvbdSurfTableSpv t = tables[a];
-    const AvbdSurfClothViewSpv fc = avbdSurfLdClothSpv(cloths, t.slot);
+    AvbdSurfTableSpv* t = tables + a;
+    const AvbdSurfClothViewSpv fc = avbdSurfLdClothSpv(cloths, t->slot);
     const float dt = sharedDesc->dt;
     const uint tid = gid.x * 256u + gtid.x;
     const uint stride = max(256u, pxgGridDimX() * 256u);
     if (tid == 0u)
     {
-        if (uint64_t(t.diagnostics) != 0ull) t.diagnostics[3] = 0u;
-        if (uint64_t(t.dynamicCount) != 0ull) *t.dynamicCount = 0u;
-        if (uint64_t(t.femAttachCount) != 0ull) *t.femAttachCount = 0u;
-        if (uint64_t(t.solvedStandalone) != 0ull) *t.solvedStandalone = 0u;
+        if (uint64_t(t->diagnostics) != 0ull) t->diagnostics[3] = 0u;
+        if (uint64_t(t->dynamicCount) != 0ull) *t->dynamicCount = 0u;
+        if (uint64_t(t->femAttachCount) != 0ull) *t->femAttachCount = 0u;
+        if (uint64_t(t->solvedStandalone) != 0ull) *t->solvedStandalone = 0u;
     }
-    for (uint i = tid; i < t.count; i += stride)
+    for (uint i = tid; i < t->count; i += stride)
     {
         const float4 x = fc.positionInvMass[i];
         const PxgVec3 start = pxgVec3(x.x, x.y, x.z);
         const float4 vf = fc.velocityInvMass[i];
         PxgVec3 vPred = pxgVec3(vf.x, vf.y, vf.z);
-        if (x.w > 0.0f && t.maxLinearVelocity > 0.0f && t.maxLinearVelocity < PXG_MAX_F32)
+        if (x.w > 0.0f && t->maxLinearVelocity > 0.0f && t->maxLinearVelocity < PXG_MAX_F32)
         {
             const float vSq = pxgDot(vPred, vPred);
-            const float limSq = t.maxLinearVelocity * t.maxLinearVelocity;
+            const float limSq = t->maxLinearVelocity * t->maxLinearVelocity;
             if (vSq > limSq && vSq > 1.0e-12f)
-                vPred = vPred * (t.maxLinearVelocity * rsqrt(vSq));
+                vPred = vPred * (t->maxLinearVelocity * rsqrt(vSq));
         }
         const float guard = 8.0f * AVBD_SURF_EPS_F32 * (1.0f + avbdSurfVec3AbsMax(start));
         AvbdSurfStateSpv st;
@@ -3020,14 +3042,14 @@ void avbdGpuSurfaceBeginAllLaunch(
         st.hat = (x.w > 0.0f) ? (start + vPred * dt) : start;
         st.frameStart = start;
         st.invMass = x.w;
-        t.state[i] = st;
-        t.startInvMass[i] = float4(start.x, start.y, start.z, x.w);
-        t.hatPos[i] = float4(st.hat.x, st.hat.y, st.hat.z, guard);
-        t.snapshot4[i] = float4(0.0f, 0.0f, 0.0f, guard);
-        t.heads[i] = PXG_MAX_U32;
-        if (uint64_t(t.attachHeads) != 0ull) t.attachHeads[i] = PXG_MAX_U32;
-        if (uint64_t(t.coupleHeads) != 0ull) t.coupleHeads[i] = PXG_MAX_U32;
-        if (uint64_t(t.femAttachHeads) != 0ull) t.femAttachHeads[i] = PXG_MAX_U32;
+        t->state[i] = st;
+        t->startInvMass[i] = float4(start.x, start.y, start.z, x.w);
+        t->hatPos[i] = float4(st.hat.x, st.hat.y, st.hat.z, guard);
+        t->snapshot4[i] = float4(0.0f, 0.0f, 0.0f, guard);
+        t->heads[i] = PXG_MAX_U32;
+        if (uint64_t(t->attachHeads) != 0ull) t->attachHeads[i] = PXG_MAX_U32;
+        if (uint64_t(t->coupleHeads) != 0ull) t->coupleHeads[i] = PXG_MAX_U32;
+        if (uint64_t(t->femAttachHeads) != 0ull) t->femAttachHeads[i] = PXG_MAX_U32;
         avbdSurfElasticSeedSpv(t, fc.positionInvMass, i);
     }
 }
@@ -3070,8 +3092,8 @@ void avbdGpuSurfaceCompileAllLaunch(
         if (slot >= clothSlots) continue;
         const uint actIdx = slotToActive[slot];
         if (actIdx >= nbActiveCloths) continue;
-        const AvbdSurfTableSpv table = tables[actIdx];
-        uint* totals = table.diagnostics;
+        AvbdSurfTableSpv* table = tables + actIdx;
+        uint* totals = table->diagnostics;
         if (element == AVBD_SURF_MAX_TRI_ID)
         {
             pxgAtomicAdd(totals + 2u, 1u);
@@ -3158,9 +3180,9 @@ void avbdGpuSurfaceCompileAllLaunch(
             : avbdSpvLdF32(clothMaterials + uint64_t(clothMatId) * 32ull, 8u);
         const float friction = avbdVolCombineFriction(rFric, clothFric, fricMode);
 
-        PxgVec3 anchor = table.state[verts[0]].start;
+        PxgVec3 anchor = table->state[verts[0]].start;
         for (uint k = 1u; k < arity; ++k)
-            anchor = anchor + (table.state[verts[k]].start - table.state[verts[0]].start) * avbdSurfVec3Comp(wts, k);
+            anchor = anchor + (table->state[verts[k]].start - table->state[verts[0]].start) * avbdSurfVec3Comp(wts, k);
 
         const AvbdGpuBodyCold body = iter.bodiesCold[rb];
         const bool isDyn = (rb != 0u) && (body.isDynamic != 0u);
@@ -3168,7 +3190,7 @@ void avbdGpuSurfaceCompileAllLaunch(
         if (isDyn)
         {
             if (uint64_t(iter.softCouplingRows) == 0ull || uint64_t(iter.softCouplingCounters) == 0ull ||
-                uint64_t(table.coupleHeads) == 0ull)
+                uint64_t(table->coupleHeads) == 0ull)
             {
                 pxgAtomicAdd(totals + 3u, 1u);
                 continue;
@@ -3178,7 +3200,7 @@ void avbdGpuSurfaceCompileAllLaunch(
             {
                 const PxgVec3 localP = pxgQuatRotateInv(body.startPose.q, worldP - body.startPose.p);
                 const PxgVec3 rigidTravel = (lp.p + pxgQuatRotate(lp.q, localP)) - worldP;
-                const PxgVec3 relTravel = (table.state[element].hat - anchor) - rigidTravel;
+                const PxgVec3 relTravel = (table->state[element].hat - anchor) - rigidTravel;
                 if (avbdSurfRedundantVertexSpv(table, element, worldN, worldP, relTravel))
                     continue;
             }
@@ -3196,11 +3218,11 @@ void avbdGpuSurfaceCompileAllLaunch(
             PxgVec3 femDisp = pxgVec3Zero();
             for (uint k = 0u; k < arity; ++k)
             {
-                const AvbdSurfStateSpv st = table.state[verts[k]];
+                const AvbdSurfStateSpv st = table->state[verts[k]];
                 const float wk = avbdSurfVec3Comp(wts, k);
                 const float w2 = wk * wk;
                 femMob += w2 * st.invMass;
-                const float kEl = (uint64_t(table.vertStiff) != 0ull) ? table.vertStiff[verts[k]] : 0.0f;
+                const float kEl = (uint64_t(table->vertStiff) != 0ull) ? table->vertStiff[verts[k]] : 0.0f;
                 const float denom = invDt2 + st.invMass * kEl;
                 if (st.invMass > 0.0f && denom > 1.0e-12f)
                     femComp += w2 * (st.invMass / denom);
@@ -3216,6 +3238,8 @@ void avbdGpuSurfaceCompileAllLaunch(
             if (rIdx >= iter.softCouplingCapacity)
             {
                 pxgAtomicOr(&iter.softCouplingCounters->overflow, 1u);
+                if (uint64_t(iter.overflowReport) != 0ull)
+                    pxgAtomicOr(iter.overflowReport, 2u);
                 continue;
             }
 
@@ -3248,10 +3272,10 @@ void avbdGpuSurfaceCompileAllLaunch(
 
             iter.softCouplingRows[rIdx] = cRow;
             for (uint k = 0u; k < arity; ++k)
-                iter.softCouplingRows[rIdx].next[k] = avbdSurfAtomicExchSpv(table.coupleHeads + verts[k], (rIdx << 2u) | k);
+                iter.softCouplingRows[rIdx].next[k] = avbdSurfAtomicExchSpv(table->coupleHeads + verts[k], (rIdx << 2u) | k);
             pxgAtomicAdd(&iter.softCouplingCounts[rb], 1u);
-            if (uint64_t(table.dynamicCount) != 0ull)
-                pxgAtomicAdd(table.dynamicCount, 1u);
+            if (uint64_t(table->dynamicCount) != 0ull)
+                pxgAtomicAdd(table->dynamicCount, 1u);
             pxgAtomicAdd(totals + ((arity == 1u) ? 0u : 1u), 1u);
             continue;
         }
@@ -3285,7 +3309,7 @@ void avbdGpuSurfaceCompileAllLaunch(
         {
             const float tol = 1.0e-3f * (1.0f + avbdSurfVec3AbsMax(anchor));
             for (uint k = 0u; k < 3u; ++k)
-                if (pxgDot(worldN, table.state[verts[k]].start - anchor) < -tol)
+                if (pxgDot(worldN, table->state[verts[k]].start - anchor) < -tol)
                     halfSpace = 0u;
         }
         row.isHalfSpace = halfSpace;
@@ -3320,8 +3344,8 @@ void avbdGpuSurfaceCompileAllLaunch(
             if (slot >= clothSlots) continue;
             const uint actIdx = slotToActive[slot];
             if (actIdx >= nbActiveCloths) continue;
-            const AvbdSurfTableSpv table = tables[actIdx];
-            if (uint64_t(table.coupleHeads) == 0ull) continue;
+            AvbdSurfTableSpv* table = tables + actIdx;
+            if (uint64_t(table->coupleHeads) == 0ull) continue;
             const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, slot);
 
             uint rb = 0u;
@@ -3329,14 +3353,14 @@ void avbdGpuSurfaceCompileAllLaunch(
             {
                 if (iter.useFeatherstoneCoupling == 0u || uint64_t(iter.artiCoreDesc) == 0ull || uint64_t(iter.artiLinkBase) == 0ull)
                 {
-                    pxgAtomicAdd(table.diagnostics + 3u, 1u);
+                    pxgAtomicAdd(table->diagnostics + 3u, 1u);
                     continue;
                 }
                 const uint artiRemapId = iter.artiCoreDesc->mBodySimBufferDeviceData[pxgNodeIndexId(node)].articulationRemapId;
                 const uint base = (artiRemapId < iter.totalArticulationCapacity) ? iter.artiLinkBase[artiRemapId] : 0xFFFFFFFFu;
                 if (base == 0xFFFFFFFFu)
                 {
-                    pxgAtomicAdd(table.diagnostics + 3u, 1u);
+                    pxgAtomicAdd(table->diagnostics + 3u, 1u);
                     continue;
                 }
                 rb = base + pxgNodeIndexArticulationLinkId(node);
@@ -3347,7 +3371,7 @@ void avbdGpuSurfaceCompileAllLaunch(
             }
             if (rb >= solverBodies)
             {
-                pxgAtomicAdd(table.diagnostics + 3u, 1u);
+                pxgAtomicAdd(table->diagnostics + 3u, 1u);
                 continue;
             }
 
@@ -3358,7 +3382,7 @@ void avbdGpuSurfaceCompileAllLaunch(
             {
                 if (elemIdx >= cloth.nbVerts)
                 {
-                    pxgAtomicAdd(table.diagnostics + 3u, 1u);
+                    pxgAtomicAdd(table->diagnostics + 3u, 1u);
                     continue;
                 }
                 arity = 1u;
@@ -3369,13 +3393,13 @@ void avbdGpuSurfaceCompileAllLaunch(
             {
                 if (elemIdx >= cloth.nbTriangles)
                 {
-                    pxgAtomicAdd(table.diagnostics + 3u, 1u);
+                    pxgAtomicAdd(table->diagnostics + 3u, 1u);
                     continue;
                 }
                 const uint4 tri = cloth.triVertIndices[elemIdx];
                 if (max(tri.x, max(tri.y, tri.z)) >= cloth.nbVerts)
                 {
-                    pxgAtomicAdd(table.diagnostics + 3u, 1u);
+                    pxgAtomicAdd(table->diagnostics + 3u, 1u);
                     continue;
                 }
                 arity = 3u;
@@ -3388,8 +3412,8 @@ void avbdGpuSurfaceCompileAllLaunch(
             for (uint k = 0u; k < arity; ++k)
             {
                 const float wk = avbdSurfVec3Comp(wts, k);
-                femMob += wk * wk * table.state[verts[k]].invMass;
-                femStart = femStart + table.state[verts[k]].start * wk;
+                femMob += wk * wk * table->state[verts[k]].invMass;
+                femStart = femStart + table->state[verts[k]].start * wk;
             }
 
             bool isDyn = false;
@@ -3416,6 +3440,8 @@ void avbdGpuSurfaceCompileAllLaunch(
             if (rIdx >= iter.softCouplingCapacity)
             {
                 pxgAtomicOr(&iter.softCouplingCounters->overflow, 1u);
+                if (uint64_t(iter.overflowReport) != 0ull)
+                    pxgAtomicOr(iter.overflowReport, 2u);
                 continue;
             }
 
@@ -3447,20 +3473,20 @@ void avbdGpuSurfaceCompileAllLaunch(
 
             iter.softCouplingRows[rIdx] = cRow;
             for (uint k = 0u; k < arity; ++k)
-                iter.softCouplingRows[rIdx].next[k] = avbdSurfAtomicExchSpv(table.coupleHeads + verts[k], (rIdx << 2u) | k);
+                iter.softCouplingRows[rIdx].next[k] = avbdSurfAtomicExchSpv(table->coupleHeads + verts[k], (rIdx << 2u) | k);
             if (isDyn)
             {
                 pxgAtomicAdd(&iter.softCouplingCounts[rb], 1u);
-                if (uint64_t(table.dynamicCount) != 0ull)
-                    pxgAtomicAdd(table.dynamicCount, 1u);
+                if (uint64_t(table->dynamicCount) != 0ull)
+                    pxgAtomicAdd(table->dynamicCount, 1u);
             }
-            else if (uint64_t(table.dynamicCount) != 0ull && rb != 0u)
+            else if (uint64_t(table->dynamicCount) != 0ull && rb != 0u)
             {
-                pxgAtomicAdd(table.dynamicCount, 1u);
+                pxgAtomicAdd(table->dynamicCount, 1u);
             }
-            else if (uint64_t(table.femAttachCount) != 0ull)
+            else if (uint64_t(table->femAttachCount) != 0ull)
             {
-                pxgAtomicAdd(table.femAttachCount, 1u);
+                pxgAtomicAdd(table->femAttachCount, 1u);
             }
         }
     }
@@ -3613,6 +3639,8 @@ void avbdSurfEmitFemAttRowSpv(
     if (fIdx >= iter.softFemAttachCapacity)
     {
         pxgAtomicOr(&iter.softCouplingCounters->overflow, 1u);
+        if (uint64_t(iter.overflowReport) != 0ull)
+            pxgAtomicOr(iter.overflowReport, 4u);
         return;
     }
     AvbdGpuFemAttachRow row;
@@ -3671,6 +3699,8 @@ void avbdSurfEmitFemContactRowSpv(
     if (fIdx >= iter.softFemAttachCapacity)
     {
         pxgAtomicOr(&iter.softCouplingCounters->overflow, 1u);
+        if (uint64_t(iter.overflowReport) != 0ull)
+            pxgAtomicOr(iter.overflowReport, 4u);
         return;
     }
     AvbdGpuFemAttachRow row;
@@ -3870,7 +3900,7 @@ void avbdGpuCompileFemFemAttachLaunch(
             const uint cAct = clothSlotToActive[cSlot];
             if (cAct >= nbActiveCloths) continue;
             const AvbdSurfClothViewSpv cl = avbdSurfLdClothSpv(cloths, cSlot);
-            const AvbdSurfTableSpv ct = clothTables[cAct];
+            AvbdSurfTableSpv* ct = clothTables + cAct;
             const float4 cBary = femNp.cvBary0[i];
             uint ar0 = 0u;
             uint n0[4] = { 0u, 0u, 0u, 0u };
@@ -3882,12 +3912,12 @@ void avbdGpuCompileFemFemAttachLaunch(
                 if (cIdx >= cl.nbVerts) continue;
                 ar0 = 1u; n0[0] = cIdx; w0[0] = 1.0f;
                 const float4 p = cl.positionInvMass[cIdx];
-                p0S = ct.state[cIdx].start;
+                p0S = ct->state[cIdx].start;
                 p0C = pxgVec3(p.x, p.y, p.z);
                 invW0 = p.w;
                 if (p.w > 0.0f)
                 {
-                    const float kEl = (uint64_t(ct.vertStiff) != 0ull) ? ct.vertStiff[cIdx] : 0.0f;
+                    const float kEl = (uint64_t(ct->vertStiff) != 0ull) ? ct->vertStiff[cIdx] : 0.0f;
                     comp0 = 1.0f / (kEl + invDt2 / p.w);
                 }
                 clothFric = (uint64_t(cl.dynamicFrictions) != 0ull) ? cl.dynamicFrictions[cIdx] : 0.0f;
@@ -3914,12 +3944,12 @@ void avbdGpuCompileFemFemAttachLaunch(
                     w0[k] *= invSum;
                     const uint v = n0[k];
                     const float4 p = cl.positionInvMass[v];
-                    p0S = p0S + ct.state[v].start * w0[k];
+                    p0S = p0S + ct->state[v].start * w0[k];
                     p0C = p0C + pxgVec3(p.x, p.y, p.z) * w0[k];
                     invW0 += w0[k] * w0[k] * p.w;
                     if (p.w > 0.0f)
                     {
-                        const float kEl = (uint64_t(ct.vertStiff) != 0ull) ? ct.vertStiff[v] : 0.0f;
+                        const float kEl = (uint64_t(ct->vertStiff) != 0ull) ? ct->vertStiff[v] : 0.0f;
                         comp0 += (w0[k] * w0[k]) / (kEl + invDt2 / p.w);
                     }
                 }
@@ -3958,12 +3988,12 @@ void avbdGpuCompileFemFemAttachLaunch(
 }
 
 void avbdSurfRunPrepareImplSpv(
-    AvbdSurfTableSpv sheet, AvbdSurfClothViewSpv cloth, AvbdIterativeSolveData iter,
+    AvbdSurfTableSpv* sheet, AvbdSurfClothViewSpv cloth, PxgSolverSharedDescAvbd* sharedDesc,
     float dt, uint tid, uint stride)
 {
-    const bool hasDyn = (uint64_t(sheet.dynamicCount) != 0ull) && (*sheet.dynamicCount != 0u);
-    const bool hasFem = (uint64_t(sheet.femAttachCount) != 0ull) && (*sheet.femAttachCount != 0u);
-    if (sheet.count <= 4096u && !hasDyn && !hasFem)
+    const bool hasDyn = (uint64_t(sheet->dynamicCount) != 0ull) && (*sheet->dynamicCount != 0u);
+    const bool hasFem = (uint64_t(sheet->femAttachCount) != 0ull) && (*sheet->femAttachCount != 0u);
+    if (sheet->count <= 4096u && !hasDyn && !hasFem)
     {
         const uint substeps = 4u;
         const uint itersPerSub = 4u;
@@ -3972,14 +4002,14 @@ void avbdSurfRunPrepareImplSpv(
         {
             avbdSurfBeginSubstepStandaloneSpv(sheet, cloth, s, substeps, dt, h, tid, stride);
             avbdSurfBuildOgcSpv(sheet, cloth, h, tid, stride);
-            if (sheet.diagnostics[3] != 0u)
+            if (pxgAtomicAdd(sheet->diagnostics + 3u, 0u) != 0u)
             {
                 avbdSurfPublishSpv(sheet, cloth, h, tid, stride, dt);
                 if (tid == 0u)
                 {
-                    *sheet.failure = sheet.diagnostics[3];
-                    if (uint64_t(sheet.solvedStandalone) != 0ull) *sheet.solvedStandalone = 1u;
-                    pxgAtomicOr(&iter.counters->words[15], 2u);
+                    pxgAtomicOr(sheet->failure, sheet->diagnostics[3]);
+                    if (uint64_t(sheet->solvedStandalone) != 0ull) *sheet->solvedStandalone = 1u;
+                    pxgAtomicOr(&sharedDesc->iterativeData.counters->words[15], 2u);
                 }
                 return;
             }
@@ -3996,26 +4026,26 @@ void avbdSurfRunPrepareImplSpv(
         }
         if (tid == 0u)
         {
-            if (sheet.diagnostics[3] != 0u)
+            if (pxgAtomicAdd(sheet->diagnostics + 3u, 0u) != 0u)
             {
-                *sheet.failure = sheet.diagnostics[3];
-                pxgAtomicOr(&iter.counters->words[15], 2u);
+                pxgAtomicOr(sheet->failure, sheet->diagnostics[3]);
+                pxgAtomicOr(&sharedDesc->iterativeData.counters->words[15], 2u);
             }
-            if (uint64_t(sheet.solvedStandalone) != 0ull) *sheet.solvedStandalone = 1u;
+            if (uint64_t(sheet->solvedStandalone) != 0ull) *sheet->solvedStandalone = 1u;
         }
         avbdSurfPublishSpv(sheet, cloth, h, tid, stride, dt);
         return;
     }
 
-    if (tid == 0u && uint64_t(sheet.solvedStandalone) != 0ull)
-        *sheet.solvedStandalone = 0u;
+    if (tid == 0u && uint64_t(sheet->solvedStandalone) != 0ull)
+        *sheet->solvedStandalone = 0u;
     avbdSurfBuildOgcSpv(sheet, cloth, dt, tid, stride);
-    if (sheet.diagnostics[3] != 0u)
+    if (pxgAtomicAdd(sheet->diagnostics + 3u, 0u) != 0u)
     {
         if (tid == 0u)
         {
-            *sheet.failure = sheet.diagnostics[3];
-            pxgAtomicOr(&iter.counters->words[15], 2u);
+            pxgAtomicOr(sheet->failure, sheet->diagnostics[3]);
+            pxgAtomicOr(&sharedDesc->iterativeData.counters->words[15], 2u);
         }
         return;
     }
@@ -4024,12 +4054,12 @@ void avbdSurfRunPrepareImplSpv(
 }
 
 void avbdSurfRunIterImplSpv(
-    AvbdSurfTableSpv sheet, AvbdSurfClothViewSpv cloth, AvbdIterativeSolveData iter,
+    AvbdSurfTableSpv* sheet, AvbdSurfClothViewSpv cloth, PxgSolverSharedDescAvbd* sharedDesc,
     float dt, uint iterIdx, uint totalIters, uint tid, uint stride)
 {
-    if ((uint64_t(sheet.solvedStandalone) != 0ull && *sheet.solvedStandalone != 0u) || sheet.diagnostics[3] != 0u)
+    if ((uint64_t(sheet->solvedStandalone) != 0ull && *sheet->solvedStandalone != 0u) || sheet->diagnostics[3] != 0u)
         return;
-    avbdSurfPrimalSpv(sheet, cloth.positionInvMass, dt, tid, stride, iterIdx, totalIters, false, iter.livePoses);
+    avbdSurfPrimalSpv(sheet, cloth.positionInvMass, dt, tid, stride, iterIdx, totalIters, false, sharedDesc->iterativeData.livePoses);
     avbdSurfDualSpv(sheet, cloth.positionInvMass, tid, stride, 1.5f);
     pxgStorageGroupBarrier();
 }
@@ -4047,9 +4077,9 @@ void avbdGpuSurfacePrepareBatchLaunch(
 {
     const uint idx = gid.x;
     if (idx >= nbCompact) return;
-    const AvbdSurfTableSpv sheet = tables[compactIndices[idx]];
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, sheet.slot);
-    avbdSurfRunPrepareImplSpv(sheet, cloth, sharedDesc->iterativeData, sharedDesc->dt, gtid.x, 256u);
+    AvbdSurfTableSpv* sheet = tables + compactIndices[idx];
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, sheet->slot);
+    avbdSurfRunPrepareImplSpv(sheet, cloth, sharedDesc, sharedDesc->dt, gtid.x, 256u);
 }
 
 [shader("compute")]
@@ -4067,9 +4097,9 @@ void avbdGpuSurfaceIterBatchLaunch(
 {
     const uint idx = gid.x;
     if (idx >= nbCompact) return;
-    const AvbdSurfTableSpv sheet = tables[compactIndices[idx]];
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, sheet.slot);
-    avbdSurfRunIterImplSpv(sheet, cloth, sharedDesc->iterativeData, sharedDesc->dt, iterIdx, totalIters, gtid.x, 256u);
+    AvbdSurfTableSpv* sheet = tables + compactIndices[idx];
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, sheet->slot);
+    avbdSurfRunIterImplSpv(sheet, cloth, sharedDesc, sharedDesc->dt, iterIdx, totalIters, gtid.x, 256u);
 }
 
 [shader("compute")]
@@ -4080,17 +4110,17 @@ void avbdGpuSurfacePrepareCoopLaunch(
     uint8_t* cloths,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    AvbdSurfTableSpv* table = tablePtr;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const uint tid = gtid.x;
-    if (tid == 0u && uint64_t(table.solvedStandalone) != 0ull)
-        *table.solvedStandalone = 0u;
+    if (tid == 0u && uint64_t(table->solvedStandalone) != 0ull)
+        *table->solvedStandalone = 0u;
     avbdSurfBuildOgcSpv(table, cloth, sharedDesc->dt, tid, 128u);
-    if (table.diagnostics[3] != 0u)
+    if (pxgAtomicAdd(table->diagnostics + 3u, 0u) != 0u)
     {
         if (tid == 0u)
         {
-            *table.failure = table.diagnostics[3];
+            pxgAtomicOr(table->failure, table->diagnostics[3]);
             pxgAtomicOr(&sharedDesc->iterativeData.counters->words[15], 2u);
         }
         return;
@@ -4109,9 +4139,9 @@ void avbdGpuSurfaceIterCoopLaunch(
     uint totalIters,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
-    avbdSurfRunIterImplSpv(table, cloth, sharedDesc->iterativeData, sharedDesc->dt, iterIdx, totalIters, gtid.x, 128u);
+    AvbdSurfTableSpv* table = tablePtr;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
+    avbdSurfRunIterImplSpv(table, cloth, sharedDesc, sharedDesc->dt, iterIdx, totalIters, gtid.x, 128u);
 }
 
 groupshared float4 gSurfRestrictASpv[32];
@@ -4128,8 +4158,8 @@ void avbdGpuSurfacePrepBvhLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    AvbdSurfTableSpv* table = tablePtr;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const float dt = sharedDesc->dt;
     const uint tid = gid.x * 256u + gtid.x;
     const uint stride = max(256u, pxgGridDimX() * 256u);
@@ -4138,70 +4168,80 @@ void avbdGpuSurfacePrepBvhLaunch(
     {
         if (tid == 0u)
         {
-            if (uint64_t(table.solvedStandalone) != 0ull)
-                *table.solvedStandalone = 0u;
-            table.featureCount[2] = table.featureCount[0];
-            *table.featureCount = 0u;
-            *table.forceFeatCount = 0u;
-            table.pairCount[0] = 0u;
-            table.pairCount[1] = 0u;
-            *table.planeCount = 0u;
+            if (uint64_t(table->solvedStandalone) != 0ull)
+                *table->solvedStandalone = 0u;
+            if (uint64_t(table->featureCount) != 0ull)
+            {
+                table->featureCount[2] = table->featureCount[0];
+                *table->featureCount = 0u;
+            }
+            if (uint64_t(table->forceFeatCount) != 0ull) *table->forceFeatCount = 0u;
+            if (uint64_t(table->pairCount) != 0ull) { table->pairCount[0] = 0u; table->pairCount[1] = 0u; }
+            if (uint64_t(table->planeCount) != 0ull) *table->planeCount = 0u;
         }
     }
     else if (phase == 1u)
     {
-        if (*table.nrRows != 0u)
+        if (*table->nrRows != 0u)
         {
-            const uint nr = min(*table.nrRows, table.capacity);
+            const uint nr = min(*table->nrRows, table->capacity);
             for (uint i = tid; i < nr; i += stride)
                 avbdSurfSeedRowSlipSpv(table, i);
         }
     }
     else if (phase == 2u)
     {
-        if (*table.nrRows != 0u)
+        if (*table->nrRows != 0u)
         {
-            for (uint v = tid; v < table.count; v += stride)
-                table.residual[v] = avbdSurfSlipSeedSpv(table, v);
+            for (uint v = tid; v < table->count; v += stride)
+                table->residual[v] = avbdSurfSlipSeedSpv(table, v);
         }
     }
     else if (phase == 3u)
     {
-        if (*table.nrRows != 0u)
+        if (*table->nrRows != 0u)
         {
-            for (uint i = tid; i < table.levels[0].count; i += stride)
+            for (uint i = tid; i < table->levels[0].count; i += stride)
                 avbdSurfRestrictSlipSpv(table, i);
         }
     }
     else if (phase == 4u)
     {
-        const uint prevTotalFeat = table.featureCount[2];
-        for (uint v = tid; v < table.count; v += stride)
+        const bool ogcOn = (table->disableSelfCollision == 0u) && (uint64_t(table->featureCount) != 0ull) && (table->featureCapacity > 0u);
+        const uint prevTotalFeat = ogcOn ? table->featureCount[2] : 0u;
+        for (uint v = tid; v < table->count; v += stride)
         {
-            const uint prevSelf = table.selfCounts[v];
-            const uint4 prevRange = table.planeRanges[v];
-            const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
-            table.selfHeads[v] = PXG_MAX_U32;
-            table.selfCounts[v] = 0u;
-            const float4 st4 = table.startInvMass[v];
+            const float4 st4 = table->startInvMass[v];
             const PxgVec3 start = pxgVec3(st4.x, st4.y, st4.z);
             const PxgVec3 sd = (st4.w > 0.0f)
                 ? avbdSurfPredictOnSupportSpv(table, cloth.positionInvMass, v)
                 : start;
-            table.seeds[v] = sd;
-            const float dxEl = table.snapshot[v].x;
-            table.planeRanges[v].w = asuint(avbdSurfComputeVertRadius(
-                table.radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, table.featureCapacity,
-                table.heads[v] != PXG_MAX_U32, st4.w));
+            table->seeds[v] = sd;
+            if (ogcOn)
+            {
+                const uint prevSelf = table->selfCounts[v];
+                const uint4 prevRange = table->planeRanges[v];
+                const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
+                table->selfHeads[v] = PXG_MAX_U32;
+                table->selfCounts[v] = 0u;
+                const float dxEl = table->snapshot[v].x;
+                table->planeRanges[v].w = asuint(avbdSurfComputeVertRadius(
+                    table->radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, table->featureCapacity,
+                    table->heads[v] != PXG_MAX_U32, st4.w));
+            }
         }
     }
     else if (phase == 5u)
     {
-        for (uint l = tid; l < table.leaves; l += stride)
+        if (table->disableSelfCollision != 0u || uint64_t(table->boxes) == 0ull)
+            return;
+        for (uint l = tid; l < table->leaves; l += stride)
             avbdSurfBoundLeafSpv(table, l);
     }
     else if (phase == 6u)
     {
+        if (table->disableSelfCollision != 0u || uint64_t(table->boxes) == 0ull)
+            return;
         if (param <= 128u)
         {
             for (uint b = param; b > 0u; b >>= 1u)
@@ -4209,7 +4249,7 @@ void avbdGpuSurfacePrepBvhLaunch(
                 if (gtid.x < b)
                 {
                     const uint node = b + gtid.x;
-                    table.boxes[node] = avbdSurfBoxMerge(table.boxes[2u * node], table.boxes[2u * node + 1u]);
+                    table->boxes[node] = avbdSurfBoxMerge(table->boxes[2u * node], table->boxes[2u * node + 1u]);
                 }
                 pxgStorageGroupBarrier();
             }
@@ -4219,7 +4259,7 @@ void avbdGpuSurfacePrepBvhLaunch(
             for (uint j = tid; j < param; j += stride)
             {
                 const uint node = param + j;
-                table.boxes[node] = avbdSurfBoxMerge(table.boxes[2u * node], table.boxes[2u * node + 1u]);
+                table->boxes[node] = avbdSurfBoxMerge(table->boxes[2u * node], table->boxes[2u * node + 1u]);
             }
         }
     }
@@ -4235,30 +4275,32 @@ void avbdGpuSurfacePrepOgcLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    AvbdSurfTableSpv* table = tablePtr;
+    if (table->disableSelfCollision != 0u || uint64_t(table->featureCount) == 0ull || table->featureCapacity == 0u)
+        return;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const float dt = sharedDesc->dt;
     const uint tid = gid.x * 256u + gtid.x;
     const uint stride = max(256u, pxgGridDimX() * 256u);
 
     if (phase == 0u)
     {
-        for (uint f = tid; f < table.faces; f += stride)
+        for (uint f = tid; f < table->faces; f += stride)
             avbdSurfBoundFaceSpv(table, f, cloth.triVertIndices, dt);
     }
     else if (phase == 1u)
     {
-        for (uint a = tid; a < table.faces; a += stride)
+        for (uint a = tid; a < table->faces; a += stride)
             avbdSurfCollectPairsSpv(table, a);
     }
     else
     {
-        const uint pCount = table.pairCount[0];
-        if (pCount <= table.pairCapacity)
+        const uint pCount = table->pairCount[0];
+        if (pCount <= table->pairCapacity)
         {
             for (uint j = tid; j < pCount; j += stride)
             {
-                const uint2 pair = table.pairs[j];
+                const uint2 pair = table->pairs[j];
                 avbdSurfQueryPairSpv(table, cloth.triVertIndices, pair.x, pair.y, dt);
             }
         }
@@ -4275,41 +4317,41 @@ void avbdGpuSurfacePrepSeedLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    AvbdSurfTableSpv* table = tablePtr;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const uint tid = gid.x * 64u + gtid.x;
     const uint stride = max(64u, pxgGridDimX() * 64u);
 
     if (phase == 0u)
     {
-        if (table.diagnostics[3] != 0u)
+        if (table->disableSelfCollision != 0u || uint64_t(table->featureCount) == 0ull || table->featureCapacity == 0u || table->diagnostics[3] != 0u)
             return;
-        for (uint v = tid; v < table.count; v += stride)
+        for (uint v = tid; v < table->count; v += stride)
             avbdSurfPackPlaneRangeSpv(table, v);
         if (tid == 0u)
         {
-            const uint fcNow = *table.featureCount;
-            const uint ffNow = *table.forceFeatCount;
-            const uint pCount = table.pairCount[0];
-            const uint plNow = *table.planeCount;
-            avbdSurfAtomicMaxSpv(table.diagnostics + 4u, fcNow);
+            const uint fcNow = *table->featureCount;
+            const uint ffNow = *table->forceFeatCount;
+            const uint pCount = table->pairCount[0];
+            const uint plNow = *table->planeCount;
+            avbdSurfAtomicMaxSpv(table->diagnostics + 4u, fcNow);
             if (fcNow != 0u)
-                pxgAtomicAdd(table.diagnostics + 5u, 1u);
-            if (uint64_t(table.failure) != 0ull &&
-                (fcNow > (table.featureCapacity / 5u) * 3u ||
-                 ffNow > (table.featureCapacity / 5u) * 3u ||
-                 pCount > (table.pairCapacity / 5u) * 3u ||
-                 plNow > ((6u * table.featureCapacity) / 5u) * 3u))
-                pxgAtomicOr(table.failure + 2u, 1u << (table.slot & 31u));
+                pxgAtomicAdd(table->diagnostics + 5u, 1u);
+            if (uint64_t(table->failure) != 0ull &&
+                (fcNow > (table->featureCapacity / 5u) * 3u ||
+                 ffNow > (table->featureCapacity / 5u) * 3u ||
+                 pCount > (table->pairCapacity / 5u) * 3u ||
+                 plNow > ((6u * table->featureCapacity) / 5u) * 3u))
+                pxgAtomicOr(table->failure + 2u, 1u << (table->slot & 31u));
         }
     }
     else
     {
-        if (table.diagnostics[3] != 0u)
+        if (table->diagnostics[3] != 0u)
         {
             if (tid == 0u)
             {
-                *table.failure = table.diagnostics[3];
+                pxgAtomicOr(table->failure, table->diagnostics[3]);
                 pxgAtomicOr(&sharedDesc->iterativeData.counters->words[15], 2u);
             }
             return;
@@ -4329,18 +4371,18 @@ void avbdGpuSurfaceIterRecenterLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    AvbdSurfTableSpv* table = tablePtr;
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const uint tid = gid.x * 256u + gtid.x;
     const uint stride = max(256u, pxgGridDimX() * 256u);
     if (phase == 5u)
     {
-        const uint diagErr = table.diagnostics[3];
+        const uint diagErr = table->diagnostics[3];
         if (diagErr != 0u)
         {
             if (tid == 0u)
             {
-                *table.failure = diagErr;
+                pxgAtomicOr(table->failure, diagErr);
                 pxgAtomicOr(&sharedDesc->iterativeData.counters->words[15], 2u);
             }
             return;
@@ -4348,7 +4390,7 @@ void avbdGpuSurfaceIterRecenterLaunch(
         avbdSurfSeedSpv(table, cloth.positionInvMass, tid, stride);
         return;
     }
-    if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+    if ((uint64_t(table->solvedStandalone) != 0ull && *table->solvedStandalone != 0u) || table->diagnostics[3] != 0u)
         return;
 
     if (phase == 0u)
@@ -4357,16 +4399,16 @@ void avbdGpuSurfaceIterRecenterLaunch(
     }
     else if (phase == 1u)
     {
-        for (uint v = tid; v < table.count; v += stride)
+        for (uint v = tid; v < table->count; v += stride)
         {
             const float4 accepted = cloth.positionInvMass[v];
             if (accepted.w > 0.0f)
             {
-                const float4 st = table.startInvMass[v];
-                const PxgVec3 np = avbdSurfProjectOgcFastSpv<true, true>(table, cloth.positionInvMass, v, table.seeds[v],
+                const float4 st = table->startInvMass[v];
+                const PxgVec3 np = avbdSurfProjectOgcFastSpv<true, true>(table, cloth.positionInvMass, v, table->seeds[v],
                     pxgVec3(accepted.x, accepted.y, accepted.z));
                 cloth.positionInvMass[v] = float4(np.x, np.y, np.z, accepted.w);
-                table.snapshot4[v] = float4(np.x - st.x, np.y - st.y, np.z - st.z, table.hatPos[v].w);
+                table->snapshot4[v] = float4(np.x - st.x, np.y - st.y, np.z - st.z, table->hatPos[v].w);
             }
         }
     }
@@ -4376,33 +4418,33 @@ void avbdGpuSurfaceIterRecenterLaunch(
     }
     else if (phase == 3u)
     {
-        for (uint v = tid; v < table.count; v += stride)
+        for (uint v = tid; v < table->count; v += stride)
         {
             const float4 xf = cloth.positionInvMass[v];
-            const float4 st = table.startInvMass[v];
-            const float guard = table.hatPos[v].w;
+            const float4 st = table->startInvMass[v];
+            const float guard = table->hatPos[v].w;
             if (xf.w != 0.0f)
             {
-                const PxgVec3 r = table.residual[v];
+                const PxgVec3 r = table->residual[v];
                 cloth.positionInvMass[v] = float4(r.x, r.y, r.z, xf.w);
-                table.snapshot4[v] = float4(r.x - st.x, r.y - st.y, r.z - st.z, guard);
+                table->snapshot4[v] = float4(r.x - st.x, r.y - st.y, r.z - st.z, guard);
             }
             else
             {
-                table.snapshot4[v] = float4(0.0f, 0.0f, 0.0f, guard);
+                table->snapshot4[v] = float4(0.0f, 0.0f, 0.0f, guard);
             }
         }
     }
     else
     {
-        const uint beg = table.colorEnds[param];
-        const uint end = table.colorEnds[param + 1u];
+        const uint beg = table->colorEnds[param];
+        const uint end = table->colorEnds[param + 1u];
         for (uint j = beg + tid; j < end; j += stride)
         {
-            const uint id = table.order[j];
+            const uint id = table->order[j];
             const float4 pf = cloth.positionInvMass[id];
-            const float4 st = table.startInvMass[id];
-            table.snapshot4[id] = float4(pf.x - st.x, pf.y - st.y, pf.z - st.z, table.hatPos[id].w);
+            const float4 st = table->startInvMass[id];
+            table->snapshot4[id] = float4(pf.x - st.x, pf.y - st.y, pf.z - st.z, table->hatPos[id].w);
         }
     }
 }
@@ -4418,18 +4460,18 @@ void avbdGpuSurfaceIterNodeLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+    AvbdSurfTableSpv* table = tablePtr;
+    if ((uint64_t(table->solvedStandalone) != 0ull && *table->solvedStandalone != 0u) || table->diagnostics[3] != 0u)
         return;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const float dt = sharedDesc->dt;
     AvbdGpuLivePose* livePoses = sharedDesc->iterativeData.livePoses;
     const uint tid = gid.x * 128u + gtid.x;
     const uint stride = max(128u, pxgGridDimX() * 128u);
-    const uint beg = table.colorEnds[colorIdx];
-    const uint end = table.colorEnds[colorIdx + 1u];
+    const uint beg = table->colorEnds[colorIdx];
+    const uint end = table->colorEnds[colorIdx + 1u];
     for (uint j = beg + tid; j < end; j += stride)
-        avbdSurfSolveNodeImplSpv<false, false>(table, cloth.positionInvMass, table.order[j], dt, false, livePoses);
+        avbdSurfSolveNodeImplSpv<false, false>(table, cloth.positionInvMass, table->order[j], dt, false, livePoses);
 }
 
 [shader("compute")]
@@ -4442,17 +4484,17 @@ void avbdGpuSurfaceIterNodeLeanLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+    AvbdSurfTableSpv* table = tablePtr;
+    if ((uint64_t(table->solvedStandalone) != 0ull && *table->solvedStandalone != 0u) || table->diagnostics[3] != 0u)
         return;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const float dt = sharedDesc->dt;
     const uint tid = gid.x * 64u + gtid.x;
     const uint stride = max(64u, pxgGridDimX() * 64u);
-    const uint beg = table.colorEnds[colorIdx];
-    const uint end = table.colorEnds[colorIdx + 1u];
+    const uint beg = table->colorEnds[colorIdx];
+    const uint end = table->colorEnds[colorIdx + 1u];
     for (uint j = beg + tid; j < end; j += stride)
-        avbdSurfSolveNodeImplSpv<false, true>(table, cloth.positionInvMass, table.order[j], dt, false, (AvbdGpuLivePose*)0);
+        avbdSurfSolveNodeImplSpv<false, true>(table, cloth.positionInvMass, table->order[j], dt, false, (AvbdGpuLivePose*)0);
 }
 
 [shader("compute")]
@@ -4464,15 +4506,15 @@ void avbdGpuSurfaceIterResidualLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+    AvbdSurfTableSpv* table = tablePtr;
+    if ((uint64_t(table->solvedStandalone) != 0ull && *table->solvedStandalone != 0u) || table->diagnostics[3] != 0u)
         return;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const float dt = sharedDesc->dt;
     AvbdGpuLivePose* livePoses = sharedDesc->iterativeData.livePoses;
     const uint tid = gid.x * 256u + gtid.x;
     const uint stride = max(256u, pxgGridDimX() * 256u);
-    for (uint v = tid; v < table.count; v += stride)
+    for (uint v = tid; v < table->count; v += stride)
         avbdSurfSolveNodeImplSpv<true, false>(table, cloth.positionInvMass, v, dt, false, livePoses);
 }
 
@@ -4485,14 +4527,14 @@ void avbdGpuSurfaceIterResidualLeanLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+    AvbdSurfTableSpv* table = tablePtr;
+    if ((uint64_t(table->solvedStandalone) != 0ull && *table->solvedStandalone != 0u) || table->diagnostics[3] != 0u)
         return;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const float dt = sharedDesc->dt;
     const uint tid = gid.x * 64u + gtid.x;
     const uint stride = max(64u, pxgGridDimX() * 64u);
-    for (uint v = tid; v < table.count; v += stride)
+    for (uint v = tid; v < table->count; v += stride)
         avbdSurfSolveNodeImplSpv<true, true>(table, cloth.positionInvMass, v, dt, false, (AvbdGpuLivePose*)0);
 }
 
@@ -4507,23 +4549,24 @@ void avbdGpuSurfaceIterBasisLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+    AvbdSurfTableSpv* table = tablePtr;
+    if ((uint64_t(table->solvedStandalone) != 0ull && *table->solvedStandalone != 0u) || table->diagnostics[3] != 0u)
         return;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const float dt = sharedDesc->dt;
     const uint tid = gid.x * 64u + gtid.x;
     const uint stride = max(64u, pxgGridDimX() * 64u);
-    const AvbdSurfLevelSpv level = (lvlIdx == 0u) ? table.levels[0] : ((lvlIdx == 1u) ? table.levels[1] : table.levels[2]);
+    const uint clampedLvl = min(lvlIdx, 4u);
+    const uint levelCount = table->levels[clampedLvl].count;
     if (phase == 0u)
     {
-        for (uint i = tid; i < level.count; i += stride)
-            avbdSurfRestrictBasisSpv(table, cloth.positionInvMass, dt, level, i);
+        for (uint i = tid; i < levelCount; i += stride)
+            avbdSurfRestrictBasisSpv(table, cloth.positionInvMass, dt, clampedLvl, i);
     }
     else
     {
-        for (uint v = tid; v < table.count; v += stride)
-            table.residual[v] = avbdSurfProlongBasisPosSpv(table, cloth.positionInvMass, level, v);
+        for (uint v = tid; v < table->count; v += stride)
+            table->residual[v] = avbdSurfProlongBasisPosSpv(table, cloth.positionInvMass, clampedLvl, v);
     }
 }
 
@@ -4538,40 +4581,40 @@ void avbdGpuSurfaceRestrictLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
+    AvbdSurfTableSpv* table = tablePtr;
     if (mode == 0u)
     {
-        if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+        if ((uint64_t(table->solvedStandalone) != 0ull && *table->solvedStandalone != 0u) || table->diagnostics[3] != 0u)
             return;
     }
-    else if (*table.nrRows == 0u)
+    else if (*table->nrRows == 0u)
     {
         return;
     }
-    const AvbdSurfLevelSpv level = (lvlIdx == 0u) ? table.levels[0] : ((lvlIdx == 1u) ? table.levels[1] : table.levels[2]);
+    AvbdSurfLevelSpv* level = &table->levels[min(lvlIdx, 4u)];
     const uint i = gid.x;
-    if (i >= level.count)
+    if (i >= level->count)
         return;
     const uint lane = gtid.x;
     const float dt = sharedDesc->dt;
-    const uint beg = level.offsets[i];
-    const uint end = level.offsets[i + 1u];
+    const uint beg = level->offsets[i];
+    const uint end = level->offsets[i + 1u];
     (void)cloths;
     float4 accG = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float accExtra = 0.0f;
     for (uint j = beg + lane; j < end; j += 32u)
     {
-        const AvbdSurfBasisTermSpv term = level.terms[j];
-        const float inv = table.state[term.vertex].invMass;
+        const AvbdSurfBasisTermSpv term = level->terms[j];
+        const float inv = table->state[term.vertex].invMass;
         if (inv > 0.0f)
         {
             const float m = term.weight / inv;
-            const PxgVec3 res = table.residual[term.vertex];
+            const PxgVec3 res = table->residual[term.vertex];
             if (mode == 0u)
             {
                 const PxgVec3 force = res * term.weight;
                 accG += float4(force.x, force.y, force.z, m);
-                accExtra += table.snapshot[term.vertex].x * term.weight;
+                accExtra += table->snapshot[term.vertex].x * term.weight;
             }
             else if (mode == 1u)
             {
@@ -4605,18 +4648,18 @@ void avbdGpuSurfaceRestrictLaunch(
         const PxgVec3 g = pxgVec3(accG.x, accG.y, accG.z);
         if (mode == 0u)
         {
-            const float dampFactor = 1.0f + max(0.0f, table.elasticDamp / dt);
-            const float diag = level.diagonal[i] * dampFactor + accExtra + mass / (dt * dt);
-            level.delta[i] = (diag > 0.0f) ? (g * (-1.0f / diag)) : pxgVec3Zero();
+            const float dampFactor = 1.0f + max(0.0f, table->elasticDamp / dt);
+            const float diag = level->diagonal[i] * dampFactor + accExtra + mass / (dt * dt);
+            level->delta[i] = (diag > 0.0f) ? (g * (-1.0f / diag)) : pxgVec3Zero();
         }
         else if (mode == 1u)
         {
-            const float diag = level.diagonal[i] + mass / (dt * dt);
-            level.delta[i] = (diag > 0.0f) ? (g * (1.0f / diag)) : pxgVec3Zero();
+            const float diag = level->diagonal[i] + mass / (dt * dt);
+            level->delta[i] = (diag > 0.0f) ? (g * (1.0f / diag)) : pxgVec3Zero();
         }
         else
         {
-            level.delta[i] = (mass > 0.0f) ? (g * (1.0f / mass)) : pxgVec3Zero();
+            level->delta[i] = (mass > 0.0f) ? (g * (1.0f / mass)) : pxgVec3Zero();
         }
     }
 }
@@ -4631,10 +4674,10 @@ void avbdGpuSurfaceIterDualLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdSurfTableSpv table = *tablePtr;
-    if ((uint64_t(table.solvedStandalone) != 0ull && *table.solvedStandalone != 0u) || table.diagnostics[3] != 0u)
+    AvbdSurfTableSpv* table = tablePtr;
+    if ((uint64_t(table->solvedStandalone) != 0ull && *table->solvedStandalone != 0u) || table->diagnostics[3] != 0u)
         return;
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table.slot);
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const uint tid = gid.x * 256u + gtid.x;
     const uint stride = max(256u, pxgGridDimX() * 256u);
     avbdSurfDualExSpv(table, cloth.positionInvMass, tid, stride, 1.5f, flags);
@@ -4652,17 +4695,17 @@ void avbdGpuSurfacePublishAllLaunch(
 {
     const uint a = gid.y;
     if (a >= nbTables) return;
-    const AvbdSurfTableSpv sheet = tables[a];
-    if (uint64_t(sheet.solvedStandalone) != 0ull && *sheet.solvedStandalone != 0u)
+    AvbdSurfTableSpv* sheet = tables + a;
+    if (uint64_t(sheet->solvedStandalone) != 0ull && *sheet->solvedStandalone != 0u)
         return;
     const uint tid = gid.x * 256u + gtid.x;
     const uint stride = max(256u, pxgGridDimX() * 256u);
-    if (tid == 0u && sheet.diagnostics[3] != 0u)
+    if (tid == 0u && sheet->diagnostics[3] != 0u)
     {
-        *sheet.failure = sheet.diagnostics[3];
+        pxgAtomicOr(sheet->failure, sheet->diagnostics[3]);
         pxgAtomicOr(&sharedDesc->iterativeData.counters->words[15], 2u);
     }
-    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, sheet.slot);
+    const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, sheet->slot);
     avbdSurfPublishSpv(sheet, cloth, sharedDesc->dt, tid, stride, 0.0f);
 }
 
@@ -4726,12 +4769,13 @@ struct AvbdSurfTableWgsl
     uint elements, offsets, refs, order, colorEnds, state, vertStiff;
     uint rows, nrRows, heads, diagnostics, failure;
     uint count, colors, slot, capacity;
-    float radius, ogcSep;
+    float radius, ogcSep, mu, lambda;
     uint faces, leaves, featureCapacity, epoch;
     uint selfHeads, featureCount, boxes, faceBoxes, features, seeds, snapshot;
     uint nodeColor, planeRanges, planes, planeRows, forceRefs, planeCount, planeShift;
     uint pairs, pairCount, pairCapacity;
-    uint levelsBase; // base + 272u (each level 72B)
+    uint levelsBase; // base + 280u (5 levels, each 72B)
+    uint numLevels, disableSelfCollision;
     uint residual, supportNormals, couplingRows, coupleHeads, femAttachRows, femAttachHeads;
     uint dynamicCount, femAttachCount, solvedStandalone;
     uint numRigidBodies, hasJoints;
@@ -4766,69 +4810,73 @@ AvbdSurfTableWgsl avbdSurfLdTableWgsl(uint b)
     t.capacity = pxgArenaU(b + 108u);
     t.radius = pxgArenaF(b + 112u);
     t.ogcSep = pxgArenaF(b + 116u);
-    t.faces = pxgArenaU(b + 120u);
-    t.leaves = pxgArenaU(b + 124u);
-    t.featureCapacity = pxgArenaU(b + 128u);
-    t.epoch = pxgArenaU(b + 132u);
-    t.selfHeads = pxgArenaU(b + 136u);
-    t.featureCount = pxgArenaU(b + 144u);
-    t.boxes = pxgArenaU(b + 152u);
-    t.faceBoxes = pxgArenaU(b + 160u);
-    t.features = pxgArenaU(b + 168u);
-    t.seeds = pxgArenaU(b + 176u);
-    t.snapshot = pxgArenaU(b + 184u);
-    t.nodeColor = pxgArenaU(b + 192u);
-    t.planeRanges = pxgArenaU(b + 200u);
-    t.planes = pxgArenaU(b + 208u);
-    t.planeRows = pxgArenaU(b + 216u);
-    t.forceRefs = pxgArenaU(b + 224u);
-    t.planeCount = pxgArenaU(b + 232u);
-    t.planeShift = pxgArenaU(b + 240u);
-    t.pairs = pxgArenaU(b + 248u);
-    t.pairCount = pxgArenaU(b + 256u);
-    t.pairCapacity = pxgArenaU(b + 264u);
-    t.levelsBase = b + 272u;
-    t.residual = pxgArenaU(b + 488u);
-    t.supportNormals = pxgArenaU(b + 496u);
-    t.couplingRows = pxgArenaU(b + 504u);
-    t.coupleHeads = pxgArenaU(b + 512u);
-    t.femAttachRows = pxgArenaU(b + 520u);
-    t.femAttachHeads = pxgArenaU(b + 528u);
-    t.dynamicCount = pxgArenaU(b + 536u);
-    t.femAttachCount = pxgArenaU(b + 544u);
-    t.solvedStandalone = pxgArenaU(b + 552u);
-    t.numRigidBodies = pxgArenaU(b + 560u);
-    t.hasJoints = pxgArenaU(b + 564u);
-    t.gravity = pxgArenaLdVec3(b + 568u);
-    t.linearDamping = pxgArenaF(b + 580u);
-    t.maxLinearVelocity = pxgArenaF(b + 584u);
-    t.elasticDamp = pxgArenaF(b + 588u);
-    t.bendDamp = pxgArenaF(b + 592u);
-    t.attachRows = pxgArenaU(b + 600u);
-    t.attachHeads = pxgArenaU(b + 608u);
-    t.attachCount = pxgArenaU(b + 616u);
-    t.triOffsets = pxgArenaU(b + 624u);
-    t.triRefs = pxgArenaU(b + 632u);
-    t.triNodes = pxgArenaU(b + 640u);
-    t.triShape = pxgArenaU(b + 648u);
-    t.triMat = pxgArenaU(b + 656u);
-    t.hingeOffsets = pxgArenaU(b + 664u);
-    t.hingeRefs = pxgArenaU(b + 672u);
-    t.hingeNodes = pxgArenaU(b + 680u);
-    t.hingeRest = pxgArenaU(b + 688u);
-    t.startInvMass = pxgArenaU(b + 696u);
-    t.hatPos = pxgArenaU(b + 704u);
-    t.snapshot4 = pxgArenaU(b + 712u);
-    t.selfCounts = pxgArenaU(b + 720u);
-    t.featNrmGap = pxgArenaU(b + 728u);
-    t.featIdsA = pxgArenaU(b + 736u);
-    t.featIdsB = pxgArenaU(b + 744u);
-    t.forceFeats = pxgArenaU(b + 752u);
-    t.forceFeatCount = pxgArenaU(b + 760u);
-    t.featFlrA = pxgArenaU(b + 768u);
-    t.featFlrB = pxgArenaU(b + 776u);
-    t.featNext = pxgArenaU(b + 784u);
-    t.particleFemLoads = pxgArenaU(b + 792u);
+    t.mu = pxgArenaF(b + 120u);
+    t.lambda = pxgArenaF(b + 124u);
+    t.faces = pxgArenaU(b + 128u);
+    t.leaves = pxgArenaU(b + 132u);
+    t.featureCapacity = pxgArenaU(b + 136u);
+    t.epoch = pxgArenaU(b + 140u);
+    t.selfHeads = pxgArenaU(b + 144u);
+    t.featureCount = pxgArenaU(b + 152u);
+    t.boxes = pxgArenaU(b + 160u);
+    t.faceBoxes = pxgArenaU(b + 168u);
+    t.features = pxgArenaU(b + 176u);
+    t.seeds = pxgArenaU(b + 184u);
+    t.snapshot = pxgArenaU(b + 192u);
+    t.nodeColor = pxgArenaU(b + 200u);
+    t.planeRanges = pxgArenaU(b + 208u);
+    t.planes = pxgArenaU(b + 216u);
+    t.planeRows = pxgArenaU(b + 224u);
+    t.forceRefs = pxgArenaU(b + 232u);
+    t.planeCount = pxgArenaU(b + 240u);
+    t.planeShift = pxgArenaU(b + 248u);
+    t.pairs = pxgArenaU(b + 256u);
+    t.pairCount = pxgArenaU(b + 264u);
+    t.pairCapacity = pxgArenaU(b + 272u);
+    t.levelsBase = b + 280u;
+    t.numLevels = pxgArenaU(b + 640u);
+    t.disableSelfCollision = pxgArenaU(b + 644u);
+    t.residual = pxgArenaU(b + 648u);
+    t.supportNormals = pxgArenaU(b + 656u);
+    t.couplingRows = pxgArenaU(b + 664u);
+    t.coupleHeads = pxgArenaU(b + 672u);
+    t.femAttachRows = pxgArenaU(b + 680u);
+    t.femAttachHeads = pxgArenaU(b + 688u);
+    t.dynamicCount = pxgArenaU(b + 696u);
+    t.femAttachCount = pxgArenaU(b + 704u);
+    t.solvedStandalone = pxgArenaU(b + 712u);
+    t.numRigidBodies = pxgArenaU(b + 720u);
+    t.hasJoints = pxgArenaU(b + 724u);
+    t.gravity = pxgArenaLdVec3(b + 728u);
+    t.linearDamping = pxgArenaF(b + 740u);
+    t.maxLinearVelocity = pxgArenaF(b + 744u);
+    t.elasticDamp = pxgArenaF(b + 748u);
+    t.bendDamp = pxgArenaF(b + 752u);
+    t.attachRows = pxgArenaU(b + 760u);
+    t.attachHeads = pxgArenaU(b + 768u);
+    t.attachCount = pxgArenaU(b + 776u);
+    t.triOffsets = pxgArenaU(b + 784u);
+    t.triRefs = pxgArenaU(b + 792u);
+    t.triNodes = pxgArenaU(b + 800u);
+    t.triShape = pxgArenaU(b + 808u);
+    t.triMat = pxgArenaU(b + 816u);
+    t.hingeOffsets = pxgArenaU(b + 824u);
+    t.hingeRefs = pxgArenaU(b + 832u);
+    t.hingeNodes = pxgArenaU(b + 840u);
+    t.hingeRest = pxgArenaU(b + 848u);
+    t.startInvMass = pxgArenaU(b + 856u);
+    t.hatPos = pxgArenaU(b + 864u);
+    t.snapshot4 = pxgArenaU(b + 872u);
+    t.selfCounts = pxgArenaU(b + 880u);
+    t.featNrmGap = pxgArenaU(b + 888u);
+    t.featIdsA = pxgArenaU(b + 896u);
+    t.featIdsB = pxgArenaU(b + 904u);
+    t.forceFeats = pxgArenaU(b + 912u);
+    t.forceFeatCount = pxgArenaU(b + 920u);
+    t.featFlrA = pxgArenaU(b + 928u);
+    t.featFlrB = pxgArenaU(b + 936u);
+    t.featNext = pxgArenaU(b + 944u);
+    t.particleFemLoads = pxgArenaU(b + 952u);
     return t;
 }
 
@@ -5046,7 +5094,8 @@ PxgVec3 avbdSurfAdmissibleRigidWgsl(bool useHat, AvbdSurfTableWgsl t, uint posAr
 [noinline]
 void avbdSurfRestrictElasticWgsl(AvbdSurfTableWgsl t, float dt, uint i)
 {
-    const AvbdSurfLevelWgsl level = avbdSurfLdLevelWgsl(t.levelsBase + 144u);
+    const uint topLvl = (t.numLevels > 0u) ? min(t.numLevels - 1u, 4u) : 0u;
+    const AvbdSurfLevelWgsl level = avbdSurfLdLevelWgsl(t.levelsBase + topLvl * 72u);
     PxgVec3 g = pxgVec3Zero();
     float mass = 0.0f;
     const uint beg = pxgArenaU(level.offsets + i * 4u);
@@ -5076,7 +5125,8 @@ void avbdSurfSeedRowSlipWgsl(AvbdSurfTableWgsl t, uint rowIdx)
     float w = pxgArenaF(rBase + 152u);
     PxgVec3 trial = pxgArenaLdVec3(rBase + 76u) * -1.0f;
     PxgVec3 elastic = pxgVec3Zero();
-    const AvbdSurfLevelWgsl level = avbdSurfLdLevelWgsl(t.levelsBase + 144u);
+    const uint topLvl = (t.numLevels > 0u) ? min(t.numLevels - 1u, 4u) : 0u;
+    const AvbdSurfLevelWgsl level = avbdSurfLdLevelWgsl(t.levelsBase + topLvl * 72u);
     const PxgVec3 wts = pxgArenaLdVec3(rBase + 32u);
     for (uint k = 0u; k < arity; ++k)
     {
@@ -5222,6 +5272,8 @@ AvbdSurfSweepSide avbdSurfLdSideWgsl(AvbdSurfTableWgsl t, uint3 ids, PxgVec3 ori
 
 float avbdSurfVertRadWgsl(AvbdSurfTableWgsl t, uint v)
 {
+    if (t.disableSelfCollision != 0u || t.planeRanges == 0u)
+        return t.radius;
     const float rv = asfloat(pxgArenaU(t.planeRanges + v * 16u + 12u));
     return (rv >= 0.20f * t.radius && rv <= 3.0f * t.radius) ? rv : t.radius;
 }
@@ -5298,6 +5350,7 @@ void avbdSurfCertifyFastWgsl(AvbdSurfTableWgsl t, uint4 ia, uint4 ib, float dt)
     if (rowIdx >= t.featureCapacity)
     {
         pxgArenaAtomicOr(t.diagnostics + 12u, 0x2u);
+        if (t.failure != 0u) pxgArenaAtomicOr(t.failure, 1u << 16u);
         return;
     }
     pxgArenaSetF(t.planeShift + rowIdx * 4u, 0.0f);
@@ -5339,6 +5392,7 @@ void avbdSurfCertifyFastWgsl(AvbdSurfTableWgsl t, uint4 ia, uint4 ib, float dt)
         else
         {
             pxgArenaAtomicOr(t.diagnostics + 12u, 0x4u);
+            if (t.failure != 0u) pxgArenaAtomicOr(t.failure, 1u << 16u);
             return;
         }
     }
@@ -5418,6 +5472,7 @@ void avbdSurfAppendLeafPairsWgsl(AvbdSurfTableWgsl t, uint face, uint begin, Avb
     if (first + cnt > t.pairCapacity)
     {
         pxgArenaAtomicOr(t.diagnostics + 12u, 0x8u);
+        if (t.failure != 0u) pxgArenaAtomicOr(t.failure, 1u << 16u);
         return;
     }
     uint index = first;
@@ -5527,6 +5582,8 @@ float avbdSurfPlaneFloorFastWgsl<let seedOnly : bool, let hasShift : bool>(AvbdS
 
 PxgVec3 avbdSurfProjectOgcFastWgsl<let seedOnly : bool, let hasShift : bool>(AvbdSurfTableWgsl t, uint posArr, uint id, PxgVec3 pIn, PxgVec3 accepted)
 {
+    if (t.disableSelfCollision != 0u || t.planeRanges == 0u)
+        return pIn;
     const PxgVec3 start = pxgArenaLdVec3(t.startInvMass + id * 16u);
     const PxgVec3 travel = pxgArenaLdVec3(t.seeds + id * 12u) - start;
     const float travelSq = pxgDot(travel, travel);
@@ -5787,22 +5844,30 @@ void avbdSurfSolveStaticContactSym3Wgsl<let residualOnly : bool>(
 [noinline]
 void avbdSurfBuildOgcWgsl(AvbdSurfTableWgsl t, AvbdSurfClothWgsl fc, float dt, uint tid, uint stride)
 {
+    const bool ogcEnabled = pxgWgUniformB(t.disableSelfCollision == 0u && t.featureCount != 0u && t.featureCapacity > 0u);
     if (tid == 0u)
     {
-        pxgArenaSetU(t.featureCount + 8u, pxgArenaU(t.featureCount));
-        pxgArenaSetU(t.featureCount, 0u);
-        pxgArenaSetU(t.forceFeatCount, 0u);
-        pxgArenaSetU(t.pairCount, 0u);
-        pxgArenaSetU(t.pairCount + 4u, 0u);
-        pxgArenaSetU(t.planeCount, 0u);
+        if (t.featureCount != 0u)
+        {
+            pxgArenaSetU(t.featureCount + 8u, pxgArenaU(t.featureCount));
+            pxgArenaSetU(t.featureCount, 0u);
+        }
+        if (t.forceFeatCount != 0u) pxgArenaSetU(t.forceFeatCount, 0u);
+        if (t.pairCount != 0u)
+        {
+            pxgArenaSetU(t.pairCount, 0u);
+            pxgArenaSetU(t.pairCount + 4u, 0u);
+        }
+        if (t.planeCount != 0u) pxgArenaSetU(t.planeCount, 0u);
     }
     pxgStorageGroupBarrier();
+    const uint topLvl = (t.numLevels > 0u) ? min(t.numLevels - 1u, 4u) : 0u;
     const bool hasRows = pxgWgUniformB(t.nrRows != 0u && pxgArenaU(t.nrRows) != 0u);
     if (hasRows)
     {
         const uint nr = min(pxgArenaU(t.nrRows), t.capacity);
-        const uint lvl2Count = pxgArenaU(t.levelsBase + 144u + 64u);
-        for (uint i = tid; i < lvl2Count; i += stride)
+        const uint topCount = pxgArenaU(t.levelsBase + topLvl * 72u + 64u);
+        for (uint i = tid; i < topCount; i += stride)
             avbdSurfRestrictElasticWgsl(t, dt, i);
         pxgStorageGroupBarrier();
         for (uint i = tid; i < nr; i += stride)
@@ -5816,27 +5881,32 @@ void avbdSurfBuildOgcWgsl(AvbdSurfTableWgsl t, AvbdSurfClothWgsl fc, float dt, u
             avbdSurfRestrictSlipWgsl(t, i);
         pxgStorageGroupBarrier();
     }
-    const uint prevTotalFeat = pxgArenaU(t.featureCount + 8u);
+    const uint prevTotalFeat = ogcEnabled ? pxgArenaU(t.featureCount + 8u) : 0u;
     for (uint v = tid; v < t.count; v += stride)
     {
-        const uint prevSelf = pxgArenaU(t.selfCounts + v * 4u);
-        const uint4 prevRange = pxgArenaLdUint4(t.planeRanges + v * 16u);
-        const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
-        pxgArenaSetU(t.selfHeads + v * 4u, PXG_MAX_U32);
-        pxgArenaSetU(t.selfCounts + v * 4u, 0u);
         const float4 st4 = pxgArenaLdFloat4(t.startInvMass + v * 16u);
         const PxgVec3 start = pxgVec3(st4.x, st4.y, st4.z);
         const PxgVec3 sd = (st4.w > 0.0f)
             ? avbdSurfPredictOnSupportWgsl(t, fc.positionInvMass, v)
             : start;
         pxgArenaStVec3(t.seeds + v * 12u, sd);
-        const float dxEl = pxgArenaF(t.snapshot + v * 12u);
-        const bool onSup = (pxgArenaU(t.heads + v * 4u) != PXG_MAX_U32);
-        pxgArenaSetU(t.planeRanges + v * 16u + 12u, asuint(avbdSurfComputeVertRadius(
-            t.radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, t.featureCapacity,
-            onSup, st4.w)));
+        if (ogcEnabled)
+        {
+            const uint prevSelf = pxgArenaU(t.selfCounts + v * 4u);
+            const uint4 prevRange = pxgArenaLdUint4(t.planeRanges + v * 16u);
+            const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
+            pxgArenaSetU(t.selfHeads + v * 4u, PXG_MAX_U32);
+            pxgArenaSetU(t.selfCounts + v * 4u, 0u);
+            const float dxEl = pxgArenaF(t.snapshot + v * 12u);
+            const bool onSup = (pxgArenaU(t.heads + v * 4u) != PXG_MAX_U32);
+            pxgArenaSetU(t.planeRanges + v * 16u + 12u, asuint(avbdSurfComputeVertRadius(
+                t.radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, t.featureCapacity,
+                onSup, st4.w)));
+        }
     }
     pxgStorageGroupBarrier();
+    if (!ogcEnabled)
+        return;
     for (uint f = tid; f < t.faces; f += stride)
         avbdSurfBoundFaceWgsl(t, f, fc.triVertIndices, dt);
     pxgStorageGroupBarrier();
@@ -6032,6 +6102,8 @@ void avbdSurfSolveNodeImplWgsl<let residualOnly : bool, let lean : bool>(
     }
 
     // 3. OGC self-contact forces (dense 80B forceFeats AoS + displacement snapshot4)
+    if (t.disableSelfCollision == 0u && t.planeRanges != 0u && t.forceFeats != 0u)
+    {
     const uint4 range = pxgArenaLdUint4(t.planeRanges + id * 16u);
     const uint myColor = (!residualOnly && range.x < range.z) ? pxgArenaU(t.nodeColor + id * 4u) : 0u;
     const PxgVec3 selfDisp = p - stStart;
@@ -6082,6 +6154,7 @@ void avbdSurfSolveNodeImplWgsl<let residualOnly : bool, let lean : bool>(
                 avbdSurfSym3AddOuter(H, rn, abs(w) * sameWeight * env.hessian);
             }
         }
+    }
     }
 
     const float guard = 8.0f * AVBD_SURF_EPS_F32 * (1.0f + avbdSurfVec3AbsMax(p));
@@ -6482,6 +6555,8 @@ void avbdSurfBasisPrimalWgsl(
 [noinline]
 void avbdSurfRecenterEndPlanesWgsl(AvbdSurfTableWgsl t, uint tid, uint stride)
 {
+    if (t.disableSelfCollision != 0u || t.featureCount == 0u || t.featureCapacity == 0u)
+        return;
     const uint cnt = min(pxgArenaU(t.featureCount), t.featureCapacity);
     for (uint j = tid; j < cnt; j += stride)
     {
@@ -6553,8 +6628,9 @@ void avbdSurfPrimalWgsl(
         }
     }
     const bool finalIter = pxgWgUniformB(iteration + 1u >= totalIterations);
-    const uint lvl2Count = pxgWgUniform(pxgArenaU(t.levelsBase + 144u + 64u));
-    const uint numLevels = (lvl2Count < 16u) ? 2u : 3u;
+    const uint topLvl = pxgWgUniform((t.numLevels > 0u) ? min(t.numLevels - 1u, 4u) : 0u);
+    const uint topCount = pxgWgUniform(pxgArenaU(t.levelsBase + topLvl * 72u + 64u));
+    const uint numLevels = (topLvl > 1u && topCount < 16u) ? topLvl : (topLvl + 1u);
     if (finalIter)
     {
         avbdSurfRecenterEndPlanesWgsl(t, tid, stride);
@@ -6597,7 +6673,7 @@ void avbdSurfDualExWgsl(AvbdSurfTableWgsl t, uint posArr, uint tid, uint stride,
 {
     const bool doOgcDual = (flags & 1u) != 0u;
     const bool doRecenter = (flags & 2u) != 0u;
-    if (doOgcDual)
+    if (doOgcDual && t.disableSelfCollision == 0u && t.forceFeatCount != 0u && t.featureCapacity > 0u)
     {
         const uint ffCount = min(pxgArenaU(t.forceFeatCount), t.featureCapacity);
         for (uint i = tid; i < ffCount; i += stride)
@@ -7074,6 +7150,8 @@ void avbdGpuSurfaceCompileAllLaunch(
             if (rIdx >= iter.softCouplingCapacity)
             {
                 pxgArenaAtomicOr(iter.softCouplingCounters + 12u, 1u);
+                if (iter.overflowReport != 0u)
+                    pxgArenaAtomicOr(iter.overflowReport, 2u);
                 continue;
             }
 
@@ -7292,6 +7370,8 @@ void avbdGpuSurfaceCompileAllLaunch(
             if (rIdx >= iter.softCouplingCapacity)
             {
                 pxgArenaAtomicOr(iter.softCouplingCounters + 12u, 1u);
+                if (iter.overflowReport != 0u)
+                    pxgArenaAtomicOr(iter.overflowReport, 2u);
                 continue;
             }
 
@@ -7484,6 +7564,8 @@ void avbdSurfEmitFemAttRowWgsl(
     if (fIdx >= iter.softFemAttachCapacity)
     {
         pxgArenaAtomicOr(iter.softCouplingCounters + 12u, 1u);
+        if (iter.overflowReport != 0u)
+            pxgArenaAtomicOr(iter.overflowReport, 4u);
         return;
     }
     const uint fBase = iter.softFemAttachRows + fIdx * 208u;
@@ -7513,8 +7595,8 @@ void avbdSurfEmitFemAttRowWgsl(
     pxgArenaSetU(fBase + 200u, AVBD_FEM_ATT_ACTIVE | (vol0 ? AVBD_FEM_ATT_VOL0 : 0u) | (vol1 ? AVBD_FEM_ATT_VOL1 : 0u));
     pxgArenaSetF(fBase + 204u, wTot);
 
-    const uint heads0 = vol0 ? volPool.femAttachHeads : pxgArenaU(clothTables + actCloth0 * AVBD_SURF_TABLE_STRIDE + 528u);
-    const uint heads1 = vol1 ? volPool.femAttachHeads : pxgArenaU(clothTables + actCloth1 * AVBD_SURF_TABLE_STRIDE + 528u);
+    const uint heads0 = vol0 ? volPool.femAttachHeads : pxgArenaU(clothTables + actCloth0 * AVBD_SURF_TABLE_STRIDE + 688u);
+    const uint heads1 = vol1 ? volPool.femAttachHeads : pxgArenaU(clothTables + actCloth1 * AVBD_SURF_TABLE_STRIDE + 688u);
     if (heads0 != 0u)
     {
         for (uint k = 0u; k < ar0; ++k)
@@ -7527,12 +7609,12 @@ void avbdSurfEmitFemAttRowWgsl(
     }
     if (!vol0)
     {
-        const uint fc0 = pxgArenaU(clothTables + actCloth0 * AVBD_SURF_TABLE_STRIDE + 544u);
+        const uint fc0 = pxgArenaU(clothTables + actCloth0 * AVBD_SURF_TABLE_STRIDE + 704u);
         if (fc0 != 0u) pxgArenaAtomicAddU(fc0, 1u);
     }
     if (!vol1)
     {
-        const uint fc1 = pxgArenaU(clothTables + actCloth1 * AVBD_SURF_TABLE_STRIDE + 544u);
+        const uint fc1 = pxgArenaU(clothTables + actCloth1 * AVBD_SURF_TABLE_STRIDE + 704u);
         if (fc1 != 0u) pxgArenaAtomicAddU(fc1, 1u);
     }
 }
@@ -7557,6 +7639,8 @@ void avbdSurfEmitFemContactRowWgsl(
     if (fIdx >= iter.softFemAttachCapacity)
     {
         pxgArenaAtomicOr(iter.softCouplingCounters + 12u, 1u);
+        if (iter.overflowReport != 0u)
+            pxgArenaAtomicOr(iter.overflowReport, 4u);
         return;
     }
     const uint fBase = iter.softFemAttachRows + fIdx * 208u;
@@ -7588,8 +7672,8 @@ void avbdSurfEmitFemContactRowWgsl(
         (isSelf ? AVBD_FEM_ATT_SELF : 0u));
     pxgArenaSetF(fBase + 204u, wTot);
 
-    const uint heads0 = vol0 ? volPool.femAttachHeads : pxgArenaU(clothTables + actCloth0 * AVBD_SURF_TABLE_STRIDE + 528u);
-    const uint heads1 = vol1 ? volPool.femAttachHeads : pxgArenaU(clothTables + actCloth1 * AVBD_SURF_TABLE_STRIDE + 528u);
+    const uint heads0 = vol0 ? volPool.femAttachHeads : pxgArenaU(clothTables + actCloth0 * AVBD_SURF_TABLE_STRIDE + 688u);
+    const uint heads1 = vol1 ? volPool.femAttachHeads : pxgArenaU(clothTables + actCloth1 * AVBD_SURF_TABLE_STRIDE + 688u);
     if (heads0 != 0u)
     {
         for (uint k = 0u; k < ar0; ++k)
@@ -7602,12 +7686,12 @@ void avbdSurfEmitFemContactRowWgsl(
     }
     if (!vol0)
     {
-        const uint fc0 = pxgArenaU(clothTables + actCloth0 * AVBD_SURF_TABLE_STRIDE + 544u);
+        const uint fc0 = pxgArenaU(clothTables + actCloth0 * AVBD_SURF_TABLE_STRIDE + 704u);
         if (fc0 != 0u) pxgArenaAtomicAddU(fc0, 1u);
     }
     if (!vol1)
     {
-        const uint fc1 = pxgArenaU(clothTables + actCloth1 * AVBD_SURF_TABLE_STRIDE + 544u);
+        const uint fc1 = pxgArenaU(clothTables + actCloth1 * AVBD_SURF_TABLE_STRIDE + 704u);
         if (fc1 != 0u) pxgArenaAtomicAddU(fc1, 1u);
     }
 }
@@ -7903,7 +7987,7 @@ void avbdSurfRunPrepareImplWgsl(
                 avbdSurfPublishWgsl(sheet, cloth, h, tid, stride, dt);
             if (tid == 0u)
             {
-                pxgArenaSetU(sheet.failure, pxgArenaU(sheet.diagnostics + 12u));
+                pxgArenaAtomicOr(sheet.failure, pxgArenaU(sheet.diagnostics + 12u));
                 if (isStandalone && sheet.solvedStandalone != 0u) pxgArenaSetU(sheet.solvedStandalone, 1u);
                 pxgArenaAtomicOr(iter.counters + 60u, 2u);
             }
@@ -7929,7 +8013,7 @@ void avbdSurfRunPrepareImplWgsl(
         {
             if (pxgArenaU(sheet.diagnostics + 12u) != 0u)
             {
-                pxgArenaSetU(sheet.failure, pxgArenaU(sheet.diagnostics + 12u));
+                pxgArenaAtomicOr(sheet.failure, pxgArenaU(sheet.diagnostics + 12u));
                 pxgArenaAtomicOr(iter.counters + 60u, 2u);
             }
             if (sheet.solvedStandalone != 0u) pxgArenaSetU(sheet.solvedStandalone, 1u);
@@ -8013,7 +8097,7 @@ void avbdGpuSurfacePrepareCoopLaunch(
     {
         if (tid == 0u)
         {
-            pxgArenaSetU(table.failure, pxgArenaU(table.diagnostics + 12u));
+            pxgArenaAtomicOr(table.failure, pxgArenaU(table.diagnostics + 12u));
             pxgArenaAtomicOr(iter.counters + 60u, 2u);
         }
         return;
@@ -8079,12 +8163,18 @@ void avbdGpuSurfacePrepBvhLaunch(
         {
             if (table.solvedStandalone != 0u)
                 pxgArenaSetU(table.solvedStandalone, 0u);
-            pxgArenaSetU(table.featureCount + 8u, pxgArenaU(table.featureCount));
-            pxgArenaSetU(table.featureCount, 0u);
-            pxgArenaSetU(table.forceFeatCount, 0u);
-            pxgArenaSetU(table.pairCount, 0u);
-            pxgArenaSetU(table.pairCount + 4u, 0u);
-            pxgArenaSetU(table.planeCount, 0u);
+            if (table.featureCount != 0u)
+            {
+                pxgArenaSetU(table.featureCount + 8u, pxgArenaU(table.featureCount));
+                pxgArenaSetU(table.featureCount, 0u);
+            }
+            if (table.forceFeatCount != 0u) pxgArenaSetU(table.forceFeatCount, 0u);
+            if (table.pairCount != 0u)
+            {
+                pxgArenaSetU(table.pairCount, 0u);
+                pxgArenaSetU(table.pairCount + 4u, 0u);
+            }
+            if (table.planeCount != 0u) pxgArenaSetU(table.planeCount, 0u);
         }
     }
     else if (phase == 1u)
@@ -8115,34 +8205,42 @@ void avbdGpuSurfacePrepBvhLaunch(
     }
     else if (phase == 4u)
     {
-        const uint prevTotalFeat = pxgArenaU(table.featureCount + 8u);
+        const bool ogcOn = (table.disableSelfCollision == 0u) && (table.featureCount != 0u) && (table.featureCapacity > 0u);
+        const uint prevTotalFeat = ogcOn ? pxgArenaU(table.featureCount + 8u) : 0u;
         for (uint v = tid; v < table.count; v += stride)
         {
-            const uint prevSelf = pxgArenaU(table.selfCounts + v * 4u);
-            const uint4 prevRange = pxgArenaLdUint4(table.planeRanges + v * 16u);
-            const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
-            pxgArenaSetU(table.selfHeads + v * 4u, PXG_MAX_U32);
-            pxgArenaSetU(table.selfCounts + v * 4u, 0u);
             const float4 st4 = pxgArenaLdFloat4(table.startInvMass + v * 16u);
             const PxgVec3 start = pxgVec3(st4.x, st4.y, st4.z);
             const PxgVec3 sd = (st4.w > 0.0f)
                 ? avbdSurfPredictOnSupportWgsl(table, cloth.positionInvMass, v)
                 : start;
             pxgArenaStVec3(table.seeds + v * 12u, sd);
-            const float dxEl = pxgArenaF(table.snapshot + v * 12u);
-            const bool onSup = (pxgArenaU(table.heads + v * 4u) != PXG_MAX_U32);
-            pxgArenaSetU(table.planeRanges + v * 16u + 12u, asuint(avbdSurfComputeVertRadius(
-                table.radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, table.featureCapacity,
-                onSup, st4.w)));
+            if (ogcOn)
+            {
+                const uint prevSelf = pxgArenaU(table.selfCounts + v * 4u);
+                const uint4 prevRange = pxgArenaLdUint4(table.planeRanges + v * 16u);
+                const uint prevPlanes = max((prevRange.y > prevRange.x) ? (prevRange.y - prevRange.x) : 0u, prevSelf);
+                pxgArenaSetU(table.selfHeads + v * 4u, PXG_MAX_U32);
+                pxgArenaSetU(table.selfCounts + v * 4u, 0u);
+                const float dxEl = pxgArenaF(table.snapshot + v * 12u);
+                const bool onSup = (pxgArenaU(table.heads + v * 4u) != PXG_MAX_U32);
+                pxgArenaSetU(table.planeRanges + v * 16u + 12u, asuint(avbdSurfComputeVertRadius(
+                    table.radius, dxEl, asfloat(prevRange.w), prevPlanes, prevTotalFeat, table.featureCapacity,
+                    onSup, st4.w)));
+            }
         }
     }
     else if (phase == 5u)
     {
+        if (table.disableSelfCollision != 0u || table.boxes == 0u)
+            return;
         for (uint l = tid; l < table.leaves; l += stride)
             avbdSurfBoundLeafWgsl(table, l);
     }
     else if (phase == 6u)
     {
+        if (pxgWgUniformB(table.disableSelfCollision != 0u || table.boxes == 0u))
+            return;
         if (param <= 128u)
         {
             for (uint b = param; b > 0u; b >>= 1u)
@@ -8192,6 +8290,8 @@ void avbdGpuSurfacePrepOgcLaunch(
     }
     GroupMemoryBarrierWithGroupSync();
     const AvbdSurfTableWgsl table = gSurfTableWgsl;
+    if (table.disableSelfCollision != 0u || table.featureCount == 0u || table.featureCapacity == 0u)
+        return;
     const AvbdSurfClothWgsl cloth = gSurfClothWgsl;
     const float dt = gSurfDtWgsl;
     const uint tid = gid.x * 256u + gtid.x;
@@ -8247,7 +8347,7 @@ void avbdGpuSurfacePrepSeedLaunch(
 
     if (phase == 0u)
     {
-        if (pxgArenaU(table.diagnostics + 12u) != 0u)
+        if (table.disableSelfCollision != 0u || table.featureCount == 0u || table.featureCapacity == 0u || pxgArenaU(table.diagnostics + 12u) != 0u)
             return;
         for (uint v = tid; v < table.count; v += stride)
             avbdSurfPackPlaneRangeWgsl(table, v);
@@ -8275,7 +8375,7 @@ void avbdGpuSurfacePrepSeedLaunch(
         {
             if (tid == 0u)
             {
-                pxgArenaSetU(table.failure, diagErr);
+                pxgArenaAtomicOr(table.failure, diagErr);
                 pxgArenaAtomicOr(gSurfCountersWgsl + 60u, 2u);
             }
             return;
@@ -8315,7 +8415,7 @@ void avbdGpuSurfaceIterRecenterLaunch(
         {
             if (tid == 0u)
             {
-                pxgArenaSetU(table.failure, diagErr);
+                pxgArenaAtomicOr(table.failure, diagErr);
                 pxgArenaSetU(gSurfCountersWgsl + 60u, pxgArenaU(gSurfCountersWgsl + 60u) | 2u);
             }
             return;
@@ -8700,7 +8800,7 @@ void avbdGpuSurfacePublishAllLaunch(
     const uint stride = max(256u, pxgGridDimX() * 256u);
     if (tid == 0u && pxgArenaU(sheet.diagnostics + 12u) != 0u)
     {
-        pxgArenaSetU(sheet.failure, pxgArenaU(sheet.diagnostics + 12u));
+        pxgArenaAtomicOr(sheet.failure, pxgArenaU(sheet.diagnostics + 12u));
         pxgArenaSetU(iter.counters + 60u, pxgArenaU(iter.counters + 60u) | 2u);
     }
     const AvbdSurfClothWgsl cloth = avbdSurfLdClothWgsl(cloths, sheet.slot);

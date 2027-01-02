@@ -8,7 +8,7 @@ using namespace physx::Dy;
 static bool publishedInputInterval()
 {
  AvbdRowBuilder row={};row.header().flags=eAVBD_ROW_CONTACT|eAVBD_ROW_HETEROGENEOUS;
- row.header().supportCount=1;row.scalar().contactOffset=-1;row.scalar().C0=0;row.scalar().n=PxVec3(0,1,0);
+ row.header().supportCount=1;row.scalar().c.contactOffset=-1;row.scalar().C0=0;row.scalar().n=PxVec3(0,1,0);
  PxArray<AvbdRowSupport> supports;AvbdRowSupport support={};support.weight=1;supports.pushBack(support);
  const auto oldPoint=[](const AvbdRowSupport&) { return PxVec3(0,1000,0); };
  const auto badPoint=[](const AvbdRowSupport&) { return PxVec3(0,.9999f,0); };
@@ -44,7 +44,7 @@ int main()
  const AvbdContactGeometryView geometry(planes,frames,kernels);
  AvbdRowBuilder row={};row.header().bodyA=row.header().bodyB=PX_MAX_U32;row.scalar().n=PxVec3(0,0,1);
  row.header().kernelId=eAVBD_ROW_KERNEL_CONTACT_FRAME;row.header().geometryIndex=1;row.header().supportCount=8;
- row.scalar().contactOffset=-.04f;row.scalar().contactRadius=.04f;row.scalar().contactStiffness=row.scalar().rho=1e5f;row.scalar().minLambda=-PX_MAX_F32;
+ row.scalar().c.contactOffset=-.04f;row.scalar().c.contactRadius=.04f;row.scalar().c.contactStiffness=row.scalar().rho=1e5f;row.scalar().minLambda=-PX_MAX_F32;
  row.header().flags=eAVBD_ROW_UNILATERAL|eAVBD_ROW_CONTACT|eAVBD_ROW_HETEROGENEOUS;
  const auto value=[&]() { return avbdHeterogeneousContactPotential(row,
   avbdHeterogeneousRowC(row,supports,blocks,bodies,geometry)); };

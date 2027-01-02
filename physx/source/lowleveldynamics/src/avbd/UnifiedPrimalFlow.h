@@ -182,7 +182,7 @@ private:
 	PrimalArray<Entry> ring;
 	U32 head = 0, tail = 0, size = 0, ready = 0, inflight = 0, remainingScopes = 0;
 	U32 lanes = 0, gate = 0, activeCount = 0, queued = 0;
-	bool active[32] = {};
+	PrimalArray<PxU8> active;
 	bool failed = false;
 	U64 epoch = 0, serial = 0;
 
@@ -295,16 +295,16 @@ private:
 		PX_ASSERT(!gate && !activeCount && !queued && !size && !ready && !inflight && !remainingScopes);
 	}
 
-	U32 reserveLocked(U32 out[32], bool retain)
+	U32 reserveLocked(U32* out, U32 outCap, bool retain)
 	{
 		const U32 debt = queued + U32(retain);
 		U32 quota = ready > debt ? ready - debt : 0;
 		U32 count = 0;
-		for(U32 i = 0; i < lanes && quota; ++i)
+		for(U32 i = 0; i < lanes && quota && count < outCap; ++i)
 		{
 			if(!active[i])
 			{
-				active[i] = true;
+				active[i] = 1;
 				++activeCount;
 				++queued;
 				++gate;
@@ -441,11 +441,12 @@ public:
 	void begin(const UnifiedPrimalShape& program, const UnifiedScopePlan::Graph& g, U32 workers)
 	{
 		Guard hold(mutex);
-		PX_ASSERT(!gate && !activeCount && !inflight && workers && workers <= 32);
+		PX_ASSERT(!gate && !activeCount && !inflight && workers);
 		PX_ASSERT(program.scopes.size() == g.degree.size() && g.offsets.size() == g.degree.size() + 1);
 		shape = &program;
 		graph = &g;
 		lanes = workers;
+		active.assign(workers, PxU8(0));
 		gate = 1;
 		head = 0;
 		tail = 0;
@@ -483,7 +484,7 @@ public:
 		if(!ready)
 			return false;
 		PX_ASSERT(!active[0]);
-		active[0] = true;
+		active[0] = 1;
 		++activeCount;
 		++queued;
 		++gate;
@@ -491,10 +492,10 @@ public:
 		return true;
 	}
 
-	U32 reserve(U32 out[32], bool retain = false)
+	U32 reserve(U32* out, U32 outCap, bool retain = false)
 	{
 		Guard hold(mutex);
-		return reserveLocked(out, retain);
+		return reserveLocked(out, outCap, retain);
 	}
 
 	void entered()
@@ -517,19 +518,19 @@ public:
 		return finishLocked(item, done, abort);
 	}
 
-	bool enterAndTake(Item& item, U32 out[32], U32& wakeCount)
+	bool enterAndTake(Item& item, U32* out, U32 outCap, U32& wakeCount)
 	{
 		Guard hold(mutex);
 		PX_ASSERT(queued);
 		--queued;
 		++callbacks;
 		const bool ok = popLocked(item);
-		wakeCount = ok ? reserveLocked(out, false) : 0;
+		wakeCount = ok ? reserveLocked(out, outCap, false) : 0;
 		return ok;
 	}
 
 	Completion finishAndNext(const Item& doneItem, bool done, bool abort, bool wantNext,
-		Item& nextItem, bool& haveNext, U32 out[32], U32& wakeCount)
+		Item& nextItem, bool& haveNext, U32* out, U32 outCap, U32& wakeCount)
 	{
 		Guard hold(mutex);
 		const Completion c = finishLocked(doneItem, done, abort);
@@ -539,7 +540,7 @@ public:
 		{
 			if(wantNext && ready)
 				haveNext = popLocked(nextItem);
-			wakeCount = reserveLocked(out, false);
+			wakeCount = reserveLocked(out, outCap, false);
 		}
 		return c;
 	}
@@ -553,7 +554,7 @@ public:
 			++queued;
 			return Requeue;
 		}
-		active[slot] = false;
+		active[slot] = 0;
 		--activeCount;
 		if(--gate)
 			return Retired;

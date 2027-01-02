@@ -771,7 +771,7 @@ __device__ __noinline__ PxReal evalGeneralBodyScalarEnergy(const Program& p, con
 			PxReal rowSum = 0.0f;
 			#pragma unroll
 			for (int cc = 0; cc < 6; ++cc)
-				rowSum += proxy.effMassInvH2[rr][cc] * x[cc];
+				rowSum += proxy.effMassInvH2(PxU32(rr), PxU32(cc)) * x[cc];
 			energy += 0.5f * x[rr] * rowSum + x[rr] * proxy.forceBias[rr];
 		}
 	}
@@ -2097,7 +2097,7 @@ __device__ __noinline__ bool solveGeneralPrimalBody(const Program& p, const Iter
 			#pragma unroll
 			for (int cc = 0; cc < 6; ++cc)
 			{
-				const PxReal mrc = proxy.effMassInvH2[rr][cc];
+				const PxReal mrc = proxy.effMassInvH2(PxU32(rr), PxU32(cc));
 				rowSum += mrc * x[cc];
 				if (cc >= rr)
 					h[symIdx(rr, cc)] = mrc;
@@ -2745,17 +2745,27 @@ __device__ __noinline__ PxU8 refreshAndUpdateFastLockDual(const Program& p, cons
 			dualStep = dualStep / (1.0f + (dualStep / invH2) * linMob);
 		const PxReal next = PxMin(PX_MAX_F32, PxMax(-PX_MAX_F32, jr.lambda[r] * retention + dualStep * C));
 		jr.lambda[r] = next;
+		const PxReal linBeta = (iter.beta > 0.0f) ? iter.beta : AVBD_JOINT_BETA;
+		const PxReal penScale = (iter.penaltyScale > 0.0f) ? iter.penaltyScale : 1.0f;
+		const bool dimPen = (iter.configFlags & (1u << 7)) != 0u;
 		PxReal rhoNew = rhoOld;
 		if (!allPointLock && next > -PX_MAX_F32 && next < PX_MAX_F32)
 		{
-			rhoNew = PxMin(AVBD_JOINT_RHO_MAX, rhoOld + AVBD_JOINT_BETA * PxAbs(C));
+			const PxReal rowRhoMax = dimPen
+				? (penScale * PxClamp(PxMax(AVBD_JOINT_RHO_MAX, 3.0e4f * dualStep), AVBD_JOINT_RHO_MAX, 1.0e12f))
+				: (penScale * AVBD_JOINT_RHO_MAX);
+			rhoNew = PxMin(rowRhoMax, rhoOld + linBeta * PxAbs(C));
 			jr.rho[r] = rhoNew;
 		}
 		if (!PxIsFinite(next) || !PxIsFinite(rhoNew))
 			return 0u;
 	}
 
-	const PxReal angBeta = AVBD_JOINT_BETA * AVBD_JOINT_BETA_ANGULAR_SCALE;
+	const PxReal angBeta = (iter.beta > 0.0f)
+		? (iter.beta * PxMax(iter.lengthScale, 1.0e-6f) * AVBD_JOINT_BETA_ANGULAR_SCALE)
+		: (AVBD_JOINT_BETA * AVBD_JOINT_BETA_ANGULAR_SCALE);
+	const PxReal penScaleAng = (iter.penaltyScale > 0.0f) ? iter.penaltyScale : 1.0f;
+	const bool dimPenAng = (iter.configFlags & (1u << 7)) != 0u;
 	for (PxU32 r = 3u; r < nbRows; ++r)
 	{
 		const PxReal C = angC[r - 3u];
@@ -2769,7 +2779,10 @@ __device__ __noinline__ PxU8 refreshAndUpdateFastLockDual(const Program& p, cons
 		PxReal rhoNew = rhoOld;
 		if (next > -PX_MAX_F32 && next < PX_MAX_F32)
 		{
-			rhoNew = PxMin(AVBD_JOINT_RHO_MAX, rhoOld + angBeta * PxAbs(C));
+			const PxReal rowRhoMax = dimPenAng
+				? (penScaleAng * PxClamp(PxMax(AVBD_JOINT_RHO_MAX, 3.0e4f * dualStep), AVBD_JOINT_RHO_MAX, 1.0e12f))
+				: (penScaleAng * AVBD_JOINT_RHO_MAX);
+			rhoNew = PxMin(rowRhoMax, rhoOld + angBeta * PxAbs(C));
 			jr.rho[r] = rhoNew;
 		}
 		if (!PxIsFinite(next) || !PxIsFinite(rhoNew))
@@ -2834,8 +2847,17 @@ __device__ __noinline__ bool updateGeneralJointDual(const Program& p, const Iter
 		if (!useFixedPointPen && next > jr.minLambda[r] && next < jr.maxLambda[r])
 		{
 			const bool angRow = (jr.jLinA[r].magnitudeSquared() < 1.0e-12f && jr.jLinB[r].magnitudeSquared() < 1.0e-12f);
-			const PxReal rowBeta = angRow ? (AVBD_JOINT_BETA * AVBD_JOINT_BETA_ANGULAR_SCALE) : AVBD_JOINT_BETA;
-			jr.rho[r] = PxMin(AVBD_JOINT_RHO_MAX, jr.rho[r] + rowBeta * PxAbs(C));
+			const PxReal linBeta = (iter.beta > 0.0f) ? iter.beta : AVBD_JOINT_BETA;
+			const PxReal angBeta = (iter.beta > 0.0f)
+				? (iter.beta * PxMax(iter.lengthScale, 1.0e-6f) * AVBD_JOINT_BETA_ANGULAR_SCALE)
+				: (AVBD_JOINT_BETA * AVBD_JOINT_BETA_ANGULAR_SCALE);
+			const PxReal rowBeta = angRow ? angBeta : linBeta;
+			const PxReal penScale = (iter.penaltyScale > 0.0f) ? iter.penaltyScale : 1.0f;
+			const bool dimPen = (iter.configFlags & (1u << 7)) != 0u;
+			const PxReal rowRhoMax = dimPen
+				? (penScale * PxClamp(PxMax(AVBD_JOINT_RHO_MAX, 3.0e4f * dualStep), AVBD_JOINT_RHO_MAX, 1.0e12f))
+				: (penScale * AVBD_JOINT_RHO_MAX);
+			jr.rho[r] = PxMin(rowRhoMax, jr.rho[r] + rowBeta * PxAbs(C));
 		}
 		if (!PxIsFinite(jr.lambda[r]) || !PxIsFinite(jr.rho[r]))
 			return false;

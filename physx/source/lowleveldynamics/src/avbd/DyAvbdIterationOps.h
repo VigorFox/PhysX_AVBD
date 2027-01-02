@@ -35,9 +35,10 @@ namespace Dy
 {
 
 // Compute the Chebyshev acceleration weight for joint/point-network sweeps (iter >= 2).
-PX_FORCE_INLINE PxReal avbdNextChebyshevOmega(PxU32 iter, PxReal prevOmega)
+PX_FORCE_INLINE PxReal avbdNextChebyshevOmega(PxU32 iter, PxReal prevOmega, PxReal rho = AVBD_JOINT_CHEBYSHEV_RHO)
 {
-	const PxReal rhoSq = AVBD_JOINT_CHEBYSHEV_RHO * AVBD_JOINT_CHEBYSHEV_RHO;
+	const PxReal safeRho = PxClamp(rho, 0.1f, 0.99f);
+	const PxReal rhoSq = safeRho * safeRho;
 	const PxReal next = (iter == 2u)
 		? (2.0f / (2.0f - rhoSq))
 		: (1.0f / (1.0f - rhoSq * prevOmega * 0.25f));
@@ -50,17 +51,28 @@ PX_FORCE_INLINE void avbdApplyChebyshevBodyStep(
 	AvbdSolverBody& b,
 	const PxVec3& prevPrevP,
 	const PxQuat& prevPrevQ,
-	PxReal omega)
+	PxReal omega,
+	bool adaptiveGuard = false,
+	const PxVec3* prevP = NULL)
 {
-	b.p = prevPrevP + (b.p - prevPrevP) * omega;
+	PxReal effOmega = omega;
+	if(adaptiveGuard && prevP)
+	{
+		const PxVec3 dCurr = b.p - *prevP;
+		const PxVec3 dPrev = *prevP - prevPrevP;
+		const PxReal dPrevSq = dPrev.magnitudeSquared();
+		if(dPrevSq > 1.0e-12f && dCurr.magnitudeSquared() > 4.0f * dPrevSq)
+			effOmega = 1.0f;
+	}
+	b.p = prevPrevP + (b.p - prevPrevP) * effOmega;
 	PxQuat qCurrent = b.q;
 	if(prevPrevQ.dot(qCurrent) < 0.0f)
 		qCurrent = -qCurrent;
 	b.q = PxQuat(
-		prevPrevQ.x + omega * (qCurrent.x - prevPrevQ.x),
-		prevPrevQ.y + omega * (qCurrent.y - prevPrevQ.y),
-		prevPrevQ.z + omega * (qCurrent.z - prevPrevQ.z),
-		prevPrevQ.w + omega * (qCurrent.w - prevPrevQ.w)).getNormalized();
+		prevPrevQ.x + effOmega * (qCurrent.x - prevPrevQ.x),
+		prevPrevQ.y + effOmega * (qCurrent.y - prevPrevQ.y),
+		prevPrevQ.z + effOmega * (qCurrent.z - prevPrevQ.z),
+		prevPrevQ.w + effOmega * (qCurrent.w - prevPrevQ.w)).getNormalized();
 	if(b.core && b.core->lockFlags)
 	{
 		PxVec3 dp = b.p - b.pStart;

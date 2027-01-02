@@ -36,18 +36,20 @@ AVBD_SHEET_FN PxVec3 xyz(SurfacePosition a){ return PxVec3(a.x,a.y,a.z); }
 AVBD_SHEET_FN SurfacePosition pack(PxVec3 a,float w){ return SurfacePosition{a.x,a.y,a.z,w}; }
 
 template<bool withMetric>
-AVBD_SHEET_FN bool surfaceMembrane(const SurfaceElement& e,const PxVec3* x,PxU32 k,PxVec3& g,PxMat33& H)
+AVBD_SHEET_FN bool surfaceMembrane(const SurfaceElement& e,float mu,float lambda,const PxVec3* x,PxU32 k,PxVec3& g,PxMat33& H)
 {
-    const auto a=(x[1]-x[0])*e.rest.shape[1].x+(x[2]-x[0])*e.rest.shape[2].x;
-    const auto b=(x[1]-x[0])*e.rest.shape[1].y+(x[2]-x[0])*e.rest.shape[2].y;
+    const auto d1=x[1]-x[0], d2=x[2]-x[0];
+    const auto a=d1*e.mem.s1x;
+    const auto b=d1*e.mem.s1y+d2*e.mem.s2y;
     const auto area=a.cross(b);
     const float J=area.magnitude();
     if(!(J>0))return false;
     const auto n=area/J;
     const float T=PxSqrt(a.magnitudeSquared()+b.magnitudeSquared()+2*J);
     const auto da=a-(a+b.cross(n))/T, db=b-(b+n.cross(a))/T;
-    const float s=e.rest.shape[k].x, h=e.rest.shape[k].y;
-    const float u=2*e.mu*e.rest.area, l=e.lambda*e.rest.area;
+    float s, h;
+    e.memShape(k, s, h);
+    const float u=2*mu*e.mem.area, l=lambda*e.mem.area;
     const auto arm=b*s-a*h;
     g+=(da*s+db*h)*u+arm.cross(n)*(l*(J-1));
     if(withMetric)
@@ -77,6 +79,8 @@ AVBD_SHEET_FN float surfaceBitsToFloat(PxU32 u){ union { PxU32 u; float f; } b =
 AVBD_SHEET_FN float surfaceVertRadius(const SurfaceTable& t, PxU32 v)
 {
     const float baseRad = t.radius;
+    if (t.disableSelfCollision || !t.planeRanges)
+        return baseRad;
     const float minRad = 0.20f * baseRad;
     const float maxRad = 3.f * baseRad;
     const float rv = surfaceBitsToFloat(t.planeRanges[v].w);
@@ -129,10 +133,10 @@ AVBD_SHEET_FN void surfaceElasticSeed(const SurfaceTable& t, const SurfaceView& 
         for(PxU32 j=t.offsets[i];j<t.offsets[i+1];++j)
         {
             const PxU32 ref=t.refs[j];const auto& e=t.elements[ref/4];
-            if(e.rest.kind!=AvbdNodalShellRest::Membrane)continue;
+            if(!e.isMembrane())continue;
             PxVec3 nodes[3];
             for(PxU32 k=0;k<3;++k)nodes[k]=xyz(fc.mPosition_InvMass[e.node[k]]);
-            if(!surfaceMembrane<false>(e,nodes,ref%4,elastic,unused))surfaceAdd(t.diagnostics+3,1u);
+            if(!surfaceMembrane<false>(e,t.mu,t.lambda,nodes,ref%4,elastic,unused))surfaceAdd(t.diagnostics+3,1u);
         }
         t.residual[i]=elastic;
         const float kEl = t.vertStiff ? t.vertStiff[i] : 0.f;
@@ -345,27 +349,31 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
         const PxU32 ref=t.refs[j],k=ref%4;
         const auto& e=t.elements[ref/4];
         PxVec3 x[4];
-        for(PxU32 a=0;a<e.rest.arity();++a) x[a]=xyz(fc.mPosition_InvMass[e.node[a]]);
-        if(e.rest.kind==AvbdNodalShellRest::Membrane)
+        const PxU32 ar=e.arity();
+        for(PxU32 a=0;a<ar;++a) x[a]=xyz(fc.mPosition_InvMass[e.node[a]]);
+        if(e.isMembrane())
         {
-            const bool ok=needMetric?surfaceMembrane<true>(e,x,k,g,H):surfaceMembrane<false>(e,x,k,g,H);
+            const bool ok=needMetric?surfaceMembrane<true>(e,t.mu,t.lambda,x,k,g,H):surfaceMembrane<false>(e,t.mu,t.lambda,x,k,g,H);
             if(!ok){surfaceAdd(t.diagnostics+3,1u);return;}
             if(t.elasticDamp>0.f)
             {
                 // Rotation-invariant Kelvin-Voigt membrane damping on Green strain rate.
                 const float eta=t.elasticDamp/dt;
-                const PxVec3 a=(x[1]-x[0])*e.rest.shape[1].x+(x[2]-x[0])*e.rest.shape[2].x;
-                const PxVec3 b=(x[1]-x[0])*e.rest.shape[1].y+(x[2]-x[0])*e.rest.shape[2].y;
+                const PxVec3 d1=x[1]-x[0], d2=x[2]-x[0];
+                const PxVec3 a=d1*e.mem.s1x;
+                const PxVec3 b=d1*e.mem.s1y+d2*e.mem.s2y;
                 const PxVec3 s0=t.state[e.node[0]].start, s1=t.state[e.node[1]].start, s2=t.state[e.node[2]].start;
-                const PxVec3 a0=(s1-s0)*e.rest.shape[1].x+(s2-s0)*e.rest.shape[2].x;
-                const PxVec3 b0=(s1-s0)*e.rest.shape[1].y+(s2-s0)*e.rest.shape[2].y;
+                const PxVec3 d10=s1-s0, d20=s2-s0;
+                const PxVec3 a0=d10*e.mem.s1x;
+                const PxVec3 b0=d10*e.mem.s1y+d20*e.mem.s2y;
                 const float e00=0.5f*(a.magnitudeSquared()-a0.magnitudeSquared());
                 const float e11=0.5f*(b.magnitudeSquared()-b0.magnitudeSquared());
                 const float e01=0.5f*(a.dot(b)-a0.dot(b0));
                 const float tr=e00+e11;
-                const float u=e.mu*e.rest.area*eta, l=e.lambda*e.rest.area*eta;
+                const float u=t.mu*e.mem.area*eta, l=t.lambda*e.mem.area*eta;
                 const float s00=2.f*u*e00+l*tr, s11=2.f*u*e11+l*tr, s01=2.f*u*e01;
-                const float sx=e.rest.shape[k].x, sy=e.rest.shape[k].y;
+                float sx, sy;
+                e.memShape(k, sx, sy);
                 g+=a*(s00*sx+s01*sy)+b*(s01*sx+s11*sy);
                 if(needMetric)
                 {
@@ -377,10 +385,15 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
         }
         else
         {
-            const auto h=avbdSampleNodalShell(e.rest,x,e.mu,e.lambda,e.bend,k);
+            AvbdNodalShellRest hRest;
+            hRest.kind=AvbdNodalShellRest::Hinge;
+            hRest.length=e.hinge.length;
+            hRest.restCos=e.hinge.restCos;
+            hRest.restSin=e.hinge.restSin;
+            const auto h=avbdSampleNodalShell(hRest,x,t.mu,t.lambda,e.hinge.bend,k);
             if(!h.valid){surfaceAdd(t.diagnostics+3,1u);return;}
             g+=h.gradient; if(needMetric)H+=h.metric;
-            if(t.bendDamp>0.f && e.bend>0.f)
+            if(t.bendDamp>0.f && e.hinge.bend>0.f)
             {
                 // Rotation-invariant viscous dihedral damping relative to step start.
                 const PxVec3 s0=t.state[e.node[0]].start, s1=t.state[e.node[1]].start,
@@ -402,7 +415,7 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
                     const float edgeW=w3-w2;
                     const PxVec3 dTheta=nc0*((edgeW*axC.dot(ec)-(w0-w2)*lc)/rc0)+
                         nc1*((edgeW*axC.dot(fc0)-(w1-w2)*lc)/rc1);
-                    const float kd=e.bend*e.rest.length*(t.bendDamp/dt);
+                    const float kd=e.hinge.bend*e.hinge.length*(t.bendDamp/dt);
                     g+=dTheta*(kd*dSin);
                     if(residualOnly) extraStiff+=kd*dTheta.magnitudeSquared();
                     if(needMetric) H+=avbdNodalOuter(dTheta,dTheta)*kd;
@@ -410,32 +423,35 @@ AVBD_SHEET_NOINLINE void solveSurfaceNode(const SurfaceTable& t,SurfaceView& fc,
             }
         }
     }
-    const auto range=t.planeRanges[id];
-    const PxU32 myColor=residualOnly?PX_MAX_U32:t.nodeColor[id];
-    for(PxU32 j=range.x;j<range.z;++j)
+    if(!t.disableSelfCollision && t.planeRanges && t.features)
     {
-        const PxU32 ref=t.forceRefs[j];
-        const auto& r=t.features[ref/6];const auto k=ref%6;
-        const float gap=r.gap+selfMotion(t,r,fc,myColor,id);
-        const auto env=avbdOGCNormalEnvelope(gap,r.dual.x,r.rho,t.ogcSep,r.rho);
-        const float w=r.weights[k];
-        g-=r.n*(w*env.force);
-        if(residualOnly)
+        const auto range=t.planeRanges[id];
+        const PxU32 myColor=residualOnly?PX_MAX_U32:t.nodeColor[id];
+        for(PxU32 j=range.x;j<range.z;++j)
         {
-            // Coherent layer shift changes the feature gap by sum_a w_a = 1,
-            // so the nodal share of layer-level OGC stiffness scales as |w|.
-            extraStiff+=PxAbs(w)*env.hessian;
-            if(needMetric) H+=avbdNodalOuter(r.n,r.n)*(PxAbs(w)*env.hessian);
-        }
-        else
-        {
-            // Parallel same-color OGC updates read t.snapshot (Jacobi).
-            // Majorize (sum_{same} w_a dx_a)^2 by (sum_{same} |w_a|) * sum |w_a| dx_a^2
-            // so dense multi-layer folds cannot ping-pong across iterations.
-            float sameWeight=0.f;
-            for(PxU32 a=0;a<r.size;++a)
-                if(t.nodeColor[r.ids[a]]==myColor) sameWeight+=PxAbs(r.weights[a]);
-            H+=avbdNodalOuter(r.n,r.n)*(PxAbs(w)*sameWeight*env.hessian);
+            const PxU32 ref=t.forceRefs[j];
+            const auto& r=t.features[ref/6];const auto k=ref%6;
+            const float gap=r.gap+selfMotion(t,r,fc,myColor,id);
+            const auto env=avbdOGCNormalEnvelope(gap,r.dual.x,r.rho,t.ogcSep,r.rho);
+            const float w=r.weights[k];
+            g-=r.n*(w*env.force);
+            if(residualOnly)
+            {
+                // Coherent layer shift changes the feature gap by sum_a w_a = 1,
+                // so the nodal share of layer-level OGC stiffness scales as |w|.
+                extraStiff+=PxAbs(w)*env.hessian;
+                if(needMetric) H+=avbdNodalOuter(r.n,r.n)*(PxAbs(w)*env.hessian);
+            }
+            else
+            {
+                // Parallel same-color OGC updates read t.snapshot (Jacobi).
+                // Majorize (sum_{same} w_a dx_a)^2 by (sum_{same} |w_a|) * sum |w_a| dx_a^2
+                // so dense multi-layer folds cannot ping-pong across iterations.
+                float sameWeight=0.f;
+                for(PxU32 a=0;a<r.size;++a)
+                    if(t.nodeColor[r.ids[a]]==myColor) sameWeight+=PxAbs(r.weights[a]);
+                H+=avbdNodalOuter(r.n,r.n)*(PxAbs(w)*sameWeight*env.hessian);
+            }
         }
     }
     const float guard=8*PX_EPS_F32*(1+p.abs().maxElement());
@@ -691,7 +707,8 @@ AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt
     // run span-2 basis BEFORE final colored GS polish so BDF velocity
     // publication always follows local contact/elastic convergence.
     const bool finalIter = (iteration + 1u >= totalIterations);
-    const PxU32 numLevels = (t.levels[2].count < 16u) ? 2u : 3u;
+    const PxU32 topLvl = (t.numLevels > 0u) ? (t.numLevels - 1u) : 0u;
+    const PxU32 numLevels = (topLvl > 1u && t.levels[topLvl].count < 16u) ? topLvl : (topLvl + 1u);
     if (finalIter)
     {
         recenterSurfaceEndPlanes(t,fc,tid,stride);
@@ -720,12 +737,15 @@ AVBD_SHEET_FN void surfacePrimal(const SurfaceTable& t, SurfaceView& fc,float dt
 #endif
 AVBD_SHEET_FN void surfaceDual(const SurfaceTable& t,SurfaceView& fc,PxU32 tid,PxU32 stride, PxU32 end = PX_MAX_U32, float dynGrow = 4.f)
 {
-    for(PxU32 i=tid;i<end && i<PxMin(*t.featureCount,t.featureCapacity);i+=stride)
+    if(!t.disableSelfCollision && t.featureCount && t.features)
     {
-        auto& r=t.features[i];
-        if(r.rho==0)continue;
-        const float gap=r.gap+selfMotion(t,r,fc,PX_MAX_U32,PX_MAX_U32);
-        r.dual.x=-avbdOGCNormalResolvent(-r.dual.x-r.rho*gap,r.rho,t.ogcSep,r.rho);
+        for(PxU32 i=tid;i<end && i<PxMin(*t.featureCount,t.featureCapacity);i+=stride)
+        {
+            auto& r=t.features[i];
+            if(r.rho==0)continue;
+            const float gap=r.gap+selfMotion(t,r,fc,PX_MAX_U32,PX_MAX_U32);
+            r.dual.x=-avbdOGCNormalResolvent(-r.dual.x-r.rho*gap,r.rho,t.ogcSep,r.rho);
+        }
     }
     for(PxU32 i=tid;i<end && i<PxMin(*t.nrRows,t.capacity);i+=stride)
     {

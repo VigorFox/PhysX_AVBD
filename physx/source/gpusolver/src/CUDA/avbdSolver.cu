@@ -913,7 +913,8 @@ __device__ __forceinline__ bool avbdVisitVelFull(
 			const PxReal d1 = j1 - st.tangentImpulse1;
 			if (TrackDirty)
 			{
-				if ((d0 * d0 + d1 * d1) * roT.invTangentStepSq > 1.0e-10f * PxMax(1.0f, vt0 * vt0 + vt1 * vt1))
+				const PxReal stepSq = roT.tangentStep * roT.tangentStep;
+				if ((d0 * d0 + d1 * d1) > 1.0e-10f * stepSq * PxMax(1.0f, vt0 * vt0 + vt1 * vt1))
 					dirtyFlag = true;
 			}
 			if (PxAbs(d0) >= 1.0e-12f)
@@ -1531,6 +1532,8 @@ extern "C" __global__ void avbdGpuBuildContactsLaunch(
 	if (baseRow + validCount > iter.maxRows)
 	{
 		atomicOr(&iter.counters->overflow, 1u);
+		if (iter.overflowReport)
+			atomicOr(const_cast<PxU32*>(iter.overflowReport), 1u);
 		iter.patchMeta[patchMetaSlot] = meta;
 		return;
 	}
@@ -1584,7 +1587,8 @@ extern "C" __global__ void avbdGpuBuildContactsLaunch(
 				const AvbdGpuWarmEntry& old = prevEntries[k];
 				if (old.nodeA != nodeA || old.nodeB != nodeB)
 					continue;
-				if (old.n.dot(normal) < 0.9659258f)
+				const PxVec3 oldN = AvbdGpuWarmEntry::unpackUnit(old.nPacked);
+				if (oldN.dot(normal) < 0.9659258f)
 					continue;
 				const PxVec3 oldWorldA = (bodyA != PX_MAX_U32) ? poseA.transform(old.detectionRA) : old.detectionRA;
 				const PxVec3 oldWorldB = (bodyB != PX_MAX_U32) ? poseB.transform(old.detectionRB) : old.detectionRB;
@@ -1601,13 +1605,16 @@ extern "C" __global__ void avbdGpuBuildContactsLaunch(
 				if (!(prevClaim & (1u << bestSlot)))
 				{
 					const AvbdGpuWarmEntry& old = prevEntries[bestSlot];
+					const PxVec3 oldN = AvbdGpuWarmEntry::unpackUnit(old.nPacked);
+					const PxVec3 oldT0 = AvbdGpuWarmEntry::unpackUnit(old.t0Packed);
+					const PxVec3 oldT1 = oldN.cross(oldT0);
 					if (old.stick && mu > 0.0f)
 					{
 						const PxVec3 oldA = (bodyA != PX_MAX_U32) ? poseA.transform(old.rA) : old.rA;
 						const PxVec3 oldB = (bodyB != PX_MAX_U32) ? poseB.transform(old.rB) : old.rB;
 						const PxVec3 oldDelta = oldA - oldB;
 						const PxVec3 tangentDrift = oldDelta - normal * oldDelta.dot(normal);
-						if (old.n.dot(normal) >= 0.999f && tangentDrift.magnitudeSquared() <= corrSq)
+						if (oldN.dot(normal) >= 0.999f && tangentDrift.magnitudeSquared() <= corrSq)
 						{
 							if (sphereMask)
 							{
@@ -1624,7 +1631,7 @@ extern "C" __global__ void avbdGpuBuildContactsLaunch(
 							}
 						}
 					}
-					avbdRestoreContactDual(dualForce, dualPenalty, old.dualForce, old.dualPenalty, old.t0, old.t1, t0, t1, mu);
+					avbdRestoreContactDual(dualForce, dualPenalty, old.getDualForce(), old.dualPenalty, oldT0, oldT1, t0, t1, mu);
 					persistentMatched = true;
 				}
 			}
@@ -2210,7 +2217,8 @@ __device__ __forceinline__ void solveAvbdPrimalDual(
 		__syncthreads();
 	}
 
-	const PxU32 totalIters = AVBD_GPU_ITERATIONS;
+	const PxU32 iterCap = (iter.maxPositionIterationsCap > 0u) ? iter.maxPositionIterationsCap : 32u;
+	const PxU32 totalIters = PxClamp(iter.maxPositionIterations, 1u, iterCap);
 	const bool denseContacts = (gridDim.x > 1u) && (numRows >= totalContactBodies * 2u);
 	const PxU32 subLane = threadIdx.x & 7u;
 	const PxU32 subGroupMask = 0xFFu << (threadIdx.x & 24u);
@@ -2313,7 +2321,7 @@ __device__ __forceinline__ void runSurfacePrepareImpl(
 				publishSurface(sheet, cloth, h, tid, stride, dt);
 				if (tid == 0u)
 				{
-					*sheet.failure = 1u;
+					atomicOr(const_cast<PxU32*>(sheet.failure), 1u);
 					if (sheet.solvedStandalone) *sheet.solvedStandalone = 1u;
 					atomicOr(&iter.counters->invalid, 2u);
 					__threadfence_system();
@@ -2431,7 +2439,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void avbdGpuSurfacePrepareCoopLa
 	{
 		if (tid == 0u)
 		{
-			*table.failure = 1u;
+			atomicOr(const_cast<PxU32*>(table.failure), 1u);
 			atomicOr(&sharedDesc->iterativeData.counters->invalid, 2u);
 			__threadfence_system();
 		}
@@ -2524,7 +2532,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuJointSetupCoopLaunch
 		for (PxU32 b = tid; b < numSolverBodies; b += stride)
 		{
 			p.bodyJointCount[b] = 0u;
-			p.bodyGroupId[b] = PX_MAX_U32;
+			if (p.bodyGroupId)
+				p.bodyGroupId[b] = PX_MAX_U32;
 		}
 	}
 	avbdGridSync();
@@ -2823,7 +2832,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuJointSetupCoopLaunch
 									const PxU32 deg = atomicAdd(&p.bodyJointCount[b], 1u);
 									if (!isArtiExt)
 									{
-										if (deg < nativeJoint::kMaxJointsPerGroup)
+										if (p.bodyJointIds && deg < nativeJoint::kMaxJointsPerGroup)
 											p.bodyJointIds[b * nativeJoint::kMaxJointsPerGroup + deg] = id;
 										else
 											atomicExch(&p.state->anyGeneral, 1u);
@@ -3045,7 +3054,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuActivePairs(
 	const PxU32 stride = gridDim.x * blockDim.x;
 	AvbdGpuLivePose* PX_RESTRICT poses = iter.livePoses;
 
-	for (PxU32 it = 0u; it < AVBD_GPU_ITERATIONS; ++it)
+	const PxU32 iterCap = (iter.maxPositionIterationsCap > 0u) ? iter.maxPositionIterationsCap : 32u;
+	const PxU32 pairIters = PxClamp(iter.maxPositionIterations, 1u, iterCap);
+	for (PxU32 it = 0u; it < pairIters; ++it)
 	{
 		// Disjoint pairs own both endpoints and their dual update in this sweep.
 		for (PxU32 k = tid; k < jobs.count; k += stride)
@@ -3147,7 +3158,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void avbdGpuCoupledJointCoopLaun
 	const PxU32 lane = threadIdx.x & 31u;
 	AvbdGpuLivePose* PX_RESTRICT poses = iter.livePoses;
 
-	for (PxU32 it = 0u; it < AVBD_GPU_ITERATIONS; ++it)
+	const PxU32 iterCap = (iter.maxPositionIterationsCap > 0u) ? iter.maxPositionIterationsCap : 32u;
+	const PxU32 coupledIters = PxClamp(iter.maxPositionIterations, 1u, iterCap);
+	for (PxU32 it = 0u; it < coupledIters; ++it)
 	{
 		// 1) Primal: uncoupled rigid bodies + coupled joint/contact equality groups.
 		for (PxU32 c = 0u; c < headColors; ++c)
@@ -3904,7 +3917,9 @@ extern "C" __global__ __launch_bounds__(128, 3) void avbdGpuGeneralJointCoopLaun
 	const bool hasHardJoint = (loadVolatile(&jobs.state->genHasHardJoint) != 0u);
 	const bool hasContact = (loadVolatile(&jobs.state->genHasContact) != 0u);
 	const bool useCheby = allPointLock && !hasContact;
-	const PxU32 reqIters = PxClamp(iter.maxPositionIterations * 4u, 32u, 128u);
+	const PxU32 iterCap = (iter.maxPositionIterationsCap > 0u) ? iter.maxPositionIterationsCap : 32u;
+	const PxU32 freeIters = PxClamp(iter.maxPositionIterations, 1u, iterCap);
+	const PxU32 reqIters = PxClamp(iter.maxPositionIterations * 4u, 32u, PxMax(32u, iterCap * 4u));
 	const PxU32 maxIters = allPointLock ? (hasContact ? 24u : 16u) : (hasArti ? 128u : (!hasHardJoint && !hasContact ? 8u : reqIters));
 	const PxU32 numColors = loadVolatile(&jobs.state->numGenColors);
 	const PxU32 overflowCount = loadVolatile(&jobs.state->genOverflowCount);
@@ -3947,7 +3962,7 @@ extern "C" __global__ __launch_bounds__(128, 3) void avbdGpuGeneralJointCoopLaun
 
 		const bool doFullD6Refresh = ((it & 3u) == 3u) || ((it + 1u) == maxIters);
 		const bool checkConv = (!useCheby && !hasArti && it >= 7u && ((it & 3u) == 3u) && (it + 1u) < maxIters);
-		const bool solveFreeBodies = (it < AVBD_GPU_ITERATIONS);
+		const bool solveFreeBodies = (it < freeIters);
 		bool localNotConv = false;
 
 		// Solve pure rigid-contact islands (pairLane == 0) strictly within the 4-iteration budget
@@ -4130,21 +4145,29 @@ extern "C" __global__ __launch_bounds__(128, 3) void avbdGpuGeneralJointCoopLaun
 
 		if (useCheby && it >= 2u && (it + 1u) < maxIters)
 		{
-			const PxReal rhoSq = nativeJoint::AVBD_GEN_CHEBYSHEV_RHO * nativeJoint::AVBD_GEN_CHEBYSHEV_RHO;
+			const PxReal baseRho = (iter.chebyshevRho > 0.0f) ? PxClamp(iter.chebyshevRho, 0.1f, 0.99f) : nativeJoint::AVBD_GEN_CHEBYSHEV_RHO;
+			const PxReal rhoSq = baseRho * baseRho;
 			chebyOmega = (it == 2u) ? (2.0f / (2.0f - rhoSq)) : (1.0f / (1.0f - rhoSq * chebyOmega * 0.25f));
 			chebyOmega = PxClamp(chebyOmega, 1.0f, 2.0f);
+			const bool adaptiveGuard = (iter.configFlags & (1u << 4)) != 0u;
 			for (PxU32 k = tid; k < numActive; k += stride)
 			{
 				const PxU32 b = jobs.genActiveBodies[k];
 				if (iter.bodiesCold[b].lockFlags != 0u)
 					continue;
 				const PxVec3 pPrevPrev = jobs.genChebyPrevPrevP[b];
-				const PxVec3 pNext = pPrevPrev + (poses[b].p - pPrevPrev) * chebyOmega;
+				const PxVec3 pPrev = jobs.genChebyPrevP[b];
+				const PxVec3 dCurr = poses[b].p - pPrev;
+				const PxVec3 dPrev = pPrev - pPrevPrev;
+				PxReal bodyOmega = chebyOmega;
+				if (adaptiveGuard && dPrev.magnitudeSquared() > 1.0e-12f && dCurr.magnitudeSquared() > 4.0f * dPrev.magnitudeSquared())
+					bodyOmega = 1.0f;
+				const PxVec3 pNext = pPrevPrev + (poses[b].p - pPrevPrev) * bodyOmega;
 				PxQuat qPrevPrev = jobs.genChebyPrevPrevQ[b];
 				PxQuat qCurr = poses[b].q;
 				if (qPrevPrev.dot(qCurr) < 0.0f)
 					qCurr = -qCurr;
-				PxQuat qNext = qPrevPrev + (qCurr - qPrevPrev) * chebyOmega;
+				PxQuat qNext = qPrevPrev + (qCurr - qPrevPrev) * bodyOmega;
 				const PxReal qMag = qNext.magnitude();
 				if (pNext.isFinite() && qMag > 1.0e-8f && PxIsFinite(qMag))
 				{
@@ -4246,19 +4269,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void avbdGpuVelocityPrepareLaunc
 			if (slot < AVBD_GPU_MAX_WARM_PER_EDGE)
 			{
 				AvbdGpuWarmEntry entry;
-				entry.n = rowP.n;
-				entry.t0 = rowP.t0;
-				entry.t1 = t1;
+				AvbdGpuWarmEntry::packUnit(rowP.n, entry.nPacked);
+				AvbdGpuWarmEntry::packUnit(rowP.t0, entry.t0Packed);
 				entry.detectionRA = rowC.detectionArms[0];
 				entry.detectionRB = rowC.detectionArms[1];
 				entry.rA = rA;
 				entry.rB = rB;
-				entry.dualForce = dual.force;
+				entry.setDualForce(dual.force);
 				entry.dualPenalty = dual.penalty;
 				entry.nodeA = rowC.nodeIndexA;
 				entry.nodeB = rowC.nodeIndexB;
 				entry.stick = dual.stick;
-				entry.pad = 0u;
 				iter.edgeWarmCurr[size_t(rowC.edgeIndex) * AVBD_GPU_MAX_WARM_PER_EDGE + slot] = entry;
 			}
 		}
@@ -4512,7 +4533,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void avbdGpuVelocityPrepareLaunc
 					vFlags |= eAVBD_VEL_SOLVE_TANGENT;
 					roT.tangentStep = tmp.tangentStep;
 					roT.tangentInverse = tmp.tangentInverse;
-					roT.invTangentStepSq = 1.0f / (tmp.tangentStep * tmp.tangentStep);
 				}
 			}
 			if (isoOk && ((vFlags & eAVBD_VEL_ZERO_SPIN) != 0u))
@@ -4839,9 +4859,10 @@ extern "C" __global__ __launch_bounds__(512, 1) void avbdGpuVelocitySolveCoopLau
 					}
 				}
 
+				const PxU32 staticVelCap = (iter.maxVelocityIterationsCap > 0u) ? PxMin(iter.maxVelocityIterationsCap, 64u) : AVBD_MATERIAL_MAX_ITERS;
 				for (PxU32 phase = 1u; phase <= 2u; ++phase)
 				{
-					for (PxU32 sweep = 1u; sweep <= AVBD_MATERIAL_MAX_ITERS; ++sweep)
+					for (PxU32 sweep = 1u; sweep <= staticVelCap; ++sweep)
 					{
 						bool preDirty = false;
 						bool anyChanged = false;
@@ -5069,12 +5090,15 @@ extern "C" __global__ __launch_bounds__(512, 1) void avbdGpuVelocitySolveCoopLau
 		// already solves coupled normal+friction, so Phase 1 only needs normal load warm-up).
 		const bool denseVel = (totalActiveAllRows > 1024u && nbActiveParts >= 4u);
 		const PxU32 posIters = PxMax(1u, iter.maxPositionIterations);
+		const PxU32 velIters = PxMax(1u, iter.maxVelocityIterations);
+		const PxU32 velCap = (iter.maxVelocityIterationsCap > 0u) ? PxMin(iter.maxVelocityIterationsCap, 64u) : AVBD_MATERIAL_MAX_ITERS;
+		const PxU32 effVelBudget = PxMax(posIters, velIters * 2u);
 		const PxU32 maxNormalSweeps = denseVel
-			? PxClamp(posIters * 2u, 8u, AVBD_MATERIAL_MAX_ITERS)
-			: AVBD_MATERIAL_MAX_ITERS;
+			? PxClamp(effVelBudget * 2u, PxMin(8u, velCap), velCap)
+			: velCap;
 		const PxU32 maxFrictionSweeps = denseVel
-			? PxClamp(posIters * 3u, 12u, AVBD_MATERIAL_MAX_ITERS)
-			: AVBD_MATERIAL_MAX_ITERS;
+			? PxClamp(effVelBudget * 3u, PxMin(12u, velCap), velCap)
+			: velCap;
 		PxU32 checkEpoch = 0u;
 		for (PxU32 phase = 1u; phase <= 2u; ++phase)
 		{

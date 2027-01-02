@@ -1669,6 +1669,21 @@ class PxScene : public PxSceneSQSystem
 	virtual		PxGpuDynamicsMemoryConfig getGpuDynamicsConfig() const = 0;
 
 	/**
+	\brief Sets per-scene AVBD solver configuration without affecting other scenes in the same process.
+	\note Do not call while simulation is running.
+	\param[in] config The per-scene AVBD configuration to apply.
+	\see PxAvbdConfig PxSceneDesc::avbdConfig getAvbdConfig()
+	*/
+	virtual		void setAvbdConfig(const PxAvbdConfig& config) { PX_UNUSED(config); }
+
+	/**
+	\brief Retrieves the current per-scene AVBD solver configuration.
+	\return The active PxAvbdConfig for this scene.
+	\see PxAvbdConfig setAvbdConfig()
+	*/
+	virtual		PxAvbdConfig getAvbdConfig() const { return PxAvbdConfig(); }
+
+	/**
 	\brief Get the direct-GPU API instance for this scene.
 
 	\see PxDirectGPUAPI for the supported direct-GPU operations.

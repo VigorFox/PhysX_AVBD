@@ -58,6 +58,55 @@ static const uint AVBD_FEM_ATT_ACTIVE = 1u << 0;
 static const uint AVBD_FEM_ATT_VOL0 = 1u << 1;
 static const uint AVBD_FEM_ATT_VOL1 = 1u << 2;
 static const uint AVBD_FEM_ATT_CONTACT = 1u << 3;
+
+static const uint AVBD_CFG_FLAG_ADAPTIVE_CHEBYSHEV = 1u << 4;
+static const uint AVBD_CFG_FLAG_DIMENSIONLESS_PENALTY = 1u << 7;
+
+uint avbdSym6Idx(uint r, uint c)
+{
+    const uint lo = (r <= c) ? r : c;
+    const uint hi = (r <= c) ? c : r;
+    return ((lo * (11u - lo)) >> 1u) + hi;
+}
+
+uint avbdWarmPackS16(float x)
+{
+    const int s = int(clamp(x, -1.0f, 1.0f) * 32767.0f);
+    return uint(s) & 0xFFFFu;
+}
+
+float avbdWarmUnpackS16Lo(uint packed)
+{
+    const int s = (int(packed << 16u)) >> 16;
+    return float(s) * (1.0f / 32767.0f);
+}
+
+float avbdWarmUnpackS16Hi(uint packed)
+{
+    const int s = int(packed) >> 16;
+    return float(s) * (1.0f / 32767.0f);
+}
+
+void avbdWarmPackAxes(PxgVec3 n, PxgVec3 t0, out uint p0, out uint p1, out uint p2)
+{
+    p0 = avbdWarmPackS16(n.x) | (avbdWarmPackS16(n.y) << 16u);
+    p1 = avbdWarmPackS16(n.z) | (avbdWarmPackS16(t0.x) << 16u);
+    p2 = avbdWarmPackS16(t0.y) | (avbdWarmPackS16(t0.z) << 16u);
+}
+
+PxgVec3 avbdWarmUnpackN(uint p0, uint p1)
+{
+    const PxgVec3 v = pxgVec3(avbdWarmUnpackS16Lo(p0), avbdWarmUnpackS16Hi(p0), avbdWarmUnpackS16Lo(p1));
+    const float lenSq = pxgDot(v, v);
+    return (lenSq > 1.0e-12f) ? (v * rsqrt(lenSq)) : pxgVec3(0.0f, 1.0f, 0.0f);
+}
+
+PxgVec3 avbdWarmUnpackT0(uint p1, uint p2)
+{
+    const PxgVec3 v = pxgVec3(avbdWarmUnpackS16Hi(p1), avbdWarmUnpackS16Lo(p2), avbdWarmUnpackS16Hi(p2));
+    const float lenSq = pxgDot(v, v);
+    return (lenSq > 1.0e-12f) ? (v * rsqrt(lenSq)) : pxgVec3(0.0f, 1.0f, 0.0f);
+}
 static const uint AVBD_FEM_ATT_SELF = 1u << 4;
 
 static const uint AVBD_PARTICLE_CONTACT_ACTIVE = 1u << 0u;
@@ -930,14 +979,12 @@ struct AvbdGpuVelTangentRO
     PxgVec3 normalResponse; // 16
     float tangentStep;      // 28
     PxgVec3 tangentInverse; // 32
-    float invTangentStepSq; // 44
+    float slidingFriction;  // 44
     PxgVec3 spin1A;         // 48
     PxgVec3 spin2A;         // 60
     PxgVec3 spin1B;         // 72
     PxgVec3 spin2B;         // 84
-    float slidingFriction;  // 96
-    float padT[3];          // 100..111
-};                          // 112
+};                          // 96
 
 struct AvbdGpuVelStateRW
 {
@@ -974,20 +1021,19 @@ struct AvbdGpuPatchMeta
 
 struct AvbdGpuWarmEntry
 {
-    PxgVec3 n;           // 0
-    PxgVec3 t0;          // 12
-    PxgVec3 t1;          // 24
-    PxgVec3 detectionRA; // 36
-    PxgVec3 detectionRB; // 48
-    PxgVec3 rA;          // 60
-    PxgVec3 rB;          // 72
-    PxgVec3 dualForce;   // 84
-    PxgVec3 dualPenalty; // 96
-    uint nodeA;          // 108
-    uint nodeB;          // 112
-    uint stick;          // 116
-    uint pad;            // 120
-};                       // 124
+    PxgVec3 detectionRA; // 0
+    uint nodeA;          // 12
+    PxgVec3 detectionRB; // 16
+    uint nodeB;          // 28
+    PxgVec3 rA;          // 32
+    float dualForceX;    // 44
+    PxgVec3 rB;          // 48
+    float dualForceY;    // 60
+    PxgVec3 dualPenalty; // 64
+    float dualForceZ;    // 76
+    uint packedAxes[3];  // 80..91 (snorm16 n[3] + t0[3])
+    uint stick;          // 92
+};                       // 96
 
 struct AvbdContactManagerInput
 {
@@ -1013,34 +1059,34 @@ struct AvbdCachedTransform
 
 struct AvbdGpuArtiProxy
 {
-    float respExact[36];    // 0
-    float baseEffMass[36];  // 144
-    float movEffMass[36];   // 288
-    float effMassInvH2[36]; // 432
-    float forceBias[6];     // 576
-    float effScale;         // 600
-    float baseInvMass;      // 604
-    PxgVec3 baseInvInertia; // 608
-    uint hasEffMass;        // 620
-    PxgVec3 fsPos;          // 624
-    uint applied;           // 636
-    PxgQuat fsRot;          // 640
-    PxgVec3 impLin;         // 656
-    uint artiIndex;         // 668
-    PxgVec3 impAng;         // 672
-    uint linkIndex;         // 684
-    PxgVec3 prevFsPos;      // 688
-    float treeOmega;        // 700
-    PxgQuat prevFsRot;      // 704
-    PxgVec3 reqDp;          // 720
-    uint pad1;              // 732
-    PxgVec3 reqDth;         // 736
-    uint pad2;              // 748
-    PxgVec3 dJLin;          // 752
-    uint loopCount;         // 764
-    PxgVec3 dJAng;          // 768
-    uint selfContactCount;  // 780
-};                          // 784
+    float respExact[21];    // 0
+    float baseEffMass[21];  // 84
+    float movEffMass[21];   // 168
+    float effMassInvH2[21]; // 252
+    float forceBias[6];     // 336
+    float effScale;         // 360
+    float baseInvMass;      // 364
+    PxgVec3 baseInvInertia; // 368
+    uint hasEffMass;        // 380
+    PxgVec3 fsPos;          // 384
+    uint applied;           // 396
+    PxgQuat fsRot;          // 400
+    PxgVec3 impLin;         // 416
+    uint artiIndex;         // 428
+    PxgVec3 impAng;         // 432
+    uint linkIndex;         // 444
+    PxgVec3 prevFsPos;      // 448
+    float treeOmega;        // 460
+    PxgQuat prevFsRot;      // 464
+    PxgVec3 reqDp;          // 480
+    uint pad1;              // 492
+    PxgVec3 reqDth;         // 496
+    uint pad2;              // 508
+    PxgVec3 dJLin;          // 512
+    uint loopCount;         // 524
+    PxgVec3 dJAng;          // 528
+    uint selfContactCount;  // 540
+};                          // 544
 
 struct AvbdGpuPreIntDesc
 {
@@ -1143,19 +1189,13 @@ struct AvbdGpuParticleContactRow
     float gap;             // 12
     PxgVec3 localAnchor;   // 16..27
     float rho;             // 28
-    PxgVec3 startAnchor;   // 32..43
-    float rhoT;            // 44
-    PxgVec3 dual;          // 48..59
-    float friction;        // 60
-    float adhesion;        // 64
-    float adhesionRadius;  // 68
-    float invMassP;        // 72
-    float pad0;            // 76
-    uint bodyId;           // 80
-    uint particleSysId;    // 84
-    uint particleIdx;      // 88
-    uint flags;            // 92
-};                         // 96
+    PxgVec3 dual;          // 32..43
+    float friction;        // 44
+    uint bodyId;           // 48
+    uint particleIdx;      // 52
+    uint sysAndFlags;      // 56: (particleSysId << 4) | (flags & 0xFu)
+    float invMassP;        // 60
+};                         // 64
 
 struct AvbdGpuParticleRigidWrench
 {
@@ -1173,17 +1213,14 @@ struct AvbdGpuParticleFemContactRow
     float gap;             // 12
     PxgVec3 dual;          // 16..27
     float rho;             // 28
-    float weights[4];      // 32..47
+    float weights[3];      // 32..43 (w3 = 1 - w0 - w1 - w2)
+    float friction;        // 44
     uint nodes[4];         // 48..63
-    uint particleSysId;    // 64
-    uint particleIdx;      // 68
-    uint actorSlot;        // 72
-    uint femVertBase;      // 76
-    float friction;        // 80
-    float invMassP;        // 84
-    float rhoT;            // 88
-    uint arityAndFlags;    // 92
-};                         // 96
+    uint particleIdx;      // 64
+    uint femVertBase;      // 68
+    uint sysAndSlot;       // 72: (particleSysId << 16) | (actorSlot & 0xFFFFu)
+    uint arityAndFlags;    // 76
+};                         // 80
 
 struct AvbdIterativeSolveData
 {
@@ -1282,7 +1319,18 @@ struct AvbdIterativeSolveData
     uint* particleDynContactCounter;               // 648
     uint particleContactCapacity;                  // 656
     uint padParticleEnd;                           // 660
-};                                                 // 664
+    uint* overflowReport;                          // 664
+    uint maxVelocityIterations;                    // 672
+    uint maxPositionIterationsCap;                 // 676
+    uint maxVelocityIterationsCap;                 // 680
+    uint configFlags;                              // 684
+    float penaltyScale;                            // 688
+    float chebyshevRho;                            // 692
+    float particleBoundaryStiffnessScale;          // 696
+    float particleSplitImpulseThreshold;           // 700
+    float particleVelocityFilterRatio;             // 704
+    float particleVelocityFilterScale;             // 708
+};                                                 // 712
 
 struct PxgSolverSharedDescAvbd
 {
@@ -1302,7 +1350,7 @@ struct PxgSolverSharedDescAvbd
     float stepInvDtF32;                   // 88
     float lengthScale;                    // 92
     AvbdIterativeSolveData iterativeData; // 96
-};                                        // 720
+};                                        // 808
 
 struct AvbdJointWrench
 {
@@ -6115,6 +6163,17 @@ struct AvbdSharedDescWgsl
     uint particleContactCount;
     uint particleDynContactCounter;
     uint particleContactCapacity;
+    uint overflowReport;
+    uint maxVelocityIterations;
+    uint maxPositionIterationsCap;
+    uint maxVelocityIterationsCap;
+    uint configFlags;
+    float penaltyScale;
+    float chebyshevRho;
+    float particleBoundaryStiffnessScale;
+    float particleSplitImpulseThreshold;
+    float particleVelocityFilterRatio;
+    float particleVelocityFilterScale;
 };
 
 uint avbdNodeIdWgsl(PxgNodeIndexWgsl n) { return n.lo; }
@@ -6152,6 +6211,17 @@ AvbdSharedDescWgsl avbdLdSharedDescWgsl(uint w)
     s.particleContactCount = pxgArenaU(it + 640u);
     s.particleDynContactCounter = pxgArenaU(it + 648u);
     s.particleContactCapacity = pxgArenaU(it + 656u);
+    s.overflowReport = pxgArenaU(it + 664u);
+    s.maxVelocityIterations = pxgArenaU(it + 672u);
+    s.maxPositionIterationsCap = pxgArenaU(it + 676u);
+    s.maxVelocityIterationsCap = pxgArenaU(it + 680u);
+    s.configFlags = pxgArenaU(it + 684u);
+    s.penaltyScale = pxgArenaF(it + 688u);
+    s.chebyshevRho = pxgArenaF(it + 692u);
+    s.particleBoundaryStiffnessScale = pxgArenaF(it + 696u);
+    s.particleSplitImpulseThreshold = pxgArenaF(it + 700u);
+    s.particleVelocityFilterRatio = pxgArenaF(it + 704u);
+    s.particleVelocityFilterScale = pxgArenaF(it + 708u);
     return s;
 }
 

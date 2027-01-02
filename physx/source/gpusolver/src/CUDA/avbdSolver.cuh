@@ -234,6 +234,7 @@ namespace physx
 	}
 	PX_ALIGN_SUFFIX(16);
 
+	// Compact 96-byte tangent velocity payload (exact 3 x 32B GPU cache sectors, 16-byte aligned).
 	PX_ALIGN_PREFIX(16)
 	struct AvbdGpuVelTangentRO
 	{
@@ -242,15 +243,14 @@ namespace physx
 		PxVec3 normalResponse;
 		PxReal tangentStep;
 		PxVec3 tangentInverse;
-		PxReal invTangentStepSq;
+		PxReal slidingFriction;
 		PxVec3 spin1A;
 		PxVec3 spin2A;
 		PxVec3 spin1B;
 		PxVec3 spin2B;
-		PxReal slidingFriction;
-		PxReal padT[3];
 	}
 	PX_ALIGN_SUFFIX(16);
+	PX_COMPILE_TIME_ASSERT(sizeof(AvbdGpuVelTangentRO) == 96u);
 
 	PX_ALIGN_PREFIX(16)
 	struct AvbdGpuVelIsoTangentRO
@@ -299,22 +299,49 @@ namespace physx
 		Sc::ShapeInteraction* shapeInteraction;
 	};
 
+	// Compact 96-byte warm-start contact cache entry (exact 3 x 32B GPU cache sectors, 16-byte aligned;
+	// down from 124 B by omitting redundant t1 = n x t0 and snorm16-encoding unit axes n and t0).
+	PX_ALIGN_PREFIX(16)
 	struct AvbdGpuWarmEntry
 	{
-		PxVec3 n;
-		PxVec3 t0;
-		PxVec3 t1;
 		PxVec3 detectionRA;
-		PxVec3 detectionRB;
-		PxVec3 rA;
-		PxVec3 rB;
-		PxVec3 dualForce;
-		PxVec3 dualPenalty;
 		PxU32 nodeA;
+		PxVec3 detectionRB;
 		PxU32 nodeB;
+		PxVec3 rA;
+		PxReal dualForceX;
+		PxVec3 rB;
+		PxReal dualForceY;
+		PxVec3 dualPenalty;
+		PxReal dualForceZ;
+		PxI16 nPacked[3];
+		PxI16 t0Packed[3];
 		PxU32 stick;
-		PxU32 pad;
-	};
+
+		PX_CUDA_CALLABLE PX_FORCE_INLINE static void packUnit(const PxVec3& v, PxI16 out[3])
+		{
+			out[0] = PxI16(PxClamp(v.x, -1.0f, 1.0f) * 32767.0f);
+			out[1] = PxI16(PxClamp(v.y, -1.0f, 1.0f) * 32767.0f);
+			out[2] = PxI16(PxClamp(v.z, -1.0f, 1.0f) * 32767.0f);
+		}
+		PX_CUDA_CALLABLE PX_FORCE_INLINE static PxVec3 unpackUnit(const PxI16 in[3])
+		{
+			const PxReal inv = 1.0f / 32767.0f;
+			PxVec3 v(PxReal(in[0]) * inv, PxReal(in[1]) * inv, PxReal(in[2]) * inv);
+			const PxReal lenSq = v.magnitudeSquared();
+			return (lenSq > 1.0e-12f) ? (v * PxRecipSqrt(lenSq)) : PxVec3(0.0f, 1.0f, 0.0f);
+		}
+		PX_CUDA_CALLABLE PX_FORCE_INLINE PxVec3 getDualForce() const
+		{
+			return PxVec3(dualForceX, dualForceY, dualForceZ);
+		}
+		PX_CUDA_CALLABLE PX_FORCE_INLINE void setDualForce(const PxVec3& f)
+		{
+			dualForceX = f.x; dualForceY = f.y; dualForceZ = f.z;
+		}
+	}
+	PX_ALIGN_SUFFIX(16);
+	PX_COMPILE_TIME_ASSERT(sizeof(AvbdGpuWarmEntry) == 96u);
 
 	struct AvbdGpuCounters
 	{
@@ -336,13 +363,33 @@ namespace physx
 		PxU32 invalid;
 	};
 
+	struct AvbdGpuSym6
+	{
+		PxReal v[21];
+
+		PX_CUDA_CALLABLE PX_FORCE_INLINE static PxU32 index(PxU32 r, PxU32 c)
+		{
+			const PxU32 lo = r <= c ? r : c;
+			const PxU32 hi = r <= c ? c : r;
+			return ((lo * (11u - lo)) >> 1) + hi;
+		}
+		PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal operator()(PxU32 r, PxU32 c) const
+		{
+			return v[index(r, c)];
+		}
+		PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal& at(PxU32 r, PxU32 c)
+		{
+			return v[index(r, c)];
+		}
+	};
+
 	PX_ALIGN_PREFIX(16)
 	struct AvbdGpuArtiProxy
 	{
-		PxReal respExact[6][6];
-		PxReal baseEffMass[6][6];
-		PxReal movEffMass[6][6];
-		PxReal effMassInvH2[6][6];
+		AvbdGpuSym6 respExact;
+		AvbdGpuSym6 baseEffMass;
+		AvbdGpuSym6 movEffMass;
+		AvbdGpuSym6 effMassInvH2;
 		PxReal forceBias[6];
 		PxReal effScale;
 		PxReal baseInvMass;
@@ -501,6 +548,19 @@ namespace physx
 		PxU32* particleContactCount;
 		PxU32* particleDynContactCounter;
 		PxU32 particleContactCapacity;
+
+		// Dynamic per-scene runtime configuration & overflow telemetry (P0/P1/P2/P3).
+		volatile PxU32* overflowReport;
+		PxU32 maxVelocityIterations;
+		PxU32 maxPositionIterationsCap;
+		PxU32 maxVelocityIterationsCap;
+		PxU32 configFlags;
+		PxReal penaltyScale;
+		PxReal chebyshevRho;
+		PxReal particleBoundaryStiffnessScale;
+		PxReal particleSplitImpulseThreshold;
+		PxReal particleVelocityFilterRatio;
+		PxReal particleVelocityFilterScale;
 	};
 
 	enum AvbdGpuParticleContactFlags
@@ -509,28 +569,28 @@ namespace physx
 		eAVBD_PARTICLE_CONTACT_DYNAMIC_RIGID = 1u << 1
 	};
 
-	// Compact per-contact AVBD particle-primitive row (96 bytes, 16-byte aligned).
+	// Compact per-contact AVBD particle-primitive row (64 bytes, 16-byte aligned).
+	// startAnchor is reconstructed on-the-fly from bodiesCold[bodyId].startPose only when bodyId > 0,
+	// and rhoT = rho / Dy::AVBD_CONTACT_CONDITIONING.
 	PX_ALIGN_PREFIX(16)
 	struct AvbdGpuParticleContactRow
 	{
 		PxVec3 normal;            // outward unit normal from rigid/static obstacle toward particle
 		PxReal gap;               // signed gap at start-of-step poses
-		PxVec3 localAnchor;       // contact surface point in rigid start-pose local frame
+		PxVec3 localAnchor;       // contact surface point in rigid start-pose local frame (unused when bodyId == 0)
 		PxReal rho;               // normal AL penalty stiffness (N/m)
-		PxVec3 startAnchor;       // contact surface point in world space at start of step
-		PxReal rhoT;              // tangential Huber-Coulomb stiffness (N/m)
 		PxVec3 dual;              // AL dual force (N): normal + tangential
 		PxReal friction;          // Coulomb friction coefficient
-		PxReal adhesion;          // particle adhesion strength
-		PxReal adhesionRadius;    // adhesion cutoff distance
-		PxReal invMassP;          // particle inverse mass
-		PxReal pad0;
 		PxU32 bodyId;             // unified AVBD solver body index (0 = static)
-		PxU32 particleSysId;      // index into PxgParticleSystem array
 		PxU32 particleIdx;        // sorted particle index
-		PxU32 flags;              // AvbdGpuParticleContactFlags
+		PxU32 sysAndFlags;        // (particleSysId << 4) | (flags & 0xFu)
+		PxReal invMassP;          // particle inverse mass
+
+		PX_CUDA_CALLABLE PX_FORCE_INLINE PxU32 particleSysId() const { return sysAndFlags >> 4; }
+		PX_CUDA_CALLABLE PX_FORCE_INLINE PxU32 flags() const { return sysAndFlags & 0xFu; }
 	}
 	PX_ALIGN_SUFFIX(16);
+	PX_COMPILE_TIME_ASSERT(sizeof(AvbdGpuParticleContactRow) == 64u);
 
 	// Compact per-rigid-body aggregated wrench from all incident particle contacts (144 bytes, 16-byte aligned).
 	PX_ALIGN_PREFIX(16)
@@ -551,7 +611,9 @@ namespace physx
 		eAVBD_PFEM_IS_VOLUME = 1u << 1
 	};
 
-	// Compact per-contact AVBD particle-cloth / particle-softbody row (112 bytes, 16-byte aligned).
+	// Compact per-contact AVBD particle-cloth / particle-softbody row (80 bytes, 16-byte aligned).
+	// Barycentric weight[3] is implicit (1 - w0 - w1 - w2 when arity == 4), rhoT = rho / AVBD_CONTACT_CONDITIONING,
+	// and invMassP is read directly from the already-loaded p04.w.
 	PX_ALIGN_PREFIX(16)
 	struct AvbdGpuParticleFemContactRow
 	{
@@ -559,18 +621,23 @@ namespace physx
 		PxReal gap;               // start-of-step signed gap such that cn = gap + delta.dot(normal)
 		PxVec3 dual;              // AL dual force dE/d(delta) (exact Newton's 3rd law)
 		PxReal rho;               // exact Schur-eliminated added-mass stiffness (m_p / h^2)
-		PxReal weights[4];        // barycentric weights (3 for cloth tri, 4 for volume tet)
-		PxU32 nodes[4];           // cloth local vertex indices OR global volume pool vertex indices
-		PxU32 particleSysId;      // particle system slot
-		PxU32 particleIdx;        // sorted particle index
-		PxU32 actorSlot;          // cloth slot (for cloth) or active volume index (for volume)
-		PxU32 femVertBase;        // flat offset into vertLoads (clothVertBase or totalClothVerts)
+		PxReal weights[3];        // first 3 barycentric weights (4th is 1 - w0 - w1 - w2)
 		PxReal friction;          // combined Coulomb friction coefficient
-		PxReal invMassP;          // particle inverse mass
-		PxReal rhoT;              // tangential AL metric
+		PxU32 nodes[4];           // cloth local vertex indices OR global volume pool vertex indices
+		PxU32 particleIdx;        // sorted particle index
+		PxU32 femVertBase;        // flat offset into vertLoads (clothVertBase or totalClothVerts)
+		PxU32 sysAndSlot;         // (particleSysId << 16) | (actorSlot & 0xFFFFu)
 		PxU32 arityAndFlags;      // (arity & 7u) | (flags << 4)
+
+		PX_CUDA_CALLABLE PX_FORCE_INLINE PxU32 particleSysId() const { return sysAndSlot >> 16; }
+		PX_CUDA_CALLABLE PX_FORCE_INLINE PxU32 actorSlot() const { return sysAndSlot & 0xFFFFu; }
+		PX_CUDA_CALLABLE PX_FORCE_INLINE PxReal weightAt(PxU32 k) const
+		{
+			return (k < 3u) ? weights[k] : (1.0f - weights[0] - weights[1] - weights[2]);
+		}
 	}
 	PX_ALIGN_SUFFIX(16);
+	PX_COMPILE_TIME_ASSERT(sizeof(AvbdGpuParticleFemContactRow) == 80u);
 
 	struct AvbdGpuParticleFemDesc
 	{

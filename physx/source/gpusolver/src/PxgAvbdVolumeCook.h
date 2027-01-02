@@ -74,9 +74,8 @@ struct AvbdVolumeCook
 			Dy::AvbdNodalVolumeElement& e = elements[k];
 			const PxMat33& inverse = aux.mGridModelTetraRestPoses[k];
 			for (PxU32 j = 0u; j < 3u; ++j)
-				e.shape[j + 1u] = Dy::AvbdNodalVec3(inverse[0][j], inverse[1][j], inverse[2][j]);
-			e.shape[0] = -e.shape[1] - e.shape[2] - e.shape[3];
-			e.inverseDet = e.shape[1].dot(e.shape[2].cross(e.shape[3]));
+				e.shape[j] = Dy::AvbdNodalVec3(inverse[0][j], inverse[1][j], inverse[2][j]);
+			e.inverseDet = e.shape[0].dot(e.shape[1].cross(e.shape[2]));
 			if (!PxIsFinite(e.inverseDet) || e.inverseDet == Dy::AvbdNodalReal(0))
 				return false;
 			e.volume = Dy::AvbdNodalReal(1) / (Dy::AvbdNodalReal(6) * PxAbs(e.inverseDet));

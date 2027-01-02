@@ -58,7 +58,7 @@ void AvbdDynamicsContext::sampleLoopRows(PxU32 root, PxU32 idx)
         if (row.header().flags & eAVBD_ROW_INACTIVE)
             continue;
         scalar &=
-            !((row.header().flags & eAVBD_ROW_CONTACT) && row.scalar().positionTangent && row.scalar().mu > 0);
+            !((row.header().flags & eAVBD_ROW_CONTACT) && row.scalar().positionTangent && row.scalar().c.mu > 0);
         if (scalar)
             energy += rigidRowEnergy(r, entry.representative, mBodies, invH2);
         const auto &sample = block.samples[slot];

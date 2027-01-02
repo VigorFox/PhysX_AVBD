@@ -9,8 +9,7 @@ template<class T> AvbdNodalVolumeRestT<T> cookRest(const PxVec3T<T>* x)
 {
     const PxMat33T<T> D(x[1]-x[0],x[2]-x[0],x[3]-x[0]);
     const auto inverse=D.getInverse();AvbdNodalVolumeRestT<T> rest;
-    for(PxU32 i=0;i<3;++i)rest.shape[i+1]=PxVec3T<T>(inverse[0][i],inverse[1][i],inverse[2][i]);
-    rest.shape[0]=-rest.shape[1]-rest.shape[2]-rest.shape[3];
+    for(PxU32 i=0;i<3;++i)rest.shape[i]=PxVec3T<T>(inverse[0][i],inverse[1][i],inverse[2][i]);
     rest.volume=PxAbs(D.getDeterminant())/T(6);return rest;
 }
 
@@ -86,7 +85,7 @@ template<class T> unsigned verify()
         for(PxU32 i=0;i<4;++i)
         {
             diagonal[i]=avbdSampleNodalVolume(rest,x,mu,lambda,i).metric;
-            dx[i]=-(change*rest.shape[i])*w[i];
+            dx[i]=-(change*rest.cornerShape(i))*w[i];
             balance+=dx[i]/w[i];
         }
         const T blockTolerance=sizeof(T)==4?T(2.e-5):T(1.e-12);
@@ -94,11 +93,11 @@ template<class T> unsigned verify()
         for(PxU32 i=0;i<4;++i)
         {
             const V force=avbdSampleNodalVolume(rest,x,mu,lambda,i).gradient;
-            V residual=force+(dx[i]/w[i]-previous*rest.shape[i])*rest.volume;
+            V residual=force+(dx[i]/w[i]-previous*rest.cornerShape(i))*rest.volume;
             for(PxU32 j=0;j<4;++j)
             {
                 if(i==j) residual+=diagonal[i]*dx[j];
-                else residual+=(dx[j]*(mu*rest.shape[i].dot(rest.shape[j]))+
+                else residual+=(dx[j]*(mu*rest.cornerShape(i).dot(rest.cornerShape(j)))+
                     gJ[i]*((mu+lambda)*gJ[j].dot(dx[j])))*rest.volume;
             }
             failures+=!(residual.magnitude()<blockTolerance);
@@ -117,15 +116,15 @@ template<class T> unsigned verify()
             V projected[4];
             for(PxU32 j=0;j<4;++j)
             {
-                projected[j]=-(change*rest.shape[j])*w[j];
+                projected[j]=-(change*rest.cornerShape(j))*w[j];
                 if(mask & (1u<<j))projected[j]-=normal*normal.dot(projected[j]);
             }
             for(PxU32 i=0;i<4;++i)
             {
                 V residual=avbdSampleNodalVolume(rest,x,mu,lambda,i).gradient-
-                    ((previous+change)*rest.shape[i])*rest.volume;
+                    ((previous+change)*rest.cornerShape(i))*rest.volume;
                 for(PxU32 j=0;j<4;++j)
-                    residual+=(projected[j]*(mu*rest.shape[i].dot(rest.shape[j]))+
+                    residual+=(projected[j]*(mu*rest.cornerShape(i).dot(rest.cornerShape(j)))+
                         gJ[i]*((mu+lambda)*gJ[j].dot(projected[j])))*rest.volume;
                 failures+=!(residual.magnitude()<blockTolerance);
             }
@@ -147,16 +146,16 @@ template<class T> unsigned verify()
                     if(stick & (1u<<j)) projected[j]=V(0);
                     else
                     {
-                        projected[j]=-(change*rest.shape[j])*w[j];
+                        projected[j]=-(change*rest.cornerShape(j))*w[j];
                         if(mask & (1u<<j)) projected[j]-=normal*normal.dot(projected[j]);
                     }
                 }
                 for(PxU32 i=0;i<4;++i)
                 {
                     V residual=avbdSampleNodalVolume(rest,x,mu,lambda,i).gradient-
-                        ((previous+change)*rest.shape[i])*rest.volume;
+                        ((previous+change)*rest.cornerShape(i))*rest.volume;
                     for(PxU32 j=0;j<4;++j)
-                        residual+=(projected[j]*(mu*rest.shape[i].dot(rest.shape[j]))+
+                        residual+=(projected[j]*(mu*rest.cornerShape(i).dot(rest.cornerShape(j)))+
                             gJ[i]*((mu+lambda)*gJ[j].dot(projected[j])))*rest.volume;
                     failures+=!(residual.magnitude()<blockTolerance);
                 }
@@ -171,10 +170,10 @@ template<class T> unsigned verify()
             AvbdSym3T<T> At, An;
             for(PxU32 j=0;j<4;++j)
             {
-                At.addOuter(rest.shape[j], w[j]);
-                An.addOuter(rest.shape[j], w[j]);
+                At.addOuter(rest.cornerShape(j), w[j]);
+                An.addOuter(rest.cornerShape(j), w[j]);
                 mc+=w[j]*b[j]*b[j];
-                q+=rest.shape[j]*(w[j]*b[j]);
+                q+=rest.cornerShape(j)*(w[j]*b[j]);
             }
             An.addOuter(q, -T(1)/mc);
             if(!avbdVolumeStressStepMetrics(rest,x,mu,lambda,previous,change,At,true,An,normal))
@@ -185,7 +184,7 @@ template<class T> unsigned verify()
                 T bDotN=0;
                 for(PxU32 j=0;j<4;++j)
                 {
-                    dxE[j]=-(change*rest.shape[j])*w[j];
+                    dxE[j]=-(change*rest.cornerShape(j))*w[j];
                     bDotN+=b[j]*normal.dot(dxE[j]);
                 }
                 for(PxU32 j=0;j<4;++j)
@@ -196,9 +195,9 @@ template<class T> unsigned verify()
                 for(PxU32 i=0;i<4;++i)
                 {
                     V residual=avbdSampleNodalVolume(rest,x,mu,lambda,i).gradient-
-                        ((previous+change)*rest.shape[i])*rest.volume;
+                        ((previous+change)*rest.cornerShape(i))*rest.volume;
                     for(PxU32 j=0;j<4;++j)
-                        residual+=(dxE[j]*(mu*rest.shape[i].dot(rest.shape[j]))+
+                        residual+=(dxE[j]*(mu*rest.cornerShape(i).dot(rest.cornerShape(j)))+
                             gJ[i]*((mu+lambda)*gJ[j].dot(dxE[j])))*rest.volume;
                     failures+=!(residual.magnitude()<blockTolerance);
                 }

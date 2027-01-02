@@ -80,92 +80,119 @@ struct AvbdRow
     AvbdRow& header(){return *this;}
     const AvbdRow& header() const {return *this;}
 };
-// Compatibility payload for ordinary scalar constraints and contacts. It is
-// never allocated for finite frame/tet rows. Further contact/joint SoA splitting
-// can replace this payload without changing the common program or row identity.
+// Trivially copyable 3-float vector so disjoint contact/joint payloads can live
+// inside a standard ISO C++11 POD union with zero constructor/aliasing overhead.
+struct AvbdRowVec3
+{
+	PxReal x, y, z;
+	PX_FORCE_INLINE AvbdRowVec3& operator=(const PxVec3& v) { x = v.x; y = v.y; z = v.z; return *this; }
+	PX_FORCE_INLINE operator PxVec3() const { return PxVec3(x, y, z); }
+	PX_FORCE_INLINE PxVec3 vec() const { return PxVec3(x, y, z); }
+	PX_FORCE_INLINE PxReal dot(const PxVec3& v) const { return x * v.x + y * v.y + z * v.z; }
+	PX_FORCE_INLINE PxVec3 cross(const PxVec3& v) const
+	{ return PxVec3(y * v.z - z * v.y, z * v.x - x * v.z, x * v.y - y * v.x); }
+	PX_FORCE_INLINE PxVec3 operator-() const { return PxVec3(-x, -y, -z); }
+	PX_FORCE_INLINE PxVec3 operator*(PxReal s) const { return PxVec3(x * s, y * s, z * s); }
+	PX_FORCE_INLINE PxVec3 operator+(const PxVec3& v) const { return PxVec3(x + v.x, y + v.y, z + v.z); }
+	PX_FORCE_INLINE PxVec3 operator-(const PxVec3& v) const { return PxVec3(x - v.x, y - v.y, z - v.z); }
+	PX_FORCE_INLINE bool isZero() const { return x == 0.0f && y == 0.0f && z == 0.0f; }
+	PX_FORCE_INLINE PxReal magnitudeSquared() const { return x * x + y * y + z * z; }
+};
+PX_FORCE_INLINE PxVec3 operator*(PxReal s, const AvbdRowVec3& v) { return PxVec3(v.x * s, v.y * s, v.z * s); }
+PX_FORCE_INLINE PxVec3 operator-(const PxVec3& a, const AvbdRowVec3& b) { return PxVec3(a.x - b.x, a.y - b.y, a.z - b.z); }
+PX_FORCE_INLINE PxVec3 operator+(const PxVec3& a, const AvbdRowVec3& b) { return PxVec3(a.x + b.x, a.y + b.y, a.z + b.z); }
+
+// Compact cache-line-aligned payload for scalar constraints and contacts (168 B, down from 280 B).
+// Never allocated for finite frame/tet rows. Bytes 0..127 (2 cache lines) hold the complete hot
+// primal + dual working set for both rigid contacts and rigid joints; contact-only and joint-only
+// fields alias cleanly in a standard POD union, and redundant t1 = n.cross(t0) is computed on demand.
 struct AvbdScalarRowPayload
 {
+	struct ContactPayload
+	{
+		// Cache line 1 (bytes 64..127): hot contact primal + dual loop state.
+		AvbdRowVec3 t0;
+		PxReal mu;
+		PxReal lambdaT0;
+		PxReal lambdaT1;
+		PxReal rhoT0;
+		PxReal rhoT1;
+		PxReal tangentC0;
+		PxReal tangentC1;
+		// Step-invariant cached quantity avoiding redundant quaternion rotations in hot loops.
+		AvbdRowVec3 startRelAnchor;
+		// Contact geometry offset (processed separation/rest distance).
+		PxReal contactOffset;
+		// Heterogeneous (backend-DCD) rows only: OGC offset radius (0 for rigid NP rows).
+		PxReal contactRadius;
+		// Curvature of the geometric contact energy (separate from AL penalty rho).
+		PxReal contactStiffness;
+		// Cache line 2 (bytes 128..155): prep / non-coincident OGC arms / velocity restitution.
+		// Current DCD feature anchors are immutable geometry data for the OGC region.
+		AvbdRowVec3 ogcRA;
+		AvbdRowVec3 ogcRB;
+		PxReal restitution;
+	};
+
+	struct JointPayload
+	{
+		// Cache line 1 (bytes 64..127): hot joint primal + dual loop state.
+		AvbdRowVec3 jLinA;
+		// solverPrep geometricError at the current linearization pose (pLin/qLin).
+		PxReal CLin;
+		AvbdRowVec3 jAngA;
+		PxReal cachedInvMobility;
+		AvbdRowVec3 jLinB;
+		PxReal driveStiffness;
+		AvbdRowVec3 jAngB;
+		PxReal driveDampingOverDt;
+		// Cache line 2 (bytes 128..152): articulation / drive / point-lock fields.
+		// Inbound artic 1D: geometric C/J from current parent/child poses. NULL for solverPrep rows.
+		const ArticulationJointCore* articJoint;
+		PxReal articTarget;
+		PxReal driveVelocityTarget;
+		PxReal cachedPointMinMass;
+		PxReal cachedPointMaxMass;
+		// A Px1D spring/drive is a physical force objective, not a hard-row AL multiplier.
+		PxU8 accelerationDrive;
+	};
+
+	// Cache line 0 (bytes 0..63): common hot header for all scalar rows.
 	PxVec3 n;
-	PxVec3 rA;
-	PxVec3 rB;
-	// Current DCD feature anchors are immutable geometry data for the OGC
-	// region. Contact AL may retain older rA/rB anchors while sticking; sharing
-	// those two meanings can collapse a valid conservative region to zero.
-	PxVec3 ogcRA;
-	PxVec3 ogcRB;
-	PxVec3 jLinA;
-	PxVec3 jAngA;
-	PxVec3 jLinB;
-	PxVec3 jAngB;
 	PxReal C0;
-	// solverPrep geometricError at the current linearization pose (pLin/qLin).
-	// C0 is the frozen step-start continuation; CLin + J*dx is C_geom.
-	PxReal CLin;
-	// Contact geometry offset (processed separation/rest distance).  C0 is the
-	// independent AL continuation anchor and may be depth-conditioned.
-	PxReal contactOffset;
-	// Heterogeneous (backend-DCD) rows only: OGC offset radius, so geometric
-	// clearance = C + contactRadius and the particle conservative region is
-	// built on the clearance.  Rigid NP rows are plain Position-AL rows with
-	// C = separation - restDistance and contactRadius = 0.
-	PxReal contactRadius;
-	// Curvature of the geometric contact energy.  Keep this separate from rho:
-	// rho belongs to augmented coordinates (joints and passive friction), while
-	// OGC normal contact is an ordinary potential with no persistent normal dual.
-	PxReal contactStiffness;
-	PxReal rho;
-	// demo3d keeps separate tangential penalties that start at PENALTY_MIN
-	// and only grow while sticking inside the cone; sharing the (warm/grown)
-	// normal rho rails the friction force at the cone bound during impacts.
-	PxReal rhoT0;
-	PxReal rhoT1;
-	PxReal tangentC0;
-	PxReal tangentC1;
+	PxVec3 rA;
 	PxReal lambda;
-	PxReal mu;
-	PxReal lambdaT0;
-	PxReal lambdaT1;
-	PxVec3 t0;
-	PxVec3 t1;
+	PxVec3 rB;
+	PxReal rho;
 	PxReal minLambda;
 	PxReal maxLambda;
-	PxReal restitution;
-	PxU8 articAxis;
-	PxU8 articFlip;
-	// Evaluate C0 + J * (pose - step start) for frozen solverPrep coordinates
-	// such as transmissions, fixed-arm stops and restitution targets.
-	PxU8 integratedMotion;
-	// A Px1D spring/drive is a physical force objective, not a hard-row AL
-	// multiplier. Its position and this-step velocity residuals share J but
-	// retain their authored coefficients.
-	PxU8 accelerationDrive;
-	PxReal driveStiffness;
-	PxReal driveDampingOverDt;
-	PxReal driveVelocityTarget;
 	// Compiled material ownership: geometry normal is always Position-AL;
 	// passive tangents participate only when this row's velocity program gives
 	// Position-AL (or a later pose-residual owner) that source.
 	PxU8 positionTangent;
-	// Endpoint bits for analytic spherical normal supports. Tangential
-	// coordinates still act at the physical surface.
+	// Endpoint bits for analytic spherical normal supports.
 	PxU8 sphereSupports;
-	// Inbound artic 1D: geometric C/J from current parent/child poses.
-	// NULL for contacts and solverPrep rows.
-	const ArticulationJointCore* articJoint;
-	PxReal articTarget;
-	// Rigid NP prefix publishes a point impulse (N s). An attachment
-    // suffix binds its own persistent force coordinate (N).
-    PxReal* reactionOutput;
-	// Step-invariant cached quantities to avoid redundant quaternion rotations
-	// and mobility inversions inside primal/dual/energy hot loops.
-	PxVec3 startRelAnchor;
-	PxReal cachedInvMobility;
-	PxReal cachedPointMinMass;
-	PxReal cachedPointMaxMass;
 	PxU8 startRelAnchorValid; // bit 0: startRelAnchor valid; bit 1: rA==ogcRA && rB==ogcRB
 	PxU8 cachedMobilityValid; // 1: cachedInvMobility/pointMass valid
 	PxU8 mixedPoint; // Point equality with additional angular rows in the same joint.
+	PxU8 articAxis;
+	PxU8 articFlip;
+	// Evaluate C0 + J * (pose - step start) for frozen solverPrep coordinates.
+	PxU8 integratedMotion;
+
+	// Cache lines 1..2 (bytes 64..159): disjoint contact vs joint payload (96 bytes).
+	union
+	{
+		ContactPayload c;
+		JointPayload j;
+	};
+
+	// Tail (bytes 160..167): rigid NP point impulse or attachment force writeback pointer.
+	PxReal* reactionOutput;
+
+	PX_FORCE_INLINE PxVec3 tangent1() const { return n.cross(c.t0.vec()); }
 };
+PX_COMPILE_TIME_ASSERT(sizeof(AvbdScalarRowPayload) == 168u);
 
 // Short-lived views never escape a synchronous solve/preparation operation.
 // Const views preserve read-only access to both header and numerical payload.

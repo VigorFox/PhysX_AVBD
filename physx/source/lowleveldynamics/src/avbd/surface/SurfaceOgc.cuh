@@ -95,16 +95,16 @@ AVBD_SHEET_FN void buildSurfaceOgc(const SurfaceTable& t,SurfaceView& fc,float d
 {
     if(!tid)
     {
-        t.featureCount[2]=t.featureCount[0];
-        t.featureCount[0]=0;
-        *t.pairCount=0;
-        *t.planeCount=0;
+        if(t.featureCount) { t.featureCount[2]=t.featureCount[0]; t.featureCount[0]=0; }
+        if(t.pairCount) *t.pairCount=0;
+        if(t.planeCount) *t.planeCount=0;
     }
     surfaceBarrier<BlockLocal>();
+    const PxU32 topLvl = (t.numLevels > 0u) ? (t.numLevels - 1u) : 0u;
     if(*t.nrRows)
     {
         const PxU32 rows=PxMin(*t.nrRows,t.capacity);
-        for(PxU32 i=tid;i<t.levels[2].count;i+=stride)restrictSurfaceElastic(t,dt,i);
+        for(PxU32 i=tid;i<t.levels[topLvl].count;i+=stride)restrictSurfaceElastic(t,dt,i);
         surfaceBarrier<BlockLocal>();
         for(PxU32 i=tid;i<rows;i+=stride)seedSurfaceRowSlip(t,t.rows[i]);
         surfaceBarrier<BlockLocal>();
@@ -116,12 +116,15 @@ AVBD_SHEET_FN void buildSurfaceOgc(const SurfaceTable& t,SurfaceView& fc,float d
     const PxU32 prevTotalFeat = t.featureCount ? t.featureCount[2] : 0u;
     for(PxU32 v=tid;v<t.count;v+=stride)
     {
-        t.selfHeads[v]=PX_MAX_U32;
+        if(t.selfHeads) t.selfHeads[v]=PX_MAX_U32;
         const PxVec3 sd=t.state[v].invMass>0?predictOnSupport(t,fc,v):t.state[v].start;
         t.seeds[v]=sd;
-        surfaceStoreVertRadius(t,v,t.state[v].start,sd,prevTotalFeat);
+        if(!t.disableSelfCollision && t.planeRanges)
+            surfaceStoreVertRadius(t,v,t.state[v].start,sd,prevTotalFeat);
     }
     surfaceBarrier<BlockLocal>();
+    if(t.disableSelfCollision || !t.features || t.featureCapacity == 0u)
+        return;
     for(PxU32 f=tid;f<t.faces;f+=stride)
         boundSurfaceFace(t,f,fc,dt);
     surfaceBarrier<BlockLocal>();
@@ -177,6 +180,8 @@ AVBD_SHEET_FN PxVec3 clipSurfaceCapsule(const PxVec3& start,const PxVec3& travel
 template<bool seedOnly = false>
 AVBD_SHEET_FN PxVec3 projectSurfaceOgc(const SurfaceTable& t,const SurfaceView& fc,PxU32 id,PxVec3 p,const PxVec3& accepted)
 {
+    if(t.disableSelfCollision || !t.planeRanges || !t.features)
+        return p;
     const auto start=t.state[id].start,travel=t.seeds[id]-start;
     const float travelSq=travel.magnitudeSquared();
     const float guard=4*PX_EPS_F32*(1+start.abs().maxElement());

@@ -211,13 +211,15 @@ template<class Law> PX_INLINE bool avbdReadNodalFriction(const AvbdNodalFriction
        current.epoch-old.epoch!=1 || old.vertexMask!=current.vertexMask ||
        old.feature[0]!=current.feature[0] || old.feature[1]!=current.feature[1] ||
        old.normal.dot(current.normal)<=0) return false;
+    const PxVec3 t0=law.c.t0.vec();
+    const PxVec3 t1=law.tangent1();
     if(carrySlip && old.normal==current.normal)
     {
-        law.tangentC0=old.stickSlip.dot(law.t0);
-        law.tangentC1=old.stickSlip.dot(law.t1);
+        law.c.tangentC0=old.stickSlip.dot(t0);
+        law.c.tangentC1=old.stickSlip.dot(t1);
     }
-    law.lambdaT0=old.traction.dot(law.t0);
-    law.lambdaT1=old.traction.dot(law.t1);
+    law.c.lambdaT0=old.traction.dot(t0);
+    law.c.lambdaT1=old.traction.dot(t1);
     return true;
 }
 
@@ -655,6 +657,70 @@ template<class Node> PX_INLINE PxReal avbdSheetBoxPredictorFraction(const AvbdNo
     return PxReal(PxMax(R(0),start-guard)/(start-end));
 }
 
+PX_FORCE_INLINE PxVec3T<double> avbdClosestPtOriginTriangleDouble(
+    const PxVec3T<double>& triA,const PxVec3T<double>& triB,const PxVec3T<double>& triC)
+{
+    using Vd=PxVec3T<double>;
+    const Vd mn=Vd(0.0).minimum(triA.minimum(triB.minimum(triC)));
+    const Vd mx=Vd(0.0).maximum(triA.maximum(triB.maximum(triC)));
+    const Vd sz=mx-mn;
+    const double invScaling=PxMax(PxMax(sz.x,sz.y),PxMax(1.0e-15,sz.z));
+    const double scaling=1.0/invScaling;
+    const Vd p=(Vd(0.0)-mn)*scaling;
+    const Vd a=(triA-mn)*scaling,b=(triB-mn)*scaling,c=(triC-mn)*scaling;
+    const Vd ab=b-a,ac=c-a,ap=p-a;
+    const double d1=ab.dot(ap),d2=ac.dot(ap);
+    if(d1<=0.0 && d2<=0.0)return a*invScaling+mn;
+    const Vd bp=p-b;
+    const double d3=ab.dot(bp),d4=ac.dot(bp);
+    if(d3>=0.0 && d4<=d3)return b*invScaling+mn;
+    const double vc=d1*d4-d3*d2;
+    if(vc<=0.0 && d1>=0.0 && d3<=0.0)return (a+ab*(d1/(d1-d3)))*invScaling+mn;
+    const Vd cp=p-c;
+    const double d5=ab.dot(cp),d6=ac.dot(cp);
+    if(d6>=0.0 && d5<=d6)return c*invScaling+mn;
+    const double vb=d5*d2-d1*d6;
+    if(vb<=0.0 && d2>=0.0 && d6<=0.0)return (a+ac*(d2/(d2-d6)))*invScaling+mn;
+    const double va=d3*d6-d5*d4;
+    if(va<=0.0 && (d4-d3)>=0.0 && (d5-d6)>=0.0)return (b+(c-b)*((d4-d3)/((d4-d3)+(d5-d6))))*invScaling+mn;
+    const double denom=va+vb+vc;
+    if(!(denom>0.0) || !PxIsFinite(denom))return a*invScaling+mn;
+    return (a+ab*(vb/denom)+ac*(vc/denom))*invScaling+mn;
+}
+
+PX_FORCE_INLINE bool avbdClosestBoxTriangleNormalDouble(
+    const PxVec3T<double> (&tri)[3],const PxVec3T<double>& half,
+    PxVec3T<double>& outUnitNormal,double& outDistance)
+{
+    using Vd=PxVec3T<double>;
+    const auto clampBox=[&](const Vd& v)
+    {
+        return Vd(PxClamp(v.x,-half.x,half.x),PxClamp(v.y,-half.y,half.y),PxClamp(v.z,-half.z,half.z));
+    };
+    Vd bestQ=clampBox((tri[0]+tri[1]+tri[2])*(1.0/3.0));
+    double bestDistSq=(avbdClosestPtOriginTriangleDouble(tri[0]-bestQ,tri[1]-bestQ,tri[2]-bestQ)).magnitudeSquared();
+    for(PxU32 v=0;v<3;++v)
+    {
+        const Vd q=clampBox(tri[v]);
+        const double dSq=(avbdClosestPtOriginTriangleDouble(tri[0]-q,tri[1]-q,tri[2]-q)).magnitudeSquared();
+        if(dSq<bestDistSq){bestDistSq=dSq;bestQ=q;}
+    }
+    Vd q=bestQ;
+    for(PxU32 iter=0;iter<6;++iter)
+    {
+        const Vd rel=avbdClosestPtOriginTriangleDouble(tri[0]-q,tri[1]-q,tri[2]-q);
+        const Vd qNext=clampBox(q+rel);
+        if((qNext-q).magnitudeSquared()<=1.0e-24){q=qNext;break;}
+        q=qNext;
+    }
+    const Vd diff=avbdClosestPtOriginTriangleDouble(tri[0]-q,tri[1]-q,tri[2]-q);
+    const double d=diff.magnitude();
+    if(!PxIsFinite(d) || !(d>0.0))return false;
+    outUnitNormal=diff/d;
+    outDistance=d;
+    return outUnitNormal.isFinite();
+}
+
 template<class Trial> PX_INLINE bool avbdTriangleFixedBoxPath(const AvbdNodalContact& c,PxU32 side,
     const Trial& trial,AvbdNodalReal radius,PxU32* visits)
 {
@@ -662,10 +728,59 @@ template<class Trial> PX_INLINE bool avbdTriangleFixedBoxPath(const AvbdNodalCon
     const auto world=[](const PxVec3& p){return V(p.x,p.y,p.z);};
     const auto& mesh=c.geometry->deformable[side]->state->mesh;
     const auto& shape=c.geometry->shapes[1-side];
+    const auto& q=shape.shapeToWorld.q;
+    if((c.feature->vertexMask&(1u<<side))!=0)
+    {
+        using Vd=PxVec3T<double>;using Qd=PxQuatT<double>;
+        const Qd qd=Qd(double(q.x),double(q.y),double(q.z),double(q.w)).getNormalized();
+        const Vd cd(double(shape.shapeToWorld.p.x),double(shape.shapeToWorld.p.y),double(shape.shapeToWorld.p.z));
+        const Vd hd(double(shape.halfExtents.x),double(shape.halfExtents.y),double(shape.halfExtents.z));
+        const PxU32 id=c.feature->feature[side];
+        const auto& p=mesh.points[id];
+        const PxVec3 pe=trial(side,id);
+        const Vd a=qd.rotateInv(Vd(double(p.x),double(p.y),double(p.z))-cd);
+        const Vd b=qd.rotateInv(Vd(double(pe.x),double(pe.y),double(pe.z))-cd);
+        if(!a.isFinite() || !b.isFinite())return false;
+        if(visits)*visits+=2;
+        const double maxCoord=PxMax(hd.maxElement(),PxMax(a.abs().maxElement(),b.abs().maxElement()));
+        const double r=double(radius);
+        if(!PxIsFinite(maxCoord) || !PxIsFinite(r) || r<0.0)return false;
+        const auto clampBox=[&](const Vd& v)
+        {
+            return Vd(PxClamp(v.x,-hd.x,hd.x),PxClamp(v.y,-hd.y,hd.y),PxClamp(v.z,-hd.z,hd.z));
+        };
+        const Vd diff0=a-clampBox(a),diff1=b-clampBox(b);
+        const double d0=diff0.magnitude(),d1=diff1.magnitude();
+        const double startTol=64.0*double(std::numeric_limits<PxReal>::epsilon())*(maxCoord+r);
+        if(!PxIsFinite(d0) || !PxIsFinite(d1) || !(d0>0.0) || !(d1>0.0) || d0<r-startTol)return false;
+        const double floorRadius=PxMin(r,d0);
+        const double eps64=64.0*std::numeric_limits<double>::epsilon()*(maxCoord+r);
+        if(d1<floorRadius-eps64)return false;
+        const Vd mid=(a+b)*0.5;
+        const Vd diffMid=mid-clampBox(mid);
+        const double dMid=diffMid.magnitude();
+        if(!PxIsFinite(dMid) || !(dMid>0.0) || dMid<floorRadius-eps64)return false;
+        const Vd u0=diff0/d0,uMid=diffMid/dMid,u1=diff1/d1;
+        if(!u0.isFinite() || !uMid.isFinite() || !u1.isFinite())return false;
+        const auto support=[&](const Vd& u){return u.abs().dot(hd)+floorRadius*u.magnitude();};
+        const auto clearPt=[&](const Vd& u)
+        {
+            const double bound=support(u)-eps64;
+            return u.dot(a)>=bound && u.dot(b)>=bound;
+        };
+        if(clearPt(uMid) || clearPt(u1) || clearPt(u0))return true;
+        const auto certifySeg=[&](const Vd& pa,const Vd& ua,const Vd& pb,const Vd& ub)
+        {
+            const Vd uHalf=(ua+ub)*0.5;
+            if(!(uHalf.magnitudeSquared()>1.0e-12))return false;
+            const double c0=ua.dot(pa),c1=(ua.dot(pb)+ub.dot(pa))*0.5,c2=ub.dot(pb);
+            return c0>=support(ua)-eps64 && c1>=support(uHalf)-eps64 && c2>=support(ub)-eps64;
+        };
+        return certifySeg(a,u0,mid,uMid) && certifySeg(mid,uMid,b,u1);
+    }
     // Every point of an affine moving triangle lies in the convex hull
     // of its six endpoint corners. A separating slab for all six is
     // a certificate for the entire path, even while sliding around a box edge.
-    const auto& q=shape.shapeToWorld.q;
     const Q boxRotation(q.x,q.y,q.z,q.w);
     const V center=world(shape.shapeToWorld.p),half=world(shape.halfExtents);
     V x[2][3];
@@ -724,45 +839,76 @@ template<class Trial> PX_INLINE bool avbdTriangleFixedBoxPath(const AvbdNodalCon
     R bounds[4];
     for(PxU32 k=0;k<4;++k)
         bounds[k]=normals[k].abs().dot(half)+radius*normals[k].magnitude()+roundoff;
-    for(PxU32 v=0;v<3;++v)
+    bool faceClear=true;
+    for(PxU32 v=0;v<3 && faceClear;++v)
     {
         const V p=x[0][v],end=x[1][v];
         const R offsets[]={n0.dot(p),(n0.dot(end)+2*n1.dot(p))/3,(2*n1.dot(end)+n2.dot(p))/3,n2.dot(end)};
         for(PxU32 k=0;k<4;++k)
-            if(!(sign*offsets[k]>bounds[k]))return false;
+            if(!(sign*offsets[k]>bounds[k])){faceClear=false;break;}
     }
-    return true;
-}
-
-PX_FORCE_INLINE PxVec3T<double> avbdClosestPtOriginTriangleDouble(
-    const PxVec3T<double>& triA,const PxVec3T<double>& triB,const PxVec3T<double>& triC)
-{
-    using Vd=PxVec3T<double>;
-    const Vd mn=Vd(0.0).minimum(triA.minimum(triB.minimum(triC)));
-    const Vd mx=Vd(0.0).maximum(triA.maximum(triB.maximum(triC)));
-    const Vd sz=mx-mn;
-    const double invScaling=PxMax(PxMax(sz.x,sz.y),PxMax(1.0e-15,sz.z));
-    const double scaling=1.0/invScaling;
-    const Vd p=(Vd(0.0)-mn)*scaling;
-    const Vd a=(triA-mn)*scaling,b=(triB-mn)*scaling,c=(triC-mn)*scaling;
-    const Vd ab=b-a,ac=c-a,ap=p-a;
-    const double d1=ab.dot(ap),d2=ac.dot(ap);
-    if(d1<=0.0 && d2<=0.0)return a*invScaling+mn;
-    const Vd bp=p-b;
-    const double d3=ab.dot(bp),d4=ac.dot(bp);
-    if(d3>=0.0 && d4<=d3)return b*invScaling+mn;
-    const double vc=d1*d4-d3*d2;
-    if(vc<=0.0 && d1>=0.0 && d3<=0.0)return (a+ab*(d1/(d1-d3)))*invScaling+mn;
-    const Vd cp=p-c;
-    const double d5=ab.dot(cp),d6=ac.dot(cp);
-    if(d6>=0.0 && d5<=d6)return c*invScaling+mn;
-    const double vb=d5*d2-d1*d6;
-    if(vb<=0.0 && d2>=0.0 && d6<=0.0)return (a+ac*(d2/(d2-d6)))*invScaling+mn;
-    const double va=d3*d6-d5*d4;
-    if(va<=0.0 && (d4-d3)>=0.0 && (d5-d6)>=0.0)return (b+(c-b)*((d4-d3)/((d4-d3)+(d5-d6))))*invScaling+mn;
-    const double denom=va+vb+vc;
-    if(!(denom>0.0) || !PxIsFinite(denom))return a*invScaling+mn;
-    return (a+ab*(vb/denom)+ac*(vc/denom))*invScaling+mn;
+    if(faceClear)return true;
+    // A rounded box (box + sphere of radius) also has spherical corners and
+    // cylindrical edges whose separating normals are not sharp-box SAT axes.
+    // Certify rolling over them using the convex support function h(u) = |u|.H + r|u|.
+    if(!(radius>R(0)))return false;
+    using Vd=PxVec3T<double>;using Qd=PxQuatT<double>;
+    const Qd qd=Qd(double(q.x),double(q.y),double(q.z),double(q.w)).getNormalized();
+    const Vd cd(double(shape.shapeToWorld.p.x),double(shape.shapeToWorld.p.y),double(shape.shapeToWorld.p.z));
+    const Vd hd(double(shape.halfExtents.x),double(shape.halfExtents.y),double(shape.halfExtents.z));
+    Vd xd[2][3];
+    double maxCoord=hd.maxElement();
+    for(PxU32 v=0;v<3;++v)
+    {
+        const auto id=mesh.vertices[3*c.feature->feature[side]+v];
+        const auto& p=mesh.points[id];
+        const PxVec3 pe=trial(side,id);
+        xd[0][v]=qd.rotateInv(Vd(double(p.x),double(p.y),double(p.z))-cd);
+        xd[1][v]=qd.rotateInv(Vd(double(pe.x),double(pe.y),double(pe.z))-cd);
+        if(!xd[0][v].isFinite() || !xd[1][v].isFinite())return false;
+        maxCoord=PxMax(maxCoord,PxMax(xd[0][v].abs().maxElement(),xd[1][v].abs().maxElement()));
+    }
+    const double r=double(radius);
+    if(!PxIsFinite(maxCoord) || !PxIsFinite(r))return false;
+    Vd u0,uMid,u1;double d0=0.0,dMid=0.0,d1=0.0;
+    if(!avbdClosestBoxTriangleNormalDouble(xd[0],hd,u0,d0) ||
+       !avbdClosestBoxTriangleNormalDouble(xd[1],hd,u1,d1))return false;
+    const double startTol=64.0*double(std::numeric_limits<PxReal>::epsilon())*(maxCoord+r);
+    if(d0<r-startTol)return false;
+    const double floorRadius=PxMin(r,d0);
+    const double eps64=64.0*std::numeric_limits<double>::epsilon()*(maxCoord+r);
+    if(d1<floorRadius-eps64)return false;
+    const Vd mid[3]={(xd[0][0]+xd[1][0])*0.5,(xd[0][1]+xd[1][1])*0.5,(xd[0][2]+xd[1][2])*0.5};
+    if(!avbdClosestBoxTriangleNormalDouble(mid,hd,uMid,dMid) || dMid<floorRadius-eps64)return false;
+    const auto support=[&](const Vd& u)
+    {
+        return u.abs().dot(hd)+floorRadius*u.magnitude();
+    };
+    const auto clearStatic=[&](const Vd& u)
+    {
+        const double b=support(u)-eps64;
+        for(const auto& pose:xd)for(const auto& point:pose)
+            if(!(u.dot(point)>=b))return false;
+        return true;
+    };
+    if(clearStatic(uMid) || clearStatic(u1) || clearStatic(u0))return true;
+    const auto certifySegment=[&](const Vd (&a)[3],const Vd& ua,const Vd (&b)[3],const Vd& ub)
+    {
+        const Vd uHalf=(ua+ub)*0.5;
+        if(!(uHalf.magnitudeSquared()>1.0e-12))return false;
+        const double b0=support(ua)-eps64;
+        const double b1=support(uHalf)-eps64;
+        const double b2=support(ub)-eps64;
+        for(PxU32 v=0;v<3;++v)
+        {
+            const double c0v=ua.dot(a[v]);
+            const double c1v=(ua.dot(b[v])+ub.dot(a[v]))*0.5;
+            const double c2v=ub.dot(b[v]);
+            if(!(c0v>=b0 && c1v>=b1 && c2v>=b2))return false;
+        }
+        return true;
+    };
+    return certifySegment(xd[0],u0,mid,uMid) && certifySegment(mid,uMid,xd[1],u1);
 }
 
 template<class Trial> PX_INLINE bool avbdTriangleSpherePath(const AvbdNodalContact& c,PxU32 side,

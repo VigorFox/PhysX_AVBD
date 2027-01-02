@@ -34,15 +34,31 @@
 
 namespace physx
 {
-	static bool avbdGpuFeatherstoneCouplingEnabled()
-	{
-		const char* env = std::getenv("PHYSX_AVBD_EXPERIMENTAL_FEATHERSTONE");
-		return !(env && env[0] == '0' && env[1] == '\0');
-	}
-
 	bool PxgAvbdDynamicsContext::supportsReducedCoordinateArticulations() const
 	{
-		return avbdGpuFeatherstoneCouplingEnabled();
+		return mAvbdConfig.flags.isSet(PxAvbdConfigFlag::eENABLE_FEATHERSTONE_COUPLING);
+	}
+
+	void PxgAvbdDynamicsContext::onAvbdConfigUpdated()
+	{
+		if (mAvbdConfig.flags.isSet(PxAvbdConfigFlag::eALLOW_ENVIRONMENT_OVERRIDES))
+		{
+			if (const char* fsEnv = std::getenv("PHYSX_AVBD_EXPERIMENTAL_FEATHERSTONE"))
+			{
+				if (fsEnv[0] == '0' && fsEnv[1] == '\0')
+					mAvbdConfig.flags.clear(PxAvbdConfigFlag::eENABLE_FEATHERSTONE_COUPLING);
+				else if (fsEnv[0] == '1' && fsEnv[1] == '\0')
+					mAvbdConfig.flags.raise(PxAvbdConfigFlag::eENABLE_FEATHERSTONE_COUPLING);
+			}
+			if (std::getenv("PHYSX_AVBD_GRAPH_STATS") != NULL)
+				mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_GRAPH_STATS);
+			if (std::getenv("PHYSX_AVBD_SURFACE_STATS") != NULL)
+				mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_SURFACE_STATS);
+			if (std::getenv("PHYSX_AVBD_VOLUME_STATS") != NULL)
+				mAvbdConfig.flags.raise(PxAvbdConfigFlag::eLOG_VOLUME_STATS);
+		}
+		if (mGpuSolverCore)
+			static_cast<PxgAvbdCudaSolverCore*>(mGpuSolverCore)->applyAvbdConfig(mAvbdConfig);
 	}
 	PxgAvbdDynamicsContext::PxgAvbdDynamicsContext(Cm::FlushPool& flushPool, PxsKernelWranglerManager* gpuKernelWrangler, PxCudaContextManager* cudaContextManager,
 		const PxGpuDynamicsMemoryConfig& config, IG::SimpleIslandManager& islandManager, PxU32 maxNumPartitions, PxU32 maxNumStaticPartitions,

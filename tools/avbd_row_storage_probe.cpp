@@ -14,11 +14,19 @@ static AvbdRowBuilder makeRow(PxU32 id,PxReal* output)
     row.header().supportStart=4*id;row.header().supportCount=avbdIsNodalMaterial(row.header().kernelId)?4:0;
     row.header().geometryIndex=id+1;row.header().flags=PxU8(id%256);
     auto& p=row.scalar();p.rho=float(id+1);p.lambda=-float(id+2);
-    p.n=PxVec3(float(id),2,3);p.rA=PxVec3(1,float(id),3);p.rB=PxVec3(1,2,float(id));
-    p.jLinA=PxVec3(1,2,3);p.jAngB=PxVec3(4,5,6);p.minLambda=-10;p.maxLambda=20;
-    p.t0=PxVec3(1,0,0);p.t1=PxVec3(0,0,1);p.mu=.5f;p.rhoT0=5;p.rhoT1=6;
-    p.lambdaT0=7;p.lambdaT1=8;p.articAxis=2;p.articFlip=1;p.integratedAngular=1;
-    p.accelerationDrive=1;p.driveStiffness=9;p.driveDampingOverDt=10;p.reactionOutput=output;
+    p.n=PxVec3(0,1,0);p.rA=PxVec3(1,float(id),3);p.rB=PxVec3(1,2,float(id));
+    p.minLambda=-10;p.maxLambda=20;p.articAxis=2;p.articFlip=1;p.integratedMotion=1;
+    if(row.header().flags & eAVBD_ROW_CONTACT)
+    {
+        p.c.t0=PxVec3(1,0,0);p.c.mu=.5f;p.c.rhoT0=5;p.c.rhoT1=6;
+        p.c.lambdaT0=7;p.c.lambdaT1=8;p.c.contactOffset=-0.02f;
+    }
+    else
+    {
+        p.j.jLinA=PxVec3(1,2,3);p.j.jAngB=PxVec3(4,5,6);
+        p.j.accelerationDrive=1;p.j.driveStiffness=9;p.j.driveDampingOverDt=10;
+    }
+    p.reactionOutput=output;
     return row;
 }
 static bool same(const AvbdRowConstRef& row,const AvbdRowBuilder& expected)
@@ -29,12 +37,17 @@ static bool same(const AvbdRowConstRef& row,const AvbdRowBuilder& expected)
     const bool scalar=!avbdIsNodalMaterial(row.header().kernelId);
     if(row.hasScalar()!=scalar)return false;if(!scalar)return row.header().scalarIndex==0;
     const auto& a=row.scalar();const auto& b=expected.scalar();
-    return a.rho==b.rho && a.lambda==b.lambda && a.n==b.n && a.rA==b.rA && a.rB==b.rB &&
-        a.jLinA==b.jLinA && a.jAngB==b.jAngB && a.minLambda==b.minLambda && a.maxLambda==b.maxLambda &&
-        a.t0==b.t0 && a.t1==b.t1 && a.mu==b.mu && a.rhoT0==b.rhoT0 && a.rhoT1==b.rhoT1 &&
-        a.lambdaT0==b.lambdaT0 && a.lambdaT1==b.lambdaT1 && a.articAxis==b.articAxis && a.articFlip==b.articFlip &&
-        a.integratedAngular==b.integratedAngular && a.accelerationDrive==b.accelerationDrive &&
-        a.driveStiffness==b.driveStiffness && a.driveDampingOverDt==b.driveDampingOverDt && a.reactionOutput==b.reactionOutput;
+    bool common = a.rho==b.rho && a.lambda==b.lambda && a.n==b.n && a.rA==b.rA && a.rB==b.rB &&
+        a.minLambda==b.minLambda && a.maxLambda==b.maxLambda && a.articAxis==b.articAxis &&
+        a.articFlip==b.articFlip && a.integratedMotion==b.integratedMotion && a.reactionOutput==b.reactionOutput;
+    if(!common)return false;
+    if(row.header().flags & eAVBD_ROW_CONTACT)
+        return a.c.t0.vec()==b.c.t0.vec() && a.tangent1()==b.tangent1() && a.c.mu==b.c.mu &&
+            a.c.rhoT0==b.c.rhoT0 && a.c.rhoT1==b.c.rhoT1 && a.c.lambdaT0==b.c.lambdaT0 &&
+            a.c.lambdaT1==b.c.lambdaT1 && a.c.contactOffset==b.c.contactOffset;
+    return a.j.jLinA.vec()==b.j.jLinA.vec() && a.j.jAngB.vec()==b.j.jAngB.vec() &&
+        a.j.accelerationDrive==b.j.accelerationDrive && a.j.driveStiffness==b.j.driveStiffness &&
+        a.j.driveDampingOverDt==b.j.driveDampingOverDt;
 }
 int main()
 {

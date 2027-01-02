@@ -518,11 +518,16 @@ groupshared uint gAvbdVolShPathBad;
 // Exact MSVC x64 ABI mirrors (verified via offsetof probe)
 struct AvbdNodalVolumeElementSpv
 {
-    PxgVec3 shape[4]; // 0..47
-    float volume;     // 48
-    uint nodes[4];    // 52..67
-    float inverseDet; // 68
-}; // 72
+    PxgVec3 shape[3]; // 0..35 (corners 1, 2, 3; corner 0 = -(shape[0]+shape[1]+shape[2]))
+    float volume;     // 36
+    uint nodes[4];    // 40..55
+    float inverseDet; // 56
+}; // 60
+
+PxgVec3 avbdVolCornerShapeSpv(AvbdNodalVolumeElementSpv e, uint corner)
+{
+    return (corner == 0u) ? (pxgVec3Zero() - (e.shape[0] + e.shape[1] + e.shape[2])) : e.shape[corner - 1u];
+}
 
 struct AvbdFemOtherContactInfoSpv
 {
@@ -996,7 +1001,7 @@ float avbdVolEvalTetDetSpv(AvbdNodalVolumeElementSpv e, PxgVec3* pos, uint overr
     const PxgVec3 x1 = (e.nodes[1] == overrideV) ? overrideP : pos[e.nodes[1]];
     const PxgVec3 x2 = (e.nodes[2] == overrideV) ? overrideP : pos[e.nodes[2]];
     const PxgVec3 x3 = (e.nodes[3] == overrideV) ? overrideP : pos[e.nodes[3]];
-    return avbdVolDet(e.shape[1], e.shape[2], e.shape[3], x0, x1, x2, x3);
+    return avbdVolDet(e.shape[0], e.shape[1], e.shape[2], x0, x1, x2, x3);
 }
 
 bool avbdVolPathValidSpv(AvbdGlobalVolumePoolSpv pool, uint tBegin, uint tEnd, uint v, PxgVec3 pCand)
@@ -1008,7 +1013,7 @@ bool avbdVolPathValidSpv(AvbdGlobalVolumePoolSpv pool, uint tBegin, uint tEnd, u
         const uint tet = pool.vertexTetRefs[tIdx] >> 2u;
         const AvbdNodalVolumeElementSpv e = pool.elements[tet];
         const uint n0 = e.nodes[0], n1 = e.nodes[1], n2 = e.nodes[2], n3 = e.nodes[3];
-        if (!avbdVolPath(e.shape[1], e.shape[2], e.shape[3],
+        if (!avbdVolPath(e.shape[0], e.shape[1], e.shape[2],
             pool.posStart[n0], pool.posStart[n1], pool.posStart[n2], pool.posStart[n3],
             (n0 == v) ? pCand : pool.posCurr[n0],
             (n1 == v) ? pCand : pool.posCurr[n1],
@@ -1059,7 +1064,7 @@ void avbdVolSolveVertex3x3Spv(AvbdGlobalVolumePoolSpv pool, AvbdIterativeSolveDa
         if (hasVisc)
             startM = pool.startMetrics[tet];
         PxgVec3 sGrad; PxgMat33 sMet; float wGeom; PxgVec3 wCubic; float wQuart;
-        if (!avbdVolSample(e.shape[0], e.shape[1], e.shape[2], e.shape[3], e.volume,
+        if (!avbdVolSample(pxgVec3Zero() - (e.shape[0] + e.shape[1] + e.shape[2]), e.shape[0], e.shape[1], e.shape[2], e.volume,
             x0, x1, x2, x3, act.mu, act.lambda, corner, hasVisc, startM, visc,
             sGrad, sMet, wGeom, wCubic, wQuart))
         {
@@ -1411,7 +1416,7 @@ void avbdGpuVolumeBeginVertsLaunch(
             {
                 const uint ref = pool.vertexTetRefs[tIdx];
                 const AvbdNodalVolumeElementSpv e = pool.elements[ref >> 2u];
-                const PxgVec3 sh = e.shape[ref & 3u];
+                const PxgVec3 sh = avbdVolCornerShapeSpv(e, ref & 3u);
                 kEl += e.volume * mod * pxgDot(sh, sh);
             }
             pool.vertStiff[v] = kEl;
@@ -1438,7 +1443,7 @@ void avbdGpuVolumeBeginTetsLaunch(
         const uint n0 = e.nodes[0], n1 = e.nodes[1], n2 = e.nodes[2], n3 = e.nodes[3];
         const PxgVec3 s0 = pool.posStart[n0], s1 = pool.posStart[n1], s2 = pool.posStart[n2], s3 = pool.posStart[n3];
         const PxgVec3 h0 = pool.posHat[n0], h1 = pool.posHat[n1], h2 = pool.posHat[n2], h3 = pool.posHat[n3];
-        const PxgMat33 F0 = avbdVolGradient(e.shape[1], e.shape[2], e.shape[3], s0, s1, s2, s3);
+        const PxgMat33 F0 = avbdVolGradient(e.shape[0], e.shape[1], e.shape[2], s0, s1, s2, s3);
         const float J0 = pxgDot(F0.column0, pxgCross(F0.column1, F0.column2));
         if (!(J0 > 0.0f) || !avbdIsFiniteF(J0))
         {
@@ -1451,9 +1456,9 @@ void avbdGpuVolumeBeginTetsLaunch(
         if (uint64_t(pool.startMetrics) != 0ull)
             pool.startMetrics[k] = pxgMat33Multiply(pxgMat33Transpose(F0), F0);
 
-        const float JH = avbdVolDet(e.shape[1], e.shape[2], e.shape[3], h0, h1, h2, h3);
+        const float JH = avbdVolDet(e.shape[0], e.shape[1], e.shape[2], h0, h1, h2, h3);
         if (!avbdIsFiniteF(JH) || JH < minJ ||
-            !avbdVolPath(e.shape[1], e.shape[2], e.shape[3], s0, s1, s2, s3, h0, h1, h2, h3))
+            !avbdVolPath(e.shape[0], e.shape[1], e.shape[2], s0, s1, s2, s3, h0, h1, h2, h3))
             pxgAtomicExch(&pool.actorHatBad[actIdx], 1u);
     }
 }
@@ -1724,6 +1729,8 @@ void avbdGpuVolumeCompileContactsLaunch(
         if (rIdx >= iter.softCouplingCapacity)
         {
             pxgAtomicOr(&iter.softCouplingCounters->overflow, 1u);
+            if (uint64_t(iter.overflowReport) != 0ull)
+                pxgAtomicOr(iter.overflowReport, 2u);
             continue;
         }
 
@@ -1994,6 +2001,8 @@ void avbdGpuVolumeCompileAttachLaunch(
         if (rIdx >= iter.softCouplingCapacity)
         {
             pxgAtomicOr(&iter.softCouplingCounters->overflow, 1u);
+            if (uint64_t(iter.overflowReport) != 0ull)
+                pxgAtomicOr(iter.overflowReport, 2u);
             continue;
         }
 
@@ -2677,7 +2686,7 @@ void avbdGpuVolumeMacroBalanceLaunch(
                 {
                     const AvbdNodalVolumeElementSpv e = pool.elements[act.tetBase + lt];
                     const uint n0 = e.nodes[0], n1 = e.nodes[1], n2 = e.nodes[2], n3 = e.nodes[3];
-                    if (!avbdVolPath(e.shape[1], e.shape[2], e.shape[3],
+                    if (!avbdVolPath(e.shape[0], e.shape[1], e.shape[2],
                         pool.posStart[n0], pool.posStart[n1], pool.posStart[n2], pool.posStart[n3],
                         comAF + stepDcA + pxgQuatRotate(stepQA, pool.posCurr[n0] - comAF),
                         comAF + stepDcA + pxgQuatRotate(stepQA, pool.posCurr[n1] - comAF),
@@ -2691,7 +2700,7 @@ void avbdGpuVolumeMacroBalanceLaunch(
                 {
                     const AvbdNodalVolumeElementSpv e = pool.elements[oAct.tetBase + lt];
                     const uint n0 = e.nodes[0], n1 = e.nodes[1], n2 = e.nodes[2], n3 = e.nodes[3];
-                    if (!avbdVolPath(e.shape[1], e.shape[2], e.shape[3],
+                    if (!avbdVolPath(e.shape[0], e.shape[1], e.shape[2],
                         pool.posStart[n0], pool.posStart[n1], pool.posStart[n2], pool.posStart[n3],
                         comBF + stepDcB + pxgQuatRotate(stepQB, pool.posCurr[n0] - comBF),
                         comBF + stepDcB + pxgQuatRotate(stepQB, pool.posCurr[n1] - comBF),
@@ -2976,7 +2985,7 @@ void avbdGpuVolumeMacroBalanceLaunch(
                 {
                     const AvbdNodalVolumeElementSpv e = pool.elements[act.tetBase + lt];
                     const uint n0 = e.nodes[0], n1 = e.nodes[1], n2 = e.nodes[2], n3 = e.nodes[3];
-                    if (!avbdVolPath(e.shape[1], e.shape[2], e.shape[3],
+                    if (!avbdVolPath(e.shape[0], e.shape[1], e.shape[2],
                         pool.posStart[n0], pool.posStart[n1], pool.posStart[n2], pool.posStart[n3],
                         comF + stepDc + pxgQuatRotate(stepQ, pool.posCurr[n0] - comF),
                         comF + stepDc + pxgQuatRotate(stepQ, pool.posCurr[n1] - comF),
@@ -3010,10 +3019,11 @@ void avbdGpuVolumeMacroBalanceLaunch(
                 pxgStorageGroupBarrier();
                 if (gAvbdVolShFemCount > 0u && uint64_t(iter.softFemAttachRows) != 0ull)
                 {
-                    const uint fLim = min(gAvbdVolShFemCount, 128u);
+                    const bool useFemListWrite = (gAvbdVolShFemCount <= 128u);
+                    const uint fLim = useFemListWrite ? gAvbdVolShFemCount : numFemRows;
                     for (uint fi = tid; fi < fLim; fi += 128u)
                     {
-                        const uint fIdx = gAvbdVolShFemRows[fi];
+                        const uint fIdx = useFemListWrite ? gAvbdVolShFemRows[fi] : fi;
                         const AvbdGpuFemAttachRow fRow = iter.softFemAttachRows[fIdx];
                         if ((fRow.flags & AVBD_FEM_ATT_ACTIVE) == 0u) continue;
                         if ((fRow.flags & AVBD_FEM_ATT_VOL0) != 0u && fRow.actor0 == act.slot)
@@ -3129,7 +3139,7 @@ void avbdGpuVolumeCertifyTetsLaunch(
             continue;
         const AvbdNodalVolumeElementSpv e = pool.elements[k];
         const uint n0 = e.nodes[0], n1 = e.nodes[1], n2 = e.nodes[2], n3 = e.nodes[3];
-        if (!avbdVolPath(e.shape[1], e.shape[2], e.shape[3],
+        if (!avbdVolPath(e.shape[0], e.shape[1], e.shape[2],
             pool.posStart[n0], pool.posStart[n1], pool.posStart[n2], pool.posStart[n3],
             pool.posCurr[n0], pool.posCurr[n1], pool.posCurr[n2], pool.posCurr[n3]))
             pxgAtomicOr(&pool.actorInvalid[actIdx], 8u);
@@ -3493,18 +3503,18 @@ struct AvbdVolElemWgsl
 
 AvbdVolElemWgsl avbdVolLdElemWgsl(uint elemsAddr, uint idx)
 {
-    const uint b = elemsAddr + idx * 72u;
+    const uint b = elemsAddr + idx * 60u;
     AvbdVolElemWgsl e;
-    e.shape0 = pxgArenaLdVec3(b + 0u);
-    e.shape1 = pxgArenaLdVec3(b + 12u);
-    e.shape2 = pxgArenaLdVec3(b + 24u);
-    e.shape3 = pxgArenaLdVec3(b + 36u);
-    e.volume = pxgArenaF(b + 48u);
-    e.n0 = pxgArenaU(b + 52u);
-    e.n1 = pxgArenaU(b + 56u);
-    e.n2 = pxgArenaU(b + 60u);
-    e.n3 = pxgArenaU(b + 64u);
-    e.inverseDet = pxgArenaF(b + 68u);
+    e.shape1 = pxgArenaLdVec3(b + 0u);
+    e.shape2 = pxgArenaLdVec3(b + 12u);
+    e.shape3 = pxgArenaLdVec3(b + 24u);
+    e.shape0 = pxgVec3Zero() - (e.shape1 + e.shape2 + e.shape3);
+    e.volume = pxgArenaF(b + 36u);
+    e.n0 = pxgArenaU(b + 40u);
+    e.n1 = pxgArenaU(b + 44u);
+    e.n2 = pxgArenaU(b + 48u);
+    e.n3 = pxgArenaU(b + 52u);
+    e.inverseDet = pxgArenaF(b + 56u);
     return e;
 }
 
@@ -4692,6 +4702,8 @@ void avbdGpuVolumeCompileContactsLaunch(
         if (rIdx >= iter.softCouplingCapacity)
         {
             pxgArenaAtomicOr(iter.softCouplingCounters + 12u, 1u);
+            if (iter.overflowReport != 0u)
+                pxgArenaAtomicOr(iter.overflowReport, 2u);
             continue;
         }
 
@@ -4946,6 +4958,8 @@ void avbdGpuVolumeCompileAttachLaunch(
         if (rIdx >= iter.softCouplingCapacity)
         {
             pxgArenaAtomicOr(iter.softCouplingCounters + 12u, 1u);
+            if (iter.overflowReport != 0u)
+                pxgArenaAtomicOr(iter.overflowReport, 2u);
             continue;
         }
 
@@ -6003,10 +6017,12 @@ void avbdGpuVolumeMacroBalanceLaunch(
                 pxgStorageGroupBarrier();
                 if (pxgWgUniformB(shFemCnt > 0u && iter.softFemAttachRows != 0u))
                 {
-                    const uint fLim = min(shFemCnt, 128u);
+                    const bool useFemListWrite = (shFemCnt <= 128u);
+                    const uint fLim = useFemListWrite ? shFemCnt : numFemRows;
                     for (uint fi = tid; fi < fLim; fi += 128u)
                     {
-                        const uint fBase = iter.softFemAttachRows + gAvbdVolShFemRows[fi] * 208u;
+                        const uint fIdx = useFemListWrite ? gAvbdVolShFemRows[fi] : fi;
+                        const uint fBase = iter.softFemAttachRows + fIdx * 208u;
                         const uint flg = pxgArenaU(fBase + 200u);
                         if ((flg & AVBD_FEM_ATT_ACTIVE) == 0u) continue;
                         if ((flg & AVBD_FEM_ATT_VOL0) != 0u && pxgArenaU(fBase + 28u) == act.slot)
