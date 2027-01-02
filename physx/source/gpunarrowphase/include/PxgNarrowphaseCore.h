@@ -201,7 +201,7 @@ namespace physx
 
 		void allocateLostFoundPairs(PxCudaContext* ctx, PxU32 elemCount, const char* file, int line)
 		{
-			if(ctx && ctx->usesWgslLayout())
+			if(ctx && ctx->usesMappedLostFoundReadback())
 			{
 				if(elemCount > mLostFoundPairsOutputDataMapped.capacity())
 				{

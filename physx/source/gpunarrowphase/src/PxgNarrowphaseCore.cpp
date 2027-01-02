@@ -361,7 +361,8 @@ void PxgGpuNarrowphaseCore::compactLostFoundPairs(PxgGpuContactManagers& gpuMana
 	}
 
 	PxU32* tempRunsum = (PxU32*)gpuManagers.mTempRunsumArray2.getDevicePtr();
-	if (mCudaContext->usesWgslLayout())
+	const bool mappedLostFound = mCudaContext->usesMappedLostFoundReadback();
+	if (mappedLostFound)
 	{
 		// Stage2 compacts up to 2 * numTests entries: touch-change pairs [0..count.x)
 		// followed by patch-change pairs [count.x..count.y). Sync the full 2 * numTests range.
@@ -371,10 +372,10 @@ void PxgGpuNarrowphaseCore::compactLostFoundPairs(PxgGpuContactManagers& gpuMana
 		mCudaContext->setMappedHostActiveBytes(gpuManagers.mLostFoundPairsCmsMapped.begin(), 2u * numTests * sizeof(PxsContactManager*));
 		mCudaContext->setMappedHostGpuToCpuOnly(gpuManagers.mLostAndTotalReportedPairsCountMapped.data(), true);
 	}
-	PxsContactManagerOutputCounts* lostFoundOutputs = mCudaContext->usesWgslLayout()
+	PxsContactManagerOutputCounts* lostFoundOutputs = mappedLostFound
 		? reinterpret_cast<PxsContactManagerOutputCounts*>(getMappedDevicePtr(mCudaContext, gpuManagers.mLostFoundPairsOutputDataMapped.begin()))
 		: (PxsContactManagerOutputCounts*)gpuManagers.mLostFoundPairsOutputData.getDevicePtr();
-	PxsContactManager** lostFoundCms = mCudaContext->usesWgslLayout()
+	PxsContactManager** lostFoundCms = mappedLostFound
 		? reinterpret_cast<PxsContactManager**>(getMappedDevicePtr(mCudaContext, gpuManagers.mLostFoundPairsCmsMapped.begin()))
 		: (PxsContactManager**)gpuManagers.mLostFoundPairsCms.getDevicePtr();
 	PxU32* blockAccumArray = (PxU32*)gpuManagers.mBlockAccumulationArray.getDevicePtr();
@@ -1520,7 +1521,7 @@ static void fetchLostFoundPatchData(PxgGpuContactManagers& gpuContactManagers, P
 		PxsContactManagerOutputCounts* p = &lostFoundPairsOutputData[touchChangeOffset];
 		PxsContactManager** p2 = &lostFoundPairsCms[touchChangeOffset];
 
-		if(cudaContext->usesWgslLayout())
+		if(cudaContext->usesMappedLostFoundReadback())
 		{
 			PxMemCopy(p, gpuContactManagers.mLostFoundPairsOutputDataMapped.begin(), sizeof(PxsContactManagerOutputCounts) * count);
 			PxMemCopy(p2, gpuContactManagers.mLostFoundPairsCmsMapped.begin(), sizeof(PxsContactManager*) * count);
@@ -1555,7 +1556,7 @@ static void fetchLostFoundPatchData(PxgGpuContactManagers& gpuContactManagers, P
 		PxsContactManagerOutputCounts* p = &lostFoundPairsOutputData[patchChangeOffset];
 		PxsContactManager** p2 = &lostFoundPairsCms[patchChangeOffset];
 
-		if(cudaContext->usesWgslLayout())
+		if(cudaContext->usesMappedLostFoundReadback())
 		{
 			const PxU32 baseOff = gpuContactManagers.mLostAndTotalReportedPairsCountMapped.get().x;
 			PxMemCopy(p, gpuContactManagers.mLostFoundPairsOutputDataMapped.begin() + baseOff, sizeof(PxsContactManagerOutputCounts) * count);
@@ -2014,13 +2015,14 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 		// totalLostFoundPairs is the total sum of the touchChange and patchChange events.
 		PxU32 totalLostFoundPairs = nbFoundPatchManagersFallback;
 
+		const bool mappedLostFound = mCudaContext->usesMappedLostFoundReadback();
 		for (PxU32 i = GPU_BUCKET_ID::eConvex; i < GPU_BUCKET_ID::eCount; ++i)
 		{
-			const PxU32 lf = mCudaContext->usesWgslLayout()
+			const PxU32 lf = mappedLostFound
 				? ((mBucketRanThisFrame[i][0] && mGpuContactManagers[i]->mContactManagers.mLostAndTotalReportedPairsCountMapped.isValid() ? mGpuContactManagers[i]->mContactManagers.mLostAndTotalReportedPairsCountMapped.get().y : 0u)
 				 + (mBucketRanThisFrame[i][1] && mGpuContactManagers[i]->mNewContactManagers.mLostAndTotalReportedPairsCountMapped.isValid() ? mGpuContactManagers[i]->mNewContactManagers.mLostAndTotalReportedPairsCountMapped.get().y : 0u))
 				: mGpuContactManagers[i]->getTotalLostFoundPairs();
-			const PxU32 lp = mCudaContext->usesWgslLayout()
+			const PxU32 lp = mappedLostFound
 				? ((mBucketRanThisFrame[i][0] && mGpuContactManagers[i]->mContactManagers.mLostAndTotalReportedPairsCountMapped.isValid() ? mGpuContactManagers[i]->mContactManagers.mLostAndTotalReportedPairsCountMapped.get().x : 0u)
 				 + (mBucketRanThisFrame[i][1] && mGpuContactManagers[i]->mNewContactManagers.mLostAndTotalReportedPairsCountMapped.isValid() ? mGpuContactManagers[i]->mNewContactManagers.mLostAndTotalReportedPairsCountMapped.get().x : 0u))
 				: mGpuContactManagers[i]->getTotalLostFoundPatches();
@@ -2039,9 +2041,9 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 		// we are doing DtoH copies in here.
 		for (PxU32 i = GPU_BUCKET_ID::eConvex; i < GPU_BUCKET_ID::eCount; ++i)
 		{
-			if (!mCudaContext->usesWgslLayout() || mBucketRanThisFrame[i][0])
+			if (!mappedLostFound || mBucketRanThisFrame[i][0])
 				fetchLostFoundPatchData(mGpuContactManagers[i]->mContactManagers, mLostFoundPairsOutputData, mLostFoundPairsCms, mCudaContext, mStream, touchChangeOffset, patchChangeOffset);
-			if (!mCudaContext->usesWgslLayout() || mBucketRanThisFrame[i][1])
+			if (!mappedLostFound || mBucketRanThisFrame[i][1])
 				fetchLostFoundPatchData(mGpuContactManagers[i]->mNewContactManagers, mLostFoundPairsOutputData, mLostFoundPairsCms, mCudaContext, mStream, touchChangeOffset, patchChangeOffset);
 		}
 
@@ -2077,9 +2079,10 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 
 		// AD: this streamsynchronize is placed quite randomly. Doesn't this one make the sync above unnecessary?
 		// we could just report the overflows after this?
-		// On WGSL, fetchLostFoundPatchData uses PxMemCopy (no DtoHAsync), so when numTests != 0
-		// the sync above already completed all GPU work; skip the redundant second sync.
-		if (!mCudaContext->usesWgslLayout() || numTests == 0)
+		// On mapped-readback backends (WebGPU & Apple Silicon UMA Metal), fetchLostFoundPatchData
+		// uses direct PxMemCopy (no DtoHAsync), so when numTests != 0 the sync above already
+		// completed all GPU work; skip the redundant second sync.
+		if (!mappedLostFound || numTests == 0)
 		{
 			PX_PROFILE_ZONE("GpuNarrowPhase.Synchronize", 0);
 

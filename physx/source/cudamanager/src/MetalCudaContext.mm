@@ -40,9 +40,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <map>
 #include <mutex>
 #include <string>
@@ -83,7 +85,7 @@ inline bool containsInsensitive(const char* haystack, const char* needle)
 	return false;
 }
 
-static const char* kMetalFillKernelSrc = R"MSL(
+static const char* kMetalUtilKernelSrc = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 struct PxgMetalFillParams
@@ -91,6 +93,7 @@ struct PxgMetalFillParams
     device uint* dst;
     uint pattern;
     uint count;
+    uint _pad;
 };
 [[kernel]] void pxg_metal_fill_u32(
     uint tid [[thread_position_in_grid]],
@@ -99,6 +102,89 @@ struct PxgMetalFillParams
     if (tid < p.count)
         p.dst[tid] = p.pattern;
 }
+
+struct PxgMetalFill8Params
+{
+    device uchar* dst;
+    uint pattern;
+    uint count;
+    uint _pad;
+};
+[[kernel]] void pxg_metal_fill_u8(
+    uint tid [[thread_position_in_grid]],
+    constant PxgMetalFill8Params& p [[buffer(0)]])
+{
+    if (tid < p.count)
+        p.dst[tid] = static_cast<uchar>(p.pattern & 0xFFu);
+}
+
+struct PxgMetalCopyParams
+{
+    device uint* dst;
+    device const uint* src;
+    uint count;
+    uint _pad;
+};
+[[kernel]] void pxg_metal_copy_u32(
+    uint tid [[thread_position_in_grid]],
+    constant PxgMetalCopyParams& p [[buffer(0)]])
+{
+    if (tid < p.count)
+        p.dst[tid] = p.src[tid];
+}
+
+struct PxgMetalCopy4Params
+{
+    device uint4* dst;
+    device const uint4* src;
+    uint count;
+    uint _pad;
+};
+[[kernel]] void pxg_metal_copy_u32x4(
+    uint tid [[thread_position_in_grid]],
+    constant PxgMetalCopy4Params& p [[buffer(0)]])
+{
+    if (tid < p.count)
+        p.dst[tid] = p.src[tid];
+}
+
+struct PxgMetalCopyBytesParams
+{
+    device uchar* dst;
+    device const uchar* src;
+    uint count;
+    uint _pad;
+};
+[[kernel]] void pxg_metal_copy_bytes(
+    uint tid [[thread_position_in_grid]],
+    constant PxgMetalCopyBytesParams& p [[buffer(0)]])
+{
+    if (tid < p.count)
+        p.dst[tid] = p.src[tid];
+}
+
+struct PxgMetalInlineCopyParams
+{
+    device uchar* dst;
+    uint count;
+    uint aligned4;
+};
+[[kernel]] void pxg_metal_copy_inline(
+    uint tid [[thread_position_in_grid]],
+    constant PxgMetalInlineCopyParams& p [[buffer(0)]],
+    constant uchar* payload [[buffer(1)]])
+{
+    if (p.aligned4 != 0u)
+    {
+        const uint n4 = p.count >> 2u;
+        if (tid < n4)
+            (reinterpret_cast<device uint*>(p.dst))[tid] = (reinterpret_cast<constant uint*>(payload))[tid];
+    }
+    else if (tid < p.count)
+    {
+        p.dst[tid] = payload[tid];
+    }
+}
 )MSL";
 
 struct PxgMetalFillParamsHost
@@ -106,7 +192,107 @@ struct PxgMetalFillParamsHost
 	uint64_t dst;
 	uint32_t pattern;
 	uint32_t count;
+	uint32_t pad;
 };
+
+struct PxgMetalCopyParamsHost
+{
+	uint64_t dst;
+	uint64_t src;
+	uint32_t count;
+	uint32_t pad;
+};
+
+struct PxgMetalInlineCopyParamsHost
+{
+	uint64_t dst;
+	uint32_t count;
+	uint32_t aligned4;
+};
+
+struct TransferWriteRange
+{
+	uint64_t begin;
+	uint64_t end;
+};
+
+static uint64_t fnv1a64(const void* data, size_t len, uint64_t seed = 14695981039346656037ull)
+{
+	const uint8_t* p = static_cast<const uint8_t*>(data);
+	uint64_t h = seed;
+	for(size_t i = 0; i < len; ++i)
+	{
+		h ^= uint64_t(p[i]);
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+
+static uint32_t detectAppleGpuCoreCount(const std::string& devName, bool hasUnifiedMemory)
+{
+	const char* envCores = std::getenv("PHYSX_METAL_GPU_CORES");
+	if(envCores && envCores[0])
+	{
+		const int v = std::atoi(envCores);
+		if(v > 0 && v <= 256)
+			return static_cast<uint32_t>(v);
+	}
+
+	// Dynamically query IOKit's IOAccelerator "gpu-core-count" property on macOS
+	// (no extra framework link dependency required).
+	void* iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+	if(iokit)
+	{
+		using FnMatching = CFMutableDictionaryRef (*)(const char*);
+		using FnGetServices = int (*)(uint32_t, CFDictionaryRef, uint32_t*);
+		using FnIterNext = uint32_t (*)(uint32_t);
+		using FnCreateProp = CFTypeRef (*)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
+		using FnReleaseObj = int (*)(uint32_t);
+
+		FnMatching fnMatching = reinterpret_cast<FnMatching>(dlsym(iokit, "IOServiceMatching"));
+		FnGetServices fnGetServices = reinterpret_cast<FnGetServices>(dlsym(iokit, "IOServiceGetMatchingServices"));
+		FnIterNext fnIterNext = reinterpret_cast<FnIterNext>(dlsym(iokit, "IOIteratorNext"));
+		FnCreateProp fnCreateProp = reinterpret_cast<FnCreateProp>(dlsym(iokit, "IORegistryEntryCreateCFProperty"));
+		FnReleaseObj fnReleaseObj = reinterpret_cast<FnReleaseObj>(dlsym(iokit, "IOObjectRelease"));
+
+		uint32_t detected = 0;
+		if(fnMatching && fnGetServices && fnIterNext && fnCreateProp && fnReleaseObj)
+		{
+			CFMutableDictionaryRef dict = fnMatching("IOAccelerator");
+			uint32_t iter = 0;
+			if(dict && fnGetServices(0u, dict, &iter) == 0 && iter != 0)
+			{
+				uint32_t svc = 0;
+				while((svc = fnIterNext(iter)) != 0)
+				{
+					CFTypeRef prop = fnCreateProp(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0u);
+					if(prop)
+					{
+						if(CFGetTypeID(prop) == CFNumberGetTypeID())
+						{
+							int32_t n = 0;
+							if(CFNumberGetValue(static_cast<CFNumberRef>(prop), kCFNumberSInt32Type, &n) && n > 0 && n <= 256)
+								detected = PxMax<uint32_t>(detected, static_cast<uint32_t>(n));
+						}
+						CFRelease(prop);
+					}
+					fnReleaseObj(svc);
+				}
+				fnReleaseObj(iter);
+			}
+		}
+		dlclose(iokit);
+		if(detected > 0)
+			return detected;
+	}
+
+	// Heuristic fallback by Apple GPU tier name when IOKit property is unavailable.
+	if(containsInsensitive(devName.c_str(), "Ultra")) return 64u;
+	if(containsInsensitive(devName.c_str(), "Max")) return 32u;
+	if(containsInsensitive(devName.c_str(), "Pro")) return 16u;
+	if(hasUnifiedMemory) return 10u;
+	return 16u;
+}
 
 struct FreeBlock
 {
@@ -149,6 +335,7 @@ struct MetalKernelFunc
 	PxgMetalEntryDesc meta = {};
 	std::vector<PxgMetalParamDesc> params;
 	id<MTLComputePipelineState> pipeline = nil;
+	uint32_t maxPipeThreads = 0;
 	const char* name = nullptr;
 	uint32_t tuIndex = 0;
 	bool usesSimdgroup = false;
@@ -169,6 +356,7 @@ struct MetalSlangModule
 struct UploadChunk
 {
 	id<MTLBuffer> buffer = nil;
+	uint64_t gpuBase = 0;
 	uint8_t* mapped = nullptr;
 	size_t capacity = 0;
 	size_t used = 0;
@@ -204,16 +392,30 @@ struct MetalBackendState
 	static constexpr uint32_t kNumBatches = 3;
 	static constexpr size_t kDefaultSlabBytes = size_t(64u) * 1024u * 1024u;
 	static constexpr size_t kAllocAlign = 256u;
+	static constexpr size_t kInlineCopyMaxBytes = 3840u;
 
 	std::recursive_mutex mutex;
 
 	id<MTLDevice> device = nil;
 	id<MTLCommandQueue> queue = nil;
-	id<MTLLibrary> fillLib = nil;
+	id<MTLLibrary> utilLib = nil;
 	id<MTLComputePipelineState> fillPipe = nil;
+	id<MTLComputePipelineState> fill8Pipe = nil;
+	id<MTLComputePipelineState> copy32Pipe = nil;
+	id<MTLComputePipelineState> copy128Pipe = nil;
+	id<MTLComputePipelineState> copyBytesPipe = nil;
+	id<MTLComputePipelineState> copyInlinePipe = nil;
+
+	// Persistent on-disk compiled pipeline binary archive (macOS 11+).
+	id binaryArchive = nil;
+	std::string binaryArchivePath;
+	bool binaryArchiveEnabled = true;
+	bool binaryArchiveLoaded = false;
+	bool binaryArchiveDirty = false;
 
 	std::string deviceName;
 	bool hasUnifiedMemory = false;
+	uint32_t gpuCoreCount = 16;
 	size_t totalDeviceMem = 0;
 	size_t maxSharedMem = 32768;
 	uint32_t maxWorkgroupInvoc = 1024;
@@ -223,6 +425,7 @@ struct MetalBackendState
 	bool verbose = false;
 	bool syncEach = false;
 	bool profile = false;
+	bool deferMidFrameSync = false;
 	bool deviceLost = false;
 	bool dirtyComputeWrite = false;
 	bool dirtyTransferWrite = false;
@@ -230,8 +433,10 @@ struct MetalBackendState
 
 	uint64_t nextSeq = 1;
 	uint64_t completedSeq = 0;
+	uint64_t completedReadbackGen = 0;
 	uint32_t activeBatch = 0;
 	MetalCommandBatch batches[kNumBatches];
+	std::vector<TransferWriteRange> pendingTransferWrites;
 
 	// UMA slab pool + O(1) encoder residency table
 	std::vector<MetalSlab*> slabs;
@@ -269,7 +474,14 @@ struct MetalBackendState
 	uint64_t statUmaAliasNoOps = 0;
 	uint64_t statDispatches = 0;
 	uint64_t statBarriers = 0;
+	uint64_t statBarriersElided = 0;
 	uint64_t statSubmits = 0;
+	uint64_t statComputeEncoders = 0;
+	uint64_t statBlitEncoders = 0;
+	uint64_t statInlineCopies = 0;
+	uint64_t statInEncCopies = 0;
+	uint64_t statPsoCompiled = 0;
+	uint64_t statPsoArchiveHits = 0;
 
 	bool isGpuIdle()
 	{
@@ -583,6 +795,7 @@ struct MetalBackendState
 			b.profNames.clear();
 			if(b.endSeq > completedSeq)
 				completedSeq = b.endSeq;
+			++completedReadbackGen;
 			b.submitted = false;
 			b.empty = true;
 			b.endSeq = 0;
@@ -645,6 +858,7 @@ struct MetalBackendState
 			dirtyComputeWrite = false;
 			dirtyTransferWrite = false;
 			indirectArgsStaged = false;
+			pendingTransferWrites.clear();
 			activeBatch = (activeBatch + 1u) % kNumBatches;
 			return true;
 		}
@@ -732,6 +946,7 @@ struct MetalBackendState
 			dirtyComputeWrite = false;
 			dirtyTransferWrite = false;
 			indirectArgsStaged = false;
+			pendingTransferWrites.clear();
 			return true;
 		}
 	}
@@ -758,6 +973,7 @@ struct MetalBackendState
 				return nil;
 			b.computeEnc = [enc retain];
 			b.boundPipeline = nil;
+			++statComputeEncoders;
 			// Make every slab buffer resident once per compute encoder so all 64-bit raw
 			// device pointers (gpuAddress) are valid across every dispatch in this pass.
 			if(!residentSlabs.empty())
@@ -766,8 +982,15 @@ struct MetalBackendState
 				                     count:residentSlabs.size()
 				                     usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
 			}
+			for(const UploadChunk& uc : b.uploadChunks)
+			{
+				if(uc.buffer != nil)
+					[b.computeEnc useResource:uc.buffer usage:MTLResourceUsageRead];
+			}
 			// Starting a fresh compute encoder already synchronizes prior encoders in the command buffer.
 			dirtyComputeWrite = false;
+			dirtyTransferWrite = false;
+			pendingTransferWrites.clear();
 			return b.computeEnc;
 		}
 	}
@@ -788,11 +1011,14 @@ struct MetalBackendState
 				b.computeEnc = nil;
 				b.boundPipeline = nil;
 				dirtyComputeWrite = false;
+				dirtyTransferWrite = false;
+				pendingTransferWrites.clear();
 			}
 			id<MTLBlitCommandEncoder> enc = [b.cmdBuf blitCommandEncoder];
 			if(enc == nil)
 				return nil;
 			b.blitEnc = [enc retain];
+			++statBlitEncoders;
 			return b.blitEnc;
 		}
 	}
@@ -807,9 +1033,51 @@ struct MetalBackendState
 		++statBarriers;
 		dirtyComputeWrite = false;
 		dirtyTransferWrite = false;
+		pendingTransferWrites.clear();
 	}
 
-	bool allocUploadChunk(size_t bytes, id<MTLBuffer>& outBuf, size_t& outOff, void*& outMapped)
+	bool rangeOverlapsPendingTransfer(uint64_t begin, uint64_t end) const
+	{
+		if(begin >= end)
+			return false;
+		for(const TransferWriteRange& r : pendingTransferWrites)
+		{
+			if(begin < r.end && r.begin < end)
+				return true;
+		}
+		return false;
+	}
+
+	// Smart hazard-tracked barrier for consecutive in-encoder UMA copies & fills:
+	// - Always fences after a regular compute kernel (dirtyComputeWrite) so WAR/WAW/RAW hold.
+	// - Within a consecutive burst of transfers/fills, skips the full-GPU barrier whenever the
+	//   source/destination ranges are strictly disjoint from pending transfer writes, allowing
+	//   Apple Silicon GPU cores to overlap independent descriptor uploads & clears in parallel.
+	void emitTransferBarrierIfNeeded(id<MTLComputeCommandEncoder> enc,
+		uint64_t readBegin, uint64_t readEnd, uint64_t writeBegin, uint64_t writeEnd)
+	{
+		const bool needBarrier = dirtyComputeWrite ||
+			(pendingTransferWrites.size() >= 64u) ||
+			rangeOverlapsPendingTransfer(readBegin, readEnd) ||
+			rangeOverlapsPendingTransfer(writeBegin, writeEnd);
+		if(needBarrier)
+		{
+			if(dirtyComputeWrite || dirtyTransferWrite)
+			{
+				[enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+				++statBarriers;
+			}
+			dirtyComputeWrite = false;
+			dirtyTransferWrite = false;
+			pendingTransferWrites.clear();
+		}
+		else if(dirtyTransferWrite)
+		{
+			++statBarriersElided;
+		}
+	}
+
+	bool allocUploadChunk(size_t bytes, id<MTLBuffer>& outBuf, size_t& outOff, uint64_t& outGpuAddr, void*& outMapped)
 	{
 		MetalCommandBatch& b = batches[activeBatch];
 		const size_t aligned = alignUpPow2(PxMax<size_t>(bytes, 16u), 16u);
@@ -819,6 +1087,7 @@ struct MetalBackendState
 			{
 				outBuf = uc.buffer;
 				outOff = uc.used;
+				outGpuAddr = uc.gpuBase + uc.used;
 				outMapped = uc.mapped + uc.used;
 				uc.used += aligned;
 				return true;
@@ -832,14 +1101,82 @@ struct MetalBackendState
 				return false;
 			UploadChunk uc;
 			uc.buffer = buf; // owned (+1)
+			uc.gpuBase = [buf gpuAddress];
 			uc.mapped = static_cast<uint8_t*>([buf contents]);
 			uc.capacity = cap;
 			uc.used = aligned;
+			if(b.computeEnc != nil)
+				[b.computeEnc useResource:buf usage:MTLResourceUsageRead];
 			b.uploadChunks.push_back(uc);
 			outBuf = uc.buffer;
 			outOff = 0;
+			outGpuAddr = uc.gpuBase;
 			outMapped = uc.mapped;
 			return true;
+		}
+	}
+
+	void openBinaryArchiveForPak(const uint8_t* pakBytes, size_t pakSize)
+	{
+		if(!binaryArchiveEnabled || binaryArchive != nil || device == nil || !pakBytes || pakSize == 0)
+			return;
+		if(@available(macOS 11.0, *))
+		{
+			@autoreleasepool
+			{
+				// Key the archive by device name + pak header & metadata (capped sample for speed).
+				uint64_t h = fnv1a64(deviceName.data(), deviceName.size());
+				const size_t sampleBytes = PxMin<size_t>(pakSize, size_t(256u) * 1024u);
+				h = fnv1a64(pakBytes, sampleBytes, h);
+				h = fnv1a64(&pakSize, sizeof(pakSize), h);
+
+				NSString* tmpDir = NSTemporaryDirectory();
+				if(tmpDir == nil || [tmpDir length] == 0)
+					tmpDir = @"/tmp";
+				NSString* fname = [NSString stringWithFormat:@"pxg_metal_pso_%016llx.metallib_archive",
+					static_cast<unsigned long long>(h)];
+				NSString* fullPath = [tmpDir stringByAppendingPathComponent:fname];
+				binaryArchivePath = [fullPath UTF8String];
+
+				NSURL* url = [NSURL fileURLWithPath:fullPath];
+				MTLBinaryArchiveDescriptor* bdesc = [[MTLBinaryArchiveDescriptor alloc] init];
+				const bool fileExists = [[NSFileManager defaultManager] fileExistsAtPath:fullPath];
+				if(fileExists)
+					bdesc.url = url;
+				NSError* err = nil;
+				id<MTLBinaryArchive> arch = [device newBinaryArchiveWithDescriptor:bdesc error:&err];
+				if(arch == nil && fileExists)
+				{
+					// Corrupt or OS-upgraded archive: start fresh.
+					bdesc.url = nil;
+					err = nil;
+					arch = [device newBinaryArchiveWithDescriptor:bdesc error:&err];
+				}
+				else if(arch != nil && fileExists)
+				{
+					binaryArchiveLoaded = true;
+				}
+				[bdesc release];
+				if(arch != nil)
+					binaryArchive = arch; // owned (+1)
+			}
+		}
+	}
+
+	void saveBinaryArchiveIfDirty()
+	{
+		if(!binaryArchiveDirty || binaryArchive == nil || binaryArchivePath.empty())
+			return;
+		if(@available(macOS 11.0, *))
+		{
+			@autoreleasepool
+			{
+				NSString* path = [NSString stringWithUTF8String:binaryArchivePath.c_str()];
+				NSURL* url = [NSURL fileURLWithPath:path];
+				NSError* err = nil;
+				if([static_cast<id<MTLBinaryArchive>>(binaryArchive) serializeToURL:url error:&err])
+					binaryArchiveDirty = false;
+			}
 		}
 	}
 
@@ -909,7 +1246,13 @@ struct MetalBackendState
 			desc.computeFunction = fn;
 			desc.maxTotalThreadsPerThreadgroup = wgTotal;
 			desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = ((wgTotal >= 32u) && ((wgTotal % 32u) == 0u));
+			if(@available(macOS 11.0, *))
+			{
+				if(binaryArchive != nil)
+					desc.binaryArchives = @[ static_cast<id<MTLBinaryArchive>>(binaryArchive) ];
+			}
 
+			const auto tCompile0 = std::chrono::steady_clock::now();
 			NSError* perr = nil;
 			id<MTLComputePipelineState> pipe = [device newComputePipelineStateWithDescriptor:desc
 			                                                                         options:MTLPipelineOptionNone
@@ -933,6 +1276,34 @@ struct MetalBackendState
 					std::fflush(stderr);
 				}
 			}
+			if(pipe != nil)
+			{
+				++statPsoCompiled;
+				const double compileMs = std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - tCompile0).count();
+				kf->maxPipeThreads = static_cast<uint32_t>([pipe maxTotalThreadsPerThreadgroup]);
+				if(@available(macOS 11.0, *))
+				{
+					if(binaryArchive != nil)
+					{
+						if(binaryArchiveLoaded && compileMs < 1.5)
+						{
+							++statPsoArchiveHits;
+						}
+						else
+						{
+							desc.binaryArchives = nil;
+							NSError* aerr = nil;
+							if([static_cast<id<MTLBinaryArchive>>(binaryArchive)
+							        addComputePipelineFunctionsWithDescriptor:desc
+							                                            error:&aerr])
+							{
+								binaryArchiveDirty = true;
+							}
+						}
+					}
+				}
+			}
 			[desc release];
 			[fn release];
 			kf->pipeline = pipe; // owned (+1)
@@ -950,6 +1321,9 @@ struct MetalBackendState
 			syncEach = envSync && envSync[0] && envSync[0] != '0';
 			const char* envProf = std::getenv("PHYSX_METAL_PROFILE");
 			profile = envProf && envProf[0] && envProf[0] != '0';
+			const char* envArch = std::getenv("PHYSX_METAL_BINARY_ARCHIVE");
+			if(envArch && envArch[0] && envArch[0] == '0')
+				binaryArchiveEnabled = false;
 			const char* envFilter = std::getenv("PHYSX_METAL_DEVICE_FILTER");
 
 			NSArray<id<MTLDevice>>* allDevs = MTLCopyAllDevices();
@@ -1013,6 +1387,15 @@ struct MetalBackendState
 
 			deviceName = [[device name] UTF8String];
 			hasUnifiedMemory = ([device hasUnifiedMemory] == YES);
+			gpuCoreCount = detectAppleGpuCoreCount(deviceName, hasUnifiedMemory);
+			// Default deferred mid-frame BP/NP sync ON for UMA so BP -> NP -> Solver -> PostSolve
+			// fuse into 1 command buffer submit per step with 0-frame pose readback lag.
+			deferMidFrameSync = hasUnifiedMemory && !syncEach;
+			if(const char* envDefer = std::getenv("PHYSX_METAL_DEFER_SYNC"))
+			{
+				if(envDefer[0])
+					deferMidFrameSync = (envDefer[0] != '0') && !syncEach;
+			}
 			totalDeviceMem = static_cast<size_t>([device recommendedMaxWorkingSetSize]);
 			if(totalDeviceMem == 0)
 				totalDeviceMem = size_t(4ull) * 1024ull * 1024ull * 1024ull;
@@ -1020,28 +1403,34 @@ struct MetalBackendState
 			const MTLSize maxTg = [device maxThreadsPerThreadgroup];
 			maxWorkgroupInvoc = static_cast<uint32_t>(PxMin<NSUInteger>(maxTg.width, 1024u));
 
-			// Compile tiny built-in fill kernel for in-encoder memsetD32Async.
+			// Compile built-in UMA utility kernels so fills and copies stay inside the active
+			// MTLComputeCommandEncoder with zero Compute <-> Blit encoder breaks.
 			{
-				NSString* src = [NSString stringWithUTF8String:kMetalFillKernelSrc];
+				NSString* src = [NSString stringWithUTF8String:kMetalUtilKernelSrc];
 				MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
 				NSError* err = nil;
-				fillLib = [device newLibraryWithSource:src options:opts error:&err];
+				utilLib = [device newLibraryWithSource:src options:opts error:&err];
 				[opts release];
-				if(fillLib != nil)
-				{
-					id<MTLFunction> fn = [fillLib newFunctionWithName:@"pxg_metal_fill_u32"];
-					if(fn != nil)
-					{
-						NSError* perr = nil;
-						fillPipe = [device newComputePipelineStateWithFunction:fn error:&perr];
-						[fn release];
-					}
-				}
+				auto buildUtilPipe = [&](NSString* fnName) -> id<MTLComputePipelineState> {
+					if(utilLib == nil) return nil;
+					id<MTLFunction> fn = [utilLib newFunctionWithName:fnName];
+					if(fn == nil) return nil;
+					NSError* perr = nil;
+					id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:fn error:&perr];
+					[fn release];
+					return p;
+				};
+				fillPipe = buildUtilPipe(@"pxg_metal_fill_u32");
+				fill8Pipe = buildUtilPipe(@"pxg_metal_fill_u8");
+				copy32Pipe = buildUtilPipe(@"pxg_metal_copy_u32");
+				copy128Pipe = buildUtilPipe(@"pxg_metal_copy_u32x4");
+				copyBytesPipe = buildUtilPipe(@"pxg_metal_copy_bytes");
+				copyInlinePipe = buildUtilPipe(@"pxg_metal_copy_inline");
 			}
 
 			std::fprintf(stderr,
-				"[PXG_METAL] device=\"%s\" uma=%d maxWorkingSet=%zuMB sharedMem=%zu maxTg=%u\n",
-				deviceName.c_str(), hasUnifiedMemory ? 1 : 0,
+				"[PXG_METAL] device=\"%s\" uma=%d gpuCores=%u deferSync=%d maxWorkingSet=%zuMB sharedMem=%zu maxTg=%u\n",
+				deviceName.c_str(), hasUnifiedMemory ? 1 : 0, gpuCoreCount, deferMidFrameSync ? 1 : 0,
 				totalDeviceMem / (1024u * 1024u), maxSharedMem, maxWorkgroupInvoc);
 			std::fflush(stderr);
 			return true;
@@ -1053,15 +1442,26 @@ struct MetalBackendState
 		@autoreleasepool
 		{
 			waitAll();
+			saveBinaryArchiveIfDirty();
 			if(profile || verbose)
 			{
 				std::fprintf(stderr,
-					"[PXG_METAL_STATS] dispatches=%llu barriers=%llu submits=%llu "
+					"[PXG_METAL_STATS] dispatches=%llu barriers=%llu(elided=%llu) submits=%llu "
+					"encoders(comp=%llu blit=%llu) copies(inline=%llu inEnc=%llu) "
+					"pso(compiled=%llu archiveHits=%llu) gpuCores=%u deferSync=%d "
 					"umaZeroCopy(H2D=%.2fMB D2H=%.2fMB D2D=%.2fMB memset=%.2fMB aliasNoOp=%llu) "
 					"gpuBlit=%.2fMB stagedUpload=%.2fMB slabs=%zu\n",
 					static_cast<unsigned long long>(statDispatches),
 					static_cast<unsigned long long>(statBarriers),
+					static_cast<unsigned long long>(statBarriersElided),
 					static_cast<unsigned long long>(statSubmits),
+					static_cast<unsigned long long>(statComputeEncoders),
+					static_cast<unsigned long long>(statBlitEncoders),
+					static_cast<unsigned long long>(statInlineCopies),
+					static_cast<unsigned long long>(statInEncCopies),
+					static_cast<unsigned long long>(statPsoCompiled),
+					static_cast<unsigned long long>(statPsoArchiveHits),
+					gpuCoreCount, deferMidFrameSync ? 1 : 0,
 					double(statUmaZeroCopyHtoDBytes) / (1024.0 * 1024.0),
 					double(statUmaZeroCopyDtoHBytes) / (1024.0 * 1024.0),
 					double(statUmaZeroCopyDtoDBytes) / (1024.0 * 1024.0),
@@ -1126,8 +1526,14 @@ struct MetalBackendState
 			}
 			slabs.clear();
 
+			if(binaryArchive != nil) { [binaryArchive release]; binaryArchive = nil; }
+			if(copyInlinePipe != nil) { [copyInlinePipe release]; copyInlinePipe = nil; }
+			if(copyBytesPipe != nil) { [copyBytesPipe release]; copyBytesPipe = nil; }
+			if(copy128Pipe != nil) { [copy128Pipe release]; copy128Pipe = nil; }
+			if(copy32Pipe != nil) { [copy32Pipe release]; copy32Pipe = nil; }
+			if(fill8Pipe != nil) { [fill8Pipe release]; fill8Pipe = nil; }
 			if(fillPipe != nil) { [fillPipe release]; fillPipe = nil; }
-			if(fillLib != nil) { [fillLib release]; fillLib = nil; }
+			if(utilLib != nil) { [utilLib release]; utilLib = nil; }
 			if(queue != nil) { [queue release]; queue = nil; }
 			if(device != nil) { [device release]; device = nil; }
 		}
@@ -1164,6 +1570,10 @@ public:
 	bool usesMetalBackend() const PX_OVERRIDE PX_FINAL { return true; }
 	bool usesWgslLayout() const PX_OVERRIDE PX_FINAL { return false; }
 	bool usesCoherentPinnedEvent() const PX_OVERRIDE PX_FINAL { return false; }
+	bool usesDeferredMidFrameSync() const PX_OVERRIDE PX_FINAL { return mState.deferMidFrameSync && !mLaunchSynchronous; }
+	bool usesPipelinedReadback() const PX_OVERRIDE PX_FINAL { return false; }
+	PxU64 getCompletedReadbackGeneration() const PX_OVERRIDE PX_FINAL { return mState.completedReadbackGen; }
+	void flushPipelinedReadback() PX_OVERRIDE PX_FINAL {}
 	bool supportsIndirectDispatch() const PX_OVERRIDE PX_FINAL { return true; }
 	bool supportsUnifiedMemory() const PX_OVERRIDE PX_FINAL { return mState.hasUnifiedMemory; }
 
@@ -1315,6 +1725,7 @@ public:
 		const uint8_t* srcBytes = reinterpret_cast<const uint8_t*>(image);
 
 		std::lock_guard<std::recursive_mutex> lock(mState.mutex);
+		mState.openBinaryArchiveForPak(srcBytes, totalBytes);
 		MetalSlangModule* mod = new MetalSlangModule();
 		mod->pakStorage.assign(srcBytes, srcBytes + totalBytes);
 		const uint8_t* base = mod->pakStorage.data();
@@ -1421,9 +1832,14 @@ public:
 		if(mIsInAbortMode) return mLastResult;
 		std::lock_guard<std::recursive_mutex> lock(mState.mutex);
 		mState.pollCompletedBatches();
-		mState.flushActiveBatch();
 		MetalStreamObj* s = reinterpret_cast<MetalStreamObj*>(hStream);
 		const uint64_t target = s ? s->lastSeq : (mState.nextSeq - 1u);
+		if(target <= mState.completedSeq)
+			return CUDA_SUCCESS;
+		MetalCommandBatch& cur = mState.batches[mState.activeBatch];
+		if(cur.cmdBuf != nil && !cur.empty && cur.endSeq >= target)
+			mState.flushActiveBatch();
+		mState.pollCompletedBatches();
 		return (target <= mState.completedSeq) ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
 	}
 
@@ -1678,7 +2094,8 @@ public:
 		}
 
 		const MTLSize tgSize = MTLSizeMake(kf->meta.wgX, kf->meta.wgY, kf->meta.wgZ);
-		const NSUInteger maxPipeThreads = [pipe maxTotalThreadsPerThreadgroup];
+		const NSUInteger maxPipeThreads = kf->maxPipeThreads ? NSUInteger(kf->maxPipeThreads)
+		                                                     : [pipe maxTotalThreadsPerThreadgroup];
 		if(tgSize.width * tgSize.height * tgSize.depth > maxPipeThreads)
 		{
 			std::fprintf(stderr, "[PXG_METAL_TG_ERR] %s needs %zu threads/tg > pipeline max %zu\n",
@@ -1784,6 +2201,117 @@ public:
 			sharedMemBytes, hStream, nullptr, 0, kernelParams, indirectArgsPtr);
 	}
 
+	// ---- In-Encoder UMA Transfer Helpers (Zero Compute <-> Blit Encoder Breaks) ----
+
+	bool encodeInEncoderCopy(uint64_t srcGpuAddr, uint64_t dstGpuAddr, size_t byteCount,
+		CUstream hStream, bool srcWrittenByGpu)
+	{
+		if(byteCount == 0 || byteCount > size_t(0xFFFFFFFFu))
+			return false;
+		id<MTLComputeCommandEncoder> enc = mState.ensureComputeEncoder();
+		if(enc == nil)
+			return false;
+		mState.emitTransferBarrierIfNeeded(
+			enc,
+			srcWrittenByGpu ? srcGpuAddr : 0ull,
+			srcWrittenByGpu ? (srcGpuAddr + byteCount) : 0ull,
+			dstGpuAddr,
+			dstGpuAddr + byteCount);
+
+		MetalCommandBatch& b = mState.batches[mState.activeBatch];
+		const bool aligned16 = (((srcGpuAddr | dstGpuAddr | byteCount) & 15u) == 0u) && (byteCount >= 64u);
+		const bool aligned4 = (((srcGpuAddr | dstGpuAddr | byteCount) & 3u) == 0u);
+		id<MTLComputePipelineState> pipe = nil;
+		uint32_t elems = 0u;
+		if(aligned16 && mState.copy128Pipe != nil)
+		{
+			pipe = mState.copy128Pipe;
+			elems = static_cast<uint32_t>(byteCount >> 4u);
+		}
+		else if(aligned4 && mState.copy32Pipe != nil)
+		{
+			pipe = mState.copy32Pipe;
+			elems = static_cast<uint32_t>(byteCount >> 2u);
+		}
+		else if(mState.copyBytesPipe != nil)
+		{
+			pipe = mState.copyBytesPipe;
+			elems = static_cast<uint32_t>(byteCount);
+		}
+		else
+		{
+			return false;
+		}
+
+		if(b.boundPipeline != pipe)
+		{
+			[enc setComputePipelineState:pipe];
+			b.boundPipeline = pipe;
+		}
+		PxgMetalCopyParamsHost cp = { dstGpuAddr, srcGpuAddr, elems, 0u };
+		[enc setBytes:&cp length:sizeof(cp) atIndex:0];
+		const uint32_t tgW = 256u;
+		const uint32_t gridW = (elems + tgW - 1u) / tgW;
+		[enc dispatchThreadgroups:MTLSizeMake(gridW, 1u, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(tgW, 1u, 1u)];
+		++mState.statDispatches;
+		++mState.statInEncCopies;
+
+		const uint64_t seq = mState.nextSeq++;
+		b.empty = false;
+		b.endSeq = seq;
+		if(hStream)
+			reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
+		mState.pendingTransferWrites.push_back({ dstGpuAddr, dstGpuAddr + byteCount });
+		mState.dirtyTransferWrite = true;
+		mState.indirectArgsStaged = false;
+		if(mLaunchSynchronous && !mState.waitSeq(seq))
+			return false;
+		return true;
+	}
+
+	bool encodeInEncoderInlineCopy(const void* srcHost, uint64_t dstGpuAddr, size_t byteCount, CUstream hStream)
+	{
+		if(byteCount > MetalBackendState::kInlineCopyMaxBytes || mState.copyInlinePipe == nil)
+			return false;
+		id<MTLComputeCommandEncoder> enc = mState.ensureComputeEncoder();
+		if(enc == nil)
+			return false;
+		mState.emitTransferBarrierIfNeeded(enc, 0ull, 0ull, dstGpuAddr, dstGpuAddr + byteCount);
+
+		MetalCommandBatch& b = mState.batches[mState.activeBatch];
+		if(b.boundPipeline != mState.copyInlinePipe)
+		{
+			[enc setComputePipelineState:mState.copyInlinePipe];
+			b.boundPipeline = mState.copyInlinePipe;
+		}
+		const bool aligned4 = (((dstGpuAddr | byteCount) & 3u) == 0u);
+		const uint32_t countU32 = static_cast<uint32_t>(byteCount);
+		const uint32_t workItems = aligned4 ? (countU32 >> 2u) : countU32;
+		PxgMetalInlineCopyParamsHost ip = { dstGpuAddr, countU32, aligned4 ? 1u : 0u };
+		[enc setBytes:&ip length:sizeof(ip) atIndex:0];
+		[enc setBytes:srcHost length:byteCount atIndex:1];
+		const uint32_t tgW = PxMin<uint32_t>(256u, PxMax<uint32_t>(32u, static_cast<uint32_t>(alignUpPow2(workItems, 32u))));
+		const uint32_t gridW = (workItems + tgW - 1u) / tgW;
+		[enc dispatchThreadgroups:MTLSizeMake(gridW, 1u, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(tgW, 1u, 1u)];
+		++mState.statDispatches;
+		++mState.statInlineCopies;
+		mState.statStagedUploadBytes += byteCount;
+
+		const uint64_t seq = mState.nextSeq++;
+		b.empty = false;
+		b.endSeq = seq;
+		if(hStream)
+			reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
+		mState.pendingTransferWrites.push_back({ dstGpuAddr, dstGpuAddr + byteCount });
+		mState.dirtyTransferWrite = true;
+		mState.indirectArgsStaged = false;
+		if(mLaunchSynchronous && !mState.waitSeq(seq))
+			return false;
+		return true;
+	}
+
 	// ---- UMA Zero-Copy Transfers ----
 
 	PxCUresult memcpyDtoH(void* dstHost, CUdeviceptr srcDevice, size_t ByteCount) PX_OVERRIDE PX_FINAL
@@ -1865,37 +2393,46 @@ public:
 			return CUDA_SUCCESS;
 		}
 
-		// Fast path 4: registered pinned UMA destination while GPU is busy -> direct GPU-timeline
-		// blit straight from srcBuf to pinned dstBuf (zero intermediate staging buffer, preserves
-		// strict stream ordering even if later kernels overwrite srcDevice or host polls event!).
+		// Fast path 4: registered pinned UMA destination while GPU is busy -> keep everything
+		// inside the active MTLComputeCommandEncoder via in-encoder UMA copy (ZERO blit break,
+		// ZERO useResources: re-bind, ZERO intermediate staging buffer, arbitrary byte alignment!).
 		CUdeviceptr dstDevAddr = 0;
 		id<MTLBuffer> dstBuf = nil;
 		size_t dstOff = 0, dstDelta = 0;
 		MetalAllocRecord* dstRec = nullptr;
-		const bool canDirectBlit = mState.resolveHostPtr(dstHost, dstDevAddr) &&
+		const bool canDirectUma = mState.resolveHostPtr(dstHost, dstDevAddr) &&
 			mState.resolveDevicePtr(dstDevAddr, dstBuf, dstOff, &dstRec, &dstDelta) && dstRec &&
-			ByteCount <= dstRec->size && dstDelta <= dstRec->size - ByteCount &&
-			(mState.hasUnifiedMemory || ((srcOff | dstOff | ByteCount) & 3u) == 0u);
+			ByteCount <= dstRec->size && dstDelta <= dstRec->size - ByteCount;
 
-		if(canDirectBlit)
+		if(canDirectUma)
 		{
-			id<MTLBlitCommandEncoder> blit = mState.ensureBlitEncoder();
-			if(blit == nil)
-				return mLastResult = CUDA_ERROR_UNKNOWN;
-			[blit copyFromBuffer:srcBuf sourceOffset:srcOff toBuffer:dstBuf destinationOffset:dstOff size:ByteCount];
-			mState.statDirectBlitBytes += ByteCount;
+			if(encodeInEncoderCopy(static_cast<uint64_t>(srcDevice), static_cast<uint64_t>(dstDevAddr),
+				ByteCount, hStream, true))
+			{
+				mState.statDirectBlitBytes += ByteCount;
+				return CUDA_SUCCESS;
+			}
+			// Fallback to blit encoder only if utility pipelines failed to compile.
+			if(mState.hasUnifiedMemory || ((srcOff | dstOff | ByteCount) & 3u) == 0u)
+			{
+				id<MTLBlitCommandEncoder> blit = mState.ensureBlitEncoder();
+				if(blit == nil)
+					return mLastResult = CUDA_ERROR_UNKNOWN;
+				[blit copyFromBuffer:srcBuf sourceOffset:srcOff toBuffer:dstBuf destinationOffset:dstOff size:ByteCount];
+				mState.statDirectBlitBytes += ByteCount;
 
-			MetalCommandBatch& b = mState.batches[mState.activeBatch];
-			const uint64_t seq = mState.nextSeq++;
-			b.empty = false;
-			b.endSeq = seq;
-			if(hStream)
-				reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
-			mState.dirtyTransferWrite = true;
-			mState.indirectArgsStaged = false;
-			if(mLaunchSynchronous && !mState.waitSeq(seq))
-				return mLastResult = CUDA_ERROR_UNKNOWN;
-			return CUDA_SUCCESS;
+				MetalCommandBatch& b = mState.batches[mState.activeBatch];
+				const uint64_t seq = mState.nextSeq++;
+				b.empty = false;
+				b.endSeq = seq;
+				if(hStream)
+					reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
+				mState.dirtyTransferWrite = true;
+				mState.indirectArgsStaged = false;
+				if(mLaunchSynchronous && !mState.waitSeq(seq))
+					return mLastResult = CUDA_ERROR_UNKNOWN;
+				return CUDA_SUCCESS;
+			}
 		}
 
 		// Fallback for sub-4B unaligned pinned readback on discrete/Intel Mac: wait + direct UMA memcpy.
@@ -1963,9 +2500,18 @@ public:
 			return CUDA_SUCCESS;
 		}
 
-		// Fast path 3: GPU busy + large registered pinned UMA source -> direct GPU-timeline blit
-		// straight from pinned srcBuf to dstBuf with ZERO intermediate staging copy!
-		if(ByteCount >= 4096u && mState.isRegisteredHostRange(srcHost, ByteCount))
+		// Fast path 3: GPU busy + small upload (<= 3840B, covers ~95% of PhysX descriptor &
+		// table uploads) -> inline setBytes: inside the active MTLComputeCommandEncoder!
+		// Zero upload-ring allocation, zero blit encoder break, zero useResources: re-bind.
+		if(ByteCount <= MetalBackendState::kInlineCopyMaxBytes &&
+		   encodeInEncoderInlineCopy(srcHost, static_cast<uint64_t>(dstDevice), ByteCount, hStream))
+		{
+			return CUDA_SUCCESS;
+		}
+
+		// Fast path 4: GPU busy + large registered pinned UMA source -> direct in-encoder GPU
+		// copy from pinned slab to dstDevice with ZERO intermediate staging and ZERO blit break!
+		if(mState.isRegisteredHostRange(srcHost, ByteCount))
 		{
 			CUdeviceptr srcDevAddr = 0;
 			id<MTLBuffer> srcBuf = nil;
@@ -1973,14 +2519,43 @@ public:
 			MetalAllocRecord* srcRec = nullptr;
 			if(mState.resolveHostPtr(srcHost, srcDevAddr) &&
 			   mState.resolveDevicePtr(srcDevAddr, srcBuf, srcOff, &srcRec, &srcDelta) && srcRec &&
-			   ByteCount <= srcRec->size && srcDelta <= srcRec->size - ByteCount &&
-			   (mState.hasUnifiedMemory || ((srcOff | dstOff | ByteCount) & 3u) == 0u))
+			   ByteCount <= srcRec->size && srcDelta <= srcRec->size - ByteCount)
+			{
+				if(encodeInEncoderCopy(static_cast<uint64_t>(srcDevAddr), static_cast<uint64_t>(dstDevice),
+					ByteCount, hStream, true))
+				{
+					mState.statDirectBlitBytes += ByteCount;
+					return CUDA_SUCCESS;
+				}
+			}
+		}
+
+		// Path 5: GPU busy + large pageable host source -> copy into per-batch UMA upload ring
+		// and execute in-encoder UMA copy (ZERO Compute <-> Blit encoder break!).
+		if(mState.ensureComputeEncoder() != nil)
+		{
+			id<MTLBuffer> upBuf = nil;
+			size_t upOff = 0;
+			uint64_t upGpuAddr = 0;
+			void* upMapped = nullptr;
+			if(!mState.allocUploadChunk(ByteCount, upBuf, upOff, upGpuAddr, upMapped))
+				return mLastResult = CUDA_ERROR_OUT_OF_MEMORY;
+			std::memcpy(upMapped, srcHost, ByteCount);
+
+			if(upGpuAddr != 0 &&
+			   encodeInEncoderCopy(upGpuAddr, static_cast<uint64_t>(dstDevice), ByteCount, hStream, false))
+			{
+				mState.statStagedUploadBytes += ByteCount;
+				return CUDA_SUCCESS;
+			}
+			// Fallback to blit only if utility copy kernels were unavailable.
+			if(mState.hasUnifiedMemory || ((dstOff | ByteCount) & 3u) == 0u)
 			{
 				id<MTLBlitCommandEncoder> blit = mState.ensureBlitEncoder();
 				if(blit == nil)
 					return mLastResult = CUDA_ERROR_UNKNOWN;
-				[blit copyFromBuffer:srcBuf sourceOffset:srcOff toBuffer:dstBuf destinationOffset:dstOff size:ByteCount];
-				mState.statDirectBlitBytes += ByteCount;
+				[blit copyFromBuffer:upBuf sourceOffset:upOff toBuffer:dstBuf destinationOffset:dstOff size:ByteCount];
+				mState.statStagedUploadBytes += ByteCount;
 
 				MetalCommandBatch& b = mState.batches[mState.activeBatch];
 				const uint64_t seq = mState.nextSeq++;
@@ -1994,37 +2569,6 @@ public:
 					return mLastResult = CUDA_ERROR_UNKNOWN;
 				return CUDA_SUCCESS;
 			}
-		}
-
-		// Path 4: GPU busy + small/stack/pageable host source -> copy into per-batch UMA upload ring + GPU blit.
-		if(mState.hasUnifiedMemory || ((dstOff | ByteCount) & 3u) == 0u)
-		{
-			if(!mState.ensureCommandBuffer())
-				return mLastResult = CUDA_ERROR_UNKNOWN;
-			id<MTLBuffer> upBuf = nil;
-			size_t upOff = 0;
-			void* upMapped = nullptr;
-			if(!mState.allocUploadChunk(ByteCount, upBuf, upOff, upMapped))
-				return mLastResult = CUDA_ERROR_OUT_OF_MEMORY;
-			std::memcpy(upMapped, srcHost, ByteCount);
-
-			id<MTLBlitCommandEncoder> blit = mState.ensureBlitEncoder();
-			if(blit == nil)
-				return mLastResult = CUDA_ERROR_UNKNOWN;
-			[blit copyFromBuffer:upBuf sourceOffset:upOff toBuffer:dstBuf destinationOffset:dstOff size:ByteCount];
-			mState.statStagedUploadBytes += ByteCount;
-
-			MetalCommandBatch& b = mState.batches[mState.activeBatch];
-			const uint64_t seq = mState.nextSeq++;
-			b.empty = false;
-			b.endSeq = seq;
-			if(hStream)
-				reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
-			mState.dirtyTransferWrite = true;
-			mState.indirectArgsStaged = false;
-			if(mLaunchSynchronous && !mState.waitSeq(seq))
-				return mLastResult = CUDA_ERROR_UNKNOWN;
-			return CUDA_SUCCESS;
 		}
 
 		// Unaligned fallback on Intel Mac: wait + direct UMA memcpy.
@@ -2060,7 +2604,17 @@ public:
 			return CUDA_SUCCESS;
 		}
 
-		if(mState.hasUnifiedMemory || ((srcOff | dstOff | ByteCount) & 3u) == 0u)
+		// Non-overlapping busy-GPU DtoD -> keep inside active MTLComputeCommandEncoder (ZERO blit break!).
+		const uint64_t sAddr = static_cast<uint64_t>(srcDevice);
+		const uint64_t dAddr = static_cast<uint64_t>(dstDevice);
+		const bool overlaps = (dAddr < sAddr + ByteCount) && (sAddr < dAddr + ByteCount);
+		if(!overlaps && encodeInEncoderCopy(sAddr, dAddr, ByteCount, hStream, true))
+		{
+			mState.statDirectBlitBytes += ByteCount;
+			return CUDA_SUCCESS;
+		}
+
+		if(!overlaps && (mState.hasUnifiedMemory || ((srcOff | dstOff | ByteCount) & 3u) == 0u))
 		{
 			id<MTLBlitCommandEncoder> blit = mState.ensureBlitEncoder();
 			if(blit == nil)
@@ -2165,16 +2719,16 @@ public:
 			return CUDA_SUCCESS;
 		}
 
-		// GPU busy + 4B-aligned -> if compute encoder is already open OR non-uniform 32-bit pattern,
-		// use the built-in in-encoder compute fill kernel to avoid breaking the compute pass!
-		MetalCommandBatch& curB = mState.batches[mState.activeBatch];
+		// GPU busy -> keep BOTH 4B-aligned and byte-granular fills inside the active
+		// MTLComputeCommandEncoder with disjoint-transfer barrier elision (ZERO blit breaks!).
 		const bool aligned4 = ((dstOff | byteCount) & 3u) == 0u;
-		if(aligned4 && mState.fillPipe != nil && (curB.computeEnc != nil || !isUniformByte))
+		if(aligned4 && mState.fillPipe != nil && (isUniformByte || !is16Bit))
 		{
 			id<MTLComputeCommandEncoder> enc = mState.ensureComputeEncoder();
 			if(enc == nil)
 				return mLastResult = CUDA_ERROR_UNKNOWN;
-			mState.emitComputeBarrierIfNeeded(enc);
+			const uint64_t dAddr = static_cast<uint64_t>(dstDevice);
+			mState.emitTransferBarrierIfNeeded(enc, 0ull, 0ull, dAddr, dAddr + byteCount);
 			MetalCommandBatch& b = mState.batches[mState.activeBatch];
 			if(b.boundPipeline != mState.fillPipe)
 			{
@@ -2182,7 +2736,7 @@ public:
 				b.boundPipeline = mState.fillPipe;
 			}
 			const uint32_t countU32 = static_cast<uint32_t>(byteCount / 4u);
-			PxgMetalFillParamsHost fp = { static_cast<uint64_t>(dstDevice), pattern32, countU32 };
+			PxgMetalFillParamsHost fp = { dAddr, pattern32, countU32, 0u };
 			[enc setBytes:&fp length:sizeof(fp) atIndex:0];
 			const uint32_t tgW = 256u;
 			const uint32_t gridW = (countU32 + tgW - 1u) / tgW;
@@ -2195,14 +2749,50 @@ public:
 			b.endSeq = seq;
 			if(hStream)
 				reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
-			mState.dirtyComputeWrite = true;
+			mState.pendingTransferWrites.push_back({ dAddr, dAddr + byteCount });
+			mState.dirtyTransferWrite = true;
 			mState.indirectArgsStaged = false;
 			if(mLaunchSynchronous && !mState.waitSeq(seq))
 				return mLastResult = CUDA_ERROR_UNKNOWN;
 			return CUDA_SUCCESS;
 		}
 
-		// GPU busy + uniform byte -> native Metal blit fillBuffer
+		if(isUniformByte && mState.fill8Pipe != nil)
+		{
+			id<MTLComputeCommandEncoder> enc = mState.ensureComputeEncoder();
+			if(enc == nil)
+				return mLastResult = CUDA_ERROR_UNKNOWN;
+			const uint64_t dAddr = static_cast<uint64_t>(dstDevice);
+			mState.emitTransferBarrierIfNeeded(enc, 0ull, 0ull, dAddr, dAddr + byteCount);
+			MetalCommandBatch& b = mState.batches[mState.activeBatch];
+			if(b.boundPipeline != mState.fill8Pipe)
+			{
+				[enc setComputePipelineState:mState.fill8Pipe];
+				b.boundPipeline = mState.fill8Pipe;
+			}
+			const uint32_t countU8 = static_cast<uint32_t>(byteCount);
+			PxgMetalFillParamsHost fp = { dAddr, static_cast<uint32_t>(fillByte), countU8, 0u };
+			[enc setBytes:&fp length:sizeof(fp) atIndex:0];
+			const uint32_t tgW = 256u;
+			const uint32_t gridW = (countU8 + tgW - 1u) / tgW;
+			[enc dispatchThreadgroups:MTLSizeMake(gridW, 1u, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(tgW, 1u, 1u)];
+			++mState.statDispatches;
+
+			const uint64_t seq = mState.nextSeq++;
+			b.empty = false;
+			b.endSeq = seq;
+			if(hStream)
+				reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
+			mState.pendingTransferWrites.push_back({ dAddr, dAddr + byteCount });
+			mState.dirtyTransferWrite = true;
+			mState.indirectArgsStaged = false;
+			if(mLaunchSynchronous && !mState.waitSeq(seq))
+				return mLastResult = CUDA_ERROR_UNKNOWN;
+			return CUDA_SUCCESS;
+		}
+
+		// Fallback to Metal blit fillBuffer only if utility fill pipelines failed to compile.
 		if(isUniformByte && (mState.hasUnifiedMemory || aligned4))
 		{
 			id<MTLBlitCommandEncoder> blit = mState.ensureBlitEncoder();
@@ -2344,7 +2934,7 @@ public:
 	bool canMapHostMemory() const PX_OVERRIDE { return mIsValid; }
 	int getDriverVersion() const PX_OVERRIDE { return 12000; }
 	size_t getDeviceTotalMemBytes() const PX_OVERRIDE { return mState.totalDeviceMem; }
-	int getMultiprocessorCount() const PX_OVERRIDE { return 64; }
+	int getMultiprocessorCount() const PX_OVERRIDE { return static_cast<int>(mState.gpuCoreCount); }
 	unsigned int getClockRate() const PX_OVERRIDE { return 1000000u; }
 	int getSharedMemPerBlock() const PX_OVERRIDE { return static_cast<int>(mState.maxSharedMem); }
 	int getSharedMemPerMultiprocessor() const PX_OVERRIDE { return static_cast<int>(mState.maxSharedMem); }

@@ -136,12 +136,25 @@ def main():
 
     print(f"[verify_mac_metal] host={platform.platform()} arch={platform.machine()} config={args.config}")
 
-    # 1. Check Xcode Metal toolchain availability
-    metal_probe = subprocess.run(["xcrun", "-sdk", "macosx", "metal", "--version"],
-                                 capture_output=True, text=True)
-    if metal_probe.returncode == 0:
+    # 1. Check Xcode Metal toolchain availability (with /Applications/Xcode.app fallback)
+    metal_probe = None
+    metal_dev_dir = None
+    for cand_dev in (None, "/Applications/Xcode.app/Contents/Developer", "/Applications/Xcode-beta.app/Contents/Developer"):
+        if cand_dev and not Path(cand_dev).is_dir():
+            continue
+        env_p = dict(os.environ)
+        if cand_dev:
+            env_p["DEVELOPER_DIR"] = cand_dev
+        p = subprocess.run(["xcrun", "-sdk", "macosx", "metal", "--version"],
+                           capture_output=True, text=True, env=env_p)
+        if p.returncode == 0:
+            metal_probe = p
+            metal_dev_dir = cand_dev
+            break
+    if metal_probe is not None:
         first_line = (metal_probe.stdout or metal_probe.stderr).strip().splitlines()[0]
-        print(f"[verify_mac_metal] Metal compiler: {first_line}")
+        via = f" (via DEVELOPER_DIR={metal_dev_dir})" if metal_dev_dir else ""
+        print(f"[verify_mac_metal] Metal compiler: {first_line}{via}")
     else:
         print("[verify_mac_metal] WARN: xcrun metal not found; pxg_kernels.metalpak will use runtime MSL compile")
 

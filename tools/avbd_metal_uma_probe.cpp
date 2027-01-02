@@ -267,13 +267,25 @@ static bool testAvbdRigidStack(Runtime& rt)
 		boxes.push_back(b);
 	}
 
-	const auto t0 = std::chrono::steady_clock::now();
+	double step0Ms = 0.0;
+	double steadySumMs = 0.0;
+	int steadyCount = 0;
+	const int kWarmup = 5;
 	for (int s = 0; s < 60; ++s)
 	{
+		const auto ts0 = std::chrono::steady_clock::now();
 		scene->simulate(1.0f / 60.0f);
 		scene->fetchResults(true);
+		const double stepMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+		if (s == 0)
+			step0Ms = stepMs;
+		else if (s >= kWarmup)
+		{
+			steadySumMs += stepMs;
+			++steadyCount;
+		}
 	}
-	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	const double steadyMs = steadyCount ? (steadySumMs / double(steadyCount)) : step0Ms;
 
 	bool allFinite = true;
 	float minY = 1e9f, topY = -1e9f, maxLateral = 0.0f;
@@ -293,8 +305,8 @@ static bool testAvbdRigidStack(Runtime& rt)
 
 	const int errs = rt.err.errorCount - errBefore;
 	const bool pass = allFinite && errs == 0 && minY > 0.42f && topY > 4.2f && topY < 5.0f && maxLateral < 0.25f;
-	std::printf("[METAL_UMA] avbd_rigid_stack pass=%d minY=%.3f topY=%.3f maxLat=%.4f ms/step=%.3f errs=%d\n",
-		int(pass), minY, topY, maxLateral, ms / 60.0, errs);
+	std::printf("[METAL_UMA] avbd_rigid_stack pass=%d minY=%.3f topY=%.3f maxLat=%.4f step0=%.2fms steady=%.3fms/step errs=%d\n",
+		int(pass), minY, topY, maxLateral, step0Ms, steadyMs, errs);
 	return pass;
 }
 
@@ -379,16 +391,28 @@ static bool testAvbdClothUmaZeroCopy(Runtime& rt)
 	scene->addActor(*surf);
 	PxDeformableSurfaceExt::copyToDevice(*surf, PxDeformableSurfaceDataFlag::eALL, nbVerts, cPos, cVel, cRest);
 
-	const auto t0 = std::chrono::steady_clock::now();
+	double step0Ms = 0.0;
+	double steadySumMs = 0.0;
+	int steadyCount = 0;
+	const int kWarmup = 5;
 	const float dt = 1.0f / 60.0f;
 	for (int s = 0; s < 90; ++s)
 	{
+		const auto ts0 = std::chrono::steady_clock::now();
 		const float angle = float(s + 1) * dt * 1.2f;
 		sphere->setKinematicTarget(PxTransform(PxVec3(0.0f, 2.0f, 0.0f), PxQuat(angle, PxVec3(0.0f, 1.0f, 0.0f))));
 		scene->simulate(dt);
 		scene->fetchResults(true);
+		const double stepMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+		if (s == 0)
+			step0Ms = stepMs;
+		else if (s >= kWarmup)
+		{
+			steadySumMs += stepMs;
+			++steadyCount;
+		}
 	}
-	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	const double steadyMs = steadyCount ? (steadySumMs / double(steadyCount)) : step0Ms;
 
 	// Read back via zero-copy getUnifiedHostPtr AND verify bit-for-bit equality against memcpyDtoH.
 	bool umaMatch = true;
@@ -427,8 +451,8 @@ static bool testAvbdClothUmaZeroCopy(Runtime& rt)
 
 	const int errs = rt.err.errorCount - errBefore;
 	const bool pass = umaMatch && allFinite && errs == 0 && maxY > 2.95f && maxY < 3.15f && minY < 2.6f && minSphereDist > 0.96f;
-	std::printf("[METAL_UMA] avbd_cloth_uma pass=%d verts=%u umaBitExact=%d minY=%.3f maxY=%.3f minDist=%.3f ms/step=%.3f errs=%d\n",
-		int(pass), nbVerts, int(umaMatch), minY, maxY, minSphereDist, ms / 90.0, errs);
+	std::printf("[METAL_UMA] avbd_cloth_uma pass=%d verts=%u umaBitExact=%d minY=%.3f maxY=%.3f minDist=%.3f step0=%.2fms steady=%.3fms/step errs=%d\n",
+		int(pass), nbVerts, int(umaMatch), minY, maxY, minSphereDist, step0Ms, steadyMs, errs);
 	return pass;
 }
 
@@ -495,13 +519,25 @@ static bool testAvbdPbfUmaZeroCopy(Runtime& rt)
 	PxParticleBuffer* pb = ExtGpu::PxCreateAndPopulateParticleBuffer(bdesc, rt.cuda);
 	ps->addParticleBuffer(pb);
 
-	const auto t0 = std::chrono::steady_clock::now();
+	double step0Ms = 0.0;
+	double steadySumMs = 0.0;
+	int steadyCount = 0;
+	const int kWarmup = 5;
 	for (int s = 0; s < 60; ++s)
 	{
+		const auto ts0 = std::chrono::steady_clock::now();
 		scene->simulate(1.0f / 60.0f);
 		scene->fetchResults(true);
+		const double stepMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+		if (s == 0)
+			step0Ms = stepMs;
+		else if (s >= kWarmup)
+		{
+			steadySumMs += stepMs;
+			++steadyCount;
+		}
 	}
-	const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+	const double steadyMs = steadyCount ? (steadySumMs / double(steadyCount)) : step0Ms;
 
 	bool umaMatch = true;
 	bool allFinite = true;
@@ -541,8 +577,8 @@ static bool testAvbdPbfUmaZeroCopy(Runtime& rt)
 
 	const int errs = rt.err.errorCount - errBefore;
 	const bool pass = umaMatch && allFinite && errs == 0 && minY >= -0.05f && maxY < 3.5f && maxX > 0.25f;
-	std::printf("[METAL_UMA] avbd_pbf_uma pass=%d particles=%u umaBitExact=%d minY=%.3f maxY=%.3f maxX=%.3f ms/step=%.3f errs=%d\n",
-		int(pass), count, int(umaMatch), minY, maxY, maxX, ms / 60.0, errs);
+	std::printf("[METAL_UMA] avbd_pbf_uma pass=%d particles=%u umaBitExact=%d minY=%.3f maxY=%.3f maxX=%.3f step0=%.2fms steady=%.3fms/step errs=%d\n",
+		int(pass), count, int(umaMatch), minY, maxY, maxX, step0Ms, steadyMs, errs);
 	return pass;
 }
 

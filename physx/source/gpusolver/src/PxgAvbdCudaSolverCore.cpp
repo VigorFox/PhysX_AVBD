@@ -3285,6 +3285,30 @@ void PxgAvbdCudaSolverCore::dispatchRigidPrimalDualStage(const GpuStepPlan& plan
 		void* baseArgs[] = { &mSolverCoreDescd, &mSharedDescd };
 		static const PxU32 AVBD_MULTIWG_PRIMAL_HEAD_CAP = 8u;
 		static const PxU32 AVBD_MULTIWG_PRIMAL_BLOCK_DIM = 64u;
+		const PxU32 iterCap = (mAvbdConfig.maxPositionIterationsCap > 0u) ? mAvbdConfig.maxPositionIterationsCap : 32u;
+		const PxU32 totalIters = PxClamp(plan.maxPositionIterations, 1u, iterCap);
+		if (mCudaContext->supportsIndirectDispatch())
+		{
+			// GPU-driven indirect dispatch skips empty colors and empty overflow in hardware
+			// and sizes each active color/dual grid to the exact workgroup count.
+			CUdeviceptr indPtr = mAvbdIndirectArgs.getDevicePtr();
+			mCudaContext->stageIndirectDispatchArgs(indPtr, 34u * 16u, mStream);
+			PxU32 cThreads = PxMax(64u, plan.nbDynamicBodies + 64u);
+			PxU32 dualThreads = PxMax(256u, mMaxAvbdRows + 256u);
+			void* dualArgs[] = { &mSolverCoreDescd, &mSharedDescd, &dualThreads };
+			for (PxU32 it = 0u; it < totalIters; ++it)
+			{
+				for (PxU32 c = 0u; c < AVBD_MULTIWG_PRIMAL_HEAD_CAP; ++c)
+				{
+					PxU32 cArg = c;
+					void* cArgs[] = { &mSolverCoreDescd, &mSharedDescd, &cArg, &cThreads };
+					mCudaContext->launchKernelIndirect(primalColorFn, indPtr + c * 16u, AVBD_MULTIWG_PRIMAL_BLOCK_DIM, 1, 1, 0, mStream, cArgs, PX_FL);
+				}
+				mCudaContext->launchKernelIndirect(primalOverflowFn, indPtr + 32u * 16u, AVBD_GPU_BLOCK_DIM, 1, 1, 0, mStream, baseArgs, PX_FL);
+				mCudaContext->launchKernelIndirect(dualUpdateFn, indPtr + 33u * 16u, AVBD_GPU_BLOCK_DIM, 1, 1, 0, mStream, dualArgs, PX_FL);
+			}
+			return;
+		}
 		const PxU32 dualBlks = PxClamp((PxMax(1u, plan.totalManagers * 4u) + AVBD_GPU_BLOCK_DIM - 1u) / AVBD_GPU_BLOCK_DIM, 1u, 64u);
 		PxU32 dualThreads = dualBlks * AVBD_GPU_BLOCK_DIM;
 		void* dualArgs[] = { &mSolverCoreDescd, &mSharedDescd, &dualThreads };
@@ -3294,8 +3318,6 @@ void PxgAvbdCudaSolverCore::dispatchRigidPrimalDualStage(const GpuStepPlan& plan
 			const PxU32 est = (c == 0u) ? plan.nbDynamicBodies : ((c == 1u) ? PxMax(1u, plan.nbDynamicBodies / 2u) : PxMax(1u, plan.nbDynamicBodies / 4u));
 			colorBlks[c] = PxClamp((est + AVBD_MULTIWG_PRIMAL_BLOCK_DIM - 1u) / AVBD_MULTIWG_PRIMAL_BLOCK_DIM, 1u, (c < 2u) ? 64u : 32u);
 		}
-		const PxU32 iterCap = (mAvbdConfig.maxPositionIterationsCap > 0u) ? mAvbdConfig.maxPositionIterationsCap : 32u;
-		const PxU32 totalIters = PxClamp(plan.maxPositionIterations, 1u, iterCap);
 		for (PxU32 it = 0u; it < totalIters; ++it)
 		{
 			for (PxU32 c = 0u; c < AVBD_MULTIWG_PRIMAL_HEAD_CAP; ++c)

@@ -247,6 +247,14 @@ virtual PxCUresult moduleGetGlobal(CUdeviceptr *dptr, size_t *bytesize, CUmodule
 		// to the end-of-frame solver sync so BP -> NP -> Solver fuse into 1 submit.
 		virtual bool usesDeferredMidFrameSync() const { return false; }
 
+		// True when GPU narrowphase should write lost/found pair outputs directly
+		// into host-mapped pinned memory (eliminating extra DtoH copies + second
+		// mid-frame sync on WebGPU and Apple Silicon UMA Metal backends).
+		PX_FORCE_INLINE bool usesMappedLostFoundReadback() const
+		{
+			return usesWgslLayout() || usesDeferredMidFrameSync() || supportsUnifiedMemory();
+		}
+
 		// True when end-of-frame solver readbacks are overlapped 1 frame behind GPU.
 		virtual bool usesPipelinedReadback() const { return false; }
 

@@ -51,7 +51,7 @@ PARAM_GRID_DIM_X = 3
 PARAM_GROUP_DIM_3 = 4
 FLAG_BOOL = 1
 
-PATCH_REV = "metal3-v1"
+PATCH_REV = "metal3-v2"
 
 _RE_GP_CONST_PTR = re.compile(r"\b(GlobalParams_\w+)\s+constant\*")
 _RE_GP_KERNEL_PARAM = re.compile(
@@ -78,33 +78,57 @@ def find_slangc() -> Path:
     return local
 
 
-def detect_metal_toolchain() -> tuple[str | None, str]:
-    """Return (xcrun_path, metal_std) on macOS when Apple's Metal CLI toolchain exists."""
+def _xcrun_env(developer_dir: str | None) -> dict[str, str] | None:
+    if not developer_dir:
+        return None
+    env = dict(os.environ)
+    env["DEVELOPER_DIR"] = developer_dir
+    return env
+
+
+def detect_metal_toolchain() -> tuple[str | None, str, str | None]:
+    """Return (xcrun_path, metal_std, developer_dir) on macOS when Apple's Metal CLI toolchain exists."""
     if platform.system() != "Darwin":
-        return None, "metal3.0"
+        return None, "metal3.0", None
     xcrun = shutil.which("xcrun")
     if not xcrun:
-        return None, "metal3.0"
-    try:
-        r = subprocess.run(
-            [xcrun, "-sdk", "macosx", "-find", "metal"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
-        )
-        r2 = subprocess.run(
-            [xcrun, "-sdk", "macosx", "-find", "metallib"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15,
-        )
-        if r.returncode == 0 and r2.returncode == 0:
-            # Check whether metal3.1 is supported (Xcode 15+ / macOS 14+), else metal3.0
-            ver = subprocess.run(
-                [xcrun, "-sdk", "macosx", "metal", "--version"],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
+        return None, "metal3.0", None
+
+    candidates: list[str | None] = [None]
+    env_dev = os.environ.get("DEVELOPER_DIR")
+    if env_dev and Path(env_dev).is_dir():
+        candidates.append(env_dev)
+    for app_dev in (
+        "/Applications/Xcode.app/Contents/Developer",
+        "/Applications/Xcode-beta.app/Contents/Developer",
+    ):
+        if Path(app_dev).is_dir() and app_dev not in candidates:
+            candidates.append(app_dev)
+
+    for dev_dir in candidates:
+        env = _xcrun_env(dev_dir)
+        try:
+            r = subprocess.run(
+                [xcrun, "-sdk", "macosx", "-find", "metal"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=env,
             )
-            std = "metal3.1" if ("32023" in ver.stdout or "32024" in ver.stdout or "32025" in ver.stdout or "metal3.1" in ver.stdout or "Apple metal version 32" in ver.stdout) else "metal3.0"
-            return xcrun, std
-    except Exception:
-        pass
-    return None, "metal3.0"
+            r2 = subprocess.run(
+                [xcrun, "-sdk", "macosx", "-find", "metallib"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, env=env,
+            )
+            if r.returncode == 0 and r2.returncode == 0:
+                ver = subprocess.run(
+                    [xcrun, "-sdk", "macosx", "metal", "--version"],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15, env=env,
+                )
+                std = "metal3.1" if (
+                    "32023" in ver.stdout or "32024" in ver.stdout or "32025" in ver.stdout
+                    or "32026" in ver.stdout or "metal3.1" in ver.stdout or "Apple metal version 32" in ver.stdout
+                ) else "metal3.0"
+                return xcrun, std, dev_dir
+        except Exception:
+            continue
+    return None, "metal3.0", None
 
 
 def patch_msl_for_metal3(msl: str, ep_name: str) -> tuple[str, int]:
@@ -160,8 +184,8 @@ def patch_msl_for_metal3(msl: str, ep_name: str) -> tuple[str, int]:
     # 4. Static safety audits.
     if re.search(r"\bdouble\b", out):
         raise RuntimeError(f"{ep_name}: forbidden FP64 'double' in Metal MSL")
-    if re.search(r"\batomic_(?:u?long|float)\b", out):
-        raise RuntimeError(f"{ep_name}: unsupported atomic_ulong/atomic_float in Metal MSL")
+    if re.search(r"\batomic_u?long\b", out):
+        raise RuntimeError(f"{ep_name}: unsupported 64-bit atomic_ulong/atomic_long in Metal 3.0 MSL")
     if "[[buffer(1)]]" in out:
         raise RuntimeError(f"{ep_name}: unexpected residual [[buffer(1)]] after normalization")
     if re.search(r"\bGlobalParams_\d+\s+constant\*", out):
@@ -176,11 +200,13 @@ def patch_msl_for_metal3(msl: str, ep_name: str) -> tuple[str, int]:
 def compile_msl_to_metallib(
     xcrun: str,
     metal_std: str,
+    developer_dir: str | None,
     msl_path: Path,
     air_path: Path,
     lib_path: Path,
     ep_name: str,
 ) -> bytes:
+    env = _xcrun_env(developer_dir)
     cmd_air = [
         xcrun, "-sdk", "macosx", "metal",
         f"-std={metal_std}",
@@ -190,12 +216,12 @@ def compile_msl_to_metallib(
         "-c", str(msl_path),
         "-o", str(air_path),
     ]
-    r1 = subprocess.run(cmd_air, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    r1 = subprocess.run(cmd_air, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     if r1.returncode != 0:
         raise RuntimeError(f"xcrun metal failed for {ep_name}:\n{r1.stdout}")
 
     cmd_lib = [xcrun, "-sdk", "macosx", "metallib", str(air_path), "-o", str(lib_path)]
-    r2 = subprocess.run(cmd_lib, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    r2 = subprocess.run(cmd_lib, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     if r2.returncode != 0:
         raise RuntimeError(f"xcrun metallib failed for {ep_name}:\n{r2.stdout}")
     return lib_path.read_bytes()
@@ -212,6 +238,7 @@ def compile_single_entry(
     cache_dir: Path,
     xcrun: str | None,
     metal_std: str,
+    developer_dir: str | None,
 ) -> tuple[int, tuple[bytes, int, int, list[dict]]]:
     mode_tag = f"lib-{metal_std}" if xcrun else "msl"
     key = hashlib.sha256(
@@ -237,7 +264,7 @@ def compile_single_entry(
             "-fp-mode", "precise",
             "-DPXG_TARGET_METAL=1",
             "-DPXG_WGSL=0",
-            "-DPXG_NO_FLOAT_ATOMIC=1",
+            "-DPXG_NO_FLOAT_ATOMIC=0",
             "-entry", ep_name,
             "-stage", "compute",
             "-o", str(raw_msl),
@@ -252,7 +279,7 @@ def compile_single_entry(
         raw_msl.unlink(missing_ok=True)
 
         if xcrun:
-            compile_msl_to_metallib(xcrun, metal_std, msl_path, air_path, lib_path, ep_name)
+            compile_msl_to_metallib(xcrun, metal_std, developer_dir, msl_path, air_path, lib_path, ep_name)
             air_path.unlink(missing_ok=True)
 
         meta_path.write_text(json.dumps({"flags": tu_flags, "format": blob_format}), encoding="ascii")
@@ -336,12 +363,14 @@ def main() -> int:
 
     xcrun = None
     metal_std = args.metal_std or "metal3.0"
+    developer_dir = None
     skip_metallib = args.msl_only or os.environ.get("PXG_METALPAK_NO_METALLIB", "0") in ("1", "true", "TRUE")
     if not skip_metallib:
-        det_xcrun, det_std = detect_metal_toolchain()
+        det_xcrun, det_std, det_dev = detect_metal_toolchain()
         if det_xcrun:
             xcrun = det_xcrun
             metal_std = args.metal_std or det_std
+            developer_dir = det_dev
         elif args.compile_metallib:
             raise SystemExit("--compile-metallib requested, but xcrun metal/metallib was not found")
 
@@ -364,7 +393,7 @@ def main() -> int:
         futs = [
             pool.submit(
                 compile_single_entry,
-                idx, slangc, mod, tu, ep_name, wg_dims, dep_hash, cache_dir, xcrun, metal_std
+                idx, slangc, mod, tu, ep_name, wg_dims, dep_hash, cache_dir, xcrun, metal_std, developer_dir
             )
             for idx, (mod, tu, ep_name, wg_dims, dep_hash) in enumerate(work_items)
         ]
