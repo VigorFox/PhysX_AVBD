@@ -14,7 +14,15 @@
 
 static const uint PXG_RADIX_SIZE = 16u;
 static const uint PXG_RADIX_ACCUM_SIZE = 8u;
+#if defined(PXG_TARGET_METAL)
+// Apple Silicon (e.g. M4 AGX) hits a ~680x register-spill cliff at 1024 threads/TG
+// for high-register radix-sort kernels. 512 threads/TG keeps PXG_WARP_PERBLOCK_SIZE
+// == PXG_RADIX_SIZE == 16, halves threadgroup memory (~11 KB), eliminates spilling,
+// and produces the exact same 16x32 gRadixCount layout.
+static const uint PXG_RADIX_SORT_BLOCK = 512u;
+#else
 static const uint PXG_RADIX_SORT_BLOCK = 1024u;
+#endif
 static const uint PXG_RADIX_SORT_GRID = 32u;
 static const uint PXG_WARP_PERBLOCK_SIZE = PXG_RADIX_SORT_BLOCK / PXG_WARP_SIZE;
 
@@ -883,7 +891,11 @@ void radixSortMultiCalculateRanksLaunchWithCount(uint desc, uint numKeys, uint g
 #else
 
 [shader("compute")]
+#if defined(PXG_TARGET_METAL)
+[numthreads(512, 1, 1)]
+#else
 [numthreads(1024, 1, 1)]
+#endif
 void radixSortMultiBlockLaunch(PxgRadixSortBlockDesc* desc, uint gStartBit, uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
@@ -897,7 +909,11 @@ void radixSortMultiBlockLaunch(PxgRadixSortBlockDesc* desc, uint gStartBit, uint
 }
 
 [shader("compute")]
+#if defined(PXG_TARGET_METAL)
+[numthreads(512, 1, 1)]
+#else
 [numthreads(1024, 1, 1)]
+#endif
 void radixSortMultiCalculateRanksLaunch(PxgRadixSortBlockDesc* desc, uint gStartBit, uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
@@ -914,7 +930,11 @@ void radixSortMultiCalculateRanksLaunch(PxgRadixSortBlockDesc* desc, uint gStart
 }
 
 [shader("compute")]
+#if defined(PXG_TARGET_METAL)
+[numthreads(512, 1, 1)]
+#else
 [numthreads(1024, 1, 1)]
+#endif
 void radixSortMultiBlockLaunchWithoutCount(PxgRadixSortDesc* desc, uint gStartBit, uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
@@ -926,7 +946,11 @@ void radixSortMultiBlockLaunchWithoutCount(PxgRadixSortDesc* desc, uint gStartBi
 }
 
 [shader("compute")]
+#if defined(PXG_TARGET_METAL)
+[numthreads(512, 1, 1)]
+#else
 [numthreads(1024, 1, 1)]
+#endif
 void radixSortMultiCalculateRanksLaunchWithoutCount(PxgRadixSortDesc* desc, uint gStartBit,
     uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
@@ -941,7 +965,11 @@ void radixSortMultiCalculateRanksLaunchWithoutCount(PxgRadixSortDesc* desc, uint
 }
 
 [shader("compute")]
+#if defined(PXG_TARGET_METAL)
+[numthreads(512, 1, 1)]
+#else
 [numthreads(1024, 1, 1)]
+#endif
 void radixSortMultiBlockLaunchWithCount(PxgRadixSortDesc* desc, uint numKeys, uint gStartBit,
     uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
@@ -953,7 +981,11 @@ void radixSortMultiBlockLaunchWithCount(PxgRadixSortDesc* desc, uint numKeys, ui
 }
 
 [shader("compute")]
+#if defined(PXG_TARGET_METAL)
+[numthreads(512, 1, 1)]
+#else
 [numthreads(1024, 1, 1)]
+#endif
 void radixSortMultiCalculateRanksLaunchWithCount(PxgRadixSortDesc* desc, uint numKeys, uint gStartBit,
     uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {

@@ -209,12 +209,15 @@ namespace physx
 					ctx->setMappedHostGpuToCpuOnly(mLostFoundPairsOutputDataMapped.begin(), true);
 				}
 				mLostFoundPairsOutputDataMapped.forceSize_Unsafe(elemCount);
+				const PxU32 oldCmsSz = mLostFoundPairsCmsMapped.size();
 				if(elemCount > mLostFoundPairsCmsMapped.capacity())
 				{
 					mLostFoundPairsCmsMapped.reserve(elemCount);
 					ctx->setMappedHostGpuToCpuOnly(mLostFoundPairsCmsMapped.begin(), true);
 				}
 				mLostFoundPairsCmsMapped.forceSize_Unsafe(elemCount);
+				if(elemCount > oldCmsSz)
+					PxMemZero(mLostFoundPairsCmsMapped.begin() + oldCmsSz, (elemCount - oldCmsSz) * sizeof(PxsContactManager*));
 			}
 			else
 			{

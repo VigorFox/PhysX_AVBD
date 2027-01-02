@@ -1010,7 +1010,7 @@ void avbdGpuFeatherstoneInitCoopLaunch(
 
     for (uint jid = tid; jid < jobs.count; jid += 128u)
     {
-        if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u && !avbdGenRefreshJointSpv(jobs, iter, jid, true, dt, invDt))
+        if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u && !avbdGenRefreshJointSpv(jobsPtr, &sharedDesc->iterativeData, jid, true, dt, invDt))
             pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
     }
     pxgStorageGroupBarrier();
@@ -1096,7 +1096,7 @@ void avbdGpuFeatherstoneStepCoopLaunch(
                     const uint bodyId = isOverflow ? jobs.genOverflowBodies[k] : jobs.genColorBodies[k];
                     if (iter.bodiesCold[bodyId].pairLane == 0u)
                         continue;
-                    if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
+                    if (!avbdGenSolvePrimalBodySpv(jobsPtr, &sharedDesc->iterativeData, bodyId, poses, invH2))
                         pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
                 }
             }
@@ -1110,7 +1110,7 @@ void avbdGpuFeatherstoneStepCoopLaunch(
 
         for (uint jid = tid; jid < jobs.count; jid += 128u)
         {
-            if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u && !avbdGenRefreshJointSpv(jobs, iter, jid, false, dt, invDt))
+            if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u && !avbdGenRefreshJointSpv(jobsPtr, &sharedDesc->iterativeData, jid, false, dt, invDt))
                 pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
         }
         pxgStorageGroupBarrier();
@@ -1121,13 +1121,13 @@ void avbdGpuFeatherstoneStepCoopLaunch(
             if ((rFlags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
                 continue;
             if ((rFlags & AVBD_GPU_ROW_FS_SELF) == 0u)
-                avbdUpdateDualRowSpv(r, poses, iter, dt);
+                avbdUpdateDualRowSpv(r, poses, &sharedDesc->iterativeData, dt);
             else if (sw + 1u == sweeps)
                 avbdFsSolveSelfContactSpv(iter, r, dt, invDt);
         }
         for (uint jid = tid; jid < jobs.count; jid += 128u)
         {
-            if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u && !avbdGenUpdateJointDualSpv(jobs, iter, jid, invH2))
+            if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u && !avbdGenUpdateJointDualSpv(jobsPtr, &sharedDesc->iterativeData, jid, invH2))
                 pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
         }
         pxgStorageGroupBarrier();
@@ -1625,29 +1625,29 @@ void avbdGpuFeatherstoneStepPrimalColorLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
-        iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
-    if (colorIdx >= jobs.state->numGenColors)
+    if (colorIdx >= jobs->state->numGenColors)
         return;
 
     const float invDt = sharedDesc->invDtF32;
     const float invH2 = invDt * invDt;
     const uint tid = gid.x * 128u + gtid.x;
     const uint stride = max(128u, pxgGridDimX() * 128u);
-    const uint cBegin = jobs.genColorOffsets[colorIdx];
-    const uint cEnd = jobs.genColorOffsets[colorIdx + 1u];
-    AvbdGpuLivePose* poses = iter.livePoses;
+    const uint cBegin = jobs->genColorOffsets[colorIdx];
+    const uint cEnd = jobs->genColorOffsets[colorIdx + 1u];
+    AvbdGpuLivePose* poses = iter->livePoses;
 
     for (uint k = cBegin + tid; k < cEnd; k += stride)
     {
-        const uint bodyId = jobs.genColorBodies[k];
-        if (iter.bodiesCold[bodyId].pairLane == 0u)
+        const uint bodyId = jobs->genColorBodies[k];
+        if (iter->bodiesCold[bodyId].pairLane == 0u)
             continue;
         if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
-            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+            pxgAtomicOr(&iter->counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
     }
 }
 
@@ -1659,33 +1659,33 @@ void avbdGpuFeatherstoneStepPrimalTailLaunch(
     uint startColor,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
-        iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
 
-    const uint numColors = jobs.state->numGenColors;
-    const uint overflowCount = jobs.state->genOverflowCount;
+    const uint numColors = jobs->state->numGenColors;
+    const uint overflowCount = jobs->state->genOverflowCount;
     if (startColor >= numColors && overflowCount == 0u)
         return;
 
     const float invDt = sharedDesc->invDtF32;
     const float invH2 = invDt * invDt;
     const uint tid = gtid.x;
-    AvbdGpuLivePose* poses = iter.livePoses;
+    AvbdGpuLivePose* poses = iter->livePoses;
 
     for (uint c = startColor; c < numColors; ++c)
     {
-        const uint cBegin = jobs.genColorOffsets[c];
-        const uint cEnd = jobs.genColorOffsets[c + 1u];
+        const uint cBegin = jobs->genColorOffsets[c];
+        const uint cEnd = jobs->genColorOffsets[c + 1u];
         for (uint k = cBegin + tid; k < cEnd; k += 128u)
         {
-            const uint bodyId = jobs.genColorBodies[k];
-            if (iter.bodiesCold[bodyId].pairLane == 0u)
+            const uint bodyId = jobs->genColorBodies[k];
+            if (iter->bodiesCold[bodyId].pairLane == 0u)
                 continue;
             if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
-                pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+                pxgAtomicOr(&iter->counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
         }
         pxgStorageGroupBarrier();
     }
@@ -1693,11 +1693,11 @@ void avbdGpuFeatherstoneStepPrimalTailLaunch(
     {
         for (uint k = 0u; k < overflowCount; ++k)
         {
-            const uint bodyId = jobs.genOverflowBodies[k];
-            if (iter.bodiesCold[bodyId].pairLane == 0u)
+            const uint bodyId = jobs->genOverflowBodies[k];
+            if (iter->bodiesCold[bodyId].pairLane == 0u)
                 continue;
             if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
-                pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+                pxgAtomicOr(&iter->counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
         }
     }
 }
@@ -1710,21 +1710,22 @@ void avbdGpuFeatherstoneStepRefreshLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
-        iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
 
     const float dt = sharedDesc->dt;
     const float invDt = sharedDesc->invDtF32;
     const uint tid = gid.x * 128u + gtid.x;
     const uint stride = max(128u, pxgGridDimX() * 128u);
-    for (uint jid = tid; jid < jobs.count; jid += stride)
+    const uint jCount = jobs->count;
+    for (uint jid = tid; jid < jCount; jid += stride)
     {
-        if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u &&
+        if ((jobs->work[jid].flags & AVBD_WORK_FS_LOOP) == 0u &&
             !avbdGenRefreshJointSpv(jobs, iter, jid, false, dt, invDt))
-            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+            pxgAtomicOr(&iter->counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
     }
 }
 
@@ -1737,35 +1738,36 @@ void avbdGpuFeatherstoneStepDualLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
-        iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_GENERAL_COLORED ||
+        iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
 
-    const uint numRows = iter.counters->words[0];
+    const uint numRows = iter->counters->words[0];
     const float dt = sharedDesc->dt;
     const float invDt = sharedDesc->invDtF32;
     const float invH2 = invDt * invDt;
     const uint tid = gid.x * 128u + gtid.x;
     const uint stride = max(128u, pxgGridDimX() * 128u);
-    AvbdGpuLivePose* poses = iter.livePoses;
+    AvbdGpuLivePose* poses = iter->livePoses;
 
     for (uint r = tid; r < numRows; r += stride)
     {
-        const uint rFlags = iter.rowsPrimal[r].flags;
+        const uint rFlags = iter->rowsPrimal[r].flags;
         if ((rFlags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
             continue;
         if ((rFlags & AVBD_GPU_ROW_FS_SELF) == 0u)
             avbdUpdateDualRowSpv(r, poses, iter, dt);
         else if (isLastSweep != 0u)
-            avbdFsSolveSelfContactSpv(iter, r, dt, invDt);
+            avbdFsSolveSelfContactSpv(*iter, r, dt, invDt);
     }
-    for (uint jid = tid; jid < jobs.count; jid += stride)
+    const uint jCount = jobs->count;
+    for (uint jid = tid; jid < jCount; jid += stride)
     {
-        if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u &&
+        if ((jobs->work[jid].flags & AVBD_WORK_FS_LOOP) == 0u &&
             !avbdGenUpdateJointDualSpv(jobs, iter, jid, invH2))
-            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+            pxgAtomicOr(&iter->counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
     }
 }
 
@@ -2106,7 +2108,7 @@ void avbdGpuFeatherstoneStaticStepHarvestLaunch(
         return;
     }
     for (uint s = cBegin; s < cEnd; ++s)
-        avbdUpdateDualRowSpv(iter.bodyRowIndices[s], poses, iter, dt);
+        avbdUpdateDualRowSpv(iter.bodyRowIndices[s], poses, &sharedDesc->iterativeData, dt);
 
     const AvbdGpuLivePose lp = poses[b];
     const PxgVec3 dp = lp.p - proxy->fsPos;
@@ -2193,7 +2195,7 @@ void avbdGpuFsInitPrepLaunch(
     const float invDt = sharedDesc->invDtF32;
     for (uint jid = gIdx; jid < jobs.count; jid += totalThreads)
     {
-        if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u && !avbdGenRefreshJointSpv(jobs, iter, jid, true, dt, invDt))
+        if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u && !avbdGenRefreshJointSpv(jobsPtr, &sharedDesc->iterativeData, jid, true, dt, invDt))
             pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
     }
 }
@@ -2293,13 +2295,13 @@ void avbdGpuFsUpdateDualsLaunch(
         if ((rFlags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
             continue;
         if ((rFlags & AVBD_GPU_ROW_FS_SELF) == 0u)
-            avbdUpdateDualRowSpv(r, iter.livePoses, iter, dt);
+            avbdUpdateDualRowSpv(r, iter.livePoses, &sharedDesc->iterativeData, dt);
         else if (isLastSweep != 0u)
             avbdFsSolveSelfContactSpv(iter, r, dt, invDt);
     }
     for (uint jid = gIdx; jid < jobs.count; jid += totalThreads)
     {
-        if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u && !avbdGenUpdateJointDualSpv(jobs, iter, jid, invH2))
+        if ((jobs.work[jid].flags & AVBD_WORK_FS_LOOP) == 0u && !avbdGenUpdateJointDualSpv(jobsPtr, &sharedDesc->iterativeData, jid, invH2))
             pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
     }
 }

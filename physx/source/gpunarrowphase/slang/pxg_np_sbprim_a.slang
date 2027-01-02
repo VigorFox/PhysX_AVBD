@@ -797,7 +797,7 @@ void pxgSbParticleCollision(float toleranceLength, PxgContactManagerInput* cmInp
 
 #if !PXG_WGSL
 [shader("compute")]
-[numthreads(32, 2, 1)]
+[numthreads(256, 1, 1)]
 void sb_psContactGenLaunch(
     float tolerenceLength,
     PxgContactManagerInput* cmInputs,
@@ -1498,7 +1498,7 @@ void pxgSbParticleCollisionWgsl(float toleranceLength, uint cmInputs, uint4 curP
 }
 
 [shader("compute")]
-[numthreads(32, 2, 1)]
+[numthreads(256, 1, 1)]
 void sb_psContactGenLaunch(
     float tolerenceLength,
     uint cmInputs,

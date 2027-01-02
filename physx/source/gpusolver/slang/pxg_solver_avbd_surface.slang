@@ -4475,7 +4475,11 @@ void avbdGpuSurfaceIterNodeLaunch(
 }
 
 [shader("compute")]
+#if defined(PXG_TARGET_METAL)
+[numthreads(32, 1, 1)]
+#else
 [numthreads(64, 1, 1)]
+#endif
 void avbdGpuSurfaceIterNodeLeanLaunch(
     PxgSolverSharedDescAvbd* sharedDesc,
     AvbdSurfTableSpv* tablePtr,
@@ -4489,8 +4493,13 @@ void avbdGpuSurfaceIterNodeLeanLaunch(
         return;
     const AvbdSurfClothViewSpv cloth = avbdSurfLdClothSpv(cloths, table->slot);
     const float dt = sharedDesc->dt;
+#if defined(PXG_TARGET_METAL)
+    const uint tid = gid.x * 32u + gtid.x;
+    const uint stride = max(32u, pxgGridDimX() * 32u);
+#else
     const uint tid = gid.x * 64u + gtid.x;
     const uint stride = max(64u, pxgGridDimX() * 64u);
+#endif
     const uint beg = table->colorEnds[colorIdx];
     const uint end = table->colorEnds[colorIdx + 1u];
     for (uint j = beg + tid; j < end; j += stride)

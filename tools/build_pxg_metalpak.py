@@ -51,7 +51,7 @@ PARAM_GRID_DIM_X = 3
 PARAM_GROUP_DIM_3 = 4
 FLAG_BOOL = 1
 
-PATCH_REV = "metal3-v2"
+PATCH_REV = "metal3-v3-fma"
 
 _RE_GP_CONST_PTR = re.compile(r"\b(GlobalParams_\w+)\s+constant\*")
 _RE_GP_KERNEL_PARAM = re.compile(
@@ -186,6 +186,8 @@ def patch_msl_for_metal3(msl: str, ep_name: str) -> tuple[str, int]:
         raise RuntimeError(f"{ep_name}: forbidden FP64 'double' in Metal MSL")
     if re.search(r"\batomic_u?long\b", out):
         raise RuntimeError(f"{ep_name}: unsupported 64-bit atomic_ulong/atomic_long in Metal 3.0 MSL")
+    if re.search(r"\batomic_\w+\s+thread\s*\*", out):
+        raise RuntimeError(f"{ep_name}: atomic on thread-local stack copy (vector-element &vec.x bug) in Metal MSL")
     if "[[buffer(1)]]" in out:
         raise RuntimeError(f"{ep_name}: unexpected residual [[buffer(1)]] after normalization")
     if re.search(r"\bGlobalParams_\d+\s+constant\*", out):
@@ -211,6 +213,7 @@ def compile_msl_to_metallib(
         xcrun, "-sdk", "macosx", "metal",
         f"-std={metal_std}",
         "-fno-fast-math",
+        "-ffp-contract=fast",
         "-Wno-unused-variable",
         "-Wno-unused-parameter",
         "-c", str(msl_path),
@@ -389,17 +392,26 @@ def main() -> int:
             work_items.append((mod, tu, ep_name, wg_dims, dep_hash))
 
     flat_chunks: list[tuple[bytes, int, int, list[dict]]] = [None] * len(work_items)  # type: ignore
+    errors: list[tuple[str, str]] = []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futs = [
-            pool.submit(
+            (ep_name, pool.submit(
                 compile_single_entry,
                 idx, slangc, mod, tu, ep_name, wg_dims, dep_hash, cache_dir, xcrun, metal_std, developer_dir
-            )
+            ))
             for idx, (mod, tu, ep_name, wg_dims, dep_hash) in enumerate(work_items)
         ]
-        for fut in futs:
-            idx, chunk = fut.result()
-            flat_chunks[idx] = chunk
+        for ep_name, fut in futs:
+            try:
+                idx, chunk = fut.result()
+                flat_chunks[idx] = chunk
+            except Exception as exc:
+                errors.append((ep_name, str(exc)))
+    if errors:
+        print(f"build_pxg_metalpak: {len(errors)}/{len(work_items)} kernels failed:", file=sys.stderr)
+        for ep_name, msg in errors:
+            print(f"\n--- FAIL: {ep_name} ---\n{msg}", file=sys.stderr)
+        raise SystemExit(1)
 
     tu_table = bytearray()
     blob_data = bytearray()

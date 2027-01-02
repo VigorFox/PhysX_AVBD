@@ -32,17 +32,19 @@ cmake_minimum_required(VERSION 3.21)
 
 set(PHYSX_PRESET "" CACHE STRING "PhysX build preset (e.g., vc17win64, linux-gcc, vc17win64-cpu-only)")
 
-# GPU options must be set before project() to determine CUDA language requirement
-option(PX_GENERATE_GPU_PROJECTS "Generate GPU projects" ON)
-option(PX_PHYSX_GPU_SLANG "Build PhysXGpu via Slang (Vulkan/WebGPU) without requiring CUDA" OFF)
-
-# Apply preset switches (PX_GENERATE_GPU_PROJECTS, etc.) BEFORE project() so that
-# cpu-only presets can disable CUDA without requiring a separate command-line flag.
+# Apply preset switches (PX_GENERATE_GPU_PROJECTS, PX_PHYSX_GPU_SLANG, etc.) BEFORE
+# declaring default option() values and BEFORE project() so presets can disable CUDA or
+# enable Slang GPU without being shadowed by option() cache defaults, while explicit -D
+# command-line flags still take precedence over presets.
 # Parameters (CMAKE_INSTALL_PREFIX) are applied in phase 2 after project().
 if(PHYSX_PRESET)
   include("${CMAKE_CURRENT_LIST_DIR}/buildtools/cmake/PhysXPresets.cmake")
   physx_apply_preset_switches(${PHYSX_PRESET})
 endif()
+
+# GPU options must be set before project() to determine CUDA language requirement
+option(PX_GENERATE_GPU_PROJECTS "Generate GPU projects" ON)
+option(PX_PHYSX_GPU_SLANG "Build PhysXGpu via Slang (Vulkan/Metal/WebGPU) without requiring CUDA" OFF)
 
 # Detect top-level before project() - PROJECT_IS_TOP_LEVEL is only available
 # after project() is called, so we check manually here.

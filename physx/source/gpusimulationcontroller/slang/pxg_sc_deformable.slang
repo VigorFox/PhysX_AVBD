@@ -633,9 +633,7 @@ void pxgScSbExtractRotationAPD(PxgMat33 F, inout PxgQuat q, int maxIter)
 // AtomicAdd(float4&, PxVec3): accumulate the xyz components.
 void pxgScAtomicAddVec3(float4* target, PxgVec3 v)
 {
-    pxgAtomicAdd(&target->x, v.x);
-    pxgAtomicAdd(&target->y, v.y);
-    pxgAtomicAdd(&target->z, v.z);
+    pxgAtomicAddFloat4XYZ(target, v);
 }
 
 void pxgScUpdateTetPositionDelta(float4* outputDeltaPositions, uint4 tetVertIndices, PxgVec3 deltaPosition,

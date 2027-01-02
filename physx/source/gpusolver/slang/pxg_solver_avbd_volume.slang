@@ -2868,7 +2868,7 @@ void avbdGpuVolumeMacroBalanceLaunch(
                             float rhsRb[6]; for (uint z = 0u; z < 6u; ++z) rhsRb[z] = 0.0f;
                             const uint cBegin = iter.bodyOffsets[targetRb];
                             for (uint slot = 0u; slot < rc; ++slot)
-                                avbdAccumPrimalContactRowSpv(targetRb, poseR, iter.livePoses, iter, iter.bodyRowIndices[cBegin + slot], hRb, rhsRb);
+                                avbdAccumPrimalContactRowSpv(targetRb, poseR, iter.livePoses, &sharedDesc->iterativeData, iter.bodyRowIndices[cBegin + slot], hRb, rhsRb);
                             for (uint a = 0u; a < 6u; ++a)
                             {
                                 rhs12[6u + a] += rhsRb[a];

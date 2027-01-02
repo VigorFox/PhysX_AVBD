@@ -332,17 +332,12 @@ uint pxgFcReadVelocitiesTGS(PxgVelocityReader reader, PxgNodeIndex rigidId, out 
 
 void pxgFcAtomicAddVec3Only(float4* target, PxgVec3 v)
 {
-    pxgAtomicAdd(&target->x, v.x);
-    pxgAtomicAdd(&target->y, v.y);
-    pxgAtomicAdd(&target->z, v.z);
+    pxgAtomicAddFloat4XYZ(target, v);
 }
 
 void pxgFcAtomicAddVec3W(float4* target, PxgVec3 v, float w)
 {
-    pxgAtomicAdd(&target->x, v.x);
-    pxgAtomicAdd(&target->y, v.y);
-    pxgAtomicAdd(&target->z, v.z);
-    pxgAtomicAdd(&target->w, w);
+    pxgAtomicAddFloat4XYZW(target, v, w);
 }
 
 bool pxgFcIsZero(PxgVec3 v) { return v.x == 0.0f && v.y == 0.0f && v.z == 0.0f; }
@@ -744,9 +739,7 @@ void pxgFcFemCollisionWriteCloth(FEMCollision c, PxgFEMCloth* cloth, uint elemen
             if (pxgGet(c.deformableVertexInvMasses, it) > 0.0f)
             {
                 const PxgVec3 dP = deltaPos * (pxgGet(c.deformableVertexInvMasses, it) * bcPtr[it]);
-                pxgAtomicAdd(&cloth->mDeltaPos[triVertices[it]].x, dP.x);
-                pxgAtomicAdd(&cloth->mDeltaPos[triVertices[it]].y, dP.y);
-                pxgAtomicAdd(&cloth->mDeltaPos[triVertices[it]].z, dP.z);
+                pxgAtomicAddFloat4XYZ(&cloth->mDeltaPos[triVertices[it]], dP);
             }
         }
     }
@@ -755,9 +748,7 @@ void pxgFcFemCollisionWriteCloth(FEMCollision c, PxgFEMCloth* cloth, uint elemen
         if (c.deformableVertexInvMasses.x > 0.0f)
         {
             const PxgVec3 dP = deltaPos * c.deformableVertexInvMasses.x;
-            pxgAtomicAdd(&cloth->mDeltaPos[elementId].x, dP.x);
-            pxgAtomicAdd(&cloth->mDeltaPos[elementId].y, dP.y);
-            pxgAtomicAdd(&cloth->mDeltaPos[elementId].z, dP.z);
+            pxgAtomicAddFloat4XYZ(&cloth->mDeltaPos[elementId], dP);
         }
     }
 }

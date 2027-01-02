@@ -2682,6 +2682,8 @@ void prepareLostFoundPairs_Stage1(uint inputFlagsArray, uint tempRunsumArray,
         if (threadIndex < totalCount)
             pxgArenaSetU(tempRunsumArray + threadIndex * 4u,
                 res + (pxgGjkScanCrossWarpAccumulator[warpIndexInBlock] + prevAccum));
+
+        GroupMemoryBarrierWithGroupSync();
     }
 
     if ((groupThreadId.y * PXG_WARP_SIZE + groupThreadId.x) ==
@@ -2752,6 +2754,8 @@ void prepareLostFoundPairs_Stage1(uint* inputFlagsArray, uint* tempRunsumArray,
         if (threadIndex < totalCount)
             tempRunsumArray[threadIndex] = res +
                 (pxgGjkScanCrossWarpAccumulator[warpIndexInBlock] + prevAccum);
+
+        GroupMemoryBarrierWithGroupSync();
     }
 
     if ((groupThreadId.y * PXG_WARP_SIZE + groupThreadId.x) ==
@@ -6397,15 +6401,15 @@ struct PxgTriTriGjkBuffers : IPxgGjkBuffers
     bool isOutputDegenerate() { return pxgTriTriGjkOutput[warpIndex].degenerate != 0u; }
 };
 
-void pxgReadTriangleMeshInto(uint8_t* trimeshGeomPtr, PxgTriangleMesh* mesh)
+void pxgReadTriangleMeshInto(uint8_t* trimeshGeomPtr, out PxgTriangleMesh mesh)
 {
     PxgBV32DataPacked* bv32PackedNodes;
     float4* trimeshVerts;
     uint4* trimeshTriIndices;
     pxgReadTriangleMesh2(trimeshGeomPtr, bv32PackedNodes, trimeshVerts, trimeshTriIndices);
-    mesh->bv32PackedNodes = (uint64_t)bv32PackedNodes;
-    mesh->trimeshVerts = trimeshVerts;
-    mesh->indices = trimeshTriIndices;
+    mesh.bv32PackedNodes = (uint64_t)bv32PackedNodes;
+    mesh.trimeshVerts = trimeshVerts;
+    mesh.indices = trimeshTriIndices;
 }
 
 #if PXG_WGSL
@@ -6565,8 +6569,8 @@ void triangleTriangleOverlaps(uint numWorkItems, PxgContactManagerInput* cmInput
     pxgCachedTransformReadWarp(transform0, transformCache + transformCacheRef0);
     pxgCachedTransformReadWarp(transform1, transformCache + transformCacheRef1);
     pxgWaveBarrier();
-    pxgReadTriangleMeshInto((uint8_t*)shape0.hullOrMeshPtr, &mesh0);
-    pxgReadTriangleMeshInto((uint8_t*)shape1.hullOrMeshPtr, &mesh1);
+    pxgReadTriangleMeshInto((uint8_t*)shape0.hullOrMeshPtr, mesh0);
+    pxgReadTriangleMeshInto((uint8_t*)shape1.hullOrMeshPtr, mesh1);
 
     const float contactDistance = contactDistances[transformCacheRef0] +
         contactDistances[transformCacheRef1];

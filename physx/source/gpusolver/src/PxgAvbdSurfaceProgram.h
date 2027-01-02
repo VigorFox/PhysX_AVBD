@@ -1940,9 +1940,12 @@ public:
 				{
 					if (useLean)
 					{
-						const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 63u) / 64u, 1u, 2048u);
+						// On Apple Silicon Metal, 1 SIMD-group (32 lanes) doubles workgroup count across
+						// GPU cores for mid-sized cloths (e.g. 32x32 = 272 verts/color -> 9 WGs vs 5 WGs).
+						const PxU32 leanThreads = solver.mCudaContext->usesMetalBackend() ? 32u : 64u;
+						const PxU32 blocks = PxClamp((PxMax(1u, workItems) + leanThreads - 1u) / leanThreads, 1u, 2048u);
 						void* args[] = { &solver.mSharedDescd, &tablePtr, &clothBuffer, &colorIdx };
-						return check(solver.mCudaContext->launchKernel(surfaceIterNodeLean, blocks, 1u, 1u, 64u, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface iter node lean");
+						return check(solver.mCudaContext->launchKernel(surfaceIterNodeLean, blocks, 1u, 1u, leanThreads, 1u, 1u, 0u, solver.mStream, args, NULL, PX_FL), "surface iter node lean");
 					}
 					const PxU32 blocks = PxClamp((PxMax(1u, workItems) + 127u) / 128u, 1u, 1024u);
 					PxU32 phase1 = 1u;

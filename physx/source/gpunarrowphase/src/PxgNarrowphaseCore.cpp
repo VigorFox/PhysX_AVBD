@@ -364,6 +364,10 @@ void PxgGpuNarrowphaseCore::compactLostFoundPairs(PxgGpuContactManagers& gpuMana
 	const bool mappedLostFound = mCudaContext->usesMappedLostFoundReadback();
 	if (mappedLostFound)
 	{
+		// Size mapped lost/found buffers right before compacting (after any prior frame's
+		// deferred NP readback has already been snapshotted) so appendContactManagersGpu()
+		// never reallocates them out from under an in-flight deferred compact kernel.
+		gpuManagers.allocateLostFoundPairs(mCudaContext, 2u * numTests, PX_FL);
 		// Stage2 compacts up to 2 * numTests entries: touch-change pairs [0..count.x)
 		// followed by patch-change pairs [count.x..count.y). Sync the full 2 * numTests range.
 		mCudaContext->setMappedHostGpuToCpuOnly(gpuManagers.mLostFoundPairsOutputDataMapped.begin(), true);
@@ -1627,8 +1631,8 @@ void PxgGpuNarrowphaseCore::snapshotDeferredNpIfNeeded(bool append)
 	const PxU64 curGen = mCudaContext->getCompletedReadbackGeneration();
 	if (curGen == mLastConsumedNpReadbackGen)
 	{
-		if (!append)
-			mDeferredNpSnapshotTaken = true;
+		// The deferred frame's GPU work has not completed yet; do NOT mark
+		// mDeferredNpSnapshotTaken = true, or the completed data would be skipped!
 		return;
 	}
 	mLastConsumedNpReadbackGen = curGen;
@@ -1914,6 +1918,7 @@ void PxgGpuNarrowphaseCore::fetchNarrowPhaseResults(
 		mHasPrevDeferredNp = false;
 		mDeferredNpPending = true;
 		mDeferredNpSnapshotTaken = false;
+		mLastConsumedNpReadbackGen = mCudaContext->getCompletedReadbackGeneration();
 		PxMemZero(mBucketRanThisFrame, sizeof(mBucketRanThisFrame));
 		mRemovedCmsPrevFrame.clear();
 		for (PxHashSet<const PxsContactManager*>::Iterator it = mRemovedCmsThisFrame.getIterator(); !it.done(); ++it)
@@ -8567,7 +8572,8 @@ void PxgGpuNarrowphaseCore::appendContactManagersGpu(PxU32 nbExistingManagers, P
 	const PxU32 oldSize = nbExistingManagers;
 	const PxU32 newSize = nbNewManagers + oldSize;
 
-	gpuContactManagers.allocateLostFoundPairs(mCudaContext, 2 * newSize, PX_FL);
+	if (!mCudaContext->usesMappedLostFoundReadback())
+		gpuContactManagers.allocateLostFoundPairs(mCudaContext, 2 * newSize, PX_FL);
 
 	gpuContactManagers.mTempRunsumArray.allocate(2 * newSize * sizeof(PxU32), PX_FL);
 	gpuContactManagers.mTempRunsumArray2.allocate(2 * newSize * sizeof(PxU32), PX_FL);
@@ -8650,6 +8656,7 @@ void PxgGpuNarrowphaseCore::prepareTempContactManagers(PxgGpuContactManagers& gp
 	gpuManagers.mRestDistances.allocate(sizeof(PxReal) * nbNewManagers, PX_FL);
 	gpuManagers.mTorsionalProperties.allocate(sizeof(PxsTorsionalFrictionData) * nbNewManagers, PX_FL);
 
+	snapshotDeferredNpIfNeeded();
 	gpuManagers.allocateLostFoundPairs(mCudaContext, 2 * nbNewManagers, PX_FL);
 	gpuManagers.mTempRunsumArray.allocate(2 * nbNewManagers * sizeof(PxU32), PX_FL);
 	gpuManagers.mTempRunsumArray2.allocate(2 * nbNewManagers * sizeof(PxU32), PX_FL);
@@ -8706,6 +8713,7 @@ void PxgGpuNarrowphaseCore::prepareTempContactManagers(PxgGpuContactManagers& gp
 	gpuManagers.mTorsionalProperties.allocate(sizeof(PxsTorsionalFrictionData) * nbNewManagers, PX_FL);
 
 	//we don't need all these for particle but just keep it first
+	snapshotDeferredNpIfNeeded();
 	gpuManagers.allocateLostFoundPairs(mCudaContext, 2 * nbNewManagers, PX_FL);
 	gpuManagers.mTempRunsumArray.allocate(2 * nbNewManagers * sizeof(PxU32), PX_FL);
 	gpuManagers.mTempRunsumArray2.allocate(2 * nbNewManagers * sizeof(PxU32), PX_FL);

@@ -10,6 +10,8 @@
 
 #include "pxg_sort.slang"
 
+static const uint PXG_RADIX_SORT_COPY_BLOCK = 1024u;
+
 #if PXG_WGSL
 // WGSL has no 64-bit integers (wgpu-native exposes no shader-int64), so a
 // uint64_t in the arena is two 32-bit words, low first. Every copy below is a
@@ -21,7 +23,7 @@ void radixSortCopyHigh32Bits(uint inValue, uint outValue, uint rank, uint numKey
     uint3 tid : SV_DispatchThreadID)
 {
     const uint numElems = pxgArenaU(numKeys);
-    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_BLOCK) * pxgGridDimX();
+    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_COPY_BLOCK) * pxgGridDimX();
 
     for (uint workIndex = tid.x; workIndex < numElems; workIndex += totalThreads)
     {
@@ -37,7 +39,7 @@ void radixSortDoubleCopyHigh32Bits(uint inValue0, uint outValue0, uint rank0,
     uint3 tid : SV_DispatchThreadID)
 {
     const uint numElems = pxgArenaU(numKeys);
-    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_BLOCK) * pxgGridDimX();
+    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_COPY_BLOCK) * pxgGridDimX();
 
     for (uint workIndex = tid.x; workIndex < numElems; workIndex += totalThreads)
     {
@@ -55,7 +57,7 @@ void radixSortCopy(uint inValue, uint outValue, uint rank, uint numKeys,
     uint3 tid : SV_DispatchThreadID)
 {
     const uint numElems = pxgArenaU(numKeys);
-    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_BLOCK) * pxgGridDimX();
+    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_COPY_BLOCK) * pxgGridDimX();
 
     for (uint workIndex = tid.x; workIndex < numElems; workIndex += totalThreads)
     {
@@ -72,7 +74,7 @@ void radixSortDoubleCopy(uint inValue0, uint outValue0, uint rank0,
     uint3 tid : SV_DispatchThreadID)
 {
     const uint numElems = pxgArenaU(numKeys);
-    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_BLOCK) * pxgGridDimX();
+    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_COPY_BLOCK) * pxgGridDimX();
 
     for (uint workIndex = tid.x; workIndex < numElems; workIndex += totalThreads)
     {
@@ -138,7 +140,7 @@ void radixSortCopyHigh32Bits(uint64_t* inValue, uint* outValue, uint* rank, uint
     uint3 tid : SV_DispatchThreadID)
 {
     const uint numElems = *numKeys;
-    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_BLOCK) * pxgGridDimX();
+    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_COPY_BLOCK) * pxgGridDimX();
 
     for (uint workIndex = tid.x; workIndex < numElems; workIndex += totalThreads)
     {
@@ -154,7 +156,7 @@ void radixSortDoubleCopyHigh32Bits(uint64_t* inValue0, uint* outValue0, uint* ra
     uint3 tid : SV_DispatchThreadID)
 {
     const uint numElems = *numKeys;
-    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_BLOCK) * pxgGridDimX();
+    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_COPY_BLOCK) * pxgGridDimX();
 
     for (uint workIndex = tid.x; workIndex < numElems; workIndex += totalThreads)
     {
@@ -172,7 +174,7 @@ void radixSortCopy(uint64_t* inValue, uint64_t* outValue, uint* rank, uint* numK
     uint3 tid : SV_DispatchThreadID)
 {
     const uint numElems = *numKeys;
-    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_BLOCK) * pxgGridDimX();
+    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_COPY_BLOCK) * pxgGridDimX();
 
     for (uint workIndex = tid.x; workIndex < numElems; workIndex += totalThreads)
     {
@@ -188,7 +190,7 @@ void radixSortDoubleCopy(uint64_t* inValue0, uint64_t* outValue0, uint* rank0,
     uint3 tid : SV_DispatchThreadID)
 {
     const uint numElems = *numKeys;
-    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_BLOCK) * pxgGridDimX();
+    const uint totalThreads = pxgBlockDimX(PXG_RADIX_SORT_COPY_BLOCK) * pxgGridDimX();
 
     for (uint workIndex = tid.x; workIndex < numElems; workIndex += totalThreads)
     {

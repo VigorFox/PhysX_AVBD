@@ -240,17 +240,12 @@ PxgMat33 pxgSbMat33(PxgVec3 c0, PxgVec3 c1, PxgVec3 c2) { return pxgMat33(c0, c1
 
 void pxgSbAtomicAddVec3W(float4* target, PxgVec3 v, float w)
 {
-    pxgAtomicAdd(&target->x, v.x);
-    pxgAtomicAdd(&target->y, v.y);
-    pxgAtomicAdd(&target->z, v.z);
-    pxgAtomicAdd(&target->w, w);
+    pxgAtomicAddFloat4XYZW(target, v, w);
 }
 
 void pxgSbAtomicAddVec3(float4* target, PxgVec3 v)
 {
-    pxgAtomicAdd(&target->x, v.x);
-    pxgAtomicAdd(&target->y, v.y);
-    pxgAtomicAdd(&target->z, v.z);
+    pxgAtomicAddFloat4XYZ(target, v);
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,9 +1051,7 @@ void pxgSbFEMWriteSoftBody(PxgSbFEMCollision c, PxgSoftBody softbody, uint tetId
         if (invMass > 0.0f)
         {
             const PxgVec3 dP = deltaPos * (invMass * bcPtr[it]);
-            pxgAtomicAdd(&softbody.mSimDelta[tetVertices[it]].x, dP.x);
-            pxgAtomicAdd(&softbody.mSimDelta[tetVertices[it]].y, dP.y);
-            pxgAtomicAdd(&softbody.mSimDelta[tetVertices[it]].z, dP.z);
+            pxgAtomicAddFloat4XYZ(&softbody.mSimDelta[tetVertices[it]], dP);
         }
     }
 }

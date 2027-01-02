@@ -3495,10 +3495,10 @@ void cloth_ogcFilterActivePairsLaunch(
             ogcPairWeights[outIdx] = w;
             ogcActiveRhsActW[outIdx] = float4(rhsVec, actW);
             ogcActiveInvMass[outIdx] = float4(imS0, imS1, imS2, imS3);
-            if (imS0 > 0.0f && abs(w.x) > 1.0e-3f) pxgAtomicAdd(&fc0->mDeltaPos[v0].w, actW * abs(w.x));
-            if (imS1 > 0.0f && abs(w.y) > 1.0e-3f) pxgAtomicAdd(&fc1->mDeltaPos[v1].w, actW * abs(w.y));
-            if (imS2 > 0.0f && abs(w.z) > 1.0e-3f) pxgAtomicAdd(&fc2->mDeltaPos[v2].w, actW * abs(w.z));
-            if (imS3 > 0.0f && abs(w.w) > 1.0e-3f) pxgAtomicAdd(&fc3->mDeltaPos[v3].w, actW * abs(w.w));
+            if (imS0 > 0.0f && abs(w.x) > 1.0e-3f) pxgAtomicAddFloat4Comp(&fc0->mDeltaPos[v0], 3u, actW * abs(w.x));
+            if (imS1 > 0.0f && abs(w.y) > 1.0e-3f) pxgAtomicAddFloat4Comp(&fc1->mDeltaPos[v1], 3u, actW * abs(w.y));
+            if (imS2 > 0.0f && abs(w.z) > 1.0e-3f) pxgAtomicAddFloat4Comp(&fc2->mDeltaPos[v2], 3u, actW * abs(w.z));
+            if (imS3 > 0.0f && abs(w.w) > 1.0e-3f) pxgAtomicAddFloat4Comp(&fc3->mDeltaPos[v3], 3u, actW * abs(w.w));
         }
 #endif
     }
@@ -3635,10 +3635,10 @@ void cloth_ogcSolveContactsLaunch(
             if (imS.w > 0.0f && abs(w.w) > 1.0e-3f) pxgArenaAtomicAddF(d3 + v3 * 16u + 12u, actW * abs(w.w));
 #else
             const float actW = ogcActiveRhsActW[idx].w;
-            if (imS.x > 0.0f && abs(w.x) > 1.0e-3f) pxgAtomicAdd(&fc0->mDeltaPos[v0].w, actW * abs(w.x));
-            if (imS.y > 0.0f && abs(w.y) > 1.0e-3f) pxgAtomicAdd(&fc1->mDeltaPos[v1].w, actW * abs(w.y));
-            if (imS.z > 0.0f && abs(w.z) > 1.0e-3f) pxgAtomicAdd(&fc2->mDeltaPos[v2].w, actW * abs(w.z));
-            if (imS.w > 0.0f && abs(w.w) > 1.0e-3f) pxgAtomicAdd(&fc3->mDeltaPos[v3].w, actW * abs(w.w));
+            if (imS.x > 0.0f && abs(w.x) > 1.0e-3f) pxgAtomicAddFloat4Comp(&fc0->mDeltaPos[v0], 3u, actW * abs(w.x));
+            if (imS.y > 0.0f && abs(w.y) > 1.0e-3f) pxgAtomicAddFloat4Comp(&fc1->mDeltaPos[v1], 3u, actW * abs(w.y));
+            if (imS.z > 0.0f && abs(w.z) > 1.0e-3f) pxgAtomicAddFloat4Comp(&fc2->mDeltaPos[v2], 3u, actW * abs(w.z));
+            if (imS.w > 0.0f && abs(w.w) > 1.0e-3f) pxgAtomicAddFloat4Comp(&fc3->mDeltaPos[v3], 3u, actW * abs(w.w));
 #endif
             continue;
         }
@@ -3678,10 +3678,10 @@ void cloth_ogcSolveContactsLaunch(
         if (use2) { pxgArenaAtomicAddF(d2 + v2 * 16u + 0u, dx2.x); pxgArenaAtomicAddF(d2 + v2 * 16u + 4u, dx2.y); pxgArenaAtomicAddF(d2 + v2 * 16u + 8u, dx2.z); }
         if (use3) { pxgArenaAtomicAddF(d3 + v3 * 16u + 0u, dx3.x); pxgArenaAtomicAddF(d3 + v3 * 16u + 4u, dx3.y); pxgArenaAtomicAddF(d3 + v3 * 16u + 8u, dx3.z); }
 #else
-        if (use0) { pxgAtomicAdd(&fc0->mDeltaPos[v0].x, dx0.x); pxgAtomicAdd(&fc0->mDeltaPos[v0].y, dx0.y); pxgAtomicAdd(&fc0->mDeltaPos[v0].z, dx0.z); }
-        if (use1) { pxgAtomicAdd(&fc1->mDeltaPos[v1].x, dx1.x); pxgAtomicAdd(&fc1->mDeltaPos[v1].y, dx1.y); pxgAtomicAdd(&fc1->mDeltaPos[v1].z, dx1.z); }
-        if (use2) { pxgAtomicAdd(&fc2->mDeltaPos[v2].x, dx2.x); pxgAtomicAdd(&fc2->mDeltaPos[v2].y, dx2.y); pxgAtomicAdd(&fc2->mDeltaPos[v2].z, dx2.z); }
-        if (use3) { pxgAtomicAdd(&fc3->mDeltaPos[v3].x, dx3.x); pxgAtomicAdd(&fc3->mDeltaPos[v3].y, dx3.y); pxgAtomicAdd(&fc3->mDeltaPos[v3].z, dx3.z); }
+        if (use0) pxgAtomicAddFloat4XYZ(&fc0->mDeltaPos[v0], dx0);
+        if (use1) pxgAtomicAddFloat4XYZ(&fc1->mDeltaPos[v1], dx1);
+        if (use2) pxgAtomicAddFloat4XYZ(&fc2->mDeltaPos[v2], dx2);
+        if (use3) pxgAtomicAddFloat4XYZ(&fc3->mDeltaPos[v3], dx3);
 #endif
     }
 }

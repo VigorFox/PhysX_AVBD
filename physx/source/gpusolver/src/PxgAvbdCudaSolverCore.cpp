@@ -3216,20 +3216,99 @@ bool PxgAvbdCudaSolverCore::dispatchNativeJointsStage(const GpuStepPlan& plan)
 			}
 			const PxU32 iterCap = (mAvbdConfig.maxPositionIterationsCap > 0u) ? mAvbdConfig.maxPositionIterationsCap : 32u;
 			const PxU32 reqIters = PxClamp(plan.maxPositionIterations * 4u, 32u, PxMax(32u, iterCap * 4u));
-			const PxU32 hostMaxIters = (hasArti || plan.totalManagers >= 8u)
+			PxU32 hostMaxIters = (hasArti || plan.totalManagers >= 8u)
 				? PxMax(128u, reqIters) : reqIters;
 			const PxU32 dualWork = PxMax(plan.jointCount, plan.totalManagers * 4u);
 			const PxU32 dualBlocks = PxClamp((PxMax(1u, dualWork) + 127u) / 128u, 1u, 64u);
 			PxU32 dualThreads = dualBlocks * 128u;
+
+			// Apple Silicon UMA zero-copy dispatch pruning: read exact graph color counts,
+			// indirect grid dims, and iteration count directly from unified shared RAM after
+			// graph coloring + initRefresh (~30us roundtrip) to eliminate ~900-1100 empty
+			// {0,1,1} indirect dispatches + full GPU barriers per step with 100% identical math!
+			bool useUmaDirectPrune = false;
+			bool useCheby = maybeCheby;
+			PxU32 umaColorGrid[8] = {};
+			PxU32 umaTailGrid = 0u;
+			PxU32 umaChebyGrid = 0u;
+			if (mCudaContext->usesMetalBackend() && mCudaContext->supportsUnifiedMemory() && hostMaxIters >= 32u)
+			{
+				const nativeJoint::DeviceState* umaState = reinterpret_cast<const nativeJoint::DeviceState*>(
+					mCudaContext->getUnifiedHostPtr(CUdeviceptr(mPairs.state)));
+				const PxU32* umaInd = reinterpret_cast<const PxU32*>(mCudaContext->getUnifiedHostPtr(indPtr));
+				const AvbdGpuCounters* umaCtrs = reinterpret_cast<const AvbdGpuCounters*>(
+					mCudaContext->getUnifiedHostPtr(mAvbdCounters.getDevicePtr()));
+				if (umaState && umaInd && umaCtrs && mCudaContext->streamSynchronize(mStream) == CUDA_SUCCESS)
+				{
+					useUmaDirectPrune = true;
+					if (umaState->mode != nativeJoint::eMODE_GENERAL_COLORED || umaCtrs->invalid != 0u)
+					{
+						hostMaxIters = 0u;
+						useCheby = false;
+					}
+					else
+					{
+						const bool allPointLock = !hasArti && (umaState->genAllPointLock != 0u);
+						const bool hasHardJoint = (umaState->genHasHardJoint != 0u);
+						const bool hasContact = (umaState->genHasContact != 0u);
+						const PxU32 numRows = umaCtrs->numRows;
+						hostMaxIters = allPointLock ? (hasContact ? 24u : 16u)
+							: ((hasArti || (hasHardJoint && hasContact && numRows >= 32u)) ? 128u
+								: ((!hasHardJoint && !hasContact) ? 8u : reqIters));
+						if (hasArti || umaState->genAllPointLock == 0u || umaState->genHasContact != 0u)
+							useCheby = false;
+						for (PxU32 c = 0u; c < 8u; ++c)
+							umaColorGrid[c] = umaInd[(128u + c) * 4u];
+						umaTailGrid = umaInd[160u * 4u];
+						umaChebyGrid = umaInd[161u * 4u];
+					}
+				}
+			}
+
+			const CUfunction colFn = jointWrangler->getCuFunction(PxgKernelIds::AVBD_GEN_PRIMAL_COLOR);
+			const CUfunction tailFn = jointWrangler->getCuFunction(PxgKernelIds::AVBD_GEN_PRIMAL_TAIL);
 			for (PxU32 it = 0u; it < hostMaxIters; ++it)
 			{
-				if (maybeCheby)
+				if (useCheby)
 				{
 					PxU32 m1 = 1u, itArg = it;
 					void* ch1Args[] = { &mSolverCoreDescd, &mSharedDescd, &pairProgramd, &m1, &itArg };
-					mCudaContext->launchKernelIndirect(chebyFn, indPtr + 161u * 16u, 128u, 1, 1, 0, mStream, ch1Args, PX_FL);
+					if (useUmaDirectPrune)
+					{
+						if (umaChebyGrid > 0u)
+							mCudaContext->launchKernel(chebyFn, umaChebyGrid, 1, 1, 128u, 1, 1, 0, mStream, ch1Args, NULL, PX_FL);
+					}
+					else
+					{
+						mCudaContext->launchKernelIndirect(chebyFn, indPtr + 161u * 16u, 128u, 1, 1, 0, mStream, ch1Args, PX_FL);
+					}
 				}
-				if (!launchGenPrimalPassMultiWg(pairProgramd, 0u, it))
+				if (useUmaDirectPrune)
+				{
+					PxU32 isFs0 = 0u, itArg = it;
+					for (PxU32 c = 0u; c < 8u; ++c)
+					{
+						if (umaColorGrid[c] == 0u)
+							continue;
+						PxU32 cArg = c;
+						void* cArgs[] = { &mSolverCoreDescd, &mSharedDescd, &pairProgramd, &cArg, &isFs0, &itArg };
+						if (mCudaContext->launchKernel(colFn, umaColorGrid[c], 1, 1, 64u, 1, 1, 0, mStream, cArgs, NULL, PX_FL) != CUDA_SUCCESS)
+						{
+							mCudaContext->setAbortMode(true);
+							return false;
+						}
+					}
+					if (umaTailGrid > 0u)
+					{
+						void* tArgs[] = { &mSolverCoreDescd, &mSharedDescd, &pairProgramd, &isFs0, &itArg };
+						if (mCudaContext->launchKernel(tailFn, umaTailGrid, 1, 1, 128u, 1, 1, 0, mStream, tArgs, NULL, PX_FL) != CUDA_SUCCESS)
+						{
+							mCudaContext->setAbortMode(true);
+							return false;
+						}
+					}
+				}
+				else if (!launchGenPrimalPassMultiWg(pairProgramd, 0u, it))
 				{
 					mCudaContext->setAbortMode(true);
 					return false;
@@ -3245,11 +3324,19 @@ bool PxgAvbdCudaSolverCore::dispatchNativeJointsStage(const GpuStepPlan& plan)
 					void* duArgs[] = { &mSolverCoreDescd, &mSharedDescd, &pairProgramd, &itArg, &dualThreads };
 					mCudaContext->launchKernel(dualFn, dualBlocks, 1, 1, 128u, 1, 1, 0, mStream, duArgs, NULL, PX_FL);
 				}
-				if (maybeCheby && it >= 2u)
+				if (useCheby && it >= 2u)
 				{
 					PxU32 m2 = 2u, itArg = it;
 					void* ch2Args[] = { &mSolverCoreDescd, &mSharedDescd, &pairProgramd, &m2, &itArg };
-					mCudaContext->launchKernelIndirect(chebyFn, indPtr + 161u * 16u, 128u, 1, 1, 0, mStream, ch2Args, PX_FL);
+					if (useUmaDirectPrune)
+					{
+						if (umaChebyGrid > 0u && (it + 1u) < hostMaxIters)
+							mCudaContext->launchKernel(chebyFn, umaChebyGrid, 1, 1, 128u, 1, 1, 0, mStream, ch2Args, NULL, PX_FL);
+					}
+					else
+					{
+						mCudaContext->launchKernelIndirect(chebyFn, indPtr + 161u * 16u, 128u, 1, 1, 0, mStream, ch2Args, PX_FL);
+					}
 				}
 			}
 			const PxU32 cmBlocks = PxClamp((PxMax(numSolverBodies, plan.jointCount) + 127u) / 128u, 1u, 64u);

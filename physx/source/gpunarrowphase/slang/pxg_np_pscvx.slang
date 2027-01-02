@@ -662,17 +662,17 @@ void pxgPsCvxConvexDiffuseCollision(bool isTGS, uint gridHash, PxgShape shape0, 
                     float pen = (witnessB - witnessA) * normal;
                     pen = pxgShfl(pen, 0u) + pxgShfl(pen, 1u) + pxgShfl(pen, 2u) - restDistance;
 
-                    if (pxgLaneIndex() < 4u)
+                    const float outCP = pxgLaneIndex() < 3u ? (-normal) : pen;
+                    const float4 outNormalPen = float4(
+                        pxgShfl(outCP, 0u),
+                        pxgShfl(outCP, 1u),
+                        pxgShfl(outCP, 2u),
+                        pxgShfl(outCP, 3u));
+                    if (pxgLaneIndex() == 0u)
                     {
-                        float* normalPen = &infos[outputIndex].mNormal_PenW.x;
-                        const float outCP = pxgLaneIndex() < 3u ? (-normal) : pen;
-                        normalPen[pxgLaneIndex()] = outCP;
-
-                        if (pxgLaneIndex() == 0u)
-                        {
-                            impulses[outputIndex] = 0.f;
-                            nodeIndices[outputIndex] = rigidId;
-                        }
+                        infos[outputIndex].mNormal_PenW = outNormalPen;
+                        impulses[outputIndex] = 0.f;
+                        nodeIndices[outputIndex] = rigidId;
                     }
                 }
             }

@@ -184,29 +184,13 @@ void pxgFcApplyContactDelta(PxgVec3 disp, PxgVec3 normal, float4 invMasses, floa
         restDist, frictionCoefficient, weights);
 
     if (count0 > 0.0f)
-    {
-        pxgAtomicAdd(&cloth0->mDeltaPos[vertIndices.x].x, dx0.x);
-        pxgAtomicAdd(&cloth0->mDeltaPos[vertIndices.x].y, dx0.y);
-        pxgAtomicAdd(&cloth0->mDeltaPos[vertIndices.x].z, dx0.z);
-    }
+        pxgAtomicAddFloat4XYZ(&cloth0->mDeltaPos[vertIndices.x], dx0);
     if (count1 > 0.0f)
-    {
-        pxgAtomicAdd(&cloth0or1->mDeltaPos[vertIndices.y].x, dx1.x);
-        pxgAtomicAdd(&cloth0or1->mDeltaPos[vertIndices.y].y, dx1.y);
-        pxgAtomicAdd(&cloth0or1->mDeltaPos[vertIndices.y].z, dx1.z);
-    }
+        pxgAtomicAddFloat4XYZ(&cloth0or1->mDeltaPos[vertIndices.y], dx1);
     if (count2 > 0.0f)
-    {
-        pxgAtomicAdd(&cloth1->mDeltaPos[vertIndices.z].x, dx2.x);
-        pxgAtomicAdd(&cloth1->mDeltaPos[vertIndices.z].y, dx2.y);
-        pxgAtomicAdd(&cloth1->mDeltaPos[vertIndices.z].z, dx2.z);
-    }
+        pxgAtomicAddFloat4XYZ(&cloth1->mDeltaPos[vertIndices.z], dx2);
     if (count3 > 0.0f)
-    {
-        pxgAtomicAdd(&cloth1->mDeltaPos[vertIndices.w].x, dx3.x);
-        pxgAtomicAdd(&cloth1->mDeltaPos[vertIndices.w].y, dx3.y);
-        pxgAtomicAdd(&cloth1->mDeltaPos[vertIndices.w].z, dx3.z);
-    }
+        pxgAtomicAddFloat4XYZ(&cloth1->mDeltaPos[vertIndices.w], dx3);
 }
 
 void pxgFcCountContact(float4 coeffs, PxgVec3 xx0, PxgVec3 xx1, PxgVec3 xx2, PxgVec3 xx3,
@@ -231,13 +215,13 @@ void pxgFcCountContact(float4 coeffs, PxgVec3 xx0, PxgVec3 xx1, PxgVec3 xx2, Pxg
     const float coeff3 = abs(coeffs.w);
 
     if (coeff0 > 1e-3f)
-        pxgAtomicAdd(&cloth0->mDeltaPos[vertIndices.x].w, coeff0);
+        pxgAtomicAddFloat4Comp(&cloth0->mDeltaPos[vertIndices.x], 3u, coeff0);
     if (coeff1 > 1e-3f)
-        pxgAtomicAdd(&cloth0or1->mDeltaPos[vertIndices.y].w, coeff1);
+        pxgAtomicAddFloat4Comp(&cloth0or1->mDeltaPos[vertIndices.y], 3u, coeff1);
     if (coeff2 > 1e-3f)
-        pxgAtomicAdd(&cloth1->mDeltaPos[vertIndices.z].w, coeff2);
+        pxgAtomicAddFloat4Comp(&cloth1->mDeltaPos[vertIndices.z], 3u, coeff2);
     if (coeff3 > 1e-3f)
-        pxgAtomicAdd(&cloth1->mDeltaPos[vertIndices.w].w, coeff3);
+        pxgAtomicAddFloat4Comp(&cloth1->mDeltaPos[vertIndices.w], 3u, coeff3);
 
     pxgFcFemFemMarkInCollision(info, true);
 }
@@ -2083,17 +2067,17 @@ void pxgFcQueryRigidClothContactReferenceCount(PxgFEMCloth* femClothes,
                         // Increment the reference count of the three vertices.
                         const uint4 triVertId = cloth->mTriangleVertexIndices[elementId];
                         if (bc.x > 1e-3f && deformableInvMasses.x != 0.0f)
-                            pxgAtomicAdd(&cloth->mDeltaPos[triVertId.x].w, 1.0f);
+                            pxgAtomicAddFloat4Comp(&cloth->mDeltaPos[triVertId.x], 3u, 1.0f);
                         if (bc.y > 1e-3f && deformableInvMasses.y != 0.0f)
-                            pxgAtomicAdd(&cloth->mDeltaPos[triVertId.y].w, 1.0f);
+                            pxgAtomicAddFloat4Comp(&cloth->mDeltaPos[triVertId.y], 3u, 1.0f);
                         if (bc.z > 1e-3f && deformableInvMasses.z != 0.0f)
-                            pxgAtomicAdd(&cloth->mDeltaPos[triVertId.z].w, 1.0f);
+                            pxgAtomicAddFloat4Comp(&cloth->mDeltaPos[triVertId.z], 3u, 1.0f);
                     }
                     else // Cloth vertex
                     {
                         // Increment the reference count of the single vertex.
                         if (deformableInvMasses.x != 0.0f)
-                            pxgAtomicAdd(&cloth->mDeltaPos[elementId].w, 1.0f);
+                            pxgAtomicAddFloat4Comp(&cloth->mDeltaPos[elementId], 3u, 1.0f);
                     }
                 }
 
@@ -3032,7 +3016,7 @@ void cloth_queryRigidClothAttachmentReferenceCountLaunch(uint3 dispatchThreadId 
         if (elemIsVertex)
         {
             if (velGM[elemIdx].w != 0.0f)
-                pxgAtomicAdd(&cloth->mDeltaPos[elemIdx].w, 1.0f);
+                pxgAtomicAddFloat4Comp(&cloth->mDeltaPos[elemIdx], 3u, 1.0f);
         }
         else
         {
@@ -3043,11 +3027,11 @@ void cloth_queryRigidClothAttachmentReferenceCountLaunch(uint3 dispatchThreadId 
             const float v2InvM = velGM[triVertIdx.z].w;
 
             if (barycentric.x > 1e-3f && v0InvM != 0.0f)
-                pxgAtomicAdd(&cloth->mDeltaPos[triVertIdx.x].w, 1.0f);
+                pxgAtomicAddFloat4Comp(&cloth->mDeltaPos[triVertIdx.x], 3u, 1.0f);
             if (barycentric.y > 1e-3f && v1InvM != 0.0f)
-                pxgAtomicAdd(&cloth->mDeltaPos[triVertIdx.y].w, 1.0f);
+                pxgAtomicAddFloat4Comp(&cloth->mDeltaPos[triVertIdx.y], 3u, 1.0f);
             if (barycentric.z > 1e-3f && v2InvM != 0.0f)
-                pxgAtomicAdd(&cloth->mDeltaPos[triVertIdx.z].w, 1.0f);
+                pxgAtomicAddFloat4Comp(&cloth->mDeltaPos[triVertIdx.z], 3u, 1.0f);
         }
     }
 }

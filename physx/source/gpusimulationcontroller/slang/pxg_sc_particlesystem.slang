@@ -36,7 +36,11 @@ static const uint PXG_SC_PARTICLE_LOCK_Z = 1u << 2;
 
 // PxgParticleSystemCoreKernelIndices.h
 static const uint PXG_SC_PS_BLOCKDIM_UPDATEBOUND = 1024u;
+#if defined(PXG_TARGET_METAL)
+static const uint PXG_SC_PS_BLOCKDIM_UPDATEGRID = 256u;
+#else
 static const uint PXG_SC_PS_BLOCKDIM_UPDATEGRID = 1024u;
+#endif
 static const uint PXG_SC_PS_BLOCKDIM_ACCUMULATE_DELTA = 512u;
 static const uint PXG_SC_PS_GRIDDIM_ACCUMULATE_DELTA = 32u;
 static const uint PXG_SC_PS_NUM_WARPS_UPDATEBOUND = 32u;
@@ -766,30 +770,34 @@ void ps_updateBoundSecondPassLaunch(uint3 dispatchThreadId : SV_DispatchThreadID
 // ps_calculateHashLaunch
 
 [shader("compute")]
+#if defined(PXG_TARGET_METAL)
+[numthreads(256, 1, 1)]
+#else
 [numthreads(1024, 1, 1)]
+#endif
 void ps_calculateHashLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint blockDimX, uint gridDimX,
     PxgParticleSystem* particleSystems, uint* activeParticleSystems)
 {
     const uint particleId = activeParticleSystems[groupId.y];
 
-    PxgParticleSystem particleSystem = particleSystems[particleId];
+    PxgParticleSystem* ps = &particleSystems[particleId];
 
-    const uint numParticles = particleSystem.mCommonData.mNumParticles;
-    const float cellWidth = particleSystem.mCommonData.mGridCellWidth;
+    const uint numParticles = ps->mCommonData.mNumParticles;
+    const float cellWidth = ps->mCommonData.mGridCellWidth;
 
-    uint* hashArray = particleSystem.mGridParticleHash;
-    uint* particleIndex = particleSystem.mSortedToUnsortedMapping;
+    uint* hashArray = ps->mGridParticleHash;
+    uint* particleIndex = ps->mSortedToUnsortedMapping;
 
     const uint index = groupThreadId.x + groupId.x * blockDimX;
 
     if (index >= numParticles)
         return;
 
-    float4* pos_invmass = (float4*)particleSystem.mUnsortedPositions_InvMass;
+    float4* pos_invmass = (float4*)ps->mUnsortedPositions_InvMass;
 
-    const uint3 gridSize = uint3(particleSystem.mCommonData.mGridSizeX,
-        particleSystem.mCommonData.mGridSizeY, particleSystem.mCommonData.mGridSizeZ);
+    const uint3 gridSize = uint3(ps->mCommonData.mGridSizeX,
+        ps->mCommonData.mGridSizeY, ps->mCommonData.mGridSizeZ);
 
     const float4 pos = pos_invmass[index];
 
@@ -805,25 +813,29 @@ void ps_calculateHashLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
 // ps_calculateHashForDiffuseParticlesLaunch
 
 [shader("compute")]
+#if defined(PXG_TARGET_METAL)
+[numthreads(256, 1, 1)]
+#else
 [numthreads(1024, 1, 1)]
+#endif
 void ps_calculateHashForDiffuseParticlesLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint blockDimX, uint gridDimX,
     PxgParticleSystem* particleSystems, uint* activeParticleSystems)
 {
     const uint particleId = activeParticleSystems[groupId.y];
-    PxgParticleSystem particleSystem = particleSystems[particleId];
+    PxgParticleSystem* ps = &particleSystems[particleId];
 
-    const uint maxParticles = particleSystem.mCommonData.mMaxDiffuseParticles;
-    const uint numParticles = uint(particleSystem.mNumDiffuseParticles[0]);
-    const float cellWidth = particleSystem.mCommonData.mGridCellWidth;
+    const uint maxParticles = ps->mCommonData.mMaxDiffuseParticles;
+    const uint numParticles = uint(ps->mNumDiffuseParticles[0]);
+    const float cellWidth = ps->mCommonData.mGridCellWidth;
 
     const uint index = groupThreadId.x + groupId.x * blockDimX;
 
     if (index >= maxParticles)
         return;
 
-    uint* hashArray = particleSystem.mDiffuseGridParticleHash;
-    uint* particleIndex = particleSystem.mDiffuseSortedToUnsortedMapping;
+    uint* hashArray = ps->mDiffuseGridParticleHash;
+    uint* particleIndex = ps->mDiffuseSortedToUnsortedMapping;
 
     particleIndex[index] = index;
 
@@ -833,10 +845,10 @@ void ps_calculateHashForDiffuseParticlesLaunch(uint3 dispatchThreadId : SV_Dispa
         return;
     }
 
-    float4* posLife = (float4*)particleSystem.mDiffusePosition_LifeTime;
+    float4* posLife = (float4*)ps->mDiffusePosition_LifeTime;
 
-    const uint3 gridSize = uint3(particleSystem.mCommonData.mGridSizeX, particleSystem.mCommonData.mGridSizeY,
-        particleSystem.mCommonData.mGridSizeZ);
+    const uint3 gridSize = uint3(ps->mCommonData.mGridSizeX, ps->mCommonData.mGridSizeY,
+        ps->mCommonData.mGridSizeZ);
 
     const float4 pos = posLife[index];
 
@@ -850,35 +862,39 @@ void ps_calculateHashForDiffuseParticlesLaunch(uint3 dispatchThreadId : SV_Dispa
 // ps_reorderDataAndFindCellStartLaunch
 
 [shader("compute")]
+#if defined(PXG_TARGET_METAL)
+[numthreads(256, 1, 1)]
+#else
 [numthreads(1024, 1, 1)]
+#endif
 void ps_reorderDataAndFindCellStartLaunch(uint3 dispatchThreadId : SV_DispatchThreadID,
     uint3 groupThreadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint blockDimX, uint gridDimX,
     PxgParticleSystem* particleSystems, uint id)
 {
-    PxgParticleSystem particleSystem = particleSystems[id];
+    PxgParticleSystem* ps = &particleSystems[id];
 
     const uint index = groupThreadId.x + groupId.x * blockDimX;
     const bool isDiffuseParticlesThread = groupId.z == 1u;
 
-    uint numParticles = particleSystem.mCommonData.mNumParticles;
-    uint* gridParticleHash = particleSystem.mGridParticleHash;
-    uint* gridParticleIndex = particleSystem.mSortedToUnsortedMapping;
-    uint* cellStart = particleSystem.mCellStart;
-    uint* cellEnd = particleSystem.mCellEnd;
-    uint* reverseLookup = particleSystem.mUnsortedToSortedMapping;
+    uint numParticles = ps->mCommonData.mNumParticles;
+    uint* gridParticleHash = ps->mGridParticleHash;
+    uint* gridParticleIndex = ps->mSortedToUnsortedMapping;
+    uint* cellStart = ps->mCellStart;
+    uint* cellEnd = ps->mCellEnd;
+    uint* reverseLookup = ps->mUnsortedToSortedMapping;
 
     if (isDiffuseParticlesThread)
     {
         // Early termination if there are no diffuse particles or is not using PBD
-        if (particleSystem.mCommonData.mMaxDiffuseParticles == 0u)
+        if (ps->mCommonData.mMaxDiffuseParticles == 0u)
             return;
 
-        numParticles = uint(particleSystem.mNumDiffuseParticles[0]);
-        gridParticleHash = particleSystem.mDiffuseGridParticleHash;
-        gridParticleIndex = particleSystem.mDiffuseSortedToUnsortedMapping;
-        cellStart = particleSystem.mDiffuseCellStart;
-        cellEnd = particleSystem.mDiffuseCellEnd;
-        reverseLookup = particleSystem.mDiffuseUnsortedToSortedMapping;
+        numParticles = uint(ps->mNumDiffuseParticles[0]);
+        gridParticleHash = ps->mDiffuseGridParticleHash;
+        gridParticleIndex = ps->mDiffuseSortedToUnsortedMapping;
+        cellStart = ps->mDiffuseCellStart;
+        cellEnd = ps->mDiffuseCellEnd;
+        reverseLookup = ps->mDiffuseUnsortedToSortedMapping;
     }
 
     uint hash = 0u;
@@ -902,32 +918,32 @@ void ps_reorderDataAndFindCellStartLaunch(uint3 dispatchThreadId : SV_DispatchTh
     GroupMemoryBarrierWithGroupSync();
 
     // common buffers
-    float4* pos = (float4*)particleSystem.mUnsortedPositions_InvMass;
-    float4* vel = (float4*)particleSystem.mUnsortedVelocities;
+    float4* pos = (float4*)ps->mUnsortedPositions_InvMass;
+    float4* vel = (float4*)ps->mUnsortedVelocities;
 
-    float4* sortedPos = (float4*)particleSystem.mSortedPositions_InvMass;
-    float4* sortedVel0 = (float4*)particleSystem.mSortedVelocities;
+    float4* sortedPos = (float4*)ps->mSortedPositions_InvMass;
+    float4* sortedVel0 = (float4*)ps->mSortedVelocities;
 
-    float4* origin_pos = (float4*)particleSystem.mOriginPos_InvMass;
-    float4* sortedOriginPos = (float4*)particleSystem.mSortedOriginPos_InvMass;
+    float4* origin_pos = (float4*)ps->mOriginPos_InvMass;
+    float4* sortedOriginPos = (float4*)ps->mSortedOriginPos_InvMass;
 
     if (isDiffuseParticlesThread)
     {
-        pos = (float4*)particleSystem.mDiffusePosition_LifeTime;
-        vel = (float4*)particleSystem.mDiffuseVelocity;
+        pos = (float4*)ps->mDiffusePosition_LifeTime;
+        vel = (float4*)ps->mDiffuseVelocity;
 
-        sortedPos = (float4*)particleSystem.mDiffuseSortedPos_LifeTime;
-        sortedVel0 = (float4*)particleSystem.mDiffuseSortedVel;
+        sortedPos = (float4*)ps->mDiffuseSortedPos_LifeTime;
+        sortedVel0 = (float4*)ps->mDiffuseSortedVel;
 
-        origin_pos = (float4*)particleSystem.mDiffuseOriginPos_LifeTime;
-        sortedOriginPos = (float4*)particleSystem.mDiffuseSortedOriginPos_LifeTime;
+        origin_pos = (float4*)ps->mDiffuseOriginPos_LifeTime;
+        sortedOriginPos = (float4*)ps->mDiffuseSortedOriginPos_LifeTime;
     }
 
     // regular particles only
-    uint* phases = particleSystem.mUnsortedPhaseArray;
+    uint* phases = ps->mUnsortedPhaseArray;
 
-    float4* sortedDeltaP = (float4*)particleSystem.mSortedDeltaP;
-    uint* sortedPhases = particleSystem.mSortedPhaseArray;
+    float4* sortedDeltaP = (float4*)ps->mSortedDeltaP;
+    uint* sortedPhases = ps->mSortedPhaseArray;
 
     if (index < numParticles)
     {

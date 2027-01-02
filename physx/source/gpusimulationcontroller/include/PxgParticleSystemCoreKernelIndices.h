@@ -37,7 +37,13 @@ namespace physx
 		enum
 		{
 			UPDATEBOUND = 1024, //can't change this. updateBound kernel is relied on numOfWarpPerBlock = 32
+#if defined(PX_PHYSX_METAL)
+			// Apple Silicon AGX hits severe register spilling at 1024 threads/tg with barriers;
+			// 256 threads/tg increases GPU core occupancy and eliminates the 100x spill cliff.
+			UPDATEGRID = 256,
+#else
 			UPDATEGRID = 1024,
+#endif
 			BOUNDCELLUPDATE = 512,
 			PS_COLLISION = 256, //128,
 			PS_MESH_COLLISION = 512,

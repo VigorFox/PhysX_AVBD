@@ -1157,11 +1157,11 @@ bool avbdDetectCpuPreppedPointLockSpv(
 }
 
 bool avbdGenRefreshJointSpv(
-    AvbdJointProgram p, AvbdIterativeSolveData iter, uint jid,
+    AvbdJointProgram* p, AvbdIterativeSolveData* iter, uint jid,
     bool initFromHistory, float dt, float invDt)
 {
-    const AvbdJointWork w = p.work[jid];
-    AvbdGeneralJointRows* jr = &p.genRows[jid];
+    const AvbdJointWork w = p->work[jid];
+    AvbdGeneralJointRows* jr = &p->genRows[jid];
     if ((w.flags & AVBD_WORK_DISABLED) != 0u)
     {
         jr->numRows = 0u;
@@ -1179,7 +1179,7 @@ bool avbdGenRefreshJointSpv(
     {
         const uint artiRemapId = w.slot;
         const uint linkId = w.wb;
-        PxgArticulation* arti = &iter.artiCoreDesc->articulations[artiRemapId];
+        PxgArticulation* arti = &iter->artiCoreDesc->articulations[artiRemapId];
         uint8_t* jPtr = ((uint8_t*)arti->joints) + linkId * 544u;
         uint8_t* jdPtr = ((uint8_t*)arti->jointData) + linkId * 8u;
         const PxgTransform parentPose = avbdSpvLdTransform(jPtr, 0u);
@@ -1192,8 +1192,8 @@ bool avbdGenRefreshJointSpv(
             (avbdSpvLdU8(jPtr, 526u) == AVBD_ARTI_MOTION_LOCKED) &&
             (avbdSpvLdU8(jPtr, 527u) == AVBD_ARTI_MOTION_LOCKED);
 
-        const AvbdGpuLivePose lpA = iter.livePoses[bA];
-        const AvbdGpuLivePose lpB = iter.livePoses[bB];
+        const AvbdGpuLivePose lpA = iter->livePoses[bA];
+        const AvbdGpuLivePose lpB = iter->livePoses[bB];
         PxgTransform poseA; poseA.p = lpA.p; poseA.q = lpA.q;
         PxgTransform poseB; poseB.p = lpB.p; poseB.q = lpB.q;
         if (!avbdTransformIsValid(poseA) || !avbdTransformIsValid(poseB) ||
@@ -1208,14 +1208,14 @@ bool avbdGenRefreshJointSpv(
         jr->pointLocalB = pxgVec3Zero();
         jr->body0WorldOffset = frameA.p - poseA.p;
 
-        const uint histIdx = artiRemapId * p.maxArtiLinks + linkId;
-        const bool hasHist = (uint64_t(p.artiHistory) != 0ull) && (histIdx < p.totalArtiHistorySlots);
+        const uint histIdx = artiRemapId * p->maxArtiLinks + linkId;
+        const bool hasHist = (uint64_t(p->artiHistory) != 0ull) && (histIdx < p->totalArtiHistorySlots);
         uint motionMask = 0u;
         for (uint ax = 0u; ax < AVBD_ARTI_AXIS_COUNT; ++ax)
             motionMask |= (avbdSpvLdU8(jPtr, 522u + ax) & 0x7u) << (ax * 3u);
-        const bool canWarm = initFromHistory && hasHist && (p.artiHistory[histIdx].valid != 0u) &&
-            (p.artiHistory[histIdx].jointType == jointType) &&
-            (p.artiHistory[histIdx].motionMask == motionMask);
+        const bool canWarm = initFromHistory && hasHist && (p->artiHistory[histIdx].valid != 0u) &&
+            (p->artiHistory[histIdx].jointType == jointType) &&
+            (p->artiHistory[histIdx].motionMask == motionMask);
 
         PxgTransform startPoseA = avbdTransformIdentity();
         PxgTransform startPoseB = avbdTransformIdentity();
@@ -1223,8 +1223,8 @@ bool avbdGenRefreshJointSpv(
         PxgTransform startFB = avbdTransformIdentity();
         if (initFromHistory)
         {
-            startPoseA = iter.bodiesCold[bA].startPose;
-            startPoseB = iter.bodiesCold[bB].startPose;
+            startPoseA = iter->bodiesCold[bA].startPose;
+            startPoseB = iter->bodiesCold[bB].startPose;
             startFA = pxgTransformTransform(startPoseA, parentPose);
             startFB = pxgTransformTransform(startPoseB, childPose);
         }
@@ -1259,8 +1259,8 @@ bool avbdGenRefreshJointSpv(
                     if (!avbdGenArticFrameAxis(startFA, startFB, startPoseA.p, startPoseB.p, allLinLocked, axis, sLA, sAA, sLB, sAB, startC))
                         startC = C;
                     jr->C0[r] = startC;
-                    jr->lambda[r] = canWarm ? avbdGenWarmLambda(p.artiHistory[histIdx].lambda[r]) : 0.0f;
-                    jr->rho[r] = canWarm ? avbdGenWarmRho(p.artiHistory[histIdx].rho[axis]) : AVBD_JOINT_RHO_INIT;
+                    jr->lambda[r] = canWarm ? avbdGenWarmLambda(p->artiHistory[histIdx].lambda[r]) : 0.0f;
+                    jr->rho[r] = canWarm ? avbdGenWarmRho(p->artiHistory[histIdx].rho[axis]) : AVBD_JOINT_RHO_INIT;
                 }
                 ++r;
             }
@@ -1281,7 +1281,7 @@ bool avbdGenRefreshJointSpv(
                     if (unwrapped && dofIdx < nbDof)
                     {
                         const float refVal = (canWarm && dofIdx < 3u)
-                            ? p.artiHistory[histIdx].prevUnwrappedPos[dofIdx]
+                            ? p->artiHistory[histIdx].prevUnwrappedPos[dofIdx]
                             : arti->jointPositions[jointOffset + dofIdx];
                         startC = avbdGenArticUnwrap(startC, refVal);
                         C = avbdGenArticUnwrap(C, startC);
@@ -1304,8 +1304,8 @@ bool avbdGenRefreshJointSpv(
                 if (initFromHistory)
                 {
                     jr->C0[r] = startC - low;
-                    jr->lambda[r] = canWarm ? min(0.0f, avbdGenWarmLambda(p.artiHistory[histIdx].lambda[r])) : 0.0f;
-                    jr->rho[r] = canWarm ? avbdGenWarmRho(p.artiHistory[histIdx].rho[axis]) : AVBD_JOINT_RHO_INIT;
+                    jr->lambda[r] = canWarm ? min(0.0f, avbdGenWarmLambda(p->artiHistory[histIdx].lambda[r])) : 0.0f;
+                    jr->rho[r] = canWarm ? avbdGenWarmRho(p->artiHistory[histIdx].rho[axis]) : AVBD_JOINT_RHO_INIT;
                 }
                 ++r;
 
@@ -1320,8 +1320,8 @@ bool avbdGenRefreshJointSpv(
                 if (initFromHistory)
                 {
                     jr->C0[r] = high - startC;
-                    jr->lambda[r] = canWarm ? min(0.0f, avbdGenWarmLambda(p.artiHistory[histIdx].lambda[r])) : 0.0f;
-                    jr->rho[r] = canWarm ? avbdGenWarmRho(p.artiHistory[histIdx].rho[axis]) : AVBD_JOINT_RHO_INIT;
+                    jr->lambda[r] = canWarm ? min(0.0f, avbdGenWarmLambda(p->artiHistory[histIdx].lambda[r])) : 0.0f;
+                    jr->rho[r] = canWarm ? avbdGenWarmRho(p->artiHistory[histIdx].rho[axis]) : AVBD_JOINT_RHO_INIT;
                 }
                 ++r;
             }
@@ -1359,7 +1359,7 @@ bool avbdGenRefreshJointSpv(
                 if (unwrapped)
                 {
                     const float refVal = (canWarm && dofIdx < 3u)
-                        ? p.artiHistory[histIdx].prevUnwrappedPos[dofIdx]
+                        ? p->artiHistory[histIdx].prevUnwrappedPos[dofIdx]
                         : arti->jointPositions[dofGlobal];
                     startC = avbdGenArticUnwrap(startC, refVal);
                     C = avbdGenArticUnwrap(C, startC);
@@ -1396,7 +1396,7 @@ bool avbdGenRefreshJointSpv(
         }
 
         jr->numRows = r;
-        avbdGenFinalizeJointCacheSpv(jr, w, iter.bodiesCold);
+        avbdGenFinalizeJointCacheSpv(jr, w, iter->bodiesCold);
         return true;
     }
 
@@ -1409,8 +1409,8 @@ bool avbdGenRefreshJointSpv(
         {
             if ((jr->jointFlags & AVBD_GEN_JOINT_POINT_LOCK) == 0u)
                 return true;
-            const AvbdGpuLivePose lpA = iter.livePoses[bA];
-            const AvbdGpuLivePose lpB = iter.livePoses[bB];
+            const AvbdGpuLivePose lpA = iter->livePoses[bA];
+            const AvbdGpuLivePose lpB = iter->livePoses[bB];
             PxgTransform poseA = avbdTransformIdentity();
             PxgTransform poseB = avbdTransformIdentity();
             if ((w.flags & AVBD_WORK_STATIC_A) == 0u) { poseA.p = lpA.p; poseA.q = lpA.q; }
@@ -1420,8 +1420,8 @@ bool avbdGenRefreshJointSpv(
             const PxgVec3 pA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? jr->pointLocalA : (poseA.p + armA);
             const PxgVec3 pB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? jr->pointLocalB : (poseB.p + armB);
             const PxgVec3 diff = pA - pB;
-            const AvbdGpuBodyCold bcA = iter.bodiesCold[bA];
-            const AvbdGpuBodyCold bcB = iter.bodiesCold[bB];
+            const AvbdGpuBodyCold bcA = iter->bodiesCold[bA];
+            const AvbdGpuBodyCold bcB = iter->bodiesCold[bB];
             for (uint r = 0u; r < jr->numRows; ++r)
             {
                 if ((avbdJrGetRowFlags(jr, r) & AVBD_GEN_ROW_POINT_LOCK) != 0u)
@@ -1438,31 +1438,31 @@ bool avbdGenRefreshJointSpv(
             return true;
         }
 
-        PxgConstraintData* cdArr = (PxgConstraintData*)(isArtiExt ? p.pre->artiConstraintData : p.pre->constraintData);
-        Px1DConstraint* srcRows = (Px1DConstraint*)(isArtiExt ? p.pre->artiConstraintRows : p.pre->constraintRows);
+        PxgConstraintData* cdArr = (PxgConstraintData*)(isArtiExt ? p->pre->artiConstraintData : p->pre->constraintData);
+        Px1DConstraint* srcRows = (Px1DConstraint*)(isArtiExt ? p->pre->artiConstraintRows : p->pre->constraintRows);
         const PxgConstraintData cd = cdArr[w.slot];
         const uint4 meta = cd.mNumRows_Flags_StartIndex;
         const uint nbRows = min(meta.x, AVBD_EMBED_MAX_GEN_ROWS);
         const uint rowStart = meta.z;
-        const PxgTransform startA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? avbdTransformIdentity() : iter.bodiesCold[bA].startPose;
-        const PxgTransform startB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? avbdTransformIdentity() : iter.bodiesCold[bB].startPose;
+        const PxgTransform startA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? avbdTransformIdentity() : iter->bodiesCold[bA].startPose;
+        const PxgTransform startB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? avbdTransformIdentity() : iter->bodiesCold[bB].startPose;
         const PxgVec3 rAWorld = pxgVec3(cd.mRaWorld_linBreakForceW.x, cd.mRaWorld_linBreakForceW.y, cd.mRaWorld_linBreakForceW.z);
         const PxgVec3 rBWorld = pxgVec3(cd.mRbWorld_angBreakForceW.x, cd.mRbWorld_angBreakForceW.y, cd.mRbWorld_angBreakForceW.z);
-        const uint histSlot = p.pre->nbD6RigidJoints + p.pre->nbD6ArtiJoints + w.wb;
-        const bool hasHist = (uint64_t(p.history) != 0ull) && (histSlot < p.historySlots);
-        const uint nodeA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? PXG_INVALID_NODE : iter.bodiesCold[bA].nodeIndex;
-        const uint nodeB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? PXG_INVALID_NODE : iter.bodiesCold[bB].nodeIndex;
-        const float lamWarm = (iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u) ? 0.5f : (AVBD_JOINT_ALPHA_VAL * AVBD_JOINT_GAMMA_VAL);
+        const uint histSlot = p->pre->nbD6RigidJoints + p->pre->nbD6ArtiJoints + w.wb;
+        const bool hasHist = (uint64_t(p->history) != 0ull) && (histSlot < p->historySlots);
+        const uint nodeA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? PXG_INVALID_NODE : iter->bodiesCold[bA].nodeIndex;
+        const uint nodeB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? PXG_INVALID_NODE : iter->bodiesCold[bB].nodeIndex;
+        const float lamWarm = (iter->useFeatherstoneCoupling != 0u && iter->nbActiveArticulations > 0u) ? 0.5f : (AVBD_JOINT_ALPHA_VAL * AVBD_JOINT_GAMMA_VAL);
 
         if ((w.flags & AVBD_WORK_POINT_LOCK) != 0u && nbRows == 3u)
         {
-            const bool useFixedPointPen = (p.state->genAllPointLock != 0u);
+            const bool useFixedPointPen = (p->state->genAllPointLock != 0u);
             AvbdJointHistory hist;
             bool warm = false;
             if (hasHist)
             {
-                hist = p.history[histSlot];
-                warm = (hist.mask == 7u) && (hist.revision == p.revision) && (hist.wb == w.wb) &&
+                hist = p->history[histSlot];
+                warm = (hist.mask == 7u) && (hist.revision == p->revision) && (hist.wb == w.wb) &&
                     (hist.numRows == 3u) && (hist.pointInitialized != 0u) &&
                     (hist.node[0] == nodeA) && (hist.node[1] == nodeB) &&
                     avbdIsFiniteV3(hist.pointLocalA) && avbdIsFiniteV3(hist.pointLocalB);
@@ -1483,8 +1483,8 @@ bool avbdGenRefreshJointSpv(
                 localB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? rBWorld : pxgQuatRotateInv(startB.q, rBWorld);
             }
 
-            const AvbdGpuLivePose lpA = iter.livePoses[bA];
-            const AvbdGpuLivePose lpB = iter.livePoses[bB];
+            const AvbdGpuLivePose lpA = iter->livePoses[bA];
+            const AvbdGpuLivePose lpB = iter->livePoses[bB];
             PxgTransform poseA = avbdTransformIdentity();
             PxgTransform poseB = avbdTransformIdentity();
             if ((w.flags & AVBD_WORK_STATIC_A) == 0u) { poseA.p = lpA.p; poseA.q = lpA.q; }
@@ -1533,7 +1533,7 @@ bool avbdGenRefreshJointSpv(
                 if (!avbdIsFiniteF(dr))
                     return false;
             }
-            avbdGenFinalizeJointCacheSpv(jr, w, iter.bodiesCold);
+            avbdGenFinalizeJointCacheSpv(jr, w, iter->bodiesCold);
             return true;
         }
 
@@ -1569,8 +1569,8 @@ bool avbdGenRefreshJointSpv(
         bool canWarmGen = false;
         if (hasHist)
         {
-            histGen = p.history[histSlot];
-            canWarmGen = (histGen.mask == 0u) && (histGen.revision == p.revision) &&
+            histGen = p->history[histSlot];
+            canWarmGen = (histGen.mask == 0u) && (histGen.revision == p->revision) &&
                 (histGen.wb == w.wb) && (histGen.numRows == nbRows) &&
                 (histGen.node[0] == nodeA) && (histGen.node[1] == nodeB);
         }
@@ -1657,16 +1657,16 @@ bool avbdGenRefreshJointSpv(
                 !avbdIsFiniteV3(jr->jLinB[r]) || !avbdIsFiniteV3(jr->jAngB[r]) || !avbdIsFiniteF(jr->C[r]))
                 return false;
         }
-        avbdGenFinalizeJointCacheSpv(jr, w, iter.bodiesCold);
+        avbdGenFinalizeJointCacheSpv(jr, w, iter->bodiesCold);
         return true;
     }
 
     // 3) GPU D6 joint (rigid or external articulation).
-    PxgD6JointData* jArr = (PxgD6JointData*)(isArtiExt ? p.pre->artiJointData : p.pre->rigidJointData);
+    PxgD6JointData* jArr = (PxgD6JointData*)(isArtiExt ? p->pre->artiJointData : p->pre->rigidJointData);
     const PxgD6JointData j = jArr[w.slot];
-    const uint histSlot = isArtiExt ? (p.pre->nbD6RigidJoints + w.slot) : w.slot;
-    const AvbdGpuLivePose lpA = iter.livePoses[bA];
-    const AvbdGpuLivePose lpB = iter.livePoses[bB];
+    const uint histSlot = isArtiExt ? (p->pre->nbD6RigidJoints + w.slot) : w.slot;
+    const AvbdGpuLivePose lpA = iter->livePoses[bA];
+    const AvbdGpuLivePose lpB = iter->livePoses[bB];
     PxgTransform poseA = avbdTransformIdentity();
     PxgTransform poseB = avbdTransformIdentity();
     if ((w.flags & AVBD_WORK_STATIC_A) == 0u) { poseA.p = lpA.p; poseA.q = lpA.q; }
@@ -1682,11 +1682,11 @@ bool avbdGenRefreshJointSpv(
 
     if ((w.flags & AVBD_WORK_POINT_LOCK) != 0u)
     {
-        const bool useFixedPointPen = (p.state->genAllPointLock != 0u);
-        const AvbdJointHistory hist = p.history[histSlot];
-        const uint nodeA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? PXG_INVALID_NODE : iter.bodiesCold[bA].nodeIndex;
-        const uint nodeB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? PXG_INVALID_NODE : iter.bodiesCold[bB].nodeIndex;
-        const bool warm = initFromHistory && (hist.mask == j.locked) && (hist.revision == p.revision) &&
+        const bool useFixedPointPen = (p->state->genAllPointLock != 0u);
+        const AvbdJointHistory hist = p->history[histSlot];
+        const uint nodeA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? PXG_INVALID_NODE : iter->bodiesCold[bA].nodeIndex;
+        const uint nodeB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? PXG_INVALID_NODE : iter->bodiesCold[bB].nodeIndex;
+        const bool warm = initFromHistory && (hist.mask == j.locked) && (hist.revision == p->revision) &&
             (hist.wb == w.wb) && (hist.numRows == 3u) &&
             (hist.node[0] == nodeA) && (hist.node[1] == nodeB) &&
             avbdVec3Eq(hist.anchor[0].p, c2b0.p) && avbdQuatEq(hist.anchor[0].q, c2b0.q) &&
@@ -1701,7 +1701,7 @@ bool avbdGenRefreshJointSpv(
         jr->body0WorldOffset = (w.flags & AVBD_WORK_STATIC_A) != 0u ? c2b0.p : armA;
         jr->numRows = 3u;
 
-        const float lamWarm = (iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u) ? 0.5f : (AVBD_JOINT_ALPHA_VAL * AVBD_JOINT_GAMMA_VAL);
+        const float lamWarm = (iter->useFeatherstoneCoupling != 0u && iter->nbActiveArticulations > 0u) ? 0.5f : (AVBD_JOINT_ALPHA_VAL * AVBD_JOINT_GAMMA_VAL);
         for (uint r = 0u; r < 3u; ++r)
         {
             const PxgVec3 axis = pxgVec3(r == 0u ? 1.0f : 0.0f, r == 1u ? 1.0f : 0.0f, r == 2u ? 1.0f : 0.0f);
@@ -1722,13 +1722,13 @@ bool avbdGenRefreshJointSpv(
             if (!avbdIsFiniteF(dr))
                 return false;
         }
-        avbdGenFinalizeJointCacheSpv(jr, w, iter.bodiesCold);
+        avbdGenFinalizeJointCacheSpv(jr, w, iter->bodiesCold);
         return true;
     }
 
-    if (uint64_t(p.genScratch1d) == 0ull)
+    if (uint64_t(p->genScratch1d) == 0ull)
         return false;
-    Px1DConstraint* rows1d = p.genScratch1d + jid * AVBD_EMBED_MAX_GEN_ROWS;
+    Px1DConstraint* rows1d = p->genScratch1d + jid * AVBD_EMBED_MAX_GEN_ROWS;
     for (uint r = 0u; r < AVBD_EMBED_MAX_GEN_ROWS; ++r)
     {
         rows1d[r].linear0 = pxgVec3Zero();
@@ -1762,15 +1762,15 @@ bool avbdGenRefreshJointSpv(
     bool canWarm = false;
     if (initFromHistory)
     {
-        const AvbdJointHistory hist = p.history[histSlot];
-        const uint nodeA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? PXG_INVALID_NODE : iter.bodiesCold[bA].nodeIndex;
-        const uint nodeB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? PXG_INVALID_NODE : iter.bodiesCold[bB].nodeIndex;
-        canWarm = (hist.mask == j.locked) && (hist.revision == p.revision) && (hist.wb == w.wb) &&
+        const AvbdJointHistory hist = p->history[histSlot];
+        const uint nodeA = (w.flags & AVBD_WORK_STATIC_A) != 0u ? PXG_INVALID_NODE : iter->bodiesCold[bA].nodeIndex;
+        const uint nodeB = (w.flags & AVBD_WORK_STATIC_B) != 0u ? PXG_INVALID_NODE : iter->bodiesCold[bB].nodeIndex;
+        canWarm = (hist.mask == j.locked) && (hist.revision == p->revision) && (hist.wb == w.wb) &&
             (hist.node[0] == nodeA) && (hist.node[1] == nodeB) &&
             avbdVec3Eq(hist.anchor[0].p, c2b0.p) && avbdQuatEq(hist.anchor[0].q, c2b0.q) &&
             avbdVec3Eq(hist.anchor[1].p, c2b1.p) && avbdQuatEq(hist.anchor[1].q, c2b1.q);
         prevCount = hist.numRows;
-        const float lamWarm = (iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u) ? 0.5f : (AVBD_JOINT_ALPHA_VAL * AVBD_JOINT_GAMMA_VAL);
+        const float lamWarm = (iter->useFeatherstoneCoupling != 0u && iter->nbActiveArticulations > 0u) ? 0.5f : (AVBD_JOINT_ALPHA_VAL * AVBD_JOINT_GAMMA_VAL);
         for (uint r = 0u; r < AVBD_EMBED_MAX_GEN_ROWS; ++r)
         {
             prevLam[r] = canWarm ? (hist.lambda[r] * lamWarm) : 0.0f;
@@ -1866,22 +1866,22 @@ bool avbdGenRefreshJointSpv(
             !avbdIsFiniteV3(jr->jLinB[r]) || !avbdIsFiniteV3(jr->jAngB[r]) || !avbdIsFiniteF(jr->C[r]))
             return false;
     }
-    avbdGenFinalizeJointCacheSpv(jr, w, iter.bodiesCold);
+    avbdGenFinalizeJointCacheSpv(jr, w, iter->bodiesCold);
     return true;
 }
 
 float avbdGenEvalBodyScalarEnergySpv(
-    AvbdJointProgram p, AvbdIterativeSolveData iter,
+    AvbdJointProgram* p, AvbdIterativeSolveData* iter,
     uint b, uint cBegin, uint cEnd, uint jBegin, uint jEnd,
     AvbdGpuBodyPrimal bp, PxgMat33 inertiaF, PxgQuat qTargetF,
     PxgTransform refPose, PxgTransform cand, AvbdGpuLivePose* poses, float invH2)
 {
     float energy = 0.0f;
-    if (iter.useFeatherstoneCoupling != 0u && b >= iter.numRigidBodies &&
-        (b - iter.numRigidBodies) < iter.totalArtiLinks &&
-        iter.artiProxies[b - iter.numRigidBodies].hasEffMass != 0u)
+    if (iter->useFeatherstoneCoupling != 0u && b >= iter->numRigidBodies &&
+        (b - iter->numRigidBodies) < iter->totalArtiLinks &&
+        iter->artiProxies[b - iter->numRigidBodies].hasEffMass != 0u)
     {
-        AvbdGpuArtiProxy* proxy = &iter.artiProxies[b - iter.numRigidBodies];
+        AvbdGpuArtiProxy* proxy = &iter->artiProxies[b - iter->numRigidBodies];
         const PxgVec3 dpF = cand.p - bp.target;
         const PxgVec3 dthF = avbdGpuQuatLogWorld(bp.rotationTarget, cand.q);
         const float xv[6] = { dpF.x, dpF.y, dpF.z, dthF.x, dthF.y, dthF.z };
@@ -1902,11 +1902,11 @@ float avbdGenEvalBodyScalarEnergySpv(
 
     for (uint slot = cBegin; slot < cEnd; ++slot)
     {
-        const uint rowIdx = iter.bodyRowIndices[slot];
-        const AvbdGpuRowPrimal row = iter.rowsPrimal[rowIdx];
+        const uint rowIdx = iter->bodyRowIndices[slot];
+        const AvbdGpuRowPrimal row = iter->rowsPrimal[rowIdx];
         if ((row.flags & AVBD_GPU_ROW_FS_SELF) != 0u)
             continue;
-        const AvbdGpuDual dual = iter.duals[rowIdx];
+        const AvbdGpuDual dual = iter->duals[rowIdx];
         PxgVec3 p0, p1;
         const uint b0 = row.bodyA;
         const uint b1 = row.bodyB;
@@ -1926,12 +1926,12 @@ float avbdGenEvalBodyScalarEnergySpv(
         energy += avbdEmbedBoundedRowEnergy(cx, dual.penalty.x, dual.force.x, row.minForce, 0.0f);
     }
 
-    const bool allPointLock = (p.state->genAllPointLock != 0u);
+    const bool allPointLock = (p->state->genAllPointLock != 0u);
     for (uint slot = jBegin; slot < jEnd; ++slot)
     {
-        const uint jid = p.genBodyJointIds[slot];
-        const AvbdJointWork w = p.work[jid];
-        AvbdGeneralJointRows* jr = &p.genRows[jid];
+        const uint jid = p->genBodyJointIds[slot];
+        const AvbdJointWork w = p->work[jid];
+        AvbdGeneralJointRows* jr = &p->genRows[jid];
         const bool isA = (w.solver[0] == b);
         const float scale = isA ? w.invMassScale[0] : w.invMassScale[2];
         if (!(scale > 0.0f) || jr->numRows == 0u)
@@ -1939,14 +1939,14 @@ float avbdGenEvalBodyScalarEnergySpv(
         const bool hasArticInt = (jr->jointFlags & AVBD_GEN_JOINT_ARTIC_INTERNAL) != 0u;
         AvbdEmbedJointEvalCache jc;
         if (!hasArticInt)
-            avbdEmbedBuildJointEvalCacheSpv(jr, w, poses, iter.bodiesCold, b, true, cand, true, false, jc);
+            avbdEmbedBuildJointEvalCacheSpv(jr, w, poses, iter->bodiesCold, b, true, cand, true, false, jc);
         for (uint r = 0u; r < jr->numRows; ++r)
         {
             const uint rf = avbdJrGetRowFlags(jr, r);
             if ((rf & AVBD_GEN_ROW_ACTIVE) == 0u)
                 continue;
             const float C = hasArticInt
-                ? avbdGenEvalRowCSpv(jr, w, r, poses, iter.bodiesCold, iter.artiCoreDesc, b, true, cand)
+                ? avbdGenEvalRowCSpv(jr, w, r, poses, iter->bodiesCold, iter->artiCoreDesc, b, true, cand)
                 : avbdGenEvalRowCCachedSpv(jr, w, r, jc);
             if ((rf & AVBD_GEN_ROW_DRIVE) != 0u)
             {
@@ -1966,7 +1966,7 @@ float avbdGenEvalBodyScalarEnergySpv(
             }
         }
     }
-    if (uint64_t(iter.softCouplingRows) != 0ull && uint64_t(iter.softCouplingCounts) != 0ull && iter.softCouplingCounts[b] != 0u)
+    if (uint64_t(iter->softCouplingRows) != 0ull && uint64_t(iter->softCouplingCounts) != 0ull && iter->softCouplingCounts[b] != 0u)
         energy += avbdSoftEvalScalarEnergyOnRigidSpv(iter, b, refPose, cand);
     if (avbdParticleWrenchCountSpv(iter, b) != 0u)
         energy += avbdParticleEvalScalarEnergyOnRigidSpv(iter, b, cand);
@@ -1974,24 +1974,24 @@ float avbdGenEvalBodyScalarEnergySpv(
 }
 
 bool avbdGenSolvePrimalBodySpv(
-    AvbdJointProgram p, AvbdIterativeSolveData iter, uint b, AvbdGpuLivePose* poses, float invH2)
+    AvbdJointProgram* p, AvbdIterativeSolveData* iter, uint b, AvbdGpuLivePose* poses, float invH2)
 {
     const AvbdGpuLivePose lp = poses[b];
     if (lp.isDynamic == 0u)
         return true;
 
-    const bool hasRows = (iter.counters->words[0] != 0u);
-    const uint cBegin = hasRows ? iter.bodyOffsets[b] : 0u;
-    const uint cEnd = hasRows ? iter.bodyOffsets[b + 1u] : 0u;
-    const uint jBegin = p.genBodyJointOffsets[b];
-    const uint jEnd = p.genBodyJointOffsets[b + 1u];
-    const uint sCnt = (uint64_t(iter.softCouplingRows) != 0ull && uint64_t(iter.softCouplingCounts) != 0ull)
-        ? iter.softCouplingCounts[b] : 0u;
+    const bool hasRows = (iter->counters->words[0] != 0u);
+    const uint cBegin = hasRows ? iter->bodyOffsets[b] : 0u;
+    const uint cEnd = hasRows ? iter->bodyOffsets[b + 1u] : 0u;
+    const uint jBegin = p->genBodyJointOffsets[b];
+    const uint jEnd = p->genBodyJointOffsets[b + 1u];
+    const uint sCnt = (uint64_t(iter->softCouplingRows) != 0ull && uint64_t(iter->softCouplingCounts) != 0ull)
+        ? iter->softCouplingCounts[b] : 0u;
     const uint pCnt = avbdParticleWrenchCountSpv(iter, b);
     if (cBegin == cEnd && jBegin == jEnd && sCnt == 0u && pCnt == 0u)
         return true;
 
-    const AvbdGpuBodyPrimal bp = iter.bodiesPrimal[b];
+    const AvbdGpuBodyPrimal bp = iter->bodiesPrimal[b];
     PxgTransform pose; pose.p = lp.p; pose.q = lp.q;
     const PxgMat33 inertiaF = pxgMat33(
         pxgVec3(bp.i00, bp.i01, bp.i02),
@@ -2007,11 +2007,11 @@ bool avbdGenSolvePrimalBodySpv(
     float rhs[6];
     float initialEnergy = 0.0f;
 
-    if (iter.useFeatherstoneCoupling != 0u && b >= iter.numRigidBodies &&
-        (b - iter.numRigidBodies) < iter.totalArtiLinks &&
-        iter.artiProxies[b - iter.numRigidBodies].hasEffMass != 0u)
+    if (iter->useFeatherstoneCoupling != 0u && b >= iter->numRigidBodies &&
+        (b - iter->numRigidBodies) < iter->totalArtiLinks &&
+        iter->artiProxies[b - iter->numRigidBodies].hasEffMass != 0u)
     {
-        AvbdGpuArtiProxy* proxy = &iter.artiProxies[b - iter.numRigidBodies];
+        AvbdGpuArtiProxy* proxy = &iter->artiProxies[b - iter->numRigidBodies];
         const PxgVec3 dpF = pose.p - bp.target;
         const PxgVec3 dthF = avbdGpuQuatLogWorld(bp.rotationTarget, pose.q);
         const float xv[6] = { dpF.x, dpF.y, dpF.z, dthF.x, dthF.y, dthF.z };
@@ -2057,11 +2057,11 @@ bool avbdGenSolvePrimalBodySpv(
     // 1) Incident contacts.
     for (uint slot = cBegin; slot < cEnd; ++slot)
     {
-        const uint rowIdx = iter.bodyRowIndices[slot];
-        const AvbdGpuRowPrimal row = iter.rowsPrimal[rowIdx];
+        const uint rowIdx = iter->bodyRowIndices[slot];
+        const AvbdGpuRowPrimal row = iter->rowsPrimal[rowIdx];
         if ((row.flags & AVBD_GPU_ROW_FS_SELF) != 0u)
             continue;
-        const AvbdGpuDual dual = iter.duals[rowIdx];
+        const AvbdGpuDual dual = iter->duals[rowIdx];
         const PxgVec3 t1 = pxgCross(row.n, row.t0);
         bool stick = false;
         const PxgVec3 coord = avbdRowCoordinatesSpv(poses, row, t1);
@@ -2081,7 +2081,7 @@ bool avbdGenSolvePrimalBodySpv(
         const PxgVec3 vn = side ? -row.n : row.n;
         if (!(f.x < 0.0f))
         {
-            if (jBegin == jEnd && b < iter.numRigidBodies && (coord.x + pxgDot(vn, bp.target - pose.p) > 0.0f))
+            if (jBegin == jEnd && b < iter->numRigidBodies && (coord.x + pxgDot(vn, bp.target - pose.p) > 0.0f))
                 continue;
             if (zeroNArms)
                 avbdAccumPrimalRow3Spv(h, rhs, vn, dual.penalty.x, 0.0f);
@@ -2107,12 +2107,12 @@ bool avbdGenSolvePrimalBodySpv(
     }
 
     // 2) Incident general joints.
-    const bool allPointLock = (p.state->genAllPointLock != 0u);
+    const bool allPointLock = (p->state->genAllPointLock != 0u);
     for (uint slot = jBegin; slot < jEnd; ++slot)
     {
-        const uint jid = p.genBodyJointIds[slot];
-        const AvbdJointWork w = p.work[jid];
-        AvbdGeneralJointRows* jr = &p.genRows[jid];
+        const uint jid = p->genBodyJointIds[slot];
+        const AvbdJointWork w = p->work[jid];
+        AvbdGeneralJointRows* jr = &p->genRows[jid];
         const bool isA = (w.solver[0] == b);
         const float linScale = isA ? w.invMassScale[0] : w.invMassScale[2];
         const float angScale = isA ? w.invMassScale[1] : w.invMassScale[3];
@@ -2127,7 +2127,7 @@ bool avbdGenSolvePrimalBodySpv(
 
         AvbdEmbedJointEvalCache jc;
         if (!hasArticInt)
-            avbdEmbedBuildJointEvalCacheSpv(jr, w, poses, iter.bodiesCold, b, true, pose, true, false, jc);
+            avbdEmbedBuildJointEvalCacheSpv(jr, w, poses, iter->bodiesCold, b, true, pose, true, false, jc);
 
         for (uint r = 0u; r < jr->numRows; ++r)
         {
@@ -2144,7 +2144,7 @@ bool avbdGenSolvePrimalBodySpv(
                 PxgTransform tA; tA.p = lp0.p; tA.q = lp0.q;
                 PxgTransform tB; tB.p = lp1.p; tB.q = lp1.q;
                 PxgVec3 jLA, jAA, jLB, jAB;
-                if (uint64_t(iter.artiCoreDesc) != 0ull && avbdGenEvalArticRowLiveSpv(jr, w, r, iter.artiCoreDesc, tA, tB, jLA, jAA, jLB, jAB, C))
+                if (uint64_t(iter->artiCoreDesc) != 0ull && avbdGenEvalArticRowLiveSpv(jr, w, r, iter->artiCoreDesc, tA, tB, jLA, jAA, jLB, jAB, C))
                 {
                     jLin = isA ? jLA : jLB;
                     jAng = isA ? jAA : jAB;
@@ -2230,7 +2230,7 @@ bool avbdGenSolvePrimalBodySpv(
                     for (uint k = a; k < 3u; ++k)
                         h[avbdSymIdx(3u + a, 3u + k)] += pJa * ja[k];
                 }
-                if (iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u && (rf & AVBD_GEN_ROW_POINT_LOCK) != 0u)
+                if (iter->useFeatherstoneCoupling != 0u && iter->nbActiveArticulations > 0u && (rf & AVBD_GEN_ROW_POINT_LOCK) != 0u)
                 {
                     const PxgVec3 rWorld = jc.selfArm;
                     const float rSq = pxgDot(rWorld, rWorld);
@@ -2280,9 +2280,9 @@ bool avbdGenSolvePrimalBodySpv(
         dth = dth * sc;
     }
 
-    const float lsTol2 = 1.0e-14f * iter.lengthScale * iter.lengthScale;
+    const float lsTol2 = 1.0e-14f * iter->lengthScale * iter->lengthScale;
     const bool fastQuad = !anyNonlinearOrBound && angMag <= 0.04f &&
-        pxgDot(dp, dp) <= (4.0e-4f * iter.lengthScale * iter.lengthScale);
+        pxgDot(dp, dp) <= (4.0e-4f * iter->lengthScale * iter->lengthScale);
     if (scalarObjective && !fastQuad)
     {
         const PxgTransform prevPose = pose;
@@ -2334,22 +2334,22 @@ bool avbdGenSolvePrimalBodySpv(
     return true;
 }
 
-bool avbdGenUpdateJointDualSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, uint jid, float invH2)
+bool avbdGenUpdateJointDualSpv(AvbdJointProgram* p, AvbdIterativeSolveData* iter, uint jid, float invH2)
 {
-    const AvbdJointWork w = p.work[jid];
-    AvbdGeneralJointRows* jr = &p.genRows[jid];
+    const AvbdJointWork w = p->work[jid];
+    AvbdGeneralJointRows* jr = &p->genRows[jid];
     if ((w.flags & AVBD_WORK_DISABLED) != 0u || jr->numRows == 0u)
         return true;
 
-    const AvbdGpuBodyCold bcA = iter.bodiesCold[w.solver[0]];
-    const AvbdGpuBodyCold bcB = iter.bodiesCold[w.solver[1]];
-    const bool allPointLock = (p.state->genAllPointLock != 0u);
+    const AvbdGpuBodyCold bcA = iter->bodiesCold[w.solver[0]];
+    const AvbdGpuBodyCold bcB = iter->bodiesCold[w.solver[1]];
+    const bool allPointLock = (p->state->genAllPointLock != 0u);
     const bool hasArticInt = (jr->jointFlags & AVBD_GEN_JOINT_ARTIC_INTERNAL) != 0u;
     AvbdEmbedJointEvalCache jc;
     if (!hasArticInt)
-        avbdEmbedBuildJointEvalCacheSpv(jr, w, iter.livePoses, iter.bodiesCold, PXG_MAX_U32, false, avbdTransformIdentity(), false, false, jc);
+        avbdEmbedBuildJointEvalCacheSpv(jr, w, iter->livePoses, iter->bodiesCold, PXG_MAX_U32, false, avbdTransformIdentity(), false, false, jc);
 
-    const float linMob = (iter.useFeatherstoneCoupling != 0u && iter.nbActiveArticulations > 0u)
+    const float linMob = (iter->useFeatherstoneCoupling != 0u && iter->nbActiveArticulations > 0u)
         ? (((bcA.isDynamic != 0u) ? (bcA.invMass * w.invMassScale[0]) : 0.0f) +
            ((bcB.isDynamic != 0u) ? (bcB.invMass * w.invMassScale[2]) : 0.0f))
         : 0.0f;
@@ -2372,7 +2372,7 @@ bool avbdGenUpdateJointDualSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, 
         if (linMob > 1.0e-12f && (rf & AVBD_GEN_ROW_POINT_LOCK) != 0u && invH2 > 0.0f)
             dualStep = dualStep / (1.0f + (dualStep / invH2) * linMob);
         const float C = hasArticInt
-            ? avbdGenEvalRowCSpv(jr, w, r, iter.livePoses, iter.bodiesCold, iter.artiCoreDesc, PXG_MAX_U32, false, avbdTransformIdentity())
+            ? avbdGenEvalRowCSpv(jr, w, r, iter->livePoses, iter->bodiesCold, iter->artiCoreDesc, PXG_MAX_U32, false, avbdTransformIdentity())
             : avbdGenEvalRowCCachedSpv(jr, w, r, jc);
         const float retention = useFixedPointPen ? AVBD_POINT_LOCK_DUAL_DECAY_VAL : 1.0f;
         const float nextL = clamp(jr->lambda[r] * retention + dualStep * C, jr->minLambda[r], jr->maxLambda[r]);
@@ -2380,13 +2380,13 @@ bool avbdGenUpdateJointDualSpv(AvbdJointProgram p, AvbdIterativeSolveData iter, 
         if (!useFixedPointPen && nextL > jr->minLambda[r] && nextL < jr->maxLambda[r])
         {
             const bool angRow = (pxgDot(jr->jLinA[r], jr->jLinA[r]) < 1.0e-12f && pxgDot(jr->jLinB[r], jr->jLinB[r]) < 1.0e-12f);
-            const float linBeta = (iter.beta > 0.0f) ? iter.beta : AVBD_JOINT_BETA_VAL;
-            const float angBeta = (iter.beta > 0.0f)
-                ? (iter.beta * max(iter.lengthScale, 1.0e-6f) * AVBD_JOINT_BETA_ANG_SCALE)
+            const float linBeta = (iter->beta > 0.0f) ? iter->beta : AVBD_JOINT_BETA_VAL;
+            const float angBeta = (iter->beta > 0.0f)
+                ? (iter->beta * max(iter->lengthScale, 1.0e-6f) * AVBD_JOINT_BETA_ANG_SCALE)
                 : (AVBD_JOINT_BETA_VAL * AVBD_JOINT_BETA_ANG_SCALE);
             const float rowBeta = angRow ? angBeta : linBeta;
-            const float penScale = (iter.penaltyScale > 0.0f) ? iter.penaltyScale : 1.0f;
-            const bool dimPen = (iter.configFlags & AVBD_CFG_FLAG_DIMENSIONLESS_PENALTY) != 0u;
+            const float penScale = (iter->penaltyScale > 0.0f) ? iter->penaltyScale : 1.0f;
+            const bool dimPen = (iter->configFlags & AVBD_CFG_FLAG_DIMENSIONLESS_PENALTY) != 0u;
             const float rowRhoMax = dimPen
                 ? (penScale * clamp(max(AVBD_JOINT_RHO_MAX_VAL, 3.0e4f * dualStep), AVBD_JOINT_RHO_MAX_VAL, 1.0e12f))
                 : (penScale * AVBD_JOINT_RHO_MAX_VAL);
@@ -2606,7 +2606,7 @@ bool avbdGenColorGraphAndScatterSpv(
         const uint jCnt = dyn ? jobs.bodyJointCount[b] : 0u;
         const uint cCnt = dyn ? iter.bodyRowCounts[b] : 0u;
         const uint sCnt = (dyn && uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
-        const uint pCnt = dyn ? avbdParticleWrenchCountSpv(iter, b) : 0u;
+        const uint pCnt = dyn ? ((uint64_t(iter.particleRigidWrenches) != 0ull) ? iter.particleRigidWrenches[b].count : 0u) : 0u;
         const uint act = (jCnt > 0u || cCnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdEmbedShJ[tid] = jCnt;
@@ -3637,7 +3637,7 @@ void avbdGpuActivePairs(
             {
                 const uint b = iter.colorBodies[k];
                 if (iter.bodiesCold[b].pairLane == 0u)
-                    avbdSolvePrimalBodySpv(b, poses, iter);
+                    avbdSolvePrimalBodySpv(b, poses, &sharedDesc->iterativeData);
             }
             pxgStorageGroupBarrier();
         }
@@ -3649,13 +3649,13 @@ void avbdGpuActivePairs(
                 {
                     const uint b = iter.overflowBodies[k];
                     if (iter.bodiesCold[b].pairLane == 0u)
-                        avbdSolvePrimalBodySpv(b, poses, iter);
+                        avbdSolvePrimalBodySpv(b, poses, &sharedDesc->iterativeData);
                 }
             }
             pxgStorageGroupBarrier();
         }
         for (uint r = tid; r < numRows; r += 128u)
-            avbdUpdateDualRowSpv(r, poses, iter, dt);
+            avbdUpdateDualRowSpv(r, poses, &sharedDesc->iterativeData, dt);
 
         pxgStorageGroupBarrier();
         if (iter.counters->words[AVBD_CTR_INVALID] != 0u)
@@ -3732,7 +3732,7 @@ void avbdGpuGeneralJointCoopLaunch(
 
     for (uint jid = tid; jid < jobs.count; jid += 128u)
     {
-        if (!avbdGenRefreshJointSpv(jobs, iter, jid, true, dt, invDt))
+        if (!avbdGenRefreshJointSpv(jobsPtr, &sharedDesc->iterativeData, jid, true, dt, invDt))
         {
             pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
             continue;
@@ -3820,9 +3820,9 @@ void avbdGpuGeneralJointCoopLaunch(
                     if (iter.bodiesCold[bodyId].pairLane == 0u)
                     {
                         if (solveFreeBodies)
-                            avbdSolvePrimalBodySpv(bodyId, poses, iter);
+                            avbdSolvePrimalBodySpv(bodyId, poses, &sharedDesc->iterativeData);
                     }
-                    else if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
+                    else if (!avbdGenSolvePrimalBodySpv(jobsPtr, &sharedDesc->iterativeData, bodyId, poses, invH2))
                         pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
                 }
             }
@@ -3837,7 +3837,7 @@ void avbdGpuGeneralJointCoopLaunch(
 
         for (uint jid = tid; jid < jobs.count; jid += 128u)
         {
-            if (!avbdGenRefreshJointSpv(jobs, iter, jid, false, dt, invDt))
+            if (!avbdGenRefreshJointSpv(jobsPtr, &sharedDesc->iterativeData, jid, false, dt, invDt))
                 pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
         }
         pxgStorageGroupBarrier();
@@ -3845,11 +3845,11 @@ void avbdGpuGeneralJointCoopLaunch(
         for (uint r = tid; r < numRows; r += 128u)
         {
             if (solveFreeBodies || (iter.rowsPrimal[r].flags & AVBD_GPU_ROW_COUPLED_JOINT) != 0u)
-                avbdUpdateDualRowSpv(r, poses, iter, dt);
+                avbdUpdateDualRowSpv(r, poses, &sharedDesc->iterativeData, dt);
         }
         for (uint jid = tid; jid < jobs.count; jid += 128u)
         {
-            if (!avbdGenUpdateJointDualSpv(jobs, iter, jid, invH2))
+            if (!avbdGenUpdateJointDualSpv(jobsPtr, &sharedDesc->iterativeData, jid, invH2))
                 pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
         }
         pxgStorageGroupBarrier();
@@ -3913,15 +3913,15 @@ void avbdGpuGeneralJointCoopLaunch(
 static const uint AVBD_MULTIWG_GEN_HEAD_CAP = 8u;
 static const uint AVBD_MULTIWG_GEN_TAIL_THRESH = 64u;
 
-uint avbdGenComputeMaxItersSpv(AvbdJointProgram jobs, AvbdIterativeSolveData iter)
+uint avbdGenComputeMaxItersSpv(AvbdJointProgram* jobs, AvbdIterativeSolveData* iter)
 {
-    const bool hasArti = (jobs.artiIntJointCount > 0u || jobs.artiExtJointCount > 0u || iter.nbActiveArticulations > 0u);
-    const bool allPointLock = !hasArti && (jobs.state->genAllPointLock != 0u);
-    const bool hasHardJoint = (jobs.state->genHasHardJoint != 0u);
-    const bool hasContact = (jobs.state->genHasContact != 0u);
-    const uint numRows = iter.counters->words[0];
-    const uint iterCap = (iter.maxPositionIterationsCap > 0u) ? iter.maxPositionIterationsCap : 32u;
-    const uint reqIters = clamp(iter.maxPositionIterations * 4u, 32u, max(32u, iterCap * 4u));
+    const bool hasArti = (jobs->artiIntJointCount > 0u || jobs->artiExtJointCount > 0u || iter->nbActiveArticulations > 0u);
+    const bool allPointLock = !hasArti && (jobs->state->genAllPointLock != 0u);
+    const bool hasHardJoint = (jobs->state->genHasHardJoint != 0u);
+    const bool hasContact = (jobs->state->genHasContact != 0u);
+    const uint numRows = iter->counters->words[0];
+    const uint iterCap = (iter->maxPositionIterationsCap > 0u) ? iter->maxPositionIterationsCap : 32u;
+    const uint reqIters = clamp(iter->maxPositionIterations * 4u, 32u, max(32u, iterCap * 4u));
     return allPointLock ? (hasContact ? 24u : 16u)
         : ((hasArti || (hasHardJoint && hasContact && numRows >= 32u)) ? 128u : ((!hasHardJoint && !hasContact) ? 8u : reqIters));
 }
@@ -4380,7 +4380,7 @@ void avbdGpuActivePairsContactPrimalLaunch(
     {
         const uint b = iter.colorBodies[k];
         if (iter.bodiesCold[b].pairLane == 0u)
-            avbdSolvePrimalBodySpv(b, iter.livePoses, iter);
+            avbdSolvePrimalBodySpv(b, iter.livePoses, &sharedDesc->iterativeData);
     }
 }
 
@@ -4393,35 +4393,36 @@ void avbdGpuActivePairsContactTailLaunch(
     uint startFromHead,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_DISJOINT_PAIRS || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_DISJOINT_PAIRS || iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
-    if (iter.counters->words[AVBD_CTR_NUM_ROWS] == 0u)
+    if (iter->counters->words[AVBD_CTR_NUM_ROWS] == 0u)
         return;
     const uint tid = gtid.x;
-    const uint startCol = (startFromHead != 0u) ? iter.counters->words[AVBD_CTR_PRIMAL_HEAD_COLORS] : 0u;
-    const uint numColors = iter.counters->words[AVBD_CTR_NUM_VERTEX_COLORS];
+    const uint startCol = (startFromHead != 0u) ? iter->counters->words[AVBD_CTR_PRIMAL_HEAD_COLORS] : 0u;
+    const uint numColors = iter->counters->words[AVBD_CTR_NUM_VERTEX_COLORS];
+    AvbdGpuLivePose* poses = iter->livePoses;
     for (uint c = startCol; c < numColors; ++c)
     {
-        const uint cBegin = iter.colorOffsets[c];
-        const uint cEnd = iter.colorOffsets[c + 1u];
+        const uint cBegin = iter->colorOffsets[c];
+        const uint cEnd = iter->colorOffsets[c + 1u];
         for (uint k = cBegin + tid; k < cEnd; k += 256u)
         {
-            const uint b = iter.colorBodies[k];
-            if (iter.bodiesCold[b].pairLane == 0u)
-                avbdSolvePrimalBodySpv(b, iter.livePoses, iter);
+            const uint b = iter->colorBodies[k];
+            if (iter->bodiesCold[b].pairLane == 0u)
+                avbdSolvePrimalBodySpv(b, poses, iter);
         }
         pxgStorageGroupBarrier();
     }
     if (tid == 0u)
     {
-        const uint overflowCount = iter.counters->words[AVBD_CTR_OVERFLOW_COUNT];
+        const uint overflowCount = iter->counters->words[AVBD_CTR_OVERFLOW_COUNT];
         for (uint k = 0u; k < overflowCount; ++k)
         {
-            const uint b = iter.overflowBodies[k];
-            if (iter.bodiesCold[b].pairLane == 0u)
-                avbdSolvePrimalBodySpv(b, iter.livePoses, iter);
+            const uint b = iter->overflowBodies[k];
+            if (iter->bodiesCold[b].pairLane == 0u)
+                avbdSolvePrimalBodySpv(b, poses, iter);
         }
     }
 }
@@ -4436,13 +4437,15 @@ void avbdGpuActivePairsDualLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_DISJOINT_PAIRS || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_DISJOINT_PAIRS || iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
-    const uint numRows = iter.counters->words[AVBD_CTR_NUM_ROWS];
+    const uint numRows = iter->counters->words[AVBD_CTR_NUM_ROWS];
+    AvbdGpuLivePose* poses = iter->livePoses;
+    const float dt = sharedDesc->dt;
     for (uint r = gid.x * 128u + gtid.x; r < numRows; r += totalThreads)
-        avbdUpdateDualRowSpv(r, iter.livePoses, iter, sharedDesc->dt);
+        avbdUpdateDualRowSpv(r, poses, iter, dt);
 }
 
 [shader("compute")]
@@ -4498,7 +4501,7 @@ void avbdGpuGenGraphScanBlocksLaunch(
             const uint jCnt = jobs.bodyJointCount[b];
             const uint cCnt = iter.bodyRowCounts[b];
             const uint sCnt = (uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
-            const uint pCnt = avbdParticleWrenchCountSpv(iter, b);
+            const uint pCnt = avbdParticleWrenchCountSpv(&sharedDesc->iterativeData, b);
             localJ += jCnt;
             localA += (jCnt > 0u || cCnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
         }
@@ -4629,7 +4632,7 @@ void avbdGpuGenGraphScanScatterLaunch(
         const uint jCnt = dyn ? jobs.bodyJointCount[b] : 0u;
         const uint cCnt = dyn ? iter.bodyRowCounts[b] : 0u;
         const uint sCnt = (dyn && uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
-        const uint pCnt = dyn ? avbdParticleWrenchCountSpv(iter, b) : 0u;
+        const uint pCnt = dyn ? ((uint64_t(iter.particleRigidWrenches) != 0ull) ? iter.particleRigidWrenches[b].count : 0u) : 0u;
         const uint act = (jCnt > 0u || cCnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdEmbedShJ[tid] = jCnt;
@@ -5277,28 +5280,28 @@ void avbdGpuGenInitRefreshLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
     const uint jid = gid.x * 128u + gtid.x;
-    if (jid >= jobs.count)
+    if (jid >= jobs->count)
         return;
-    const AvbdJointWork w = jobs.work[jid];
+    const AvbdJointWork w = jobs->work[jid];
     if (!avbdGenRefreshJointSpv(jobs, iter, jid, true, sharedDesc->dt, sharedDesc->invDtF32))
     {
-        pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+        pxgAtomicOr(&iter->counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
         return;
     }
     if ((w.flags & AVBD_WORK_DISABLED) == 0u)
     {
-        AvbdGeneralJointRows* jr = &jobs.genRows[jid];
+        AvbdGeneralJointRows* jr = &jobs->genRows[jid];
         for (uint r = 0u; r < jr->numRows; ++r)
         {
             const uint rf = avbdJrGetRowFlags(jr, r);
             if ((rf & AVBD_GEN_ROW_ACTIVE) != 0u && (rf & AVBD_GEN_ROW_DRIVE) == 0u)
             {
-                pxgAtomicExch(&jobs.state->genHasHardJoint, 1u);
+                pxgAtomicExch(&jobs->state->genHasHardJoint, 1u);
                 break;
             }
         }
@@ -5316,61 +5319,61 @@ void avbdGpuGenChebyStepLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
-    const bool hasArti = (jobs.artiIntJointCount > 0u || jobs.artiExtJointCount > 0u || iter.nbActiveArticulations > 0u);
-    if (hasArti || jobs.state->genAllPointLock == 0u || jobs.state->genHasContact != 0u)
+    const bool hasArti = (jobs->artiIntJointCount > 0u || jobs->artiExtJointCount > 0u || iter->nbActiveArticulations > 0u);
+    if (hasArti || jobs->state->genAllPointLock == 0u || jobs->state->genHasContact != 0u)
         return;
     const uint maxIters = avbdGenComputeMaxItersSpv(jobs, iter);
     if ((mode == 1u && it >= maxIters) || (mode == 2u && (it < 2u || (it + 1u) >= maxIters)))
         return;
-    const uint numActive = jobs.state->numGenActiveBodies;
+    const uint numActive = jobs->state->numGenActiveBodies;
     const uint k = gid.x * 128u + gtid.x;
     if (k >= numActive)
         return;
-    const uint b = jobs.genActiveBodies[k];
+    const uint b = jobs->genActiveBodies[k];
     if (mode == 0u)
     {
-        const AvbdGpuLivePose lp = iter.livePoses[b];
-        jobs.genChebyPrevP[b] = lp.p;
-        jobs.genChebyPrevPrevP[b] = lp.p;
-        jobs.genChebyPrevQ[b] = lp.q;
-        jobs.genChebyPrevPrevQ[b] = lp.q;
+        const AvbdGpuLivePose lp = iter->livePoses[b];
+        jobs->genChebyPrevP[b] = lp.p;
+        jobs->genChebyPrevPrevP[b] = lp.p;
+        jobs->genChebyPrevQ[b] = lp.q;
+        jobs->genChebyPrevPrevQ[b] = lp.q;
     }
     else if (mode == 1u)
     {
-        jobs.genChebyPrevPrevP[b] = jobs.genChebyPrevP[b];
-        jobs.genChebyPrevPrevQ[b] = jobs.genChebyPrevQ[b];
-        const AvbdGpuLivePose lp = iter.livePoses[b];
-        jobs.genChebyPrevP[b] = lp.p;
-        jobs.genChebyPrevQ[b] = lp.q;
+        jobs->genChebyPrevPrevP[b] = jobs->genChebyPrevP[b];
+        jobs->genChebyPrevPrevQ[b] = jobs->genChebyPrevQ[b];
+        const AvbdGpuLivePose lp = iter->livePoses[b];
+        jobs->genChebyPrevP[b] = lp.p;
+        jobs->genChebyPrevQ[b] = lp.q;
     }
     else
     {
-        if (iter.bodiesCold[b].lockFlags != 0u)
+        if (iter->bodiesCold[b].lockFlags != 0u)
             return;
-        const float chebyOmega = avbdGenChebyOmega(it, iter.chebyshevRho);
-        const bool adaptiveGuard = (iter.configFlags & AVBD_CFG_FLAG_ADAPTIVE_CHEBYSHEV) != 0u;
-        const PxgVec3 pPP = jobs.genChebyPrevPrevP[b];
-        const PxgVec3 pP = jobs.genChebyPrevP[b];
-        const PxgVec3 dCurr = iter.livePoses[b].p - pP;
+        const float chebyOmega = avbdGenChebyOmega(it, iter->chebyshevRho);
+        const bool adaptiveGuard = (iter->configFlags & AVBD_CFG_FLAG_ADAPTIVE_CHEBYSHEV) != 0u;
+        const PxgVec3 pPP = jobs->genChebyPrevPrevP[b];
+        const PxgVec3 pP = jobs->genChebyPrevP[b];
+        const PxgVec3 dCurr = iter->livePoses[b].p - pP;
         const PxgVec3 dPrev = pP - pPP;
         float bodyOmega = chebyOmega;
         if (adaptiveGuard && pxgDot(dPrev, dPrev) > 1.0e-12f && pxgDot(dCurr, dCurr) > 4.0f * pxgDot(dPrev, dPrev))
             bodyOmega = 1.0f;
-        const PxgVec3 pNext = pPP + (iter.livePoses[b].p - pPP) * bodyOmega;
-        const PxgQuat qPP = jobs.genChebyPrevPrevQ[b];
-        PxgQuat qCur = iter.livePoses[b].q;
+        const PxgVec3 pNext = pPP + (iter->livePoses[b].p - pPP) * bodyOmega;
+        const PxgQuat qPP = jobs->genChebyPrevPrevQ[b];
+        PxgQuat qCur = iter->livePoses[b].q;
         if (qPP.x * qCur.x + qPP.y * qCur.y + qPP.z * qCur.z + qPP.w * qCur.w < 0.0f)
             qCur = -qCur;
         const PxgQuat qNext = qPP + (qCur - qPP) * bodyOmega;
         const float qMag = sqrt(pxgQuatMagnitudeSquared(qNext));
         if (avbdIsFiniteV3(pNext) && qMag > 1.0e-8f && avbdIsFiniteF(qMag))
         {
-            iter.livePoses[b].p = pNext;
-            iter.livePoses[b].q = qNext * (1.0f / qMag);
+            iter->livePoses[b].p = pNext;
+            iter->livePoses[b].q = qNext * (1.0f / qMag);
         }
     }
 }
@@ -5387,32 +5390,33 @@ void avbdGpuGenPrimalColorLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
     if (isFs == 0u && it >= avbdGenComputeMaxItersSpv(jobs, iter))
         return;
-    if (colorIdx >= jobs.state->numGenColors)
+    if (colorIdx >= jobs->state->numGenColors)
         return;
-    const uint cBegin = jobs.genColorOffsets[colorIdx];
-    const uint cEnd = jobs.genColorOffsets[colorIdx + 1u];
+    const uint cBegin = jobs->genColorOffsets[colorIdx];
+    const uint cEnd = jobs->genColorOffsets[colorIdx + 1u];
     const uint k = cBegin + gid.x * 64u + gtid.x;
     if (k < cEnd)
     {
-        const uint bodyId = jobs.genColorBodies[k];
-        const uint freeIterCap = (iter.maxPositionIterationsCap > 0u) ? iter.maxPositionIterationsCap : 32u;
-        const uint freeIters = clamp(iter.maxPositionIterations, 1u, freeIterCap);
-        if (isFs == 0u && iter.bodiesCold[bodyId].pairLane == 0u)
+        const uint bodyId = jobs->genColorBodies[k];
+        const uint freeIterCap = (iter->maxPositionIterationsCap > 0u) ? iter->maxPositionIterationsCap : 32u;
+        const uint freeIters = clamp(iter->maxPositionIterations, 1u, freeIterCap);
+        AvbdGpuLivePose* poses = iter->livePoses;
+        if (isFs == 0u && iter->bodiesCold[bodyId].pairLane == 0u)
         {
             if (it < freeIters)
-                avbdSolvePrimalBodySpv(bodyId, iter.livePoses, iter);
+                avbdSolvePrimalBodySpv(bodyId, poses, iter);
         }
         else
         {
             const float invH2 = sharedDesc->invDtF32 * sharedDesc->invDtF32;
-            if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, iter.livePoses, invH2))
-                pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+            if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
+                pxgAtomicOr(&iter->counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
         }
     }
 }
@@ -5427,48 +5431,49 @@ void avbdGpuGenPrimalTailLaunch(
     uint it,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
     if (isFs == 0u && it >= avbdGenComputeMaxItersSpv(jobs, iter))
         return;
     const uint tid = gtid.x;
-    const uint headCols = jobs.genColorRoundCounts[63];
-    const uint numColors = jobs.state->numGenColors;
+    const uint headCols = jobs->genColorRoundCounts[63];
+    const uint numColors = jobs->state->numGenColors;
     const float invH2 = sharedDesc->invDtF32 * sharedDesc->invDtF32;
-    const uint freeIterCap = (iter.maxPositionIterationsCap > 0u) ? iter.maxPositionIterationsCap : 32u;
-    const uint freeIters = clamp(iter.maxPositionIterations, 1u, freeIterCap);
+    const uint freeIterCap = (iter->maxPositionIterationsCap > 0u) ? iter->maxPositionIterationsCap : 32u;
+    const uint freeIters = clamp(iter->maxPositionIterations, 1u, freeIterCap);
+    AvbdGpuLivePose* poses = iter->livePoses;
     for (uint c = headCols; c < numColors; ++c)
     {
-        const uint cBegin = jobs.genColorOffsets[c];
-        const uint cEnd = jobs.genColorOffsets[c + 1u];
+        const uint cBegin = jobs->genColorOffsets[c];
+        const uint cEnd = jobs->genColorOffsets[c + 1u];
         for (uint k = cBegin + tid; k < cEnd; k += 128u)
         {
-            const uint bodyId = jobs.genColorBodies[k];
-            if (isFs == 0u && iter.bodiesCold[bodyId].pairLane == 0u)
+            const uint bodyId = jobs->genColorBodies[k];
+            if (isFs == 0u && iter->bodiesCold[bodyId].pairLane == 0u)
             {
                 if (it < freeIters)
-                    avbdSolvePrimalBodySpv(bodyId, iter.livePoses, iter);
+                    avbdSolvePrimalBodySpv(bodyId, poses, iter);
             }
-            else if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, iter.livePoses, invH2))
-                pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+            else if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
+                pxgAtomicOr(&iter->counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
         }
         pxgStorageGroupBarrier();
     }
     if (tid == 0u)
     {
-        const uint overflowCount = jobs.state->genOverflowCount;
+        const uint overflowCount = jobs->state->genOverflowCount;
         for (uint k = 0u; k < overflowCount; ++k)
         {
-            const uint bodyId = jobs.genOverflowBodies[k];
-            if (isFs == 0u && iter.bodiesCold[bodyId].pairLane == 0u)
+            const uint bodyId = jobs->genOverflowBodies[k];
+            if (isFs == 0u && iter->bodiesCold[bodyId].pairLane == 0u)
             {
                 if (it < freeIters)
-                    avbdSolvePrimalBodySpv(bodyId, iter.livePoses, iter);
+                    avbdSolvePrimalBodySpv(bodyId, poses, iter);
             }
-            else if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, iter.livePoses, invH2))
-                pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+            else if (!avbdGenSolvePrimalBodySpv(jobs, iter, bodyId, poses, invH2))
+                pxgAtomicOr(&iter->counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
         }
     }
 }
@@ -5484,19 +5489,19 @@ void avbdGpuGenRefreshJointsLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
     if (isFs == 0u && it >= avbdGenComputeMaxItersSpv(jobs, iter))
         return;
     const uint jid = gid.x * 128u + gtid.x;
-    if (jid >= jobs.count)
+    if (jid >= jobs->count)
         return;
-    if (isFs != 0u && (jobs.work[jid].flags & AVBD_WORK_FS_LOOP) != 0u)
+    if (isFs != 0u && (jobs->work[jid].flags & AVBD_WORK_FS_LOOP) != 0u)
         return;
     if (!avbdGenRefreshJointSpv(jobs, iter, jid, false, sharedDesc->dt, sharedDesc->invDtF32))
-        pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+        pxgAtomicOr(&iter->counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
 }
 
 [shader("compute")]
@@ -5510,27 +5515,29 @@ void avbdGpuGenUpdateDualsLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdJointProgram jobs = *jobsPtr;
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (jobs.state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter.counters->words[AVBD_CTR_INVALID] != 0u)
+    AvbdJointProgram* jobs = jobsPtr;
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (jobs->state->mode != AVBD_JOINT_MODE_GENERAL_COLORED || iter->counters->words[AVBD_CTR_INVALID] != 0u)
         return;
     if (it >= avbdGenComputeMaxItersSpv(jobs, iter))
         return;
     const uint gIdx = gid.x * 128u + gtid.x;
-    const uint numRows = iter.counters->words[0];
+    const uint numRows = iter->counters->words[0];
     const float dt = sharedDesc->dt;
     const float invH2 = sharedDesc->invDtF32 * sharedDesc->invDtF32;
-    const uint freeIterCap = (iter.maxPositionIterationsCap > 0u) ? iter.maxPositionIterationsCap : 32u;
-    const uint freeIters = clamp(iter.maxPositionIterations, 1u, freeIterCap);
+    const uint freeIterCap = (iter->maxPositionIterationsCap > 0u) ? iter->maxPositionIterationsCap : 32u;
+    const uint freeIters = clamp(iter->maxPositionIterations, 1u, freeIterCap);
+    AvbdGpuLivePose* poses = iter->livePoses;
     for (uint r = gIdx; r < numRows; r += totalThreads)
     {
-        if (it < freeIters || (iter.rowsPrimal[r].flags & AVBD_GPU_ROW_COUPLED_JOINT) != 0u)
-            avbdUpdateDualRowSpv(r, iter.livePoses, iter, dt);
+        if (it < freeIters || (iter->rowsPrimal[r].flags & AVBD_GPU_ROW_COUPLED_JOINT) != 0u)
+            avbdUpdateDualRowSpv(r, poses, iter, dt);
     }
-    for (uint jid = gIdx; jid < jobs.count; jid += totalThreads)
+    const uint jCount = jobs->count;
+    for (uint jid = gIdx; jid < jCount; jid += totalThreads)
     {
         if (!avbdGenUpdateJointDualSpv(jobs, iter, jid, invH2))
-            pxgAtomicOr(&iter.counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
+            pxgAtomicOr(&iter->counters->words[AVBD_CTR_INVALID], AVBD_FAULT_NUMERICAL);
     }
 }
 

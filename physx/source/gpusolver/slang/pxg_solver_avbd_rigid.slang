@@ -950,11 +950,11 @@ void avbdAccumPrimalRow6Spv(inout float h[21], inout float rhs[6], PxgVec3 v, Px
 }
 
 void avbdAccumPrimalContactRowSpv(
-    uint b, PxgTransform pose, AvbdGpuLivePose* poses, AvbdIterativeSolveData iter,
+    uint b, PxgTransform pose, AvbdGpuLivePose* poses, AvbdIterativeSolveData* iter,
     uint rowIdx, inout float h[21], inout float rhs[6])
 {
-    const AvbdGpuRowPrimal row = iter.rowsPrimal[rowIdx];
-    const AvbdGpuDual dual = iter.duals[rowIdx];
+    const AvbdGpuRowPrimal row = iter->rowsPrimal[rowIdx];
+    const AvbdGpuDual dual = iter->duals[rowIdx];
     const bool side = (row.bodyB == b);
     const uint other = side ? row.bodyA : row.bodyB;
     const bool zeroNArms = (row.flags & AVBD_GPU_ROW_ZERO_NORMAL_ARMS) != 0u;
@@ -1010,7 +1010,7 @@ void avbdAccumPrimalContactRowSpv(
     const PxgVec3 vn = side ? -row.n : row.n;
     if (!(f.x < 0.0f))
     {
-        if (c.x + pxgDot(vn, iter.bodiesPrimal[b].target - pose.p) > 0.0f)
+        if (c.x + pxgDot(vn, iter->bodiesPrimal[b].target - pose.p) > 0.0f)
             return;
         if (zeroNArms)
             avbdAccumPrimalRow3Spv(h, rhs, vn, dual.penalty.x, 0.0f);
@@ -1032,20 +1032,20 @@ void avbdAccumPrimalContactRowSpv(
     }
 }
 
-void avbdSolvePrimalBodySpv(uint b, AvbdGpuLivePose* poses, AvbdIterativeSolveData iter)
+void avbdSolvePrimalBodySpv(uint b, AvbdGpuLivePose* poses, AvbdIterativeSolveData* iter)
 {
-    if (iter.bodiesCold[b].pairLane != 0u)
+    if (iter->bodiesCold[b].pairLane != 0u)
         return;
-    const uint begin = iter.bodyOffsets[b];
-    const uint end = iter.bodyOffsets[b + 1u];
-    const uint sCnt = (uint64_t(iter.softCouplingRows) != 0ull && uint64_t(iter.softCouplingCounts) != 0ull)
-        ? iter.softCouplingCounts[b] : 0u;
+    const uint begin = iter->bodyOffsets[b];
+    const uint end = iter->bodyOffsets[b + 1u];
+    const uint sCnt = (uint64_t(iter->softCouplingRows) != 0ull && uint64_t(iter->softCouplingCounts) != 0ull)
+        ? iter->softCouplingCounts[b] : 0u;
     const uint pCnt = avbdParticleWrenchCountSpv(iter, b);
     if (begin == end && sCnt == 0u && pCnt == 0u)
         return;
 
     const AvbdGpuLivePose lp = poses[b];
-    const AvbdGpuBodyPrimal bp = iter.bodiesPrimal[b];
+    const AvbdGpuBodyPrimal bp = iter->bodiesPrimal[b];
     PxgTransform pose;
     pose.p = lp.p;
     pose.q = lp.q;
@@ -1079,7 +1079,7 @@ void avbdSolvePrimalBodySpv(uint b, AvbdGpuLivePose* poses, AvbdIterativeSolveDa
     h[avbdSymIdx(5u, 5u)] = rot.gn22;
 
     for (uint slot = begin; slot < end; ++slot)
-        avbdAccumPrimalContactRowSpv(b, pose, poses, iter, iter.bodyRowIndices[slot], h, rhs);
+        avbdAccumPrimalContactRowSpv(b, pose, poses, iter, iter->bodyRowIndices[slot], h, rhs);
 
     if (sCnt != 0u)
     {
@@ -1096,24 +1096,24 @@ void avbdSolvePrimalBodySpv(uint b, AvbdGpuLivePose* poses, AvbdIterativeSolveDa
     if (!avbdRigidLdlt6InPlace(h, rhs, bp.lockFlags, x))
     {
         uint prev = 0u;
-        InterlockedOr(iter.counters->words[AVBD_CTR_INVALID], 1u, prev);
+        InterlockedOr(iter->counters->words[AVBD_CTR_INVALID], 1u, prev);
         return;
     }
     avbdEmbedApplyDelta(pose, pxgVec3(x[0], x[1], x[2]), pxgVec3(x[3], x[4], x[5]));
     if (!avbdTransformIsFinite(pose))
     {
         uint prev = 0u;
-        InterlockedOr(iter.counters->words[AVBD_CTR_INVALID], 1u, prev);
+        InterlockedOr(iter->counters->words[AVBD_CTR_INVALID], 1u, prev);
         return;
     }
     poses[b].p = pose.p;
     poses[b].q = pose.q;
 }
 
-float avbdUpdateDualRowSpv(uint r, AvbdGpuLivePose* poses, AvbdIterativeSolveData iter, float dt)
+float avbdUpdateDualRowSpv(uint r, AvbdGpuLivePose* poses, AvbdIterativeSolveData* iter, float dt)
 {
-    const AvbdGpuRowPrimal row = iter.rowsPrimal[r];
-    AvbdGpuDual dual = iter.duals[r];
+    const AvbdGpuRowPrimal row = iter->rowsPrimal[r];
+    AvbdGpuDual dual = iter->duals[r];
     const PxgVec3 t1 = pxgCross(row.n, row.t0);
     const PxgVec3 c = avbdRowCoordinatesSpv(poses, row, t1);
     bool stick = false;
@@ -1121,23 +1121,23 @@ float avbdUpdateDualRowSpv(uint r, AvbdGpuLivePose* poses, AvbdIterativeSolveDat
     const bool newlyLoaded = (f.x < 0.0f && dual.force.x >= 0.0f);
 
     if (f.x < 0.0f)
-        dual.penalty.x = avbdGrowContactPenalty(dual.penalty.x, iter.beta, c.x);
+        dual.penalty.x = avbdGrowContactPenalty(dual.penalty.x, iter->beta, c.x);
     if (stick)
     {
-        dual.penalty.y = avbdGrowContactPenalty(dual.penalty.y, iter.beta, c.y);
-        dual.penalty.z = avbdGrowContactPenalty(dual.penalty.z, iter.beta, c.z);
+        dual.penalty.y = avbdGrowContactPenalty(dual.penalty.y, iter->beta, c.y);
+        dual.penalty.z = avbdGrowContactPenalty(dual.penalty.z, iter->beta, c.z);
     }
     if (newlyLoaded)
-        avbdConditionRowTangentsSpv(iter.bodiesCold, poses, row, t1, dt, dual);
+        avbdConditionRowTangentsSpv(iter->bodiesCold, poses, row, t1, dt, dual);
 
     dual.force = f;
     dual.stick = stick ? 1u : 0u;
     if (!avbdIsFiniteV3(c) || !avbdIsFiniteV3(f) || !avbdIsFiniteV3(dual.penalty))
     {
         uint prev = 0u;
-        InterlockedOr(iter.counters->words[AVBD_CTR_INVALID], 1u, prev);
+        InterlockedOr(iter->counters->words[AVBD_CTR_INVALID], 1u, prev);
     }
-    iter.duals[r] = dual;
+    iter->duals[r] = dual;
     return c.x;
 }
 
@@ -2377,7 +2377,7 @@ void avbdGpuGraphAndColorCoopLaunch(
         const bool isDyn = (b < n && iter.livePoses[b].isDynamic != 0u);
         const uint cnt = isDyn ? iter.bodyRowCounts[b] : 0u;
         const uint sCnt = (isDyn && uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
-        const uint pCnt = isDyn ? avbdParticleWrenchCountSpv(iter, b) : 0u;
+        const uint pCnt = isDyn ? avbdParticleWrenchCountSpv(&sharedDesc->iterativeData, b) : 0u;
         const uint hasC = (cnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdRigidShRow[tid] = cnt;
@@ -2702,7 +2702,7 @@ void avbdGpuPrimalDualCoopLaunch(
             const uint cBegin = iter.colorOffsets[c];
             const uint cEnd = iter.colorOffsets[c + 1u];
             for (uint k = cBegin + tid; k < cEnd; k += stride)
-                avbdSolvePrimalBodySpv(iter.colorBodies[k], poses, iter);
+                avbdSolvePrimalBodySpv(iter.colorBodies[k], poses, &sharedDesc->iterativeData);
             pxgStorageGroupBarrier();
         }
 
@@ -2711,7 +2711,7 @@ void avbdGpuPrimalDualCoopLaunch(
             if (tid == 0u)
             {
                 for (uint k = 0u; k < overflowCount; ++k)
-                    avbdSolvePrimalBodySpv(iter.overflowBodies[k], poses, iter);
+                    avbdSolvePrimalBodySpv(iter.overflowBodies[k], poses, &sharedDesc->iterativeData);
             }
             pxgStorageGroupBarrier();
         }
@@ -2719,7 +2719,7 @@ void avbdGpuPrimalDualCoopLaunch(
         for (uint r = tid; r < numRows; r += stride)
         {
             if ((iter.rowsPrimal[r].flags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
-                avbdUpdateDualRowSpv(r, poses, iter, dt);
+                avbdUpdateDualRowSpv(r, poses, &sharedDesc->iterativeData, dt);
         }
         pxgStorageGroupBarrier();
     }
@@ -3701,7 +3701,7 @@ void avbdGpuGraphScanBlocksLaunch(
         const bool isDyn = (iter.livePoses[b].isDynamic != 0u);
         const uint cnt = isDyn ? iter.bodyRowCounts[b] : 0u;
         const uint sCnt = (isDyn && uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
-        const uint pCnt = isDyn ? avbdParticleWrenchCountSpv(iter, b) : 0u;
+        const uint pCnt = isDyn ? avbdParticleWrenchCountSpv(&sharedDesc->iterativeData, b) : 0u;
         localR += cnt;
         localC += (cnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
     }
@@ -3843,7 +3843,7 @@ void avbdGpuGraphScanScatterLaunch(
         const bool isDyn = (b < bEnd && iter.livePoses[b].isDynamic != 0u);
         const uint cnt = isDyn ? iter.bodyRowCounts[b] : 0u;
         const uint sCnt = (isDyn && uint64_t(iter.softCouplingCounts) != 0ull) ? iter.softCouplingCounts[b] : 0u;
-        const uint pCnt = isDyn ? avbdParticleWrenchCountSpv(iter, b) : 0u;
+        const uint pCnt = isDyn ? avbdParticleWrenchCountSpv(&sharedDesc->iterativeData, b) : 0u;
         const uint hasC = (cnt > 0u || sCnt > 0u || pCnt > 0u) ? 1u : 0u;
 
         gAvbdRigidShRow[tid] = cnt;
@@ -4332,15 +4332,16 @@ void avbdGpuPrimalColorLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (iter.counters->words[AVBD_CTR_NUM_ROWS] == 0u || colorIdx >= iter.counters->words[AVBD_CTR_PRIMAL_HEAD_COLORS])
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (iter->counters->words[AVBD_CTR_NUM_ROWS] == 0u || colorIdx >= iter->counters->words[AVBD_CTR_PRIMAL_HEAD_COLORS])
         return;
 
-    const uint cBegin = iter.colorOffsets[colorIdx];
-    const uint cEnd = iter.colorOffsets[colorIdx + 1u];
+    const uint cBegin = iter->colorOffsets[colorIdx];
+    const uint cEnd = iter->colorOffsets[colorIdx + 1u];
     const uint step = max(totalThreads, 64u);
+    AvbdGpuLivePose* poses = iter->livePoses;
     for (uint k = cBegin + gid.x * 64u + gtid.x; k < cEnd; k += step)
-        avbdSolvePrimalBodySpv(iter.colorBodies[k], iter.livePoses, iter);
+        avbdSolvePrimalBodySpv(iter->colorBodies[k], poses, iter);
 }
 
 [shader("compute")]
@@ -4350,30 +4351,31 @@ void avbdGpuPrimalOverflowLaunch(
     PxgSolverSharedDescAvbd* sharedDesc,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    if (iter.counters->words[AVBD_CTR_NUM_ROWS] == 0u)
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    if (iter->counters->words[AVBD_CTR_NUM_ROWS] == 0u)
         return;
 
-    const uint headCols = iter.counters->words[AVBD_CTR_PRIMAL_HEAD_COLORS];
-    const uint numColors = iter.counters->words[AVBD_CTR_NUM_VERTEX_COLORS];
-    const uint overflowCount = iter.counters->words[AVBD_CTR_OVERFLOW_COUNT];
+    const uint headCols = iter->counters->words[AVBD_CTR_PRIMAL_HEAD_COLORS];
+    const uint numColors = iter->counters->words[AVBD_CTR_NUM_VERTEX_COLORS];
+    const uint overflowCount = iter->counters->words[AVBD_CTR_OVERFLOW_COUNT];
     if (headCols >= numColors && overflowCount == 0u)
         return;
 
     const uint tid = gtid.x;
+    AvbdGpuLivePose* poses = iter->livePoses;
     for (uint c = headCols; c < numColors; ++c)
     {
-        const uint cBegin = iter.colorOffsets[c];
-        const uint cEnd = iter.colorOffsets[c + 1u];
+        const uint cBegin = iter->colorOffsets[c];
+        const uint cEnd = iter->colorOffsets[c + 1u];
         for (uint k = cBegin + tid; k < cEnd; k += 256u)
-            avbdSolvePrimalBodySpv(iter.colorBodies[k], iter.livePoses, iter);
+            avbdSolvePrimalBodySpv(iter->colorBodies[k], poses, iter);
         pxgStorageGroupBarrier();
     }
 
     if (tid == 0u)
     {
         for (uint k = 0u; k < overflowCount; ++k)
-            avbdSolvePrimalBodySpv(iter.overflowBodies[k], iter.livePoses, iter);
+            avbdSolvePrimalBodySpv(iter->overflowBodies[k], poses, iter);
     }
 }
 
@@ -4386,13 +4388,15 @@ void avbdGpuDualUpdateLaunch(
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
-    const AvbdIterativeSolveData iter = sharedDesc->iterativeData;
-    const uint numRows = iter.counters->words[AVBD_CTR_NUM_ROWS];
+    AvbdIterativeSolveData* iter = &sharedDesc->iterativeData;
+    const uint numRows = iter->counters->words[AVBD_CTR_NUM_ROWS];
     const uint step = max(totalThreads, 256u);
+    AvbdGpuLivePose* poses = iter->livePoses;
+    const float dt = sharedDesc->dt;
     for (uint r = gid.x * 256u + gtid.x; r < numRows; r += step)
     {
-        if ((iter.rowsPrimal[r].flags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
-            avbdUpdateDualRowSpv(r, iter.livePoses, iter, sharedDesc->dt);
+        if ((iter->rowsPrimal[r].flags & AVBD_GPU_ROW_COUPLED_JOINT) == 0u)
+            avbdUpdateDualRowSpv(r, poses, iter, dt);
     }
 }
 

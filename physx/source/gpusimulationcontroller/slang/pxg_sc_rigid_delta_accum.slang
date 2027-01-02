@@ -40,12 +40,9 @@ PxgNodeIndex pxgScNodeIndexFromU64(uint64_t v)
 
 void pxgScAtomicAddSpatialVector(PxgSpatialVectorBlock* block, PxgSpatialVector v, uint t)
 {
-    pxgAtomicAdd(&block->mTopxyz_bx[t].x, v.top.x);
-    pxgAtomicAdd(&block->mTopxyz_bx[t].y, v.top.y);
-    pxgAtomicAdd(&block->mTopxyz_bx[t].z, v.top.z);
-    pxgAtomicAdd(&block->mTopxyz_bx[t].w, v.bottom.x);
-    pxgAtomicAdd(&block->mbyz[t].x, v.bottom.y);
-    pxgAtomicAdd(&block->mbyz[t].y, v.bottom.z);
+    pxgAtomicAddFloat4XYZW(&block->mTopxyz_bx[t], v.top, v.bottom.x);
+    pxgAtomicAddFloat2Comp(&block->mbyz[t], 0u, v.bottom.y);
+    pxgAtomicAddFloat2Comp(&block->mbyz[t], 1u, v.bottom.z);
 }
 #endif
 
@@ -1444,12 +1441,8 @@ void accumulateDeltaVRigidSecondLaunchMultiStage2(uint3 dispatchThreadId : SV_Di
                         const float denom = tempDenom[solverBodyIndex];
                         const float ratio = 1.0f / denom;
 
-                        pxgAtomicAdd(&solverBodyDeltaVel[solverBodyIndex].x, linVel.x * ratio);
-                        pxgAtomicAdd(&solverBodyDeltaVel[solverBodyIndex].y, linVel.y * ratio);
-                        pxgAtomicAdd(&solverBodyDeltaVel[solverBodyIndex].z, linVel.z * ratio);
-                        pxgAtomicAdd(&solverBodyDeltaVel[solverBodyIndex + numSolverBodies].x, angVel.x * ratio);
-                        pxgAtomicAdd(&solverBodyDeltaVel[solverBodyIndex + numSolverBodies].y, angVel.y * ratio);
-                        pxgAtomicAdd(&solverBodyDeltaVel[solverBodyIndex + numSolverBodies].z, angVel.z * ratio);
+                        pxgAtomicAddFloat4XYZ(&solverBodyDeltaVel[solverBodyIndex], linVel.xyz * ratio);
+                        pxgAtomicAddFloat4XYZ(&solverBodyDeltaVel[solverBodyIndex + numSolverBodies], angVel.xyz * ratio);
                     }
                 }
             }

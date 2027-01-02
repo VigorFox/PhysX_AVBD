@@ -19391,8 +19391,8 @@ void constraint1DBlockPrePrepLaunch(uint gDesc, uint sharedDesc,
         }
     }
 
-    // Keep warp scan in workgroup-uniform control flow for Naga.
-    numRows = pxgWarpScanAddWgsl(numRows);
+    // Keep warp max reduction in workgroup-uniform control flow for Naga.
+    numRows = pxgWarpReductionMaxWgsl(numRows);
 
     if (is1D && threadIndexInWarp == (PXG_WARP_SIZE - 1u))
     {
@@ -23246,7 +23246,7 @@ void constraint1DBlockPrePrepLaunch(PxgPrePrepDesc* gDesc, PxgSolverSharedDescPG
                 }
             }
 
-            numRows = pxgWarpScanAdd(numRows);
+            numRows = pxgWarpReduceMax(numRows);
 
             // we need to update the sharedJointRowIndex
             if (threadIndexInWarp == (PXG_WARP_SIZE - 1u))

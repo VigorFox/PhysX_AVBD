@@ -83,7 +83,8 @@ void PxgCMGpuDiscreteUpdateBase::processContactManagers(PxgContactManagers& mana
 
 	const PxU32 numTests = managers.mCpuContactManagerMapping.size();
 
-	if (!npCore->mCudaContext->usesWgslLayout() && managersGPU.mLostAndTotalReportedPairsCountMapped.isValid())
+	const bool mappedLostFound = npCore->mCudaContext->usesMappedLostFoundReadback();
+	if (!mappedLostFound && managersGPU.mLostAndTotalReportedPairsCountMapped.isValid())
 	{
 		managersGPU.mLostAndTotalReportedPairsCountMapped.get().y = 0;
 		managersGPU.mLostAndTotalReportedPairsCountMapped.get().x = 0;
@@ -91,7 +92,7 @@ void PxgCMGpuDiscreteUpdateBase::processContactManagers(PxgContactManagers& mana
 
 	if (numTests == 0)
 	{
-		if (npCore->mCudaContext->usesWgslLayout())
+		if (mappedLostFound)
 		{
 			const bool isNew = (&managersGPU == &npCore->mGpuContactManagers[type]->mNewContactManagers);
 			npCore->clearEmptyBucketCountGpu(managersGPU, type, isNew);

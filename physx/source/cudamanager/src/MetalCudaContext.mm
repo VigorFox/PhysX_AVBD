@@ -185,7 +185,134 @@ struct PxgMetalInlineCopyParams
         p.dst[tid] = payload[tid];
     }
 }
+
+struct PxgMetalScatterHeader
+{
+    uint numOps;
+    uint _pad;
+};
+struct PxgMetalScatterCopyDesc
+{
+    ulong dstAddr;
+    uint srcOff;
+    uint byteCount;
+};
+[[kernel]] void pxg_metal_scatter_copy(
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    constant PxgMetalScatterHeader& hdr [[buffer(0)]],
+    constant PxgMetalScatterCopyDesc* descs [[buffer(1)]],
+    constant uchar* payload [[buffer(2)]])
+{
+    if (gid >= hdr.numOps)
+        return;
+    const PxgMetalScatterCopyDesc d = descs[gid];
+    if (((d.dstAddr | d.srcOff | d.byteCount) & 3u) == 0u)
+    {
+        const uint n4 = d.byteCount >> 2u;
+        device uint* dst4 = reinterpret_cast<device uint*>(d.dstAddr);
+        constant uint* src4 = reinterpret_cast<constant uint*>(payload + d.srcOff);
+        for (uint i = tid; i < n4; i += 64u)
+            dst4[i] = src4[i];
+    }
+    else
+    {
+        device uchar* dst = reinterpret_cast<device uchar*>(d.dstAddr);
+        constant uchar* src = payload + d.srcOff;
+        for (uint i = tid; i < d.byteCount; i += 64u)
+            dst[i] = src[i];
+    }
+}
+
+struct PxgMetalScatterDevCopyDesc
+{
+    ulong dstAddr;
+    ulong srcAddr;
+    uint byteCount;
+    uint _pad;
+};
+[[kernel]] void pxg_metal_scatter_devcopy(
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    constant PxgMetalScatterHeader& hdr [[buffer(0)]],
+    constant PxgMetalScatterDevCopyDesc* descs [[buffer(1)]])
+{
+    if (gid >= hdr.numOps)
+        return;
+    const PxgMetalScatterDevCopyDesc d = descs[gid];
+    if (((d.dstAddr | d.srcAddr | d.byteCount) & 15u) == 0u && d.byteCount >= 64u)
+    {
+        const uint n16 = d.byteCount >> 4u;
+        device uint4* dst16 = reinterpret_cast<device uint4*>(d.dstAddr);
+        device const uint4* src16 = reinterpret_cast<device const uint4*>(d.srcAddr);
+        for (uint i = tid; i < n16; i += 64u)
+            dst16[i] = src16[i];
+    }
+    else if (((d.dstAddr | d.srcAddr | d.byteCount) & 3u) == 0u)
+    {
+        const uint n4 = d.byteCount >> 2u;
+        device uint* dst4 = reinterpret_cast<device uint*>(d.dstAddr);
+        device const uint* src4 = reinterpret_cast<device const uint*>(d.srcAddr);
+        for (uint i = tid; i < n4; i += 64u)
+            dst4[i] = src4[i];
+    }
+    else
+    {
+        device uchar* dst = reinterpret_cast<device uchar*>(d.dstAddr);
+        device const uchar* src = reinterpret_cast<device const uchar*>(d.srcAddr);
+        for (uint i = tid; i < d.byteCount; i += 64u)
+            dst[i] = src[i];
+    }
+}
+
+struct PxgMetalScatterFillDesc
+{
+    ulong dstAddr;
+    uint pattern;
+    uint countU32;
+};
+[[kernel]] void pxg_metal_scatter_fill(
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    constant PxgMetalScatterHeader& hdr [[buffer(0)]],
+    constant PxgMetalScatterFillDesc* descs [[buffer(1)]])
+{
+    if (gid >= hdr.numOps)
+        return;
+    const PxgMetalScatterFillDesc d = descs[gid];
+    device uint* dst = reinterpret_cast<device uint*>(d.dstAddr);
+    for (uint i = tid; i < d.countU32; i += 64u)
+        dst[i] = d.pattern;
+}
 )MSL";
+
+struct PxgMetalScatterHeaderHost
+{
+	uint32_t numOps;
+	uint32_t pad;
+};
+
+struct PxgMetalScatterCopyDescHost
+{
+	uint64_t dstAddr;
+	uint32_t srcOff;
+	uint32_t byteCount;
+};
+
+struct PxgMetalScatterDevCopyDescHost
+{
+	uint64_t dstAddr;
+	uint64_t srcAddr;
+	uint32_t byteCount;
+	uint32_t pad;
+};
+
+struct PxgMetalScatterFillDescHost
+{
+	uint64_t dstAddr;
+	uint32_t pattern;
+	uint32_t countU32;
+};
 
 struct PxgMetalFillParamsHost
 {
@@ -382,6 +509,7 @@ struct MetalCommandBatch
 	id<MTLComputePipelineState> boundPipeline = nil;
 	bool submitted = false;
 	bool empty = true;
+	uint32_t dispatchesInBatch = 0;
 	uint64_t endSeq = 0;
 	std::vector<UploadChunk> uploadChunks;
 	std::vector<const char*> profNames;
@@ -405,6 +533,23 @@ struct MetalBackendState
 	id<MTLComputePipelineState> copy128Pipe = nil;
 	id<MTLComputePipelineState> copyBytesPipe = nil;
 	id<MTLComputePipelineState> copyInlinePipe = nil;
+	id<MTLComputePipelineState> scatterCopyPipe = nil;
+	id<MTLComputePipelineState> scatterDevCopyPipe = nil;
+	id<MTLComputePipelineState> scatterFillPipe = nil;
+
+	// Coalesced UMA transfer queues: consecutive disjoint small inline uploads,
+	// pinned device copies, and 32-bit fills collapse into 1 parallel Metal dispatch!
+	static constexpr uint32_t kMaxScatterOps = 64u;
+	static constexpr size_t kMaxScatterPayloadBytes = 3840u;
+	static constexpr size_t kMaxScatterDevCopyBytes = 16384u;
+	static constexpr size_t kMaxScatterFillBytes = 16384u;
+	std::vector<PxgMetalScatterCopyDescHost> pendingScatterCopies;
+	std::vector<uint8_t> pendingScatterPayload;
+	std::vector<PxgMetalScatterDevCopyDescHost> pendingScatterDevCopies;
+	std::vector<PxgMetalScatterFillDescHost> pendingScatterFills;
+	std::vector<TransferWriteRange> pendingScatterWrites;
+	std::vector<TransferWriteRange> pendingScatterReads;
+	uint64_t pendingScatterMaxSeq = 0;
 
 	// Persistent on-disk compiled pipeline binary archive (macOS 11+).
 	id binaryArchive = nil;
@@ -425,11 +570,22 @@ struct MetalBackendState
 	bool verbose = false;
 	bool syncEach = false;
 	bool profile = false;
+	bool kernelProfile = false;
 	bool deferMidFrameSync = false;
 	bool deviceLost = false;
 	bool dirtyComputeWrite = false;
 	bool dirtyTransferWrite = false;
-	bool indirectArgsStaged = false;
+
+	struct KernelProfEntry
+	{
+		uint64_t calls = 0;
+		uint64_t totalWorkgroups = 0;
+		double totalGpuMs = 0.0;
+		double maxGpuMs = 0.0;
+	};
+	std::unordered_map<std::string, KernelProfEntry> kernelProf;
+	const char* pendingProfKernel = nullptr;
+	uint64_t pendingProfWorkgroups = 0;
 
 	uint64_t nextSeq = 1;
 	uint64_t completedSeq = 0;
@@ -437,6 +593,7 @@ struct MetalBackendState
 	uint32_t activeBatch = 0;
 	MetalCommandBatch batches[kNumBatches];
 	std::vector<TransferWriteRange> pendingTransferWrites;
+	std::vector<TransferWriteRange> pendingTransferReads;
 
 	// UMA slab pool + O(1) encoder residency table
 	std::vector<MetalSlab*> slabs;
@@ -480,11 +637,54 @@ struct MetalBackendState
 	uint64_t statBlitEncoders = 0;
 	uint64_t statInlineCopies = 0;
 	uint64_t statInEncCopies = 0;
+	uint64_t statInEncFills = 0;
+	uint64_t statScatterOps = 0;
+	uint64_t statScatterDispatches = 0;
 	uint64_t statPsoCompiled = 0;
 	uint64_t statPsoArchiveHits = 0;
+	uint64_t statSubmitStreamSync = 0;
+	uint64_t statSubmitEventSync = 0;
+	uint64_t statSubmitStreamFlush = 0;
+	uint64_t statSubmitQuery = 0;
+	uint64_t statSubmitMemcpy = 0;
+	uint64_t statSubmitOther = 0;
+	double statGpuMs = 0.0;
+	double statWaitMs = 0.0;
+	double statEncodeMs = 0.0;
+
+	bool hasPendingScatterOps() const
+	{
+		return !pendingScatterCopies.empty() || !pendingScatterDevCopies.empty() || !pendingScatterFills.empty();
+	}
+
+	bool rangeOverlapsPendingScatter(uint64_t begin, uint64_t end) const
+	{
+		if(begin >= end)
+			return false;
+		for(const TransferWriteRange& r : pendingScatterWrites)
+		{
+			if(begin < r.end && r.begin < end)
+				return true;
+		}
+		return false;
+	}
+
+	bool rangeOverlapsPendingScatterReads(uint64_t begin, uint64_t end) const
+	{
+		if(begin >= end)
+			return false;
+		for(const TransferWriteRange& r : pendingScatterReads)
+		{
+			if(begin < r.end && r.begin < end)
+				return true;
+		}
+		return false;
+	}
 
 	bool isGpuIdle()
 	{
+		if(hasPendingScatterOps())
+			return false;
 		pollCompletedBatches();
 		for(uint32_t i = 0; i < kNumBatches; ++i)
 		{
@@ -730,8 +930,169 @@ struct MetalBackendState
 		return diff < recIt->second.size && bytes <= recIt->second.size - diff;
 	}
 
+	bool flushPendingScatterOps()
+	{
+		if(!hasPendingScatterOps())
+			return true;
+		id<MTLComputeCommandEncoder> enc = ensureComputeEncoder();
+		if(enc == nil)
+			return false;
+		MetalCommandBatch& b = batches[activeBatch];
+
+		// If prior compute wrote memory, or if any pending scatter reads/writes overlap
+		// already-emitted pendingTransferWrites/Reads, emit one barrier before the coalesced burst.
+		bool needBarrier = dirtyComputeWrite ||
+			(pendingTransferWrites.size() + pendingScatterWrites.size() >= 128u) ||
+			(pendingTransferReads.size() + pendingScatterReads.size() >= 128u);
+		if(!needBarrier)
+		{
+			for(const TransferWriteRange& w : pendingScatterWrites)
+			{
+				if(rangeOverlapsPendingTransfer(w.begin, w.end) ||
+				   rangeOverlapsPendingTransferReads(w.begin, w.end))
+				{
+					needBarrier = true;
+					break;
+				}
+			}
+		}
+		if(!needBarrier)
+		{
+			for(const TransferWriteRange& r : pendingScatterReads)
+			{
+				if(rangeOverlapsPendingTransfer(r.begin, r.end))
+				{
+					needBarrier = true;
+					break;
+				}
+			}
+		}
+		if(needBarrier)
+		{
+			if(dirtyComputeWrite || dirtyTransferWrite)
+			{
+				[enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+				++statBarriers;
+			}
+			dirtyComputeWrite = false;
+			dirtyTransferWrite = false;
+			pendingTransferWrites.clear();
+			pendingTransferReads.clear();
+		}
+		else if(dirtyTransferWrite)
+		{
+			++statBarriersElided;
+		}
+
+		if(!pendingScatterCopies.empty() && scatterCopyPipe != nil)
+		{
+			const uint32_t n = static_cast<uint32_t>(pendingScatterCopies.size());
+			const size_t payloadBytes = alignUpPow2(PxMax<size_t>(pendingScatterPayload.size(), 4u), 4u);
+			if(pendingScatterPayload.size() < payloadBytes)
+				pendingScatterPayload.resize(payloadBytes, 0u);
+			if(b.boundPipeline != scatterCopyPipe)
+			{
+				[enc setComputePipelineState:scatterCopyPipe];
+				b.boundPipeline = scatterCopyPipe;
+			}
+			PxgMetalScatterHeaderHost hdr = { n, 0u };
+			[enc setBytes:&hdr length:sizeof(hdr) atIndex:0];
+			[enc setBytes:pendingScatterCopies.data()
+			       length:(n * sizeof(PxgMetalScatterCopyDescHost))
+			      atIndex:1];
+			[enc setBytes:pendingScatterPayload.data()
+			       length:payloadBytes
+			      atIndex:2];
+			[enc dispatchThreadgroups:MTLSizeMake(n, 1u, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+			++statDispatches;
+			++b.dispatchesInBatch;
+			++statScatterDispatches;
+			statScatterOps += n;
+			if(profile && !kernelProfile)
+			{
+				auto& ke = kernelProf["__pxg_metal_scatter_copy"];
+				ke.calls += 1;
+				ke.totalWorkgroups += n;
+			}
+		}
+
+		if(!pendingScatterDevCopies.empty() && scatterDevCopyPipe != nil)
+		{
+			const uint32_t n = static_cast<uint32_t>(pendingScatterDevCopies.size());
+			if(b.boundPipeline != scatterDevCopyPipe)
+			{
+				[enc setComputePipelineState:scatterDevCopyPipe];
+				b.boundPipeline = scatterDevCopyPipe;
+			}
+			PxgMetalScatterHeaderHost hdr = { n, 0u };
+			[enc setBytes:&hdr length:sizeof(hdr) atIndex:0];
+			[enc setBytes:pendingScatterDevCopies.data()
+			       length:(n * sizeof(PxgMetalScatterDevCopyDescHost))
+			      atIndex:1];
+			[enc dispatchThreadgroups:MTLSizeMake(n, 1u, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+			++statDispatches;
+			++b.dispatchesInBatch;
+			++statScatterDispatches;
+			statScatterOps += n;
+			if(profile && !kernelProfile)
+			{
+				auto& ke = kernelProf["__pxg_metal_scatter_devcopy"];
+				ke.calls += 1;
+				ke.totalWorkgroups += n;
+			}
+		}
+
+		if(!pendingScatterFills.empty() && scatterFillPipe != nil)
+		{
+			const uint32_t n = static_cast<uint32_t>(pendingScatterFills.size());
+			if(b.boundPipeline != scatterFillPipe)
+			{
+				[enc setComputePipelineState:scatterFillPipe];
+				b.boundPipeline = scatterFillPipe;
+			}
+			PxgMetalScatterHeaderHost hdr = { n, 0u };
+			[enc setBytes:&hdr length:sizeof(hdr) atIndex:0];
+			[enc setBytes:pendingScatterFills.data()
+			       length:(n * sizeof(PxgMetalScatterFillDescHost))
+			      atIndex:1];
+			[enc dispatchThreadgroups:MTLSizeMake(n, 1u, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+			++statDispatches;
+			++b.dispatchesInBatch;
+			++statScatterDispatches;
+			statScatterOps += n;
+			if(profile && !kernelProfile)
+			{
+				auto& ke = kernelProf["__pxg_metal_scatter_fill"];
+				ke.calls += 1;
+				ke.totalWorkgroups += n;
+			}
+		}
+
+		b.empty = false;
+		if(pendingScatterMaxSeq > b.endSeq)
+			b.endSeq = pendingScatterMaxSeq;
+		pendingTransferWrites.insert(pendingTransferWrites.end(),
+			pendingScatterWrites.begin(), pendingScatterWrites.end());
+		pendingTransferReads.insert(pendingTransferReads.end(),
+			pendingScatterReads.begin(), pendingScatterReads.end());
+		dirtyTransferWrite = true;
+		pendingScatterCopies.clear();
+		pendingScatterPayload.clear();
+		pendingScatterDevCopies.clear();
+		pendingScatterFills.clear();
+		pendingScatterWrites.clear();
+		pendingScatterReads.clear();
+		pendingScatterMaxSeq = 0;
+		return true;
+	}
+
 	void endActiveEncoders(MetalCommandBatch& b)
 	{
+		if(hasPendingScatterOps() && &b == &batches[activeBatch] && !b.submitted)
+			flushPendingScatterOps();
 		if(b.computeEnc != nil)
 		{
 			[b.computeEnc endEncoding];
@@ -770,7 +1131,15 @@ struct MetalBackendState
 		{
 			if(b.cmdBuf != nil)
 			{
+				const auto tWait0 = (profile || kernelProfile)
+					? std::chrono::steady_clock::now()
+					: std::chrono::steady_clock::time_point{};
 				[b.cmdBuf waitUntilCompleted];
+				if(profile || kernelProfile)
+				{
+					statWaitMs += std::chrono::duration<double, std::milli>(
+						std::chrono::steady_clock::now() - tWait0).count();
+				}
 				const MTLCommandBufferStatus st = [b.cmdBuf status];
 				if(st == MTLCommandBufferStatusError)
 				{
@@ -787,6 +1156,27 @@ struct MetalBackendState
 					b.empty = true;
 					return false;
 				}
+				if(profile || kernelProfile)
+				{
+					if(@available(macOS 10.15, *))
+					{
+						const CFTimeInterval gs = [b.cmdBuf GPUStartTime];
+						const CFTimeInterval ge = [b.cmdBuf GPUEndTime];
+						const double gpuMs = (ge > gs && gs > 0.0) ? ((ge - gs) * 1000.0) : 0.0;
+						statGpuMs += gpuMs;
+						if(kernelProfile && pendingProfKernel)
+						{
+							KernelProfEntry& ke = kernelProf[pendingProfKernel];
+							ke.calls += 1;
+							ke.totalWorkgroups += pendingProfWorkgroups;
+							ke.totalGpuMs += gpuMs;
+							if(gpuMs > ke.maxGpuMs)
+								ke.maxGpuMs = gpuMs;
+							pendingProfKernel = nullptr;
+							pendingProfWorkgroups = 0;
+						}
+					}
+				}
 				[b.cmdBuf release];
 				b.cmdBuf = nil;
 			}
@@ -798,6 +1188,7 @@ struct MetalBackendState
 			++completedReadbackGen;
 			b.submitted = false;
 			b.empty = true;
+			b.dispatchesInBatch = 0;
 			b.endSeq = 0;
 			b.boundPipeline = nil;
 			recycleDeferredFrees();
@@ -834,11 +1225,28 @@ struct MetalBackendState
 		}
 	}
 
-	bool flushActiveBatch()
+	enum SubmitReason
+	{
+		kSubmitOther = 0,
+		kSubmitStreamSync,
+		kSubmitEventSync,
+		kSubmitStreamFlush,
+		kSubmitQuery,
+		kSubmitMemcpy
+	};
+
+	bool flushActiveBatch(SubmitReason reason = kSubmitOther)
 	{
 		if(deviceLost)
 			return false;
 		MetalCommandBatch& b = batches[activeBatch];
+		if(b.submitted)
+			return true;
+		if(hasPendingScatterOps())
+		{
+			if(!flushPendingScatterOps())
+				return false;
+		}
 		if(b.cmdBuf == nil || b.empty)
 		{
 			endActiveEncoders(b);
@@ -854,26 +1262,35 @@ struct MetalBackendState
 			endActiveEncoders(b);
 			[b.cmdBuf commit];
 			++statSubmits;
+			switch(reason)
+			{
+			case kSubmitStreamSync: ++statSubmitStreamSync; break;
+			case kSubmitEventSync: ++statSubmitEventSync; break;
+			case kSubmitStreamFlush: ++statSubmitStreamFlush; break;
+			case kSubmitQuery: ++statSubmitQuery; break;
+			case kSubmitMemcpy: ++statSubmitMemcpy; break;
+			default: ++statSubmitOther; break;
+			}
 			b.submitted = true;
 			dirtyComputeWrite = false;
 			dirtyTransferWrite = false;
-			indirectArgsStaged = false;
 			pendingTransferWrites.clear();
+			pendingTransferReads.clear();
 			activeBatch = (activeBatch + 1u) % kNumBatches;
 			return true;
 		}
 	}
 
-	bool waitSeq(uint64_t targetSeq)
+	bool waitSeq(uint64_t targetSeq, SubmitReason reason = kSubmitOther)
 	{
 		if(deviceLost)
 			return false;
 		if(targetSeq <= completedSeq)
 			return true;
 		MetalCommandBatch& cur = batches[activeBatch];
-		if(cur.cmdBuf != nil && !cur.empty && cur.endSeq >= completedSeq)
+		if(!cur.submitted && (hasPendingScatterOps() || (cur.cmdBuf != nil && !cur.empty && cur.endSeq >= completedSeq)))
 		{
-			if(!flushActiveBatch())
+			if(!flushActiveBatch(reason))
 				return false;
 		}
 		std::vector<uint32_t> order;
@@ -895,14 +1312,14 @@ struct MetalBackendState
 		return completedSeq >= targetSeq;
 	}
 
-	bool waitAll()
+	bool waitAll(SubmitReason reason = kSubmitOther)
 	{
 		if(deviceLost)
 			return false;
 		MetalCommandBatch& cur = batches[activeBatch];
-		if(cur.cmdBuf != nil && !cur.empty)
+		if(!cur.submitted && (hasPendingScatterOps() || (cur.cmdBuf != nil && !cur.empty)))
 		{
-			if(!flushActiveBatch())
+			if(!flushActiveBatch(reason))
 				return false;
 		}
 		std::vector<uint32_t> order;
@@ -941,12 +1358,13 @@ struct MetalBackendState
 				return false;
 			b.cmdBuf = [cb retain];
 			b.empty = true;
+			b.dispatchesInBatch = 0;
 			b.boundPipeline = nil;
 			b.endSeq = 0;
 			dirtyComputeWrite = false;
 			dirtyTransferWrite = false;
-			indirectArgsStaged = false;
 			pendingTransferWrites.clear();
+			pendingTransferReads.clear();
 			return true;
 		}
 	}
@@ -991,6 +1409,7 @@ struct MetalBackendState
 			dirtyComputeWrite = false;
 			dirtyTransferWrite = false;
 			pendingTransferWrites.clear();
+			pendingTransferReads.clear();
 			return b.computeEnc;
 		}
 	}
@@ -1000,6 +1419,11 @@ struct MetalBackendState
 		if(!ensureCommandBuffer())
 			return nil;
 		MetalCommandBatch& b = batches[activeBatch];
+		if(hasPendingScatterOps() && !b.submitted)
+		{
+			if(!flushPendingScatterOps())
+				return nil;
+		}
 		if(b.blitEnc != nil)
 			return b.blitEnc;
 		@autoreleasepool
@@ -1013,6 +1437,7 @@ struct MetalBackendState
 				dirtyComputeWrite = false;
 				dirtyTransferWrite = false;
 				pendingTransferWrites.clear();
+				pendingTransferReads.clear();
 			}
 			id<MTLBlitCommandEncoder> enc = [b.cmdBuf blitCommandEncoder];
 			if(enc == nil)
@@ -1034,6 +1459,7 @@ struct MetalBackendState
 		dirtyComputeWrite = false;
 		dirtyTransferWrite = false;
 		pendingTransferWrites.clear();
+		pendingTransferReads.clear();
 	}
 
 	bool rangeOverlapsPendingTransfer(uint64_t begin, uint64_t end) const
@@ -1048,18 +1474,32 @@ struct MetalBackendState
 		return false;
 	}
 
+	bool rangeOverlapsPendingTransferReads(uint64_t begin, uint64_t end) const
+	{
+		if(begin >= end)
+			return false;
+		for(const TransferWriteRange& r : pendingTransferReads)
+		{
+			if(begin < r.end && r.begin < end)
+				return true;
+		}
+		return false;
+	}
+
 	// Smart hazard-tracked barrier for consecutive in-encoder UMA copies & fills:
 	// - Always fences after a regular compute kernel (dirtyComputeWrite) so WAR/WAW/RAW hold.
 	// - Within a consecutive burst of transfers/fills, skips the full-GPU barrier whenever the
-	//   source/destination ranges are strictly disjoint from pending transfer writes, allowing
+	//   source/destination ranges are strictly disjoint from pending transfer reads/writes, allowing
 	//   Apple Silicon GPU cores to overlap independent descriptor uploads & clears in parallel.
 	void emitTransferBarrierIfNeeded(id<MTLComputeCommandEncoder> enc,
 		uint64_t readBegin, uint64_t readEnd, uint64_t writeBegin, uint64_t writeEnd)
 	{
 		const bool needBarrier = dirtyComputeWrite ||
 			(pendingTransferWrites.size() >= 64u) ||
+			(pendingTransferReads.size() >= 64u) ||
 			rangeOverlapsPendingTransfer(readBegin, readEnd) ||
-			rangeOverlapsPendingTransfer(writeBegin, writeEnd);
+			rangeOverlapsPendingTransfer(writeBegin, writeEnd) ||
+			rangeOverlapsPendingTransferReads(writeBegin, writeEnd);
 		if(needBarrier)
 		{
 			if(dirtyComputeWrite || dirtyTransferWrite)
@@ -1070,6 +1510,7 @@ struct MetalBackendState
 			dirtyComputeWrite = false;
 			dirtyTransferWrite = false;
 			pendingTransferWrites.clear();
+			pendingTransferReads.clear();
 		}
 		else if(dirtyTransferWrite)
 		{
@@ -1321,6 +1762,10 @@ struct MetalBackendState
 			syncEach = envSync && envSync[0] && envSync[0] != '0';
 			const char* envProf = std::getenv("PHYSX_METAL_PROFILE");
 			profile = envProf && envProf[0] && envProf[0] != '0';
+			const char* envKProf = std::getenv("PHYSX_METAL_KERNEL_PROFILE");
+			kernelProfile = envKProf && envKProf[0] && envKProf[0] != '0';
+			if(kernelProfile)
+				profile = true;
 			const char* envArch = std::getenv("PHYSX_METAL_BINARY_ARCHIVE");
 			if(envArch && envArch[0] && envArch[0] == '0')
 				binaryArchiveEnabled = false;
@@ -1426,6 +1871,9 @@ struct MetalBackendState
 				copy128Pipe = buildUtilPipe(@"pxg_metal_copy_u32x4");
 				copyBytesPipe = buildUtilPipe(@"pxg_metal_copy_bytes");
 				copyInlinePipe = buildUtilPipe(@"pxg_metal_copy_inline");
+				scatterCopyPipe = buildUtilPipe(@"pxg_metal_scatter_copy");
+				scatterDevCopyPipe = buildUtilPipe(@"pxg_metal_scatter_devcopy");
+				scatterFillPipe = buildUtilPipe(@"pxg_metal_scatter_fill");
 			}
 
 			std::fprintf(stderr,
@@ -1446,8 +1894,10 @@ struct MetalBackendState
 			if(profile || verbose)
 			{
 				std::fprintf(stderr,
-					"[PXG_METAL_STATS] dispatches=%llu barriers=%llu(elided=%llu) submits=%llu "
-					"encoders(comp=%llu blit=%llu) copies(inline=%llu inEnc=%llu) "
+					"[PXG_METAL_STATS] dispatches=%llu barriers=%llu(elided=%llu) submits=%llu"
+					"(strSync=%llu evSync=%llu flush=%llu query=%llu memcpy=%llu other=%llu) "
+					"encoders(comp=%llu blit=%llu) copies(inline=%llu inEnc=%llu fills=%llu scatter=%llu->%llu) "
+					"time(gpu=%.2fms wait=%.2fms encode=%.2fms) "
 					"pso(compiled=%llu archiveHits=%llu) gpuCores=%u deferSync=%d "
 					"umaZeroCopy(H2D=%.2fMB D2H=%.2fMB D2D=%.2fMB memset=%.2fMB aliasNoOp=%llu) "
 					"gpuBlit=%.2fMB stagedUpload=%.2fMB slabs=%zu\n",
@@ -1455,10 +1905,20 @@ struct MetalBackendState
 					static_cast<unsigned long long>(statBarriers),
 					static_cast<unsigned long long>(statBarriersElided),
 					static_cast<unsigned long long>(statSubmits),
+					static_cast<unsigned long long>(statSubmitStreamSync),
+					static_cast<unsigned long long>(statSubmitEventSync),
+					static_cast<unsigned long long>(statSubmitStreamFlush),
+					static_cast<unsigned long long>(statSubmitQuery),
+					static_cast<unsigned long long>(statSubmitMemcpy),
+					static_cast<unsigned long long>(statSubmitOther),
 					static_cast<unsigned long long>(statComputeEncoders),
 					static_cast<unsigned long long>(statBlitEncoders),
 					static_cast<unsigned long long>(statInlineCopies),
 					static_cast<unsigned long long>(statInEncCopies),
+					static_cast<unsigned long long>(statInEncFills),
+					static_cast<unsigned long long>(statScatterOps),
+					static_cast<unsigned long long>(statScatterDispatches),
+					statGpuMs, statWaitMs, statEncodeMs,
 					static_cast<unsigned long long>(statPsoCompiled),
 					static_cast<unsigned long long>(statPsoArchiveHits),
 					gpuCoreCount, deferMidFrameSync ? 1 : 0,
@@ -1470,6 +1930,28 @@ struct MetalBackendState
 					double(statDirectBlitBytes) / (1024.0 * 1024.0),
 					double(statStagedUploadBytes) / (1024.0 * 1024.0),
 					slabs.size());
+				if(!kernelProf.empty())
+				{
+					std::vector<std::pair<std::string, KernelProfEntry>> rows(kernelProf.begin(), kernelProf.end());
+					std::sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
+						return kernelProfile ? (a.second.totalGpuMs > b.second.totalGpuMs)
+						                     : (a.second.calls > b.second.calls);
+					});
+					std::fprintf(stderr, "[PXG_METAL_KERNELS] top %zu of %zu (%s):\n",
+						PxMin<size_t>(rows.size(), 30u), rows.size(),
+						kernelProfile ? "isolated GPU ms" : "call count");
+					const size_t lim = PxMin<size_t>(rows.size(), 30u);
+					for(size_t i = 0; i < lim; ++i)
+					{
+						const auto& e = rows[i].second;
+						const double avgUs = e.calls ? (e.totalGpuMs * 1000.0 / double(e.calls)) : 0.0;
+						std::fprintf(stderr, "  %-46s calls=%6llu total=%.3fms avg=%7.1fus max=%7.1fus avgWGs=%.1f\n",
+							rows[i].first.c_str(),
+							static_cast<unsigned long long>(e.calls),
+							e.totalGpuMs, avgUs, e.maxGpuMs * 1000.0,
+							e.calls ? (double(e.totalWorkgroups) / double(e.calls)) : 0.0);
+					}
+				}
 				std::fflush(stderr);
 			}
 
@@ -1527,6 +2009,9 @@ struct MetalBackendState
 			slabs.clear();
 
 			if(binaryArchive != nil) { [binaryArchive release]; binaryArchive = nil; }
+			if(scatterFillPipe != nil) { [scatterFillPipe release]; scatterFillPipe = nil; }
+			if(scatterDevCopyPipe != nil) { [scatterDevCopyPipe release]; scatterDevCopyPipe = nil; }
+			if(scatterCopyPipe != nil) { [scatterCopyPipe release]; scatterCopyPipe = nil; }
 			if(copyInlinePipe != nil) { [copyInlinePipe release]; copyInlinePipe = nil; }
 			if(copyBytesPipe != nil) { [copyBytesPipe release]; copyBytesPipe = nil; }
 			if(copy128Pipe != nil) { [copy128Pipe release]; copy128Pipe = nil; }
@@ -1573,7 +2058,13 @@ public:
 	bool usesDeferredMidFrameSync() const PX_OVERRIDE PX_FINAL { return mState.deferMidFrameSync && !mLaunchSynchronous; }
 	bool usesPipelinedReadback() const PX_OVERRIDE PX_FINAL { return false; }
 	PxU64 getCompletedReadbackGeneration() const PX_OVERRIDE PX_FINAL { return mState.completedReadbackGen; }
-	void flushPipelinedReadback() PX_OVERRIDE PX_FINAL {}
+	void flushPipelinedReadback() PX_OVERRIDE PX_FINAL
+	{
+		if(mIsInAbortMode)
+			return;
+		std::lock_guard<std::recursive_mutex> lock(mState.mutex);
+		mState.waitAll(MetalBackendState::kSubmitStreamSync);
+	}
 	bool supportsIndirectDispatch() const PX_OVERRIDE PX_FINAL { return true; }
 	bool supportsUnifiedMemory() const PX_OVERRIDE PX_FINAL { return mState.hasUnifiedMemory; }
 
@@ -1822,7 +2313,18 @@ public:
 		if(mIsInAbortMode) return mLastResult;
 		std::lock_guard<std::recursive_mutex> lock(mState.mutex);
 		mState.pollCompletedBatches();
-		if(!mState.flushActiveBatch())
+		// On Apple Silicon UMA with deferred mid-frame sync, PhysX's legacy CUDA
+		// streamFlush() hints (called after BP/NP/pre-solve) would needlessly split
+		// a single simulation step into 3-4 separate MTLCommandBuffer commits and
+		// MTLComputeCommandEncoder setups. Keep encoding into the single active
+		// command buffer until streamSynchronize / eventSynchronize / readback!
+		if(mState.deferMidFrameSync && !mState.syncEach && !mState.kernelProfile)
+		{
+			MetalCommandBatch& cur = mState.batches[mState.activeBatch];
+			if(!cur.submitted && cur.dispatchesInBatch < 4096u)
+				return CUDA_SUCCESS;
+		}
+		if(!mState.flushActiveBatch(MetalBackendState::kSubmitStreamFlush))
 			return mLastResult = CUDA_ERROR_UNKNOWN;
 		return CUDA_SUCCESS;
 	}
@@ -1837,8 +2339,10 @@ public:
 		if(target <= mState.completedSeq)
 			return CUDA_SUCCESS;
 		MetalCommandBatch& cur = mState.batches[mState.activeBatch];
-		if(cur.cmdBuf != nil && !cur.empty && cur.endSeq >= target)
-			mState.flushActiveBatch();
+		if(!cur.submitted &&
+		   ((mState.hasPendingScatterOps() && mState.pendingScatterMaxSeq >= target) ||
+		    (cur.cmdBuf != nil && !cur.empty && cur.endSeq >= target)))
+			mState.flushActiveBatch(MetalBackendState::kSubmitQuery);
 		mState.pollCompletedBatches();
 		return (target <= mState.completedSeq) ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
 	}
@@ -1882,7 +2386,7 @@ public:
 		std::lock_guard<std::recursive_mutex> lock(mState.mutex);
 		MetalStreamObj* s = reinterpret_cast<MetalStreamObj*>(hStream);
 		const uint64_t target = s ? s->lastSeq : (mState.nextSeq - 1u);
-		if(!mState.waitSeq(target))
+		if(!mState.waitSeq(target, MetalBackendState::kSubmitStreamSync))
 			return mLastResult = CUDA_ERROR_UNKNOWN;
 		return mLastResult = CUDA_SUCCESS;
 	}
@@ -1917,8 +2421,10 @@ public:
 		if(ev->seq <= mState.completedSeq)
 			return CUDA_SUCCESS;
 		MetalCommandBatch& cur = mState.batches[mState.activeBatch];
-		if(cur.cmdBuf != nil && !cur.empty && cur.endSeq >= ev->seq)
-			mState.flushActiveBatch();
+		if(!cur.submitted &&
+		   ((mState.hasPendingScatterOps() && mState.pendingScatterMaxSeq >= ev->seq) ||
+		    (cur.cmdBuf != nil && !cur.empty && cur.endSeq >= ev->seq)))
+			mState.flushActiveBatch(MetalBackendState::kSubmitQuery);
 		mState.pollCompletedBatches();
 		return (ev->seq <= mState.completedSeq) ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
 	}
@@ -1928,7 +2434,7 @@ public:
 		if(!hEvent || mIsInAbortMode) return mLastResult;
 		std::lock_guard<std::recursive_mutex> lock(mState.mutex);
 		MetalEventObj* ev = reinterpret_cast<MetalEventObj*>(hEvent);
-		if(!mState.waitSeq(ev->seq))
+		if(!mState.waitSeq(ev->seq, MetalBackendState::kSubmitEventSync))
 			return mLastResult = CUDA_ERROR_UNKNOWN;
 		return mLastResult = CUDA_SUCCESS;
 	}
@@ -1971,10 +2477,10 @@ public:
 
 		id<MTLBuffer> indirectBuf = nil;
 		size_t indirectOff = 0;
+		MetalAllocRecord* indRec = nullptr;
+		size_t indDelta = 0;
 		if(isIndirect)
 		{
-			MetalAllocRecord* indRec = nullptr;
-			size_t indDelta = 0;
 			if(!mState.resolveDevicePtr(indirectArgsPtr, indirectBuf, indirectOff, &indRec, &indDelta) ||
 			   !indRec || (indirectOff & 3u) != 0u || indDelta + 12u > indRec->size)
 				return mLastResult = CUDA_ERROR_INVALID_VALUE;
@@ -2072,15 +2578,22 @@ public:
 			}
 		}
 
+		const auto tEnc0 = mState.profile
+			? std::chrono::steady_clock::now()
+			: std::chrono::steady_clock::time_point{};
+		if(mState.hasPendingScatterOps())
+		{
+			if(!mState.flushPendingScatterOps())
+				return mLastResult = CUDA_ERROR_UNKNOWN;
+		}
 		id<MTLComputeCommandEncoder> enc = mState.ensureComputeEncoder();
 		if(enc == nil)
 			return mLastResult = CUDA_ERROR_UNKNOWN;
 
 		MetalCommandBatch& b = mState.batches[mState.activeBatch];
-		if(!isIndirect || !mState.indirectArgsStaged)
-			mState.emitComputeBarrierIfNeeded(enc);
-		if(!isIndirect)
-			mState.indirectArgsStaged = false;
+		// Always barrier after prior compute/transfer writes (including between consecutive
+		// indirect dispatches such as colored primal/dual sweeps).
+		mState.emitComputeBarrierIfNeeded(enc);
 
 		if(b.boundPipeline != pipe)
 		{
@@ -2116,6 +2629,19 @@ public:
 			    threadsPerThreadgroup:tgSize];
 		}
 		++mState.statDispatches;
+		++b.dispatchesInBatch;
+		const uint64_t wgCount = isIndirect ? 0ull : (uint64_t(gridDimX) * uint64_t(gridDimY) * uint64_t(gridDimZ));
+		if(mState.profile)
+		{
+			mState.statEncodeMs += std::chrono::duration<double, std::milli>(
+				std::chrono::steady_clock::now() - tEnc0).count();
+			if(!mState.kernelProfile)
+			{
+				auto& ke = mState.kernelProf[kf->name];
+				ke.calls += 1;
+				ke.totalWorkgroups += wgCount;
+			}
+		}
 
 		const uint64_t seq = mState.nextSeq++;
 		{
@@ -2136,7 +2662,29 @@ public:
 			reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
 		mState.dirtyComputeWrite = true;
 
-		if(mLaunchSynchronous || mState.syncEach)
+		if(mState.kernelProfile)
+		{
+			uint64_t actualWgs = wgCount;
+			if(isIndirect && indRec)
+			{
+				// Ensure prior kernel writing indirectArgs has completed so CPU read is exact.
+				const uint32_t* ind = reinterpret_cast<const uint32_t*>(indRec->cpuPtr + indDelta);
+				actualWgs = uint64_t(ind[0]) * uint64_t(ind[1]) * uint64_t(ind[2]);
+			}
+			if(actualWgs == 0ull)
+			{
+				auto& ke = mState.kernelProf[std::string(kf->name) + " (empty_ind)"];
+				ke.calls += 1;
+			}
+			else
+			{
+				mState.pendingProfKernel = kf->name;
+				mState.pendingProfWorkgroups = actualWgs;
+				if(!mState.waitSeq(seq))
+					return mLastResult = CUDA_ERROR_UNKNOWN;
+			}
+		}
+		else if(mLaunchSynchronous || mState.syncEach)
 		{
 			if(!mState.waitSeq(seq))
 				return mLastResult = CUDA_ERROR_UNKNOWN;
@@ -2181,9 +2729,19 @@ public:
 			return mLastResult;
 		std::lock_guard<std::recursive_mutex> lock(mState.mutex);
 		MetalCommandBatch& b = mState.batches[mState.activeBatch];
-		if(b.computeEnc != nil && (mState.dirtyComputeWrite || mState.dirtyTransferWrite))
-			mState.emitComputeBarrierIfNeeded(b.computeEnc);
-		mState.indirectArgsStaged = true;
+		if(mState.hasPendingScatterOps())
+		{
+			if(!mState.flushPendingScatterOps())
+				return mLastResult = CUDA_ERROR_UNKNOWN;
+		}
+		if(!b.submitted && b.computeEnc != nil && (mState.dirtyComputeWrite || mState.dirtyTransferWrite))
+		{
+			// Metal memoryBarrierWithScope:MTLBarrierScopeBuffers fences shader memory only,
+			// NOT the GPU command processor's indirect dispatch argument fetch. Ending the
+			// active compute encoder (within the same command buffer, zero commit) guarantees
+			// indirect dispatch args written by prior compute shaders are visible to hardware.
+			mState.endActiveEncoders(b);
+		}
 		return CUDA_SUCCESS;
 	}
 
@@ -2208,6 +2766,38 @@ public:
 	{
 		if(byteCount == 0 || byteCount > size_t(0xFFFFFFFFu))
 			return false;
+
+		// Coalesce consecutive disjoint small DtoD / pinned UMA copies into 1 parallel scatter dispatch!
+		const bool canBatch = (!mLaunchSynchronous && !mState.syncEach && !mState.kernelProfile &&
+			mState.scatterDevCopyPipe != nil && byteCount <= MetalBackendState::kMaxScatterDevCopyBytes);
+		if(canBatch)
+		{
+			const bool conflict =
+				mState.pendingScatterDevCopies.size() >= MetalBackendState::kMaxScatterOps ||
+				(srcWrittenByGpu && mState.rangeOverlapsPendingScatter(srcGpuAddr, srcGpuAddr + byteCount)) ||
+				mState.rangeOverlapsPendingScatter(dstGpuAddr, dstGpuAddr + byteCount) ||
+				mState.rangeOverlapsPendingScatterReads(dstGpuAddr, dstGpuAddr + byteCount);
+			if(conflict)
+			{
+				if(!mState.flushPendingScatterOps())
+					return false;
+			}
+			mState.pendingScatterDevCopies.push_back({ dstGpuAddr, srcGpuAddr, static_cast<uint32_t>(byteCount), 0u });
+			mState.pendingScatterWrites.push_back({ dstGpuAddr, dstGpuAddr + byteCount });
+			if(srcWrittenByGpu)
+				mState.pendingScatterReads.push_back({ srcGpuAddr, srcGpuAddr + byteCount });
+			const uint64_t seq = mState.nextSeq++;
+			if(seq > mState.pendingScatterMaxSeq)
+				mState.pendingScatterMaxSeq = seq;
+			if(hStream)
+				reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
+			++mState.statInEncCopies;
+			return true;
+		}
+
+		if(mState.hasPendingScatterOps() && !mState.flushPendingScatterOps())
+			return false;
+
 		id<MTLComputeCommandEncoder> enc = mState.ensureComputeEncoder();
 		if(enc == nil)
 			return false;
@@ -2255,7 +2845,14 @@ public:
 		[enc dispatchThreadgroups:MTLSizeMake(gridW, 1u, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(tgW, 1u, 1u)];
 		++mState.statDispatches;
+		++b.dispatchesInBatch;
 		++mState.statInEncCopies;
+		if(mState.profile && !mState.kernelProfile)
+		{
+			auto& ke = mState.kernelProf["__pxg_metal_copy_inenc"];
+			ke.calls += 1;
+			ke.totalWorkgroups += gridW;
+		}
 
 		const uint64_t seq = mState.nextSeq++;
 		b.empty = false;
@@ -2263,9 +2860,17 @@ public:
 		if(hStream)
 			reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
 		mState.pendingTransferWrites.push_back({ dstGpuAddr, dstGpuAddr + byteCount });
+		if(srcWrittenByGpu)
+			mState.pendingTransferReads.push_back({ srcGpuAddr, srcGpuAddr + byteCount });
 		mState.dirtyTransferWrite = true;
-		mState.indirectArgsStaged = false;
-		if(mLaunchSynchronous && !mState.waitSeq(seq))
+		if(mState.kernelProfile)
+		{
+			mState.pendingProfKernel = "__pxg_metal_copy_inenc";
+			mState.pendingProfWorkgroups = gridW;
+			if(!mState.waitSeq(seq))
+				return false;
+		}
+		else if(mLaunchSynchronous && !mState.waitSeq(seq))
 			return false;
 		return true;
 	}
@@ -2274,6 +2879,41 @@ public:
 	{
 		if(byteCount > MetalBackendState::kInlineCopyMaxBytes || mState.copyInlinePipe == nil)
 			return false;
+
+		// Coalesce consecutive disjoint small HtoD descriptor/header uploads into 1 parallel scatter dispatch!
+		const bool canBatch = (!mLaunchSynchronous && !mState.syncEach && !mState.kernelProfile &&
+			mState.scatterCopyPipe != nil && byteCount <= 1024u);
+		if(canBatch)
+		{
+			size_t srcOff = alignUpPow2(mState.pendingScatterPayload.size(), 4u);
+			const bool conflict =
+				mState.pendingScatterCopies.size() >= MetalBackendState::kMaxScatterOps ||
+				(srcOff + byteCount) > MetalBackendState::kMaxScatterPayloadBytes ||
+				mState.rangeOverlapsPendingScatter(dstGpuAddr, dstGpuAddr + byteCount) ||
+				mState.rangeOverlapsPendingScatterReads(dstGpuAddr, dstGpuAddr + byteCount);
+			if(conflict)
+			{
+				if(!mState.flushPendingScatterOps())
+					return false;
+				srcOff = 0u;
+			}
+			mState.pendingScatterPayload.resize(srcOff + byteCount, 0u);
+			std::memcpy(mState.pendingScatterPayload.data() + srcOff, srcHost, byteCount);
+			mState.pendingScatterCopies.push_back({ dstGpuAddr, static_cast<uint32_t>(srcOff), static_cast<uint32_t>(byteCount) });
+			mState.pendingScatterWrites.push_back({ dstGpuAddr, dstGpuAddr + byteCount });
+			const uint64_t seq = mState.nextSeq++;
+			if(seq > mState.pendingScatterMaxSeq)
+				mState.pendingScatterMaxSeq = seq;
+			if(hStream)
+				reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
+			++mState.statInlineCopies;
+			mState.statStagedUploadBytes += byteCount;
+			return true;
+		}
+
+		if(mState.hasPendingScatterOps() && !mState.flushPendingScatterOps())
+			return false;
+
 		id<MTLComputeCommandEncoder> enc = mState.ensureComputeEncoder();
 		if(enc == nil)
 			return false;
@@ -2296,8 +2936,15 @@ public:
 		[enc dispatchThreadgroups:MTLSizeMake(gridW, 1u, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(tgW, 1u, 1u)];
 		++mState.statDispatches;
+		++b.dispatchesInBatch;
 		++mState.statInlineCopies;
 		mState.statStagedUploadBytes += byteCount;
+		if(mState.profile && !mState.kernelProfile)
+		{
+			auto& ke = mState.kernelProf["__pxg_metal_copy_inline"];
+			ke.calls += 1;
+			ke.totalWorkgroups += gridW;
+		}
 
 		const uint64_t seq = mState.nextSeq++;
 		b.empty = false;
@@ -2306,8 +2953,14 @@ public:
 			reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
 		mState.pendingTransferWrites.push_back({ dstGpuAddr, dstGpuAddr + byteCount });
 		mState.dirtyTransferWrite = true;
-		mState.indirectArgsStaged = false;
-		if(mLaunchSynchronous && !mState.waitSeq(seq))
+		if(mState.kernelProfile)
+		{
+			mState.pendingProfKernel = "__pxg_metal_copy_inline";
+			mState.pendingProfWorkgroups = gridW;
+			if(!mState.waitSeq(seq))
+				return false;
+		}
+		else if(mLaunchSynchronous && !mState.waitSeq(seq))
 			return false;
 		return true;
 	}
@@ -2327,7 +2980,7 @@ public:
 		   ByteCount > srcRec->size || srcDelta > srcRec->size - ByteCount)
 			return mLastResult = CUDA_ERROR_INVALID_VALUE;
 
-		if(!mState.waitAll())
+		if(!mState.waitAll(MetalBackendState::kSubmitMemcpy))
 			return mLastResult = CUDA_ERROR_UNKNOWN;
 
 		const uint8_t* srcCpu = srcRec->cpuPtr + srcDelta;
@@ -2374,7 +3027,7 @@ public:
 		// before returning) -> wait for GPU then read directly from UMA buffer, zero staging/blit!
 		if(!isRegistered)
 		{
-			if(!mState.waitAll())
+			if(!mState.waitAll(MetalBackendState::kSubmitMemcpy))
 				return mLastResult = CUDA_ERROR_UNKNOWN;
 			if(dstHost == srcCpu)
 				++mState.statUmaAliasNoOps;
@@ -2428,7 +3081,6 @@ public:
 				if(hStream)
 					reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
 				mState.dirtyTransferWrite = true;
-				mState.indirectArgsStaged = false;
 				if(mLaunchSynchronous && !mState.waitSeq(seq))
 					return mLastResult = CUDA_ERROR_UNKNOWN;
 				return CUDA_SUCCESS;
@@ -2436,7 +3088,7 @@ public:
 		}
 
 		// Fallback for sub-4B unaligned pinned readback on discrete/Intel Mac: wait + direct UMA memcpy.
-		if(!mState.waitAll())
+		if(!mState.waitAll(MetalBackendState::kSubmitMemcpy))
 			return mLastResult = CUDA_ERROR_UNKNOWN;
 		std::memcpy(dstHost, srcCpu, ByteCount);
 		mState.statUmaZeroCopyDtoHBytes += ByteCount;
@@ -2456,7 +3108,7 @@ public:
 		   ByteCount > dstRec->size || dstDelta > dstRec->size - ByteCount)
 			return mLastResult = CUDA_ERROR_INVALID_VALUE;
 
-		if(!mState.waitAll())
+		if(!mState.waitAll(MetalBackendState::kSubmitMemcpy))
 			return mLastResult = CUDA_ERROR_UNKNOWN;
 
 		uint8_t* dstCpu = dstRec->cpuPtr + dstDelta;
@@ -2564,7 +3216,6 @@ public:
 				if(hStream)
 					reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
 				mState.dirtyTransferWrite = true;
-				mState.indirectArgsStaged = false;
 				if(mLaunchSynchronous && !mState.waitSeq(seq))
 					return mLastResult = CUDA_ERROR_UNKNOWN;
 				return CUDA_SUCCESS;
@@ -2572,7 +3223,7 @@ public:
 		}
 
 		// Unaligned fallback on Intel Mac: wait + direct UMA memcpy.
-		if(!mState.waitAll())
+		if(!mState.waitAll(MetalBackendState::kSubmitMemcpy))
 			return mLastResult = CUDA_ERROR_UNKNOWN;
 		std::memcpy(dstCpu, srcHost, ByteCount);
 		mState.statUmaZeroCopyHtoDBytes += ByteCount;
@@ -2629,13 +3280,12 @@ public:
 			if(hStream)
 				reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
 			mState.dirtyTransferWrite = true;
-			mState.indirectArgsStaged = false;
 			if(mLaunchSynchronous && !mState.waitSeq(seq))
 				return mLastResult = CUDA_ERROR_UNKNOWN;
 			return CUDA_SUCCESS;
 		}
 
-		if(!mState.waitAll())
+		if(!mState.waitAll(MetalBackendState::kSubmitMemcpy))
 			return mLastResult = CUDA_ERROR_UNKNOWN;
 		std::memmove(dstRec->cpuPtr + dstDelta, srcRec->cpuPtr + srcDelta, ByteCount);
 		mState.statUmaZeroCopyDtoDBytes += ByteCount;
@@ -2659,7 +3309,7 @@ public:
 		   ByteCount > dstRec->size || dstDelta > dstRec->size - ByteCount)
 			return mLastResult = CUDA_ERROR_INVALID_VALUE;
 
-		if(!mState.waitAll())
+		if(!mState.waitAll(MetalBackendState::kSubmitMemcpy))
 			return mLastResult = CUDA_ERROR_UNKNOWN;
 		std::memmove(dstRec->cpuPtr + dstDelta, srcRec->cpuPtr + srcDelta, ByteCount);
 		mState.statUmaZeroCopyDtoDBytes += ByteCount;
@@ -2724,10 +3374,37 @@ public:
 		const bool aligned4 = ((dstOff | byteCount) & 3u) == 0u;
 		if(aligned4 && mState.fillPipe != nil && (isUniformByte || !is16Bit))
 		{
+			const uint64_t dAddr = static_cast<uint64_t>(dstDevice);
+			// Coalesce consecutive disjoint small 32-bit fills into 1 parallel scatter dispatch!
+			const bool canBatch = (!mLaunchSynchronous && !mState.syncEach && !mState.kernelProfile &&
+				mState.scatterFillPipe != nil && byteCount <= MetalBackendState::kMaxScatterFillBytes);
+			if(canBatch)
+			{
+				const bool conflict =
+					mState.pendingScatterFills.size() >= MetalBackendState::kMaxScatterOps ||
+					mState.rangeOverlapsPendingScatter(dAddr, dAddr + byteCount) ||
+					mState.rangeOverlapsPendingScatterReads(dAddr, dAddr + byteCount);
+				if(conflict)
+				{
+					if(!mState.flushPendingScatterOps())
+						return mLastResult = CUDA_ERROR_UNKNOWN;
+				}
+				mState.pendingScatterFills.push_back({ dAddr, pattern32, static_cast<uint32_t>(byteCount / 4u) });
+				mState.pendingScatterWrites.push_back({ dAddr, dAddr + byteCount });
+				const uint64_t seq = mState.nextSeq++;
+				if(seq > mState.pendingScatterMaxSeq)
+					mState.pendingScatterMaxSeq = seq;
+				if(hStream)
+					reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
+				++mState.statInEncFills;
+				return CUDA_SUCCESS;
+			}
+
+			if(mState.hasPendingScatterOps() && !mState.flushPendingScatterOps())
+				return mLastResult = CUDA_ERROR_UNKNOWN;
 			id<MTLComputeCommandEncoder> enc = mState.ensureComputeEncoder();
 			if(enc == nil)
 				return mLastResult = CUDA_ERROR_UNKNOWN;
-			const uint64_t dAddr = static_cast<uint64_t>(dstDevice);
 			mState.emitTransferBarrierIfNeeded(enc, 0ull, 0ull, dAddr, dAddr + byteCount);
 			MetalCommandBatch& b = mState.batches[mState.activeBatch];
 			if(b.boundPipeline != mState.fillPipe)
@@ -2743,6 +3420,14 @@ public:
 			[enc dispatchThreadgroups:MTLSizeMake(gridW, 1u, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(tgW, 1u, 1u)];
 			++mState.statDispatches;
+			++b.dispatchesInBatch;
+			++mState.statInEncFills;
+			if(mState.profile && !mState.kernelProfile)
+			{
+				auto& ke = mState.kernelProf["__pxg_metal_fill_u32"];
+				ke.calls += 1;
+				ke.totalWorkgroups += gridW;
+			}
 
 			const uint64_t seq = mState.nextSeq++;
 			b.empty = false;
@@ -2751,14 +3436,22 @@ public:
 				reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
 			mState.pendingTransferWrites.push_back({ dAddr, dAddr + byteCount });
 			mState.dirtyTransferWrite = true;
-			mState.indirectArgsStaged = false;
-			if(mLaunchSynchronous && !mState.waitSeq(seq))
+			if(mState.kernelProfile)
+			{
+				mState.pendingProfKernel = "__pxg_metal_fill_u32";
+				mState.pendingProfWorkgroups = gridW;
+				if(!mState.waitSeq(seq))
+					return mLastResult = CUDA_ERROR_UNKNOWN;
+			}
+			else if(mLaunchSynchronous && !mState.waitSeq(seq))
 				return mLastResult = CUDA_ERROR_UNKNOWN;
 			return CUDA_SUCCESS;
 		}
 
 		if(isUniformByte && mState.fill8Pipe != nil)
 		{
+			if(mState.hasPendingScatterOps() && !mState.flushPendingScatterOps())
+				return mLastResult = CUDA_ERROR_UNKNOWN;
 			id<MTLComputeCommandEncoder> enc = mState.ensureComputeEncoder();
 			if(enc == nil)
 				return mLastResult = CUDA_ERROR_UNKNOWN;
@@ -2778,6 +3471,14 @@ public:
 			[enc dispatchThreadgroups:MTLSizeMake(gridW, 1u, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(tgW, 1u, 1u)];
 			++mState.statDispatches;
+			++b.dispatchesInBatch;
+			++mState.statInEncFills;
+			if(mState.profile && !mState.kernelProfile)
+			{
+				auto& ke = mState.kernelProf["__pxg_metal_fill_u8"];
+				ke.calls += 1;
+				ke.totalWorkgroups += gridW;
+			}
 
 			const uint64_t seq = mState.nextSeq++;
 			b.empty = false;
@@ -2786,8 +3487,14 @@ public:
 				reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
 			mState.pendingTransferWrites.push_back({ dAddr, dAddr + byteCount });
 			mState.dirtyTransferWrite = true;
-			mState.indirectArgsStaged = false;
-			if(mLaunchSynchronous && !mState.waitSeq(seq))
+			if(mState.kernelProfile)
+			{
+				mState.pendingProfKernel = "__pxg_metal_fill_u8";
+				mState.pendingProfWorkgroups = gridW;
+				if(!mState.waitSeq(seq))
+					return mLastResult = CUDA_ERROR_UNKNOWN;
+			}
+			else if(mLaunchSynchronous && !mState.waitSeq(seq))
 				return mLastResult = CUDA_ERROR_UNKNOWN;
 			return CUDA_SUCCESS;
 		}
@@ -2807,7 +3514,6 @@ public:
 			if(hStream)
 				reinterpret_cast<MetalStreamObj*>(hStream)->lastSeq = seq;
 			mState.dirtyTransferWrite = true;
-			mState.indirectArgsStaged = false;
 			if(mLaunchSynchronous && !mState.waitSeq(seq))
 				return mLastResult = CUDA_ERROR_UNKNOWN;
 			return CUDA_SUCCESS;
@@ -2856,7 +3562,7 @@ public:
 
 	PxCUresult getLastError() PX_OVERRIDE PX_FINAL
 	{
-		return mIsInAbortMode ? CUDA_ERROR_OUT_OF_MEMORY : mLastResult;
+		return mIsInAbortMode ? PxCUresult(CUDA_ERROR_OUT_OF_MEMORY) : mLastResult;
 	}
 
 	void setAbortMode(bool abort) PX_OVERRIDE PX_FINAL

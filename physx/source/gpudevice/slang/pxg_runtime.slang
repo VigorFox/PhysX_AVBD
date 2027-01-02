@@ -1033,6 +1033,45 @@ void pxgAtomicAdd3(PxgVec3* target, PxgVec3 v)
     pxgAtomicAdd(&target->z, v.z);
 }
 
+// Vector-element address (&vec.x) cannot form a device pointer in Metal MSL (Slang
+// would spill a thread-local copy and lose atomicity). Compute the element device
+// address directly from the vector base pointer so SPIR-V & Metal 3 both emit real
+// device-memory float atomics.
+void pxgAtomicAddFloat4Comp(float4* target, uint comp, float v)
+{
+    pxgAtomicAdd((float*)uint64_t(target) + comp, v);
+}
+
+void pxgAtomicAddFloat2Comp(float2* target, uint comp, float v)
+{
+    pxgAtomicAdd((float*)uint64_t(target) + comp, v);
+}
+
+void pxgAtomicAddFloat4XYZ(float4* target, PxgVec3 v)
+{
+    float* f = (float*)uint64_t(target);
+    pxgAtomicAdd(f + 0u, v.x);
+    pxgAtomicAdd(f + 1u, v.y);
+    pxgAtomicAdd(f + 2u, v.z);
+}
+
+void pxgAtomicAddFloat4XYZ(float4* target, float3 v)
+{
+    float* f = (float*)uint64_t(target);
+    pxgAtomicAdd(f + 0u, v.x);
+    pxgAtomicAdd(f + 1u, v.y);
+    pxgAtomicAdd(f + 2u, v.z);
+}
+
+void pxgAtomicAddFloat4XYZW(float4* target, PxgVec3 v, float w)
+{
+    float* f = (float*)uint64_t(target);
+    pxgAtomicAdd(f + 0u, v.x);
+    pxgAtomicAdd(f + 1u, v.y);
+    pxgAtomicAdd(f + 2u, v.z);
+    pxgAtomicAdd(f + 3u, w);
+}
+
 // red.global.add.f32: the reference drops the return value to stay at L2.
 void pxgRedAddGlobal(float* addr, float val)
 {

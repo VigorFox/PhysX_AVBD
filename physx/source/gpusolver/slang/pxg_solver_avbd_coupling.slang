@@ -234,7 +234,7 @@ float avbdSoftContactHuberEnergySpv(AvbdGpuCouplingRow row, PxgVec3 n, PxgVec3 d
 }
 
 bool avbdSoftGatherOnRigidSpv(
-    AvbdIterativeSolveData iter,
+    AvbdIterativeSolveData* iter,
     uint b,
     PxgTransform pose,
     inout float h[21],
@@ -243,18 +243,18 @@ bool avbdSoftGatherOnRigidSpv(
     bool scalarObjective,
     inout float initialEnergy)
 {
-    if (uint64_t(iter.softCouplingRows) == 0ull || uint64_t(iter.softCouplingCounts) == 0ull)
+    if (uint64_t(iter->softCouplingRows) == 0ull || uint64_t(iter->softCouplingCounts) == 0ull)
         return false;
-    const uint sCnt = iter.softCouplingCounts[b];
+    const uint sCnt = iter->softCouplingCounts[b];
     if (sCnt == 0u)
         return false;
-    const uint sBegin = iter.softCouplingOffsets[b];
+    const uint sBegin = iter->softCouplingOffsets[b];
     const uint sEnd = sBegin + sCnt;
     bool hasSoftFriction = false;
     for (uint slot = sBegin; slot < sEnd; ++slot)
     {
-        const uint rIdx = iter.softCouplingRowIds[slot];
-        const AvbdGpuCouplingRow row = iter.softCouplingRows[rIdx];
+        const uint rIdx = iter->softCouplingRowIds[slot];
+        const AvbdGpuCouplingRow row = iter->softCouplingRows[rIdx];
         if ((row.flags & AVBD_COUPLE_ACTIVE) == 0u || !(row.rho > 0.0f))
             continue;
         const PxgVec3 rArm = pxgQuatRotate(pose.q, row.localAnchor);
@@ -303,23 +303,23 @@ bool avbdSoftGatherOnRigidSpv(
 }
 
 float avbdSoftEvalScalarEnergyOnRigidSpv(
-    AvbdIterativeSolveData iter,
+    AvbdIterativeSolveData* iter,
     uint b,
     PxgTransform refPose,
     PxgTransform cand)
 {
-    if (uint64_t(iter.softCouplingRows) == 0ull || uint64_t(iter.softCouplingCounts) == 0ull)
+    if (uint64_t(iter->softCouplingRows) == 0ull || uint64_t(iter->softCouplingCounts) == 0ull)
         return 0.0f;
-    const uint sCnt = iter.softCouplingCounts[b];
+    const uint sCnt = iter->softCouplingCounts[b];
     if (sCnt == 0u)
         return 0.0f;
-    const uint sBegin = iter.softCouplingOffsets[b];
+    const uint sBegin = iter->softCouplingOffsets[b];
     const uint sEnd = sBegin + sCnt;
     float energy = 0.0f;
     for (uint slot = sBegin; slot < sEnd; ++slot)
     {
-        const uint rIdx = iter.softCouplingRowIds[slot];
-        const AvbdGpuCouplingRow row = iter.softCouplingRows[rIdx];
+        const uint rIdx = iter->softCouplingRowIds[slot];
+        const AvbdGpuCouplingRow row = iter->softCouplingRows[rIdx];
         if ((row.flags & AVBD_COUPLE_ACTIVE) == 0u || !(row.rho > 0.0f))
             continue;
         const PxgVec3 rArm = pxgQuatRotate(cand.q, row.localAnchor);
@@ -350,13 +350,13 @@ float avbdSoftEvalScalarEnergyOnRigidSpv(
     return energy;
 }
 
-uint avbdParticleWrenchCountSpv(AvbdIterativeSolveData iter, uint b)
+uint avbdParticleWrenchCountSpv(AvbdIterativeSolveData* iter, uint b)
 {
-    return (uint64_t(iter.particleRigidWrenches) != 0ull) ? iter.particleRigidWrenches[b].count : 0u;
+    return (uint64_t(iter->particleRigidWrenches) != 0ull) ? iter->particleRigidWrenches[b].count : 0u;
 }
 
 bool avbdParticleGatherOnRigidSpv(
-    AvbdIterativeSolveData iter,
+    AvbdIterativeSolveData* iter,
     uint b,
     PxgTransform pose,
     inout float h[21],
@@ -365,9 +365,9 @@ bool avbdParticleGatherOnRigidSpv(
     bool scalarObjective,
     inout float initialEnergy)
 {
-    if (uint64_t(iter.particleRigidWrenches) == 0ull)
+    if (uint64_t(iter->particleRigidWrenches) == 0ull)
         return false;
-    const AvbdGpuParticleRigidWrench pw = iter.particleRigidWrenches[b];
+    const AvbdGpuParticleRigidWrench pw = iter->particleRigidWrenches[b];
     if (pw.count == 0u)
         return false;
 
@@ -400,13 +400,13 @@ bool avbdParticleGatherOnRigidSpv(
 }
 
 float avbdParticleEvalScalarEnergyOnRigidSpv(
-    AvbdIterativeSolveData iter,
+    AvbdIterativeSolveData* iter,
     uint b,
     PxgTransform cand)
 {
-    if (uint64_t(iter.particleRigidWrenches) == 0ull)
+    if (uint64_t(iter->particleRigidWrenches) == 0ull)
         return 0.0f;
-    const AvbdGpuParticleRigidWrench pw = iter.particleRigidWrenches[b];
+    const AvbdGpuParticleRigidWrench pw = iter->particleRigidWrenches[b];
     if (pw.count == 0u)
         return 0.0f;
 

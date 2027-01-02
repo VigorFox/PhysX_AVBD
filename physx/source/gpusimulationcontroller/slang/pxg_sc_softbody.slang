@@ -1614,7 +1614,7 @@ void sb_queryRigidSoftAttachmentReferenceCountLaunch(uint3 dispatchThreadId : SV
         if (elemIsVertex)
         {
             if (velGM[elemIdx].w != 0.0f)
-                pxgAtomicAdd(&softbody.mSimDelta[elemIdx].w, 1.0f);
+                pxgAtomicAddFloat4Comp(&softbody.mSimDelta[elemIdx], 3u, 1.0f);
         }
         else
         {
@@ -1626,13 +1626,13 @@ void sb_queryRigidSoftAttachmentReferenceCountLaunch(uint3 dispatchThreadId : SV
             const float v3InvM = velGM[tetInd.w].w;
 
             if (barycentric.x > 1e-3f && v0InvM != 0.0f)
-                pxgAtomicAdd(&softbody.mSimDelta[tetInd.x].w, 1.0f);
+                pxgAtomicAddFloat4Comp(&softbody.mSimDelta[tetInd.x], 3u, 1.0f);
             if (barycentric.y > 1e-3f && v1InvM != 0.0f)
-                pxgAtomicAdd(&softbody.mSimDelta[tetInd.y].w, 1.0f);
+                pxgAtomicAddFloat4Comp(&softbody.mSimDelta[tetInd.y], 3u, 1.0f);
             if (barycentric.z > 1e-3f && v2InvM != 0.0f)
-                pxgAtomicAdd(&softbody.mSimDelta[tetInd.z].w, 1.0f);
+                pxgAtomicAddFloat4Comp(&softbody.mSimDelta[tetInd.z], 3u, 1.0f);
             if (barycentric.w > 1e-3f && v3InvM != 0.0f)
-                pxgAtomicAdd(&softbody.mSimDelta[tetInd.w].w, 1.0f);
+                pxgAtomicAddFloat4Comp(&softbody.mSimDelta[tetInd.w], 3u, 1.0f);
         }
     }
 }
@@ -3896,16 +3896,16 @@ void pxgSbQueryRigidSoftBodyContactReferenceCount(PxgSoftBody* softbodies,
                 // Update soft body: increment the reference count of the four vertices.
                 const uint4 tetrahedronId = softbody.mSimTetIndices[tetId];
                 if (bc.x > 1e-3f && deformableInvMasses.x != 0.0f)
-                    pxgAtomicAdd(&softbody.mSimDelta[tetrahedronId.x].w, 1.0f);
+                    pxgAtomicAddFloat4Comp(&softbody.mSimDelta[tetrahedronId.x], 3u, 1.0f);
 
                 if (bc.y > 1e-3f && deformableInvMasses.y != 0.0f)
-                    pxgAtomicAdd(&softbody.mSimDelta[tetrahedronId.y].w, 1.0f);
+                    pxgAtomicAddFloat4Comp(&softbody.mSimDelta[tetrahedronId.y], 3u, 1.0f);
 
                 if (bc.z > 1e-3f && deformableInvMasses.z != 0.0f)
-                    pxgAtomicAdd(&softbody.mSimDelta[tetrahedronId.z].w, 1.0f);
+                    pxgAtomicAddFloat4Comp(&softbody.mSimDelta[tetrahedronId.z], 3u, 1.0f);
 
                 if (bc.w > 1e-3f && deformableInvMasses.w != 0.0f)
-                    pxgAtomicAdd(&softbody.mSimDelta[tetrahedronId.w].w, 1.0f);
+                    pxgAtomicAddFloat4Comp(&softbody.mSimDelta[tetrahedronId.w], 3u, 1.0f);
 
                 // Update rigidbody: increment the reference count of the rigid body.
                 if (globalRigidBodyId != -1 && fricTan0_invMass0.w != 0.0f)
